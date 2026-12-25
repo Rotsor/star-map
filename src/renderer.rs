@@ -1,4 +1,5 @@
 use crate::catalog::{DziSource, ObservatoryShowcase, RomanTarget, SkySurvey};
+use crate::gaia3d::BrightStar2D;
 use crate::hips::{build_hips_cell_mesh, healpix_cell_dxdy_to_icrs, HdrToneSettings, HipsManager};
 use crate::landmarks::Landmark;
 use crate::roman_tiles::{build_wcs_tile_mesh, LocalPyramidMeta, RomanTileManager};
@@ -28,6 +29,8 @@ pub struct RenderSettings {
     pub mask_dzi_black_border: bool,
     /// Apply Gaia DR3 zero-point astrometry corrections to pre-Gaia press-release AVM headers
     pub apply_gaia_astrometry_fix: bool,
+    /// Patch Gaia DR3 saturated bright stars (G < ~3–5 missing from Gaia) using Hipparcos on 2D Gaia maps
+    pub patch_gaia_bright_stars: bool,
     /// Live HDR tone-mapping & smooth mip cross-fade parameters for 32-bit FITS / HiPS base layers
     pub hdr: HdrToneSettings,
     pub show_grid: bool,
@@ -68,6 +71,7 @@ impl RenderSettings {
             enable_gigapixel_dzi: true,
             mask_dzi_black_border: true,
             apply_gaia_astrometry_fix: true,
+            patch_gaia_bright_stars: true,
             hdr: HdrToneSettings::default(),
             show_grid: true,
             show_footprints: true,
@@ -155,6 +159,7 @@ pub fn render_sky_viewport(
     landmarks: &[Landmark],
     hips: &mut HipsManager,
     roman: &mut RomanTileManager,
+    bright_patch_2d: Option<(&[BrightStar2D], egui::TextureId)>,
     settings: &RenderSettings,
     frame_idx: u64,
     selected_target: Option<usize>,
@@ -181,6 +186,22 @@ pub fn render_sky_viewport(
     );
     stats.hips_order = base_order;
     stats.hips_tiles_drawn = base_drawn;
+
+    // 1b. Optional Hipparcos Bright-Star Patch on 2D Gaia Color / HDR Base Maps
+    // Fills in the ~100–200 saturated bright stars (Sirius, Canopus, Alpha Cen, Betelgeuse, Rigel,
+    // Vega, Arcturus, Antares, Orion's Belt, etc.) absent from Gaia DR3, strictly beneath overlays!
+    if settings.patch_gaia_bright_stars
+        && matches!(survey.id, "gaia_dr3_color" | "gaia_dr3_hdr_rgb")
+    {
+        if let Some((stars, sprite_id)) = bright_patch_2d {
+            let exp_mult = if survey.id == "gaia_dr3_hdr_rgb" {
+                2.0_f32.powf((settings.hdr.exposure_ev * 0.25).clamp(-0.8, 0.8))
+            } else {
+                1.0
+            };
+            render_gaia_bright_patch_2d(&sky_painter, rect, view, stars, sprite_id, exp_mult);
+        }
+    }
 
     // Clipped painter for observatory overlays (respects Split-Screen Swipe Compare)
     let overlay_rect = if settings.split_compare {
@@ -649,6 +670,81 @@ impl<'a> OverlayRegionFilter<'a> {
             }
             false
         }
+    }
+}
+
+/// Render Gaia-missing bright Hipparcos stars directly onto 2D Gaia Color / HDR sky maps
+/// using the radial Airy/Gaussian PSF sprite texture.
+fn render_gaia_bright_patch_2d(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &CameraView,
+    stars: &[BrightStar2D],
+    sprite_id: egui::TextureId,
+    exposure_mult: f32,
+) {
+    if stars.is_empty() {
+        return;
+    }
+    let mut mesh = egui::Mesh::with_texture(sprite_id);
+    let pad = 36.0_f32;
+    let clip = rect.expand(pad);
+    // Gently scale PSF radius with zoom so Sirius & Betelgeuse look natural from full-sky to 0.1° zoom
+    let fov_boost = (60.0_f64 / view.fov_deg.clamp(0.12, 175.0)).powf(0.22) as f32;
+
+    for st in stars {
+        let Some(pos) = view.project_pos2(st.icrs_unit) else {
+            continue;
+        };
+        if !clip.contains(pos) {
+            continue;
+        }
+        let mag_score = (5.2 - st.v_mag).clamp(0.4, 7.2);
+        let radius = ((1.15 + 0.23 * mag_score * mag_score) * fov_boost * exposure_mult.sqrt())
+            .clamp(1.6, 30.0);
+        let alpha_f = ((0.42 + 0.12 * mag_score) * exposure_mult).clamp(0.25, 1.0);
+        let alpha = (alpha_f * 255.0).round() as u8;
+
+        // Lift bright star cores toward incandescent white while keeping tinted outer halo
+        let core_lift = ((mag_score - 2.2) / 5.5).clamp(0.0, 0.62);
+        let [r0, g0, b0] = st.color_rgb;
+        let r = (r0 as f32 + (255.0 - r0 as f32) * core_lift).round() as u8;
+        let g = (g0 as f32 + (255.0 - g0 as f32) * core_lift).round() as u8;
+        let b = (b0 as f32 + (255.0 - b0 as f32) * core_lift).round() as u8;
+        let col = egui::Color32::from_rgba_unmultiplied(r, g, b, alpha);
+
+        let base = mesh.vertices.len() as u32;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(pos.x - radius, pos.y - radius),
+            uv: egui::pos2(0.0, 0.0),
+            color: col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(pos.x + radius, pos.y - radius),
+            uv: egui::pos2(1.0, 0.0),
+            color: col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(pos.x + radius, pos.y + radius),
+            uv: egui::pos2(1.0, 1.0),
+            color: col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(pos.x - radius, pos.y + radius),
+            uv: egui::pos2(0.0, 1.0),
+            color: col,
+        });
+        mesh.indices.extend_from_slice(&[
+            base,
+            base + 1,
+            base + 2,
+            base,
+            base + 2,
+            base + 3,
+        ]);
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 

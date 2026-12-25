@@ -135,7 +135,9 @@ impl StarMapApp {
 
         let hips = HipsManager::new(data_root.join("cache").join("hips"), Some(cc.egui_ctx.clone()));
         let roman = RomanTileManager::new(&data_root, Some(cc.egui_ctx.clone()));
-        let gaia3d = Gaia3DState::new(&data_root, Some(cc.egui_ctx.clone()));
+        let mut gaia3d = Gaia3DState::new(&data_root, Some(cc.egui_ctx.clone()));
+        // Pre-load Hipparcos + Gaia DR3 bright-star dedup patch so 2D Gaia maps patch saturated stars immediately
+        gaia3d.ensure_bright_patch_loaded();
 
         // Start framed nicely on the first downloaded Roman target, otherwise target 0
         let mut camera = SkyCamera::default();
@@ -1113,10 +1115,11 @@ impl StarMapApp {
             let n_all = self.gaia3d.datasets.get("allsky").map(|v| v.len()).unwrap_or(0);
             let n_loc = self.gaia3d.datasets.get("local").map(|v| v.len()).unwrap_or(0);
             let n_m7 = self.gaia3d.datasets.get("cone_m7").map(|v| v.len()).unwrap_or(0);
+            let n_hip = self.gaia3d.hipparcos_patched_count;
             ui.label(
                 egui::RichText::new(format!(
-                    "All-Sky: {}  •  <67 pc: {}  •  M7 Cone: {}",
-                    n_all, n_loc, n_m7
+                    "All-Sky: {}  •  <67 pc: {}  •  M7: {}  •  Hipparcos: +{}",
+                    n_all, n_loc, n_m7, n_hip
                 ))
                 .monospace()
                 .size(10.0)
@@ -1225,6 +1228,28 @@ impl StarMapApp {
                     });
                 }
             });
+        }
+
+        // 0b. Hipparcos Bright-Star Patch control when viewing 2D Gaia Color / HDR Color base maps
+        if matches!(
+            self.surveys[self.active_survey].id,
+            "gaia_dr3_color" | "gaia_dr3_hdr_rgb"
+        ) {
+            Self::layer_card(
+                ui,
+                self.settings.patch_gaia_bright_stars,
+                egui::Color32::from_rgb(165, 215, 255),
+                |ui| {
+                    let lbl = format!(
+                        "Patch Gaia-saturated bright stars (Hipparcos +{})",
+                        self.gaia3d.hipparcos_patched_count
+                    );
+                    ui.checkbox(&mut self.settings.patch_gaia_bright_stars, lbl)
+                        .on_hover_text(
+                            "Fills in the bright naked-eye stars (Sirius, Canopus, α Cen, Vega, Betelgeuse, Rigel, Antares, Orion's Belt, etc.) that saturate Gaia's CCDs, strictly deduplicated against Gaia DR3",
+                        );
+                },
+            );
         }
 
         // 1. Roman Space Telescope (Cyan)
@@ -2779,6 +2804,16 @@ impl eframe::App for StarMapApp {
                     chandra: &self.chandra_survey,
                 };
 
+                let bright_patch_2d = if self.settings.patch_gaia_bright_stars
+                    && matches!(survey.id, "gaia_dr3_color" | "gaia_dr3_hdr_rgb")
+                    && !self.gaia3d.missing_bright_2d.is_empty()
+                {
+                    let sprite = self.gaia3d.ensure_star_sprite(ctx);
+                    Some((self.gaia3d.missing_bright_2d.as_slice(), sprite))
+                } else {
+                    None
+                };
+
                 let stats = render_sky_viewport(
                     painter,
                     rect,
@@ -2793,6 +2828,7 @@ impl eframe::App for StarMapApp {
                     &self.landmarks,
                     &mut self.hips,
                     &mut self.roman,
+                    bright_patch_2d,
                     &self.settings,
                     self.frame_idx,
                     self.selected_target,

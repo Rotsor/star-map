@@ -1,4 +1,4 @@
-use crate::wcs::{icrs_to_galactic, radec_deg_to_vec, Vec3};
+use crate::wcs::{galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, Vec3};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::collections::{HashMap, HashSet};
@@ -13,6 +13,15 @@ const STAR_RECORD_BYTES: usize = 33;
 
 const IRSA_TAP_URL: &str = "https://irsa.ipac.caltech.edu/TAP/sync";
 const ESA_TAP_URL: &str = "https://gea.esac.esa.int/tap-server/tap/sync";
+const GAVO_TAP_URL: &str = "https://dc.g-vo.org/tap/sync";
+
+/// Precomputed bright Hipparcos star missing from Gaia DR3, ready for 2D Gaia sky-map patching.
+#[derive(Debug, Clone, Copy)]
+pub struct BrightStar2D {
+    pub icrs_unit: Vec3,
+    pub v_mag: f32,
+    pub color_rgb: [u8; 3],
+}
 
 /// Source layer tag for a 3D star.
 pub const LAYER_ALLSKY: u8 = 0;
@@ -663,10 +672,141 @@ fn run_tap_query(client: &reqwest::blocking::Client, url: &str, adql: &str) -> R
     Ok(body)
 }
 
+/// Map an MK spectral type string (e.g. `"B8Ia"`, `"A0Vvar"`, `"G2V"`, `"K2IIIp"`, `"M1-2Ia-ab"`)
+/// to an approximate Gaia `BP - RP` color index for Hipparcos bright-star rendering.
+pub fn sptype_to_bp_rp(sptype: &str) -> f32 {
+    let s = sptype.trim().trim_matches('"');
+    let mut chars = s.chars().peekable();
+    // Skip any leading prefix like 'd', 'g', 's', 'w', 'p'
+    while let Some(&c) = chars.peek() {
+        if matches!(c, 'O' | 'B' | 'A' | 'F' | 'G' | 'K' | 'M' | 'C' | 'S' | 'W') {
+            break;
+        }
+        chars.next();
+    }
+    let Some(cls) = chars.next() else {
+        return 0.65;
+    };
+    // Parse optional numeric subtype (0..9.5), default 5.0
+    let mut num_str = String::new();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() || (c == '.' && !num_str.contains('.')) {
+            num_str.push(c);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    let sub = num_str.parse::<f32>().unwrap_or(4.0).clamp(0.0, 9.5) / 10.0;
+    let rest = s.to_ascii_uppercase();
+    let is_giant = rest.contains("III") || rest.contains("II") || rest.contains("IA") || rest.contains("IB");
+
+    let base = match cls {
+        'O' | 'W' => -0.46 + 0.10 * sub,
+        'B' => -0.38 + 0.36 * sub,
+        'A' => -0.02 + 0.38 * sub,
+        'F' => 0.36 + 0.38 * sub,
+        'G' => 0.74 + 0.30 * sub + if is_giant { 0.14 } else { 0.0 },
+        'K' => 1.04 + 0.78 * sub + if is_giant { 0.18 } else { 0.0 },
+        'M' => 1.85 + 1.65 * sub,
+        'C' | 'S' => 2.60,
+        _ => 0.65,
+    };
+    base.clamp(-0.5, 3.6)
+}
+
+fn parse_hipparcos_gavo_csv(csv: &str) -> Vec<Star3D> {
+    let mut out = Vec::new();
+    let mut lines = csv.lines();
+    let Some(_header) = lines.next() else {
+        return out;
+    };
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split(',');
+        let Some(ra) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(dec) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        // GAVO DaCHS `hipparcos.main` stores parallax & e_parallax in DEGREES (1 mas = 1/3,600,000 deg)
+        let plx_deg = cols.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        let e_plx_deg = cols.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        let Some(vmag) = cols.next().and_then(|s| s.trim().parse::<f32>().ok()) else {
+            continue;
+        };
+        let sptype = cols.next().unwrap_or("");
+        if !ra.is_finite() || !dec.is_finite() || !vmag.is_finite() {
+            continue;
+        }
+        let plx_mas = (plx_deg * 3_600_000.0).max(0.25); // keep distant supergiants (e.g. Deneb) cleanly placed
+        let e_plx_mas = (e_plx_deg * 3_600_000.0).max(0.0) as f32;
+        let dist_pc = (1000.0 / plx_mas).clamp(0.5, 4500.0);
+        let bp_rp = sptype_to_bp_rp(sptype);
+        out.push(Star3D::from_icrs(
+            ra,
+            dec,
+            dist_pc,
+            e_plx_mas,
+            vmag,
+            bp_rp,
+            LAYER_CURATED,
+        ));
+    }
+    out
+}
+
+fn parse_hipparcos_esa_csv(csv: &str) -> Vec<Star3D> {
+    let mut out = Vec::new();
+    let mut lines = csv.lines();
+    let Some(_header) = lines.next() else {
+        return out;
+    };
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split(',');
+        let Some(ra) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(dec) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let plx_mas = cols.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.25).max(0.25);
+        let e_plx_mas = cols.next().and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(0.0).max(0.0);
+        let Some(hpmag) = cols.next().and_then(|s| s.trim().parse::<f32>().ok()) else {
+            continue;
+        };
+        let bv = cols.next().and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(0.65);
+        if !ra.is_finite() || !dec.is_finite() || !hpmag.is_finite() {
+            continue;
+        }
+        let dist_pc = (1000.0 / plx_mas).clamp(0.5, 4500.0);
+        let bp_rp = (bv * 1.28).clamp(-0.5, 3.6);
+        out.push(Star3D::from_icrs(
+            ra,
+            dec,
+            dist_pc,
+            e_plx_mas,
+            hpmag,
+            bp_rp,
+            LAYER_CURATED,
+        ));
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub enum CatalogJobKind {
     AllSkyBright,
     SolarNeighborhood,
+    HipparcosBright,
     ClusterCone {
         id: String,
         label: String,
@@ -681,6 +821,7 @@ impl CatalogJobKind {
         match self {
             CatalogJobKind::AllSkyBright => "allsky_g82.bin".to_string(),
             CatalogJobKind::SolarNeighborhood => "local_65pc.bin".to_string(),
+            CatalogJobKind::HipparcosBright => "hipparcos_bright.bin".to_string(),
             CatalogJobKind::ClusterCone { id, .. } => format!("cone_{}.bin", id),
         }
     }
@@ -689,6 +830,7 @@ impl CatalogJobKind {
         match self {
             CatalogJobKind::AllSkyBright => "All-Sky Gaia DR3 (G < 8.2)".to_string(),
             CatalogJobKind::SolarNeighborhood => "Solar Neighborhood (< 67 pc)".to_string(),
+            CatalogJobKind::HipparcosBright => "Hipparcos Bright Stars (V < 5.0)".to_string(),
             CatalogJobKind::ClusterCone { label, .. } => format!("Deep Cone: {}", label),
         }
     }
@@ -697,12 +839,13 @@ impl CatalogJobKind {
         match self {
             CatalogJobKind::AllSkyBright => LAYER_ALLSKY,
             CatalogJobKind::SolarNeighborhood => LAYER_LOCAL,
+            CatalogJobKind::HipparcosBright => LAYER_CURATED,
             CatalogJobKind::ClusterCone { .. } => LAYER_CONE,
         }
     }
 }
 
-/// Fetch a Gaia DR3 dataset synchronously (with cache + IRSA/ESA TAP fallback).
+/// Fetch a Gaia DR3 or Hipparcos dataset synchronously (with binary cache + TAP fallback).
 pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Result<Vec<Star3D>> {
     let cache_path = cache_dir.join(job.cache_filename());
     if cache_path.exists() {
@@ -719,7 +862,25 @@ pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Resul
         .user_agent("RomanStarMapExplorer/0.2")
         .build()?;
 
+    if matches!(job, CatalogJobKind::HipparcosBright) {
+        let q_gavo = "SELECT ra, dec, parallax, e_parallax, vmag, sptype FROM hipparcos.main WHERE vmag < 5.0";
+        let q_esa = "SELECT ra, dec, plx, e_plx, hpmag, b_v FROM public.hipparcos_newreduction WHERE hpmag < 5.0";
+        let stars = match run_tap_query(&client, GAVO_TAP_URL, q_gavo) {
+            Ok(csv) => parse_hipparcos_gavo_csv(&csv),
+            Err(_) => {
+                let csv = run_tap_query(&client, ESA_TAP_URL, q_esa)?;
+                parse_hipparcos_esa_csv(&csv)
+            }
+        };
+        if stars.is_empty() {
+            return Err(anyhow!("Hipparcos TAP returned 0 bright stars"));
+        }
+        let _ = save_stars_cache(&cache_path, &stars);
+        return Ok(stars);
+    }
+
     let csv = match job {
+        CatalogJobKind::HipparcosBright => unreachable!(),
         CatalogJobKind::AllSkyBright => {
             // IRSA is fastest for global magnitude-limited queries (~8s for ~76k stars)
             let q_irsa = "SELECT ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE phot_g_mean_mag < 8.2 AND parallax > 0.1 AND parallax_over_error > 5";
@@ -777,6 +938,7 @@ pub fn download_default_gaia3d_sync(data_root: &Path) -> Result<()> {
     let jobs = vec![
         CatalogJobKind::AllSkyBright,
         CatalogJobKind::SolarNeighborhood,
+        CatalogJobKind::HipparcosBright,
         CatalogJobKind::ClusterCone {
             id: m7.id.to_string(),
             label: m7.short_name.to_string(),
@@ -1138,9 +1300,14 @@ pub struct Gaia3DState {
     pub datasets: HashMap<String, Vec<Star3D>>,
     /// Flattened array for blazing-fast inner-loop rendering.
     pub stars: Vec<Star3D>,
+    /// Bright Hipparcos stars (V < 5.0) verified missing from Gaia DR3, ready for 2D Gaia sky-map patching.
+    pub missing_bright_2d: Vec<BrightStar2D>,
+    /// Count of deduplicated Hipparcos bright stars actively patching Gaia DR3 saturation holes.
+    pub hipparcos_patched_count: usize,
     pub loading_keys: HashSet<String>,
     pub failed_messages: HashMap<String, String>,
     pub initialized: bool,
+    bright_patch_requested: bool,
 
     pub last_stats: Gaia3DFrameStats,
 
@@ -1167,9 +1334,12 @@ impl Gaia3DState {
             selected_landmark: m7_idx,
             datasets,
             stars: Vec::new(),
+            missing_bright_2d: Vec::new(),
+            hipparcos_patched_count: 0,
             loading_keys: HashSet::new(),
             failed_messages: HashMap::new(),
             initialized: false,
+            bright_patch_requested: false,
             last_stats: Gaia3DFrameStats::default(),
             star_sprite: None,
             tx,
@@ -1180,14 +1350,26 @@ impl Gaia3DState {
         s
     }
 
-    /// Ensure the default real Gaia DR3 3D datasets (All-Sky, Solar Neighborhood, M7 Deep Cone)
-    /// are loaded from disk cache or streamed in background threads.
+    /// Lightweight startup loader for 2D Gaia bright-star patching (`allsky` + `hipparcos`).
+    /// Instant (<5 ms) when binary caches already exist on disk!
+    pub fn ensure_bright_patch_loaded(&mut self) {
+        if self.bright_patch_requested {
+            return;
+        }
+        self.bright_patch_requested = true;
+        self.request_job("allsky", CatalogJobKind::AllSkyBright);
+        self.request_job("hipparcos", CatalogJobKind::HipparcosBright);
+    }
+
+    /// Ensure the default real Gaia DR3 + Hipparcos 3D datasets are loaded from disk cache or streamed.
     pub fn ensure_default_loaded(&mut self) {
         if self.initialized {
             return;
         }
         self.initialized = true;
+        self.bright_patch_requested = true;
         self.request_job("allsky", CatalogJobKind::AllSkyBright);
+        self.request_job("hipparcos", CatalogJobKind::HipparcosBright);
         self.request_job("local", CatalogJobKind::SolarNeighborhood);
         if let Some(m7) = self.landmarks.iter().find(|l| l.id == "m7").cloned() {
             if let Some(spec) = m7.deep_cone {
@@ -1292,7 +1474,7 @@ impl Gaia3DState {
         let total: usize = self.datasets.values().map(|v| v.len()).sum();
         let has_allsky = self.datasets.contains_key("allsky");
         let mut flat = Vec::with_capacity(total);
-        // Draw fainter / wider layers first, curated bright stars last
+        // Draw fainter / wider layers first, bright Hipparcos supplement last
         for key in ["allsky", "local"] {
             if let Some(v) = self.datasets.get(key) {
                 flat.extend_from_slice(v);
@@ -1308,9 +1490,82 @@ impl Gaia3DState {
                 }
             }
         }
-        if let Some(v) = self.datasets.get("curated") {
-            flat.extend_from_slice(v);
+
+        // Deduplicate Hipparcos bright stars (or fallback 28-star curated list while Hipparcos loads)
+        // strictly against Gaia DR3 `allsky` so Gaia's superior parallax ALWAYS wins when present,
+        // and Hipparcos fills EVERY saturated bright star missing from Gaia DR3 (both 3D & 2D!).
+        let bright_source: Option<&[Star3D]> = self
+            .datasets
+            .get("hipparcos")
+            .or_else(|| self.datasets.get("curated"))
+            .map(|v| v.as_slice());
+
+        let mut missing_2d = Vec::new();
+        let mut patched_count = 0usize;
+
+        if let Some(bright) = bright_source {
+            // Bucket bright Gaia DR3 stars (G < 6.8) into 181 Galactic-Z latitude strips for O(1) dedup
+            let mut gaia_strips: Vec<Vec<(f32, f32, f32, f32)>> = vec![Vec::new(); 181];
+            if let Some(allsky) = self.datasets.get("allsky") {
+                for s in allsky {
+                    if s.g_mag < 6.8 && s.dist_pc > 0.05 {
+                        let inv = 1.0 / s.dist_pc;
+                        let ux = s.x * inv;
+                        let uy = s.y * inv;
+                        let uz = s.z * inv;
+                        let bin = (((uz + 1.0) * 90.0).floor() as isize).clamp(0, 180) as usize;
+                        gaia_strips[bin].push((ux, uy, uz, s.g_mag));
+                    }
+                }
+            }
+            // Match within 90 arcsec (0.025 deg, covers 25yr Hipparcos->Gaia proper motion) & similar mag
+            let cos_tol: f32 = (0.025_f64.to_radians().cos()) as f32;
+
+            for &hs in bright {
+                if hs.dist_pc <= 0.05 {
+                    continue;
+                }
+                let inv = 1.0 / hs.dist_pc;
+                let ux = hs.x * inv;
+                let uy = hs.y * inv;
+                let uz = hs.z * inv;
+
+                let mut in_gaia = false;
+                if has_allsky {
+                    let bin = (((uz + 1.0) * 90.0).floor() as isize).clamp(0, 180) as usize;
+                    let b0 = bin.saturating_sub(1);
+                    let b1 = (bin + 1).min(180);
+                    'strip_loop: for b in b0..=b1 {
+                        for &(gx, gy, gz, gmag) in &gaia_strips[b] {
+                            if gmag < hs.g_mag + 2.0 && (ux * gx + uy * gy + uz * gz) >= cos_tol {
+                                in_gaia = true;
+                                break 'strip_loop;
+                            }
+                        }
+                    }
+                }
+                if !in_gaia {
+                    flat.push(hs);
+                    patched_count += 1;
+                    // Store ICRS unit vector for 2D Gaia sky-map patching
+                    let icrs_u = galactic_to_icrs(Vec3::new(ux as f64, uy as f64, uz as f64)).normalize();
+                    missing_2d.push(BrightStar2D {
+                        icrs_unit: icrs_u,
+                        v_mag: hs.g_mag,
+                        color_rgb: hs.color_rgb,
+                    });
+                }
+            }
         }
+
+        // Draw fainter patched stars first, brightest stars (Sirius, Canopus, etc.) on top in 2D
+        missing_2d.sort_by(|a, b| {
+            b.v_mag
+                .partial_cmp(&a.v_mag)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        self.missing_bright_2d = missing_2d;
+        self.hipparcos_patched_count = patched_count;
         self.stars = flat;
     }
 
@@ -1359,8 +1614,8 @@ impl Gaia3DState {
         }
     }
 
-    /// Build a crisp procedural 64x64 radial star PSF sprite texture once.
-    fn ensure_star_sprite(&mut self, ctx: &egui::Context) -> egui::TextureId {
+    /// Build a crisp procedural 64x64 radial star PSF sprite texture once (shared by 3D & 2D bright patch).
+    pub fn ensure_star_sprite(&mut self, ctx: &egui::Context) -> egui::TextureId {
         let tex = self.star_sprite.get_or_insert_with(|| {
             let n = 64usize;
             let mut pixels = vec![egui::Color32::TRANSPARENT; n * n];
@@ -2286,5 +2541,33 @@ mod tests {
             rms_per_axis,
             sigma_r
         );
+    }
+
+    #[test]
+    fn test_sptype_to_bp_rp_and_hipparcos_dedup() {
+        assert!(sptype_to_bp_rp("B2V") < 0.0);
+        assert!(sptype_to_bp_rp("A0Vvar").abs() < 0.1);
+        assert!(sptype_to_bp_rp("G2V") > 0.7 && sptype_to_bp_rp("G2V") < 0.95);
+        assert!(sptype_to_bp_rp("M2Ia") > 2.0);
+
+        // Verify deduplication removes stars present in Gaia DR3 and keeps Gaia-missing Sirius
+        let mut st = Gaia3DState::new(Path::new("data"), None);
+        st.datasets.insert(
+            "allsky".to_string(),
+            vec![Star3D::from_icrs(10.0, 20.0, 50.0, 0.05, 3.8, 0.5, LAYER_ALLSKY)],
+        );
+        st.datasets.insert(
+            "hipparcos".to_string(),
+            vec![
+                // Same star as Gaia DR3 (shifted 10 arcsec by proper motion) -> should be deduplicated
+                Star3D::from_icrs(10.002, 20.001, 50.2, 0.4, 3.85, 0.5, LAYER_CURATED),
+                // Sirius (not in Gaia DR3) -> must be kept in BOTH 3D and 2D patch!
+                Star3D::from_icrs(101.287, -16.716, 2.64, 1.34, -1.44, 0.0, LAYER_CURATED),
+            ],
+        );
+        st.rebuild_flat_stars();
+        assert_eq!(st.hipparcos_patched_count, 1);
+        assert_eq!(st.missing_bright_2d.len(), 1);
+        assert!((st.missing_bright_2d[0].v_mag - (-1.44)).abs() < 1e-4);
     }
 }
