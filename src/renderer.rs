@@ -1,6 +1,6 @@
 use crate::catalog::{DziSource, ObservatoryShowcase, RomanTarget, SkySurvey};
 use crate::constellations::Constellation;
-use crate::gaia3d::BrightStar2D;
+use crate::gaia3d::{clip_segment_f64, BrightStar2D};
 use crate::hips::{build_hips_cell_mesh, healpix_cell_dxdy_to_icrs, HdrToneSettings, HipsManager};
 use crate::landmarks::Landmark;
 use crate::roman_tiles::{build_wcs_tile_mesh, LocalPyramidMeta, RomanTileManager};
@@ -701,7 +701,13 @@ fn draw_2d_constellations(
         egui::Color32::from_rgba_unmultiplied(120, 175, 245, line_alpha),
     );
     let label_col = egui::Color32::from_rgba_unmultiplied(145, 195, 250, label_alpha);
-    let max_seg_px = rect.width().max(rect.height()) * 0.65;
+    let clip_rect = rect.expand(2.0);
+    // Only guard against antipodal Stereographic wraparound at very wide FOV (>= 60°)
+    let max_antipode_px = if view.fov_deg >= 60.0 {
+        rect.width().max(rect.height()) * 2.5
+    } else {
+        f32::INFINITY
+    };
     let mut placed_labels: Vec<egui::Rect> = Vec::new();
 
     for c in constellations {
@@ -709,18 +715,27 @@ fn draw_2d_constellations(
         for &(a, b) in c.edges {
             let va = c.stars[a].icrs_unit();
             let vb = c.stars[b].icrs_unit();
-            // Subdivide edge into 4 geodesic steps so arcs curve cleanly across Stereographic/Orthographic projections
+            // Adaptive geodesic subdivision (~1.2° per step) so arcs curve cleanly & clip accurately
+            // even when BOTH star endpoints sit far outside the viewport!
+            let ang_deg = va.dot(vb).clamp(-1.0, 1.0).acos().to_degrees();
+            let steps = ((ang_deg / 1.2).ceil() as usize).clamp(4, 32);
             let mut prev = view.project_pos2(va);
-            for s in 1..=4 {
-                let t = s as f64 / 4.0;
+            for s in 1..=steps {
+                let t = s as f64 / steps as f64;
                 let vm = va.scale(1.0 - t).add(vb.scale(t)).normalize();
                 let cur = view.project_pos2(vm);
                 if let (Some(p0), Some(p1)) = (prev, cur) {
-                    if (p0 - p1).length() < max_seg_px
-                        && (rect.expand(40.0).contains(p0) || rect.expand(40.0).contains(p1))
-                    {
-                        painter.line_segment([p0, p1], line_stroke);
-                        any_visible = true;
+                    if (p0 - p1).length() < max_antipode_px {
+                        if let Some((c0, c1)) = clip_segment_f64(
+                            p0.x as f64,
+                            p0.y as f64,
+                            p1.x as f64,
+                            p1.y as f64,
+                            clip_rect,
+                        ) {
+                            painter.line_segment([c0, c1], line_stroke);
+                            any_visible = true;
+                        }
                     }
                 }
                 prev = cur;

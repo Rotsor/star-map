@@ -1310,6 +1310,98 @@ impl View3D {
         let sy = self.center.y - (cy * inv_z) as f32;
         Some((sx, sy, cz as f32))
     }
+
+    /// Project a 3D line segment `(a, b)` with exact camera near-plane clipping AND 2D Liang-Barsky
+    /// viewport clipping so lines NEVER vanish when an endpoint star moves behind or far off-screen!
+    pub fn project_segment(&self, a: Vec3, b: Vec3) -> Option<(egui::Pos2, egui::Pos2)> {
+        const NEAR: f64 = 0.02;
+        let ra = a.sub(self.eye);
+        let rb = b.sub(self.eye);
+        let mut ax = ra.dot(self.right);
+        let mut ay = ra.dot(self.up);
+        let mut az = ra.dot(self.forward);
+        let mut bx = rb.dot(self.right);
+        let mut by = rb.dot(self.up);
+        let mut bz = rb.dot(self.forward);
+
+        if az <= NEAR && bz <= NEAR {
+            return None;
+        }
+        if az < NEAR {
+            let t = (NEAR - az) / (bz - az);
+            ax += (bx - ax) * t;
+            ay += (by - ay) * t;
+            az = NEAR;
+        } else if bz < NEAR {
+            let t = (NEAR - bz) / (az - bz);
+            bx += (ax - bx) * t;
+            by += (ay - by) * t;
+            bz = NEAR;
+        }
+
+        let inv_a = self.focal_px / az;
+        let inv_b = self.focal_px / bz;
+        let x0 = self.center.x as f64 + ax * inv_a;
+        let y0 = self.center.y as f64 - ay * inv_a;
+        let x1 = self.center.x as f64 + bx * inv_b;
+        let y1 = self.center.y as f64 - by * inv_b;
+        clip_segment_f64(x0, y0, x1, y1, self.rect.expand(2.0))
+    }
+}
+
+/// Exact Liang-Barsky 2D line-segment clipping in f64 (handles extreme off-screen perspective coords cleanly).
+pub fn clip_segment_f64(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    rect: egui::Rect,
+) -> Option<(egui::Pos2, egui::Pos2)> {
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return None;
+    }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+
+    let checks = [
+        (-dx, x0 - rect.min.x as f64),
+        (dx, rect.max.x as f64 - x0),
+        (-dy, y0 - rect.min.y as f64),
+        (dy, rect.max.y as f64 - y0),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t0 > t1 {
+        return None;
+    }
+    Some((
+        egui::pos2((x0 + t0 * dx) as f32, (y0 + t0 * dy) as f32),
+        egui::pos2((x0 + t1 * dx) as f32, (y0 + t1 * dy) as f32),
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -2285,7 +2377,7 @@ fn draw_3d_ring(
     stroke: egui::Stroke,
     plane_xz: bool,
 ) {
-    let mut prev: Option<egui::Pos2> = None;
+    let mut prev: Option<Vec3> = None;
     for i in 0..=segments {
         let a = (i as f64 / segments as f64) * 2.0 * PI;
         let p = if plane_xz {
@@ -2301,13 +2393,12 @@ fn draw_3d_ring(
                 center.z,
             )
         };
-        let cur = view.project(p).map(|(pt, _)| pt);
-        if let (Some(p0), Some(p1)) = (prev, cur) {
-            if (p0 - p1).length() < view.rect.width().max(view.rect.height()) * 1.5 {
-                painter.line_segment([p0, p1], stroke);
+        if let Some(p0) = prev {
+            if let Some((s0, s1)) = view.project_segment(p0, p) {
+                painter.line_segment([s0, s1], stroke);
             }
         }
-        prev = cur;
+        prev = Some(p);
     }
 }
 
@@ -2322,7 +2413,6 @@ fn draw_3d_constellations(
         egui::Color32::from_rgba_unmultiplied(115, 168, 240, 62),
     );
     let label_col = egui::Color32::from_rgba_unmultiplied(135, 182, 242, 125);
-    let max_edge_len = view.rect.width().max(view.rect.height()) * 1.4;
     let mut placed_labels: Vec<egui::Rect> = Vec::new();
     let min_d = settings.min_dist_pc as f64;
     let max_d = settings.max_dist_pc as f64;
@@ -2336,14 +2426,9 @@ fn draw_3d_constellations(
             if sa.dist_pc < min_d || sa.dist_pc > max_d || sb.dist_pc < min_d || sb.dist_pc > max_d {
                 continue;
             }
-            if let (Some((pa, _)), Some((pb, _))) = (
-                view.project(sa.galactic_pos_pc()),
-                view.project(sb.galactic_pos_pc()),
-            ) {
-                if (pa - pb).length() < max_edge_len {
-                    painter.line_segment([pa, pb], line_stroke);
-                    edges_drawn += 1;
-                }
+            if let Some((pa, pb)) = view.project_segment(sa.galactic_pos_pc(), sb.galactic_pos_pc()) {
+                painter.line_segment([pa, pb], line_stroke);
+                edges_drawn += 1;
             }
         }
         if edges_drawn > 0 && placed_labels.len() < 12 {
@@ -2939,5 +3024,25 @@ mod tests {
         assert_eq!(st.hipparcos_patched_count, 1);
         assert_eq!(st.missing_bright_2d.len(), 1);
         assert!((st.missing_bright_2d[0].v_mag - (-1.44)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_project_segment_clips_endpoint_behind_camera() {
+        let cam = Camera3D {
+            target: Vec3::new(10.0, 0.0, 0.0),
+            distance: 10.0, // eye at (0,0,0) looking toward +X
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_deg: 60.0,
+        };
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0));
+        let view = cam.build_view(rect);
+        // Star A in front at (+100, 0, 0); Star B behind camera at (-50, +80, 0)
+        let seg = view.project_segment(Vec3::new(100.0, 0.0, 0.0), Vec3::new(-50.0, 80.0, 0.0));
+        assert!(seg.is_some(), "Segment crossing near-plane must clip into viewport, not vanish!");
+        let (p0, p1) = seg.unwrap();
+        assert!(rect.expand(4.0).contains(p0));
+        assert!(rect.expand(4.0).contains(p1));
+        assert!((p0 - p1).length() > 100.0, "Clipped line should span visibly across viewport");
     }
 }

@@ -34,6 +34,7 @@ impl ConstStar {
 #[derive(Debug, Clone)]
 pub struct Constellation {
     pub name: &'static str,
+    #[allow(dead_code)]
     pub abbr: &'static str,
     pub stars: &'static [ConstStar],
     /// Pairs of indices into `stars` defining stick-figure edges.
