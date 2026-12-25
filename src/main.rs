@@ -1,5 +1,6 @@
 mod app;
 mod catalog;
+mod constellations;
 mod gaia3d;
 mod hips;
 mod landmarks;

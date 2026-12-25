@@ -1,4 +1,5 @@
 use crate::catalog::{DziSource, ObservatoryShowcase, RomanTarget, SkySurvey};
+use crate::constellations::Constellation;
 use crate::gaia3d::BrightStar2D;
 use crate::hips::{build_hips_cell_mesh, healpix_cell_dxdy_to_icrs, HdrToneSettings, HipsManager};
 use crate::landmarks::Landmark;
@@ -34,6 +35,7 @@ pub struct RenderSettings {
     /// Live HDR tone-mapping & smooth mip cross-fade parameters for 32-bit FITS / HiPS base layers
     pub hdr: HdrToneSettings,
     pub show_grid: bool,
+    pub show_constellations: bool,
     pub show_footprints: bool,
     pub show_landmarks: bool,
     pub show_compass: bool,
@@ -74,6 +76,7 @@ impl RenderSettings {
             patch_gaia_bright_stars: true,
             hdr: HdrToneSettings::default(),
             show_grid: true,
+            show_constellations: true,
             show_footprints: true,
             show_landmarks: true,
             show_compass: true,
@@ -157,6 +160,7 @@ pub fn render_sky_viewport(
     rubin_fields: &[ObservatoryShowcase],
     hubble_fields: &[ObservatoryShowcase],
     landmarks: &[Landmark],
+    constellations: &[Constellation],
     hips: &mut HipsManager,
     roman: &mut RomanTileManager,
     bright_patch_2d: Option<(&[BrightStar2D], egui::TextureId)>,
@@ -508,6 +512,11 @@ pub fn render_sky_viewport(
         draw_ra_dec_grid(&sky_painter, rect, view);
     }
 
+    // 3b. Wide-Field Constellation Stick Figures (fades smoothly out when zoomed deep < 20° FOV!)
+    if settings.show_constellations && view.fov_deg > 6.0 {
+        draw_2d_constellations(&sky_painter, rect, view, constellations);
+    }
+
     // 4. Roman, Hubble/JWST & Rubin Observation Footprints & Target Markers
     if settings.show_footprints {
         draw_roman_footprints(
@@ -669,6 +678,70 @@ impl<'a> OverlayRegionFilter<'a> {
                 }
             }
             false
+        }
+    }
+}
+
+/// Draw smooth geodesic constellation stick figures & non-overlapping labels on the 2D celestial sphere.
+/// Fades smoothly out between 22° and 6° FOV so deep-zoom telescope imagery stays completely unobstructed.
+fn draw_2d_constellations(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &CameraView,
+    constellations: &[Constellation],
+) {
+    let fade = ((view.fov_deg - 6.0) / 16.0).clamp(0.0, 1.0) as f32;
+    if fade <= 0.01 {
+        return;
+    }
+    let line_alpha = (fade * 74.0).round() as u8;
+    let label_alpha = (fade * 140.0).round() as u8;
+    let line_stroke = egui::Stroke::new(
+        1.05_f32,
+        egui::Color32::from_rgba_unmultiplied(120, 175, 245, line_alpha),
+    );
+    let label_col = egui::Color32::from_rgba_unmultiplied(145, 195, 250, label_alpha);
+    let max_seg_px = rect.width().max(rect.height()) * 0.65;
+    let mut placed_labels: Vec<egui::Rect> = Vec::new();
+
+    for c in constellations {
+        let mut any_visible = false;
+        for &(a, b) in c.edges {
+            let va = c.stars[a].icrs_unit();
+            let vb = c.stars[b].icrs_unit();
+            // Subdivide edge into 4 geodesic steps so arcs curve cleanly across Stereographic/Orthographic projections
+            let mut prev = view.project_pos2(va);
+            for s in 1..=4 {
+                let t = s as f64 / 4.0;
+                let vm = va.scale(1.0 - t).add(vb.scale(t)).normalize();
+                let cur = view.project_pos2(vm);
+                if let (Some(p0), Some(p1)) = (prev, cur) {
+                    if (p0 - p1).length() < max_seg_px
+                        && (rect.expand(40.0).contains(p0) || rect.expand(40.0).contains(p1))
+                    {
+                        painter.line_segment([p0, p1], line_stroke);
+                        any_visible = true;
+                    }
+                }
+                prev = cur;
+            }
+        }
+        if any_visible {
+            if let Some(pt) = view.project_pos2(c.icrs_centroid()) {
+                if rect.shrink(20.0).contains(pt) {
+                    let galley = painter.layout_no_wrap(
+                        c.name.to_uppercase(),
+                        egui::FontId::proportional(10.0),
+                        label_col,
+                    );
+                    let r = egui::Rect::from_center_size(pt, galley.size());
+                    let pad = r.expand2(egui::vec2(12.0, 8.0));
+                    if !placed_labels.iter().any(|p| p.intersects(pad)) {
+                        painter.galley(r.min, galley, label_col);
+                        placed_labels.push(r);
+                    }
+                }
+            }
         }
     }
 }

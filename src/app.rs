@@ -5,6 +5,7 @@ use crate::catalog::{
     SkySurvey, COLOR_CHANDRA, COLOR_EUCLID, COLOR_GROUND, COLOR_HUBBLE, COLOR_JWST, COLOR_ROMAN,
     COLOR_RUBIN,
 };
+use crate::constellations::{all_constellations, Constellation};
 use crate::gaia3d::{
     render_gaia_3d_viewport, Camera3D, Camera3DAnimation, ErrorBarMode, Gaia3DState,
     Landmark3DKind,
@@ -72,6 +73,7 @@ pub struct StarMapApp {
     euclid_fields: Vec<ObservatoryShowcase>,
     hubble_fields: Vec<ObservatoryShowcase>,
     landmarks: Vec<Landmark>,
+    constellations: Vec<Constellation>,
     selected_target: Option<usize>,
 
     camera: SkyCamera,
@@ -131,6 +133,7 @@ impl StarMapApp {
         let euclid_fields = euclid_showcases();
         let hubble_fields = hubble_showcases();
         let landmarks = all_landmarks();
+        let constellations = all_constellations();
         let settings = RenderSettings::new(targets.len(), rubin_fields.len(), hubble_fields.len());
 
         let hips = HipsManager::new(data_root.join("cache").join("hips"), Some(cc.egui_ctx.clone()));
@@ -172,6 +175,7 @@ impl StarMapApp {
             euclid_fields,
             hubble_fields,
             landmarks,
+            constellations,
             selected_target: initial_target,
             camera,
             animation: None,
@@ -415,6 +419,9 @@ impl StarMapApp {
                 if i.key_pressed(egui::Key::G) {
                     self.gaia3d.settings.show_galactic_grid = !self.gaia3d.settings.show_galactic_grid;
                 }
+                if i.key_pressed(egui::Key::K) {
+                    self.gaia3d.settings.show_constellations = !self.gaia3d.settings.show_constellations;
+                }
                 if i.key_pressed(egui::Key::M) {
                     self.gaia3d.focus_and_isolate_m7(now, false);
                 }
@@ -489,6 +496,9 @@ impl StarMapApp {
             }
             if i.key_pressed(egui::Key::G) {
                 self.settings.show_grid = !self.settings.show_grid;
+            }
+            if i.key_pressed(egui::Key::K) {
+                self.settings.show_constellations = !self.settings.show_constellations;
             }
             if i.key_pressed(egui::Key::F) {
                 self.settings.show_footprints = !self.settings.show_footprints;
@@ -653,18 +663,17 @@ impl StarMapApp {
                     ui.toggle_value(&mut self.settings.split_compare, "Split [S]")
                         .on_hover_text("Swipe split-screen compare between overlays and base survey");
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.toggle_value(&mut self.settings.show_grid, "Grid [G]");
+                    ui.toggle_value(&mut self.settings.show_constellations, "Const [K]");
                     ui.toggle_value(&mut self.settings.show_footprints, "Frames [F]");
                     ui.toggle_value(&mut self.settings.show_landmarks, "Labels [L]");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{:.0}%", self.settings.roman_opacity * 100.0))
-                                .monospace()
-                                .size(10.0)
-                                .color(egui::Color32::from_rgb(150, 165, 190)),
-                        );
-                    });
+                    ui.label(
+                        egui::RichText::new(format!("{:.0}%", self.settings.roman_opacity * 100.0))
+                            .monospace()
+                            .size(10.0)
+                            .color(egui::Color32::from_rgb(150, 165, 190)),
+                    );
                 });
 
                 ui.add_space(5.0);
@@ -1060,6 +1069,7 @@ impl StarMapApp {
             .on_hover_text("Scales star PSF glow radius in screen pixels");
             ui.horizontal_wrapped(|ui| {
                 ui.toggle_value(&mut self.gaia3d.settings.show_landmarks, "Landmarks [L]");
+                ui.toggle_value(&mut self.gaia3d.settings.show_constellations, "Constellations [K]");
                 ui.toggle_value(&mut self.gaia3d.settings.show_galactic_grid, "Grid [G]");
                 ui.toggle_value(&mut self.gaia3d.settings.show_m7_guide, "M7 Guide");
                 ui.toggle_value(&mut self.gaia3d.settings.show_cutoff_rings, "Cutoff Rings");
@@ -2895,6 +2905,7 @@ impl eframe::App for StarMapApp {
                     &self.rubin_fields,
                     &self.hubble_fields,
                     &self.landmarks,
+                    &self.constellations,
                     &mut self.hips,
                     &mut self.roman,
                     bright_patch_2d,

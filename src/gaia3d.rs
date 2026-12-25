@@ -1,3 +1,4 @@
+use crate::constellations::{all_constellations, Constellation};
 use crate::wcs::{galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, Vec3};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -470,6 +471,238 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 35.0,
             priority: 75,
             note: "Colossal star-forming complex in the Carina-Sagittarius Arm (~2,350 pc / 7,660 ly).",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "coma_mel111",
+            name: "Coma Star Cluster (Mel 111)",
+            short_name: "Coma Cluster",
+            kind: Landmark3DKind::OpenCluster,
+            ra_deg: 186.25,
+            dec_deg: 26.0,
+            dist_pc: 86.0,
+            radius_pc: 6.5,
+            priority: 81,
+            note: "Second-nearest naked-eye open cluster (~86 pc / 280 ly) high above the Galactic plane.",
+            deep_cone: Some(DeepConeSpec {
+                radius_deg: 3.5,
+                min_plx: 9.0,
+                max_plx: 15.0,
+                max_g: 14.5,
+                max_rows: 10000,
+            }),
+        },
+        Landmark3D {
+            id: "ic2602",
+            name: "Southern Pleiades (IC 2602)",
+            short_name: "S. Pleiades",
+            kind: Landmark3DKind::OpenCluster,
+            ra_deg: 160.74,
+            dec_deg: -64.40,
+            dist_pc: 152.0,
+            radius_pc: 6.0,
+            priority: 80,
+            note: "Bright young open cluster in Carina (~152 pc / 496 ly) around Theta Carinae.",
+            deep_cone: Some(DeepConeSpec {
+                radius_deg: 2.0,
+                min_plx: 4.8,
+                max_plx: 9.0,
+                max_g: 15.0,
+                max_rows: 10000,
+            }),
+        },
+        Landmark3D {
+            id: "alpha_persei",
+            name: "Alpha Persei Cluster (Mel 20)",
+            short_name: "α Persei Cluster",
+            kind: Landmark3DKind::OpenCluster,
+            ra_deg: 51.08,
+            dec_deg: 49.0,
+            dist_pc: 175.0,
+            radius_pc: 8.5,
+            priority: 79,
+            note: "Young moving open cluster surrounding supergiant Mirfak (~175 pc / 570 ly).",
+            deep_cone: Some(DeepConeSpec {
+                radius_deg: 2.5,
+                min_plx: 4.2,
+                max_plx: 7.5,
+                max_g: 15.0,
+                max_rows: 10000,
+            }),
+        },
+        Landmark3D {
+            id: "ngc2516",
+            name: "Southern Beehive (NGC 2516)",
+            short_name: "NGC 2516",
+            kind: Landmark3DKind::OpenCluster,
+            ra_deg: 119.52,
+            dec_deg: -60.75,
+            dist_pc: 409.0,
+            radius_pc: 8.0,
+            priority: 76,
+            note: "Rich southern open cluster (~409 pc / 1,334 ly) in Carina, often called the Diamond Cluster.",
+            deep_cone: Some(DeepConeSpec {
+                radius_deg: 1.2,
+                min_plx: 1.7,
+                max_plx: 3.5,
+                max_g: 15.5,
+                max_rows: 10000,
+            }),
+        },
+        Landmark3D {
+            id: "double_cluster",
+            name: "Double Cluster (h & χ Persei)",
+            short_name: "Double Cluster",
+            kind: Landmark3DKind::OpenCluster,
+            ra_deg: 35.0,
+            dec_deg: 57.13,
+            dist_pc: 2300.0,
+            radius_pc: 22.0,
+            priority: 74,
+            note: "Famous twin supergiant-rich open clusters (~2,300 pc / 7,500 ly) in the Perseus Arm.",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "helix_nebula",
+            name: "Helix Nebula (NGC 7293)",
+            short_name: "Helix Nebula",
+            kind: Landmark3DKind::Nebula,
+            ra_deg: 337.411,
+            dec_deg: -20.837,
+            dist_pc: 200.0,
+            radius_pc: 1.5,
+            priority: 73,
+            note: "Nearest bright planetary nebula (~200 pc / 650 ly) — the 'Eye of God' in Aquarius.",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "ring_nebula",
+            name: "Ring Nebula (M57)",
+            short_name: "Ring (M57)",
+            kind: Landmark3DKind::Nebula,
+            ra_deg: 283.396,
+            dec_deg: 33.029,
+            dist_pc: 787.0,
+            radius_pc: 2.0,
+            priority: 70,
+            note: "Iconic glowing planetary nebula shell (~787 pc / 2,567 ly) in Lyra.",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "north_america_neb",
+            name: "North America Nebula (NGC 7000)",
+            short_name: "N. America Neb.",
+            kind: Landmark3DKind::Nebula,
+            ra_deg: 314.70,
+            dec_deg: 44.33,
+            dist_pc: 795.0,
+            radius_pc: 22.0,
+            priority: 72,
+            note: "Vast glowing H II star-forming complex (~795 pc / 2,590 ly) next to Deneb in Cygnus.",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "rosette_nebula",
+            name: "Rosette Nebula (NGC 2244)",
+            short_name: "Rosette Nebula",
+            kind: Landmark3DKind::Nebula,
+            ra_deg: 97.98,
+            dec_deg: 4.94,
+            dist_pc: 1550.0,
+            radius_pc: 20.0,
+            priority: 71,
+            note: "Sculpted emission nebula & young star cluster (~1,550 pc / 5,055 ly) in Monoceros.",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "barnards_star",
+            name: "Barnard's Star",
+            short_name: "Barnard's Star",
+            kind: Landmark3DKind::Star,
+            ra_deg: 269.452,
+            dec_deg: 4.693,
+            dist_pc: 1.83,
+            radius_pc: 0.25,
+            priority: 62,
+            note: "Second-closest star system to Earth (~1.83 pc / 5.96 ly) — fastest proper-motion star in the sky.",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "procyon",
+            name: "Procyon (α Canis Minoris)",
+            short_name: "Procyon",
+            kind: Landmark3DKind::Star,
+            ra_deg: 114.825,
+            dec_deg: 5.225,
+            dist_pc: 3.51,
+            radius_pc: 0.4,
+            priority: 61,
+            note: "Nearby bright F5 star + white dwarf binary (~3.51 pc / 11.4 ly).",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "altair",
+            name: "Altair (α Aquilae)",
+            short_name: "Altair",
+            kind: Landmark3DKind::Star,
+            ra_deg: 297.696,
+            dec_deg: 8.868,
+            dist_pc: 5.13,
+            radius_pc: 0.4,
+            priority: 60,
+            note: "Rapidly spinning bright vertex of the Summer Triangle (~5.13 pc / 16.7 ly).",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "aldebaran",
+            name: "Aldebaran (α Tauri)",
+            short_name: "Aldebaran",
+            kind: Landmark3DKind::Star,
+            ra_deg: 68.980,
+            dec_deg: 16.509,
+            dist_pc: 20.4,
+            radius_pc: 0.8,
+            priority: 63,
+            note: "Orange giant (~20.4 pc / 66.5 ly) sitting halfway in front of the Hyades cluster.",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "canopus",
+            name: "Canopus (α Carinae)",
+            short_name: "Canopus",
+            kind: Landmark3DKind::Star,
+            ra_deg: 95.988,
+            dec_deg: -52.696,
+            dist_pc: 95.0,
+            radius_pc: 2.0,
+            priority: 67,
+            note: "Second-brightest star in Earth's night sky (~95 pc / 310 ly), a luminous A9 bright giant.",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "polaris",
+            name: "Polaris (α Ursae Minoris)",
+            short_name: "Polaris",
+            kind: Landmark3DKind::Star,
+            ra_deg: 37.954,
+            dec_deg: 89.264,
+            dist_pc: 133.0,
+            radius_pc: 2.5,
+            priority: 68,
+            note: "North Star & nearest Cepheid variable supergiant (~133 pc / 433 ly).",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "deneb",
+            name: "Deneb (α Cygni)",
+            short_name: "Deneb",
+            kind: Landmark3DKind::Star,
+            ra_deg: 310.358,
+            dec_deg: 45.280,
+            dist_pc: 802.0,
+            radius_pc: 6.0,
+            priority: 66,
+            note: "Extraordinarily luminous blue-white supergiant (~802 pc / 2,615 ly) crowning Cygnus.",
             deep_cone: None,
         },
         Landmark3D {
@@ -1205,6 +1438,7 @@ pub struct Gaia3DSettings {
     pub brightness: f32,
     pub star_size: f32,
     pub show_landmarks: bool,
+    pub show_constellations: bool,
     pub always_show_sun: bool,
     pub show_galactic_grid: bool,
     pub show_cutoff_rings: bool,
@@ -1231,6 +1465,7 @@ impl Default for Gaia3DSettings {
             brightness: 1.05,
             star_size: 1.0,
             show_landmarks: true,
+            show_constellations: true,
             always_show_sun: true,
             show_galactic_grid: true,
             show_cutoff_rings: true,
@@ -1307,6 +1542,7 @@ pub struct Gaia3DState {
     pub animation: Option<Camera3DAnimation>,
     pub settings: Gaia3DSettings,
     pub landmarks: Vec<Landmark3D>,
+    pub constellations: Vec<Constellation>,
     pub selected_landmark: Option<usize>,
 
     /// Loaded star buckets keyed by dataset ID (`"curated"`, `"allsky"`, `"local"`, `"cone_m7"`, ...).
@@ -1334,6 +1570,7 @@ impl Gaia3DState {
     pub fn new(data_root: &Path, egui_ctx: Option<egui::Context>) -> Self {
         let (tx, rx) = unbounded();
         let landmarks = all_3d_landmarks();
+        let constellations = all_constellations();
         let m7_idx = landmarks.iter().position(|l| l.id == "m7");
         let mut datasets = HashMap::new();
         datasets.insert("curated".to_string(), curated_bright_stars());
@@ -1344,6 +1581,7 @@ impl Gaia3DState {
             animation: None,
             settings: Gaia3DSettings::default(),
             landmarks,
+            constellations,
             selected_landmark: m7_idx,
             datasets,
             stars: Vec::new(),
@@ -1754,6 +1992,10 @@ pub fn render_gaia_3d_viewport(
     if state.settings.show_cutoff_rings {
         draw_cutoff_shell_rings(&cp, &view, &state.settings, pivot);
     }
+    // 1b. Optional 3D Constellation Stick Figures (respects distance cutoff; stretches into true 3D depth!)
+    if state.settings.show_constellations && !state.settings.use_focus_cutoff {
+        draw_3d_constellations(&cp, &view, &state.constellations, &state.settings);
+    }
 
     // 2. Subtle Sun -> M7 guide sightline & M7 3D cluster halo (behind stars so stars pop cleanly!)
     if state.settings.show_m7_guide {
@@ -2066,6 +2308,61 @@ fn draw_3d_ring(
             }
         }
         prev = cur;
+    }
+}
+
+fn draw_3d_constellations(
+    painter: &egui::Painter,
+    view: &View3D,
+    constellations: &[Constellation],
+    settings: &Gaia3DSettings,
+) {
+    let line_stroke = egui::Stroke::new(
+        0.95_f32,
+        egui::Color32::from_rgba_unmultiplied(115, 168, 240, 62),
+    );
+    let label_col = egui::Color32::from_rgba_unmultiplied(135, 182, 242, 125);
+    let max_edge_len = view.rect.width().max(view.rect.height()) * 1.4;
+    let mut placed_labels: Vec<egui::Rect> = Vec::new();
+    let min_d = settings.min_dist_pc as f64;
+    let max_d = settings.max_dist_pc as f64;
+
+    for c in constellations {
+        let mut edges_drawn = 0usize;
+        for &(a, b) in c.edges {
+            let sa = c.stars[a];
+            let sb = c.stars[b];
+            // Only draw segments whose anchor stars pass the active heliocentric distance cutoff
+            if sa.dist_pc < min_d || sa.dist_pc > max_d || sb.dist_pc < min_d || sb.dist_pc > max_d {
+                continue;
+            }
+            if let (Some((pa, _)), Some((pb, _))) = (
+                view.project(sa.galactic_pos_pc()),
+                view.project(sb.galactic_pos_pc()),
+            ) {
+                if (pa - pb).length() < max_edge_len {
+                    painter.line_segment([pa, pb], line_stroke);
+                    edges_drawn += 1;
+                }
+            }
+        }
+        if edges_drawn > 0 && placed_labels.len() < 12 {
+            if let Some((pt, _)) = view.project(c.galactic_centroid_pc()) {
+                if view.rect.shrink(18.0).contains(pt) {
+                    let galley = painter.layout_no_wrap(
+                        c.name.to_uppercase(),
+                        egui::FontId::proportional(9.5),
+                        label_col,
+                    );
+                    let r = egui::Rect::from_center_size(pt, galley.size());
+                    let pad = r.expand2(egui::vec2(14.0, 10.0));
+                    if !placed_labels.iter().any(|p| p.intersects(pad)) {
+                        painter.galley(r.min, galley, label_col);
+                        placed_labels.push(r);
+                    }
+                }
+            }
+        }
     }
 }
 
