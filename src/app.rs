@@ -426,6 +426,10 @@ impl StarMapApp {
                     self.gaia3d.settings.transverse_jitter_experiment =
                         !self.gaia3d.settings.transverse_jitter_experiment;
                 }
+                if i.key_pressed(egui::Key::N) {
+                    self.gaia3d.settings.realistic_photometry =
+                        !self.gaia3d.settings.realistic_photometry;
+                }
                 if i.key_pressed(egui::Key::Num0) {
                     let def = Camera3D::default();
                     self.gaia3d.animation = Some(Camera3DAnimation::new(
@@ -974,21 +978,86 @@ impl StarMapApp {
         // 3. Visual & Guide Toggles Card
         Self::layer_card(ui, true, egui::Color32::from_rgb(140, 185, 230), |ui| {
             ui.label(
-                egui::RichText::new("3D DISPLAY & GUIDES")
+                egui::RichText::new("3D DISPLAY & PHOTOMETRY [N]")
                     .strong()
                     .size(11.0)
                     .color(egui::Color32::from_rgb(175, 210, 245)),
             );
-            ui.add(
-                egui::Slider::new(&mut self.gaia3d.settings.brightness, 0.3..=2.4)
-                    .text("Brightness")
-                    .fixed_decimals(2),
-            );
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut self.gaia3d.settings.realistic_photometry,
+                    false,
+                    "Data Viz (Lift Dim)",
+                )
+                .on_hover_text(
+                    "Compresses stellar dynamic range & keeps a dim-star visibility floor so faint cluster members stay visible from far away",
+                );
+                ui.selectable_value(
+                    &mut self.gaia3d.settings.realistic_photometry,
+                    true,
+                    "Realistic Night-Sky",
+                )
+                .on_hover_text(
+                    "True exponential photon flux (10^-0.4m) with a real limiting-magnitude cutoff and no dim-star boost — stars fainter than m_lim genuinely vanish!",
+                );
+            });
+
+            if self.gaia3d.settings.realistic_photometry {
+                ui.add(
+                    egui::Slider::new(&mut self.gaia3d.settings.exposure_ev, -3.0..=6.0)
+                        .text("Exposure (EV)")
+                        .fixed_decimals(1),
+                )
+                .on_hover_text(
+                    "True photographic exposure: +1 EV = 2× photons = +0.75 mag deeper. 0.0 EV ≈ dark-sky naked eye (m ≤ 6.5); +4 EV ≈ binoculars (m ≤ 9.5)",
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Limiting mag: m ≤ {:.1}",
+                            self.gaia3d.settings.limiting_mag()
+                        ))
+                        .monospace()
+                        .size(10.0)
+                        .color(egui::Color32::from_rgb(155, 232, 190)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("👁 From Earth")
+                            .on_hover_text("Place camera at the Solar System (0.02 pc) looking toward M7 & Galactic Center at dark-sky naked-eye exposure (0 EV)")
+                            .clicked()
+                        {
+                            self.gaia3d.settings.exposure_ev = 0.0;
+                            self.gaia3d.settings.min_dist_pc = 0.0;
+                            self.gaia3d.settings.max_dist_pc = 5000.0;
+                            self.gaia3d.settings.use_focus_cutoff = false;
+                            self.gaia3d.animation = Some(Camera3DAnimation::new(
+                                &self.gaia3d.camera,
+                                crate::wcs::Vec3::new(0.0, 0.0, 0.0),
+                                0.02,
+                                -0.07,
+                                0.08,
+                                now,
+                                1.0,
+                            ));
+                        }
+                    });
+                });
+            } else {
+                ui.add(
+                    egui::Slider::new(&mut self.gaia3d.settings.brightness, 0.3..=2.4)
+                        .text("Opacity Boost")
+                        .fixed_decimals(2),
+                )
+                .on_hover_text("Linearly scales sprite opacity (Data Viz mode; switch to Realistic Night-Sky for true photographic Exposure EV)");
+            }
+
             ui.add(
                 egui::Slider::new(&mut self.gaia3d.settings.star_size, 0.45..=2.2)
-                    .text("Star Size")
+                    .text("PSF Size")
                     .fixed_decimals(2),
-            );
+            )
+            .on_hover_text("Scales star PSF glow radius in screen pixels");
             ui.horizontal_wrapped(|ui| {
                 ui.toggle_value(&mut self.gaia3d.settings.show_landmarks, "Landmarks [L]");
                 ui.toggle_value(&mut self.gaia3d.settings.show_galactic_grid, "Grid [G]");

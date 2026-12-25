@@ -991,7 +991,7 @@ impl Default for Camera3D {
 }
 
 impl Camera3D {
-    pub const MIN_DIST_PC: f64 = 0.6;
+    pub const MIN_DIST_PC: f64 = 0.01;
     pub const MAX_DIST_PC: f64 = 12000.0;
 
     pub fn clamp(&mut self) {
@@ -1197,6 +1197,11 @@ pub struct Gaia3DSettings {
     pub transverse_jitter_seed: u64,
     /// Show distances in light-years as primary unit instead of parsecs.
     pub use_light_years: bool,
+    /// When true, uses physically grounded exponential flux (`10^-0.4m`) with a true limiting magnitude
+    /// cutoff (`m_lim = 6.5 + 0.753 * exposure_ev`) and NO artificial floor lifting dim stars.
+    pub realistic_photometry: bool,
+    /// True photographic exposure in EV stops for Realistic Night-Sky mode (`0.0 EV` ≈ dark-sky naked eye `m_lim = 6.5`).
+    pub exposure_ev: f32,
     pub brightness: f32,
     pub star_size: f32,
     pub show_landmarks: bool,
@@ -1221,6 +1226,8 @@ impl Default for Gaia3DSettings {
             transverse_jitter_scale: 1.0,
             transverse_jitter_seed: 1,
             use_light_years: false,
+            realistic_photometry: false,
+            exposure_ev: 0.0,
             brightness: 1.05,
             star_size: 1.0,
             show_landmarks: true,
@@ -1254,6 +1261,12 @@ impl Gaia3DSettings {
             }
         }
         true
+    }
+
+    /// True naked-eye / camera limiting magnitude in Realistic Night-Sky mode (`+1 EV` = `+0.753 mag`).
+    #[inline]
+    pub fn limiting_mag(&self) -> f32 {
+        6.5 + self.exposure_ev * 0.752575
     }
 
     pub fn format_dist(&self, pc: f64) -> String {
@@ -1759,6 +1772,8 @@ pub fn render_gaia_3d_viewport(
 
     let brightness = state.settings.brightness;
     let size_mult = state.settings.star_size;
+    let realistic = state.settings.realistic_photometry;
+    let m_lim = state.settings.limiting_mag();
     let include_cones = state.settings.include_deep_cones;
     let draw_all_err_bars = state.settings.error_bar_mode == ErrorBarMode::AllVisible;
     let err_sigma = state.settings.error_bar_sigma;
@@ -1802,20 +1817,57 @@ pub fn render_gaia_3d_viewport(
         }
 
         // Physical apparent magnitude as seen from the 3D camera's current eye position!
-        let app_mag = star.abs_mag + 5.0 * cz.max(0.25).log10() - 5.0;
-        // Map apparent magnitude smoothly into screen PSF radius & opacity
-        // Bright stars (app_mag <= 2) get lush 7-14px glows; faint stars (app_mag ~ 11) get crisp 1.4-2.5px points.
-        let lum = (11.5 - app_mag).clamp(0.2, 13.5);
-        let radius = ((0.65 + 0.125 * lum * lum) * size_mult).clamp(1.2, 15.0);
-        let alpha_f = ((0.18 + 0.085 * lum) * brightness).clamp(0.08, 1.0);
-        let alpha = (alpha_f * 255.0).round() as u8;
+        let app_mag = star.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
 
-        // Slightly lift bright star core toward white for authentic HDR stellar perception
-        let core_lift = ((lum - 6.0) / 8.0).clamp(0.0, 0.55);
         let [r0, g0, b0] = star.color_rgb;
-        let r = (r0 as f32 + (255.0 - r0 as f32) * core_lift).round() as u8;
-        let g = (g0 as f32 + (255.0 - g0 as f32) * core_lift).round() as u8;
-        let b = (b0 as f32 + (255.0 - b0 as f32) * core_lift).round() as u8;
+        let (lum, radius, alpha, r, g, b) = if realistic {
+            // REALISTIC PHOTOMETRIC NIGHT-SKY MODE:
+            // True exponential photon flux F = 10^(-0.4 * (m - m_lim)), NO artificial floor lifting dim stars!
+            if app_mag > m_lim + 0.65 {
+                continue;
+            }
+            let rel_flux = 10.0_f32.powf(-0.4 * (app_mag - m_lim));
+            // Smooth roll-off to zero opacity right below limiting magnitude
+            let alpha_f = (rel_flux.powf(0.68) * 0.34).clamp(0.0, 1.0);
+            if alpha_f < 0.015 {
+                continue;
+            }
+            // Pinpoint PSF for faint stars; gentle optical diffraction/glare growth for bright stars
+            let radius = if rel_flux <= 8.0 {
+                (1.25 + 0.32 * rel_flux.sqrt()) * size_mult
+            } else {
+                (2.15 + 1.15 * (rel_flux / 8.0).powf(0.24)) * size_mult
+            }
+            .clamp(1.1, 18.0);
+            let alpha = (alpha_f * 255.0).round() as u8;
+
+            // Human scotopic (rod) vision: faint stars near m_lim look slightly silvery; bright stars show vivid color
+            let sat = ((rel_flux / 10.0).clamp(0.0, 1.0)).powf(0.45) * 0.50 + 0.50;
+            let gray = 0.299 * r0 as f32 + 0.587 * g0 as f32 + 0.114 * b0 as f32;
+            let sr = gray + (r0 as f32 - gray) * sat;
+            let sg = gray + (g0 as f32 - gray) * sat;
+            let sb = gray + (b0 as f32 - gray) * sat;
+
+            // Incandescent white core highlight on bright saturated stars (rel_flux > 15)
+            let core_lift = (((rel_flux.max(1.0).log10() - 1.0) / 2.2).clamp(0.0, 0.72));
+            let r = (sr + (255.0 - sr) * core_lift).round().clamp(0.0, 255.0) as u8;
+            let g = (sg + (255.0 - sg) * core_lift).round().clamp(0.0, 255.0) as u8;
+            let b = (sb + (255.0 - sb) * core_lift).round().clamp(0.0, 255.0) as u8;
+            let lum_equiv = (m_lim - app_mag + 1.5).clamp(0.2, 13.5);
+            (lum_equiv, radius, alpha, r, g, b)
+        } else {
+            // DATA-VIZ MODE: compresses dynamic range & keeps a dim-star floor so faint cluster members stay visible
+            let lum = (11.5 - app_mag).clamp(0.2, 13.5);
+            let radius = ((0.65 + 0.125 * lum * lum) * size_mult).clamp(1.2, 15.0);
+            let alpha_f = ((0.18 + 0.085 * lum) * brightness).clamp(0.08, 1.0);
+            let alpha = (alpha_f * 255.0).round() as u8;
+
+            let core_lift = ((lum - 6.0) / 8.0).clamp(0.0, 0.55);
+            let r = (r0 as f32 + (255.0 - r0 as f32) * core_lift).round() as u8;
+            let g = (g0 as f32 + (255.0 - g0 as f32) * core_lift).round() as u8;
+            let b = (b0 as f32 + (255.0 - b0 as f32) * core_lift).round() as u8;
+            (lum, radius, alpha, r, g, b)
+        };
         let col = egui::Color32::from_rgba_unmultiplied(r, g, b, alpha);
 
         // Optional radial parallax error bar along the Solar System -> Star sightline (drawn behind stars!)
@@ -2359,6 +2411,17 @@ fn draw_3d_hud(
         lines.push((
             format!("Streaming {} Gaia DR3 catalog(s)...", state.loading_keys.len()),
             egui::Color32::from_rgb(255, 206, 115),
+        ));
+    }
+
+    if state.settings.realistic_photometry {
+        lines.push((
+            format!(
+                "NIGHT-SKY PHOTOMETRY: Exposure {:+.1} EV  (limiting mag m ≤ {:.1}) [N]",
+                state.settings.exposure_ev,
+                state.settings.limiting_mag(),
+            ),
+            egui::Color32::from_rgb(155, 232, 190),
         ));
     }
 
