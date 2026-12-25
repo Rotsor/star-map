@@ -2137,9 +2137,9 @@ fn render_realistic_hdr_stars(
     }
 
     // Universal CIE / Moffat human-eye optical PSF parameters (identical for EVERY star!)
-    // - Core: crisp sub-pixel Gaussian (sigma_c = 0.65 px * psf_size)
+    // - Core: fixed sub-pixel anti-aliasing Gaussian (sigma_c = 0.65 logical px) to prevent pixel-grid shimmer
     // - Veiling Glare: CIE power-law Moffat (beta = 1.25 -> r^-2.5 tail, exact analytic norm 0.25 / (pi * r_g^2))
-    let psf_scale = state.settings.star_size.clamp(0.45, 2.2) * px_scale;
+    let psf_scale = px_scale;
     let sigma_c = 0.65_f32 * psf_scale;
     let inv_2sig2 = 1.0 / (2.0 * sigma_c * sigma_c);
     let r_g = 2.2_f32 * psf_scale;

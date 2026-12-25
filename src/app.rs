@@ -1067,14 +1067,13 @@ impl StarMapApp {
                         .fixed_decimals(2),
                 )
                 .on_hover_text("Linearly scales sprite opacity (Data Viz mode; switch to Realistic Night-Sky for true photographic Exposure EV)");
+                ui.add(
+                    egui::Slider::new(&mut self.gaia3d.settings.star_size, 0.45..=2.2)
+                        .text("Star Size")
+                        .fixed_decimals(2),
+                )
+                .on_hover_text("Scales scatter-plot star dot radius in screen pixels");
             }
-
-            ui.add(
-                egui::Slider::new(&mut self.gaia3d.settings.star_size, 0.45..=2.2)
-                    .text("PSF Size")
-                    .fixed_decimals(2),
-            )
-            .on_hover_text("Scales star PSF glow radius in screen pixels");
             ui.horizontal_wrapped(|ui| {
                 ui.toggle_value(&mut self.gaia3d.settings.show_landmarks, "Landmarks [L]");
                 ui.toggle_value(&mut self.gaia3d.settings.show_constellations, "Constellations [K]");
