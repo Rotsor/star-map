@@ -2218,7 +2218,7 @@ impl Gaia3DState {
     }
 
     /// Preset 3: View from Earth — placed at the Solar System (0.02 pc) with Realistic Night-Sky
-    /// linear HDR photometry (0.0 EV) and 18 glowing constellations.
+    /// linear HDR photometry (0.0 EV) and a clean unobstructed sky (toggle constellations with `[K]`).
     pub fn apply_preset_view_from_earth(&mut self, now: f64) {
         self.selected_landmark = None;
         self.animation = Some(Camera3DAnimation::new(
@@ -2233,7 +2233,7 @@ impl Gaia3DState {
         self.settings.realistic_photometry = true;
         self.settings.exposure_ev = 0.0;
         self.settings.cie_glare_strength = 1.0;
-        self.settings.show_constellations = true;
+        self.settings.show_constellations = false;
         self.settings.show_galactic_grid = false;
         self.settings.show_cutoff_rings = false;
         self.settings.show_m7_guide = false;

@@ -804,7 +804,7 @@ impl StarMapApp {
             }
             ui.add_space(3.0);
 
-            // Preset 3: View from Earth (Constellations + Realistic Night-Sky linear HDR mode)
+            // Preset 3: View from Earth (Realistic Night-Sky linear HDR mode, clean sky)
             if ui
                 .add_sized(
                     [ui.available_width(), 26.0],
@@ -816,7 +816,7 @@ impl StarMapApp {
                     ),
                 )
                 .on_hover_text(
-                    "Stands inside the Solar System (0.02 pc) in Realistic Night-Sky linear HDR mode (0.0 EV, CIE glare) with constellations enabled",
+                    "Stands inside the Solar System (0.02 pc) in Realistic Night-Sky linear HDR mode (0.0 EV, CIE glare) — press [K] to toggle constellations",
                 )
                 .clicked()
             {
