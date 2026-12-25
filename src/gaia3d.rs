@@ -1417,12 +1417,12 @@ pub struct Camera3D {
 
 impl Default for Camera3D {
     fn default() -> Self {
-        // Frame both the Solar System (0,0,0) and M7 (+278,-20,-22) cleanly on first entry!
+        // Default directly to the Solar Neighborhood (Data Viz) preset centered on the Solar System!
         Self {
-            target: Vec3::new(135.0, -10.0, -10.0),
-            distance: 460.0,
+            target: Vec3::new(0.0, 0.0, 0.0),
+            distance: 240.0,
             yaw: -0.78,
-            pitch: 0.44,
+            pitch: 0.42,
             fov_deg: 50.0,
         }
     }
@@ -1751,7 +1751,7 @@ impl Default for Gaia3DSettings {
     fn default() -> Self {
         Self {
             min_dist_pc: 0.0,
-            max_dist_pc: 600.0,
+            max_dist_pc: 500.0,
             use_focus_cutoff: false,
             focus_radius_pc: 40.0,
             max_plx_rel_err_pct: 20.0,
@@ -1768,7 +1768,7 @@ impl Default for Gaia3DSettings {
             star_size: 1.0,
             show_landmarks: true,
             minimal_landmarks: false,
-            show_constellations: true,
+            show_constellations: false,
             always_show_sun: true,
             show_galactic_grid: true,
             show_cutoff_rings: true,
@@ -1879,7 +1879,7 @@ impl Gaia3DState {
         let (tx, rx) = unbounded();
         let landmarks = all_3d_landmarks();
         let constellations = all_constellations();
-        let m7_idx = landmarks.iter().position(|l| l.id == "m7");
+        let sun_idx = landmarks.iter().position(|l| l.id == "solar_system");
         let mut datasets = HashMap::new();
         datasets.insert("curated".to_string(), curated_bright_stars());
 
@@ -1890,7 +1890,7 @@ impl Gaia3DState {
             settings: Gaia3DSettings::default(),
             landmarks,
             constellations,
-            selected_landmark: m7_idx,
+            selected_landmark: sun_idx,
             selected_star: None,
             datasets,
             stars: Vec::new(),
