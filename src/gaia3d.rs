@@ -2,6 +2,7 @@ use crate::constellations::{all_constellations, Constellation};
 use crate::wcs::{galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, Vec3};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fs;
@@ -1527,6 +1528,8 @@ pub struct Gaia3DSettings {
     pub realistic_photometry: bool,
     /// True photographic exposure in EV stops for Realistic Night-Sky mode (`0.0 EV` ≈ dark-sky naked eye `m_lim = 6.5`).
     pub exposure_ev: f32,
+    /// CIE ocular veiling glare scatter multiplier (`1.0` = ~18% dark-adapted eye scatter; `0.0` = no glare veil).
+    pub cie_glare_strength: f32,
     pub brightness: f32,
     pub star_size: f32,
     pub show_landmarks: bool,
@@ -1554,6 +1557,7 @@ impl Default for Gaia3DSettings {
             use_light_years: false,
             realistic_photometry: false,
             exposure_ev: 0.0,
+            cie_glare_strength: 1.0,
             brightness: 1.05,
             star_size: 1.0,
             show_landmarks: true,
@@ -1653,6 +1657,9 @@ pub struct Gaia3DState {
     pub last_stats: Gaia3DFrameStats,
 
     star_sprite: Option<egui::TextureHandle>,
+    hdr_buf: Vec<f32>,
+    hdr_dims: (usize, usize),
+    hdr_tex: Option<egui::TextureHandle>,
     tx: Sender<FetchResult>,
     rx: Receiver<FetchResult>,
     egui_ctx: Option<egui::Context>,
@@ -1685,6 +1692,9 @@ impl Gaia3DState {
             bright_patch_requested: false,
             last_stats: Gaia3DFrameStats::default(),
             star_sprite: None,
+            hdr_buf: Vec::new(),
+            hdr_dims: (0, 0),
+            hdr_tex: None,
             tx,
             rx,
             egui_ctx,
@@ -2058,71 +2068,101 @@ pub fn transverse_jitter_offset(star: &Star3D, star_idx: usize, seed: u64, scale
     )
 }
 
-pub fn render_gaia_3d_viewport(
+/// Exact IEC 61966-2-1 linear RGB -> sRGB electro-optical transfer function.
+#[inline]
+fn linear_to_srgb_iec(c: f32) -> u8 {
+    let v = c.clamp(0.0, 1.0);
+    let s = if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Convert an sRGB `[u8; 3]` star color to luminance-normalized linear RGB (`0.2126 R + 0.7152 G + 0.0722 B = 1.0`)
+/// so a star's visual magnitude flux strictly controls its total photopic energy regardless of hue.
+#[inline]
+fn srgb_u8_to_unit_lum_linear(rgb: [u8; 3]) -> [f32; 3] {
+    #[inline]
+    fn to_lin(u: u8) -> f32 {
+        let s = u as f32 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let lr = to_lin(rgb[0]);
+    let lg = to_lin(rgb[1]);
+    let lb = to_lin(rgb[2]);
+    let lum = (0.2126 * lr + 0.7152 * lg + 0.0722 * lb).max(1e-5);
+    [lr / lum, lg / lum, lb / lum]
+}
+
+/// Physically-based linear-light `f32` HDR renderer for `Realistic Night-Sky` mode:
+/// - True exponential flux `F = 10^(-0.4 * (m_app - m0)) * 2^EV`
+/// - Universal energy-normalized 2-component CIE ocular PSF (sub-pixel Gaussian core + CIE `r^-2.5` veiling glare)
+/// - Exact additive linear photon accumulation (no alpha-occlusion between overlapping cluster stars!)
+/// - Purkinje scotopic rod-to-cone transition + Naka-Rushton retinal compression + exact IEC sRGB output
+#[allow(clippy::too_many_arguments)]
+fn render_realistic_hdr_stars(
     ctx: &egui::Context,
     painter: &egui::Painter,
     rect: egui::Rect,
+    view: &View3D,
     state: &mut Gaia3DState,
+    pivot: Vec3,
     hover_pos: Option<egui::Pos2>,
-) -> Gaia3DFrameStats {
-    let mut stats = Gaia3DFrameStats {
-        stars_total: state.stars.len(),
-        ..Default::default()
-    };
-
-    // Deep space observatory background with subtle vertical gradient feel
-    painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(5, 7, 13));
-    let cp = painter.with_clip_rect(rect);
-
-    let view = state.camera.build_view(rect);
-    let pivot = state.camera.target;
-
-    // 1. Subtle Galactic Plane (Z=0) reference rings & distance cutoff shell
-    if state.settings.show_galactic_grid {
-        draw_galactic_grid(&cp, &view, &state.settings);
+    stats: &mut Gaia3DFrameStats,
+) -> Option<(f32, Star3D, (f32, f32, f32))> {
+    // Render at logical viewport resolution (clamped to max 1920x1200 for locked 60+ FPS on 4K displays)
+    let mut w = (rect.width().round() as usize).clamp(64, 1920);
+    let mut h = (rect.height().round() as usize).clamp(64, 1200);
+    if rect.width() > 1920.0 || rect.height() > 1200.0 {
+        let s = (1920.0 / rect.width()).min(1200.0 / rect.height());
+        w = ((rect.width() * s).round() as usize).clamp(64, 1920);
+        h = ((rect.height() * s).round() as usize).clamp(64, 1200);
     }
-    if state.settings.show_cutoff_rings {
-        draw_cutoff_shell_rings(&cp, &view, &state.settings, pivot);
-    }
-    // 1b. Optional 3D Constellation Stick Figures (respects distance cutoff; stretches into true 3D depth!)
-    if state.settings.show_constellations && !state.settings.use_focus_cutoff {
-        draw_3d_constellations(&cp, &view, &state.constellations, &state.settings);
+    let scale_x = w as f32 / rect.width().max(1.0);
+    let scale_y = h as f32 / rect.height().max(1.0);
+    let px_scale = 0.5 * (scale_x + scale_y);
+
+    let needed = w * h * 3;
+    if state.hdr_dims != (w, h) || state.hdr_buf.len() != needed {
+        state.hdr_buf = vec![0.0_f32; needed];
+        state.hdr_dims = (w, h);
+    } else {
+        state.hdr_buf.fill(0.0);
     }
 
-    // 2. Subtle Sun -> M7 guide sightline & M7 3D cluster halo (behind stars so stars pop cleanly!)
-    if state.settings.show_m7_guide {
-        if let Some(m7) = state.landmarks.iter().find(|l| l.id == "m7") {
-            draw_m7_guide(&cp, &view, m7);
-        }
-    }
+    // Universal CIE / Moffat human-eye optical PSF parameters (identical for EVERY star!)
+    // - Core: crisp sub-pixel Gaussian (sigma_c = 0.65 px * psf_size)
+    // - Veiling Glare: CIE power-law Moffat (beta = 1.25 -> r^-2.5 tail, exact analytic norm 0.25 / (pi * r_g^2))
+    let psf_scale = state.settings.star_size.clamp(0.45, 2.2) * px_scale;
+    let sigma_c = 0.65_f32 * psf_scale;
+    let inv_2sig2 = 1.0 / (2.0 * sigma_c * sigma_c);
+    let r_g = 2.2_f32 * psf_scale;
+    let inv_rg2 = 1.0 / (r_g * r_g);
+    let f_glare = (0.18_f32 * state.settings.cie_glare_strength.clamp(0.0, 2.5)).clamp(0.0, 0.55);
+    let core_norm = (1.0 - f_glare) / (2.0 * std::f32::consts::PI * sigma_c * sigma_c);
+    let glare_norm = f_glare * 0.25 / (std::f32::consts::PI * r_g * r_g); // (beta - 1) = 0.25 for beta = 1.25
 
-    // 3. Render real Gaia DR3 3D stars as batched GPU textured PSF quads
-    let sprite_id = state.ensure_star_sprite(ctx);
-    let pad = 28.0_f32;
-    let min_x = rect.left() - pad;
-    let max_x = rect.right() + pad;
-    let min_y = rect.top() - pad;
-    let max_y = rect.bottom() + pad;
+    // Linear flux reference: at EV = 0.0, m_0 = 2.5 gives Sirius (~24 px visible CIE glare veil) and
+    // dark-sky naked-eye mag 6.5 stars cleanly around ~12–16/255 sRGB, smoothly fading to 0/255 with zero pop!
+    let ev_mult = 2.0_f32.powf(state.settings.exposure_ev);
+    const M0: f32 = 2.5;
+    // Truncate PSF splat strictly below 0.0004 linear (~1/255 sRGB — mathematically invisible!)
+    const EPS_LIN: f32 = 0.0004;
+    const MAX_SPLAT_R: f32 = 96.0;
 
-    let brightness = state.settings.brightness;
-    let size_mult = state.settings.star_size;
-    let realistic = state.settings.realistic_photometry;
-    let m_lim = state.settings.limiting_mag();
     let include_cones = state.settings.include_deep_cones;
-    let draw_all_err_bars = state.settings.error_bar_mode == ErrorBarMode::AllVisible;
-    let err_sigma = state.settings.error_bar_sigma;
-    let use_jitter = state.settings.transverse_jitter_experiment && state.settings.transverse_jitter_scale > 0.0;
+    let use_jitter =
+        state.settings.transverse_jitter_experiment && state.settings.transverse_jitter_scale > 0.0;
     let jitter_scale = state.settings.transverse_jitter_scale;
     let jitter_seed = state.settings.transverse_jitter_seed;
-    let mut err_bars_drawn = 0usize;
-    const MAX_ALL_ERROR_BARS: usize = 9_000;
 
-    // Split into 2 quick draw passes (dimmer/smaller stars first, bright stars on top) to keep star cores crisp
-    const MAX_QUADS_PER_MESH: usize = 12_000;
-    let mut dim_mesh = egui::Mesh::with_texture(sprite_id);
-    let mut bright_mesh = egui::Mesh::with_texture(sprite_id);
-    let mut flush_meshes: Vec<egui::Mesh> = Vec::new();
-
+    let buf = &mut state.hdr_buf;
     let mut best_hover: Option<(f32, Star3D, (f32, f32, f32))> = None;
 
     for (star_idx, star) in state.stars.iter().enumerate() {
@@ -2146,61 +2186,263 @@ pub fn render_gaia_3d_viewport(
         let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
             continue;
         };
-        if sx < min_x || sx > max_x || sy < min_y || sy > max_y {
+
+        // Exact physical inverse-square apparent magnitude from live 3D camera eye
+        let app_mag = star.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
+        let flux = 10.0_f32.powf(-0.4 * (app_mag - M0)) * ev_mult;
+
+        // Early reject only when peak PSF radiance at r=0 is below display quantization (< 1/255 sRGB)
+        let peak_core = flux * core_norm;
+        let peak_glare = flux * glare_norm;
+        if peak_core + peak_glare < EPS_LIN {
             continue;
         }
 
-        // Physical apparent magnitude as seen from the 3D camera's current eye position!
-        let app_mag = star.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
-
-        let [r0, g0, b0] = star.color_rgb;
-        let (lum, radius, alpha, r, g, b) = if realistic {
-            // REALISTIC PHOTOMETRIC NIGHT-SKY MODE:
-            // True exponential photon flux F = 10^(-0.4 * (m - m_lim)), with a smooth zero-pop
-            // detection threshold (reaches exact 0.0 at m_lim + 1.5 instead of hard-clipping!).
-            const FADE_MARGIN_MAG: f32 = 1.5;
-            if app_mag >= m_lim + FADE_MARGIN_MAG {
-                continue;
-            }
-            let rel_flux = 10.0_f32.powf(-0.4 * (app_mag - m_lim));
-            // Subtract exact flux at the fade-out margin (10^(-0.4 * 1.5) ≈ 0.2512) so opacity
-            // approaches 0 smoothly and continuously with ZERO abrupt pop!
-            let floor_flux = 0.25118864_f32;
-            let net_flux = (rel_flux - floor_flux).max(0.0);
-            if net_flux <= 1e-4 {
-                continue;
-            }
-            // Calibrated so m = m_lim (net_flux = 0.75) is a genuinely faint ~8% threshold speck,
-            // m_lim - 2 is ~39%, m_lim - 3 is ~72%, and m_lim - 3.6+ saturates to 100% + optical halo.
-            let alpha_f = (net_flux.powf(0.72) * 0.098).clamp(0.0, 1.0);
-            let alpha = (alpha_f * 255.0).round() as u8;
-            if alpha == 0 {
-                continue;
-            }
-            // Pinpoint PSF for faint stars; gentle optical diffraction/glare growth once saturated
-            let radius = if rel_flux <= 16.0 {
-                (1.15 + 0.26 * net_flux.sqrt().min(4.0)) * size_mult
-            } else {
-                (2.19 + 1.25 * (rel_flux / 16.0).powf(0.24)) * size_mult
-            }
-            .clamp(1.05, 18.0);
-
-            // Human scotopic (rod) vision: faint stars near m_lim look slightly silvery; bright stars show vivid color
-            let sat = ((rel_flux / 16.0).clamp(0.0, 1.0)).powf(0.45) * 0.55 + 0.45;
-            let gray = 0.299 * r0 as f32 + 0.587 * g0 as f32 + 0.114 * b0 as f32;
-            let sr = gray + (r0 as f32 - gray) * sat;
-            let sg = gray + (g0 as f32 - gray) * sat;
-            let sb = gray + (b0 as f32 - gray) * sat;
-
-            // Incandescent white core highlight on bright saturated stars (rel_flux > 20)
-            let core_lift = ((rel_flux.max(1.0).log10() - 1.2) / 2.1).clamp(0.0, 0.72);
-            let r = (sr + (255.0 - sr) * core_lift).round().clamp(0.0, 255.0) as u8;
-            let g = (sg + (255.0 - sg) * core_lift).round().clamp(0.0, 255.0) as u8;
-            let b = (sb + (255.0 - sb) * core_lift).round().clamp(0.0, 255.0) as u8;
-            let lum_equiv = (m_lim - app_mag + 1.5).clamp(0.2, 13.5);
-            (lum_equiv, radius, alpha, r, g, b)
+        // Exact analytical splat radius where core & CIE glare wings fall below EPS_LIN
+        let r_core = if peak_core > EPS_LIN {
+            sigma_c * (2.0 * (peak_core / EPS_LIN).ln()).sqrt()
         } else {
-            // DATA-VIZ MODE: compresses dynamic range & keeps a dim-star floor so faint cluster members stay visible
+            0.0
+        };
+        let r_glare = if peak_glare > EPS_LIN {
+            // Solve peak_glare * (1 + r^2/r_g^2)^(-1.25) = EPS_LIN  ->  (peak/eps)^0.8 - 1
+            let ratio = peak_glare / EPS_LIN;
+            r_g * (ratio.powf(0.8) - 1.0).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        let splat_r = r_core.max(r_glare).min(MAX_SPLAT_R);
+
+        // Buffer coordinates (sub-pixel accurate!)
+        let bx = (sx - rect.left()) * scale_x;
+        let by = (sy - rect.top()) * scale_y;
+        if bx + splat_r < 0.0 || bx - splat_r >= w as f32 || by + splat_r < 0.0 || by - splat_r >= h as f32 {
+            continue;
+        }
+
+        let [lr, lg, lb] = srgb_u8_to_unit_lum_linear(star.color_rgb);
+        let x0 = ((bx - splat_r).floor() as isize).max(0) as usize;
+        let x1 = ((bx + splat_r).ceil() as isize).min((w - 1) as isize) as usize;
+        let y0 = ((by - splat_r).floor() as isize).max(0) as usize;
+        let y1 = ((by + splat_r).ceil() as isize).min((h - 1) as isize) as usize;
+        let r2_max = splat_r * splat_r;
+        let has_glare = peak_glare > EPS_LIN * 0.25;
+        let r_core2_max = (r_core + 0.5) * (r_core + 0.5);
+
+        for iy in y0..=y1 {
+            let dy = (iy as f32 + 0.5) - by;
+            let dy2 = dy * dy;
+            let row_off = iy * w * 3;
+            for ix in x0..=x1 {
+                let dx = (ix as f32 + 0.5) - bx;
+                let r2 = dx * dx + dy2;
+                if r2 > r2_max {
+                    continue;
+                }
+                let mut w_psf = if r2 <= r_core2_max {
+                    peak_core * (-r2 * inv_2sig2).exp()
+                } else {
+                    0.0
+                };
+                if has_glare {
+                    // Exact (1 + r^2/r_g^2)^(-1.25) = t * sqrt(sqrt(t)) with ZERO powf!
+                    let t = 1.0 / (1.0 + r2 * inv_rg2);
+                    w_psf += peak_glare * t * t.sqrt().sqrt();
+                }
+                let idx = row_off + ix * 3;
+                buf[idx] += lr * w_psf;
+                buf[idx + 1] += lg * w_psf;
+                buf[idx + 2] += lb * w_psf;
+            }
+        }
+        stats.stars_drawn += 1;
+
+        if let Some(hp) = hover_pos {
+            let d2 = (sx - hp.x) * (sx - hp.x) + (sy - hp.y) * (sy - hp.y);
+            let pick_r = (splat_r / px_scale).clamp(7.0, 16.0);
+            if d2 <= pick_r * pick_r {
+                let score = d2 - (10.0 - app_mag).max(0.0) * 2.0;
+                if best_hover.map_or(true, |(bs, _, _)| score < bs) {
+                    best_hover = Some((score, *star, (ox, oy, oz)));
+                }
+            }
+        }
+    }
+
+    // Parallel physiological photoreceptor tone-mapping (Purkinje scotopic + Naka-Rushton + exact IEC sRGB)
+    let mut pixels = vec![egui::Color32::BLACK; w * h];
+    let bg_r = 0.00055_f32;
+    let bg_g = 0.00085_f32;
+    let bg_b = 0.00210_f32;
+
+    pixels
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let row_off = y * w * 3;
+            for x in 0..w {
+                let idx = row_off + x * 3;
+                let mut r = state.hdr_buf[idx];
+                let mut g = state.hdr_buf[idx + 1];
+                let mut b = state.hdr_buf[idx + 2];
+
+                // Purkinje / Scotopic rod-to-cone color transition (Ferwerda 1996):
+                // Below cone threshold (L < ~0.045), rod vision renders dim stars silvery-achromatic;
+                // brighter stars & glare halos engage cones for rich natural hue!
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                if lum > 1e-6 && lum < 0.12 {
+                    let cone_weight = ((lum / 0.045).clamp(0.0, 1.0)).powf(0.65) * 0.75 + 0.25;
+                    r = lum + (r - lum) * cone_weight;
+                    g = lum + (g - lum) * cone_weight;
+                    b = lum + (b - lum) * cone_weight;
+                }
+
+                // Add subtle linear night-sky floor
+                r += bg_r;
+                g += bg_g;
+                b += bg_b;
+
+                // Per-channel Naka-Rushton / Michaelis-Menten retinal compression: c' = c / (1 + c)
+                // Preserves true hue in glare wings (c << 1) and naturally saturates super-bright cores to white (c >> 1)!
+                let tr = r / (1.0 + r);
+                let tg = g / (1.0 + g);
+                let tb = b / (1.0 + b);
+
+                out_row[x] = egui::Color32::from_rgb(
+                    linear_to_srgb_iec(tr),
+                    linear_to_srgb_iec(tg),
+                    linear_to_srgb_iec(tb),
+                );
+            }
+        });
+
+    let color_img = egui::ColorImage {
+        size: [w, h],
+        pixels,
+    };
+    let tex = match &mut state.hdr_tex {
+        Some(handle) => {
+            handle.set(color_img, egui::TextureOptions::LINEAR);
+            handle.id()
+        }
+        None => {
+            let handle = ctx.load_texture("gaia3d_hdr_sky", color_img, egui::TextureOptions::LINEAR);
+            let id = handle.id();
+            state.hdr_tex = Some(handle);
+            id
+        }
+    };
+    painter.image(
+        tex,
+        rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+
+    best_hover
+}
+
+pub fn render_gaia_3d_viewport(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    state: &mut Gaia3DState,
+    hover_pos: Option<egui::Pos2>,
+) -> Gaia3DFrameStats {
+    let mut stats = Gaia3DFrameStats {
+        stars_total: state.stars.len(),
+        ..Default::default()
+    };
+
+    let cp = painter.with_clip_rect(rect);
+    let view = state.camera.build_view(rect);
+    let pivot = state.camera.target;
+
+    let realistic = state.settings.realistic_photometry;
+    let draw_all_err_bars = state.settings.error_bar_mode == ErrorBarMode::AllVisible;
+    let err_sigma = state.settings.error_bar_sigma;
+
+    // In Realistic Night-Sky mode, render the exact linear f32 HDR starfield FIRST as the base sky,
+    // then layer crisp HiDPI vectors (grid, constellations, error bars, landmarks, HUD) cleanly on top!
+    let mut best_hover: Option<(f32, Star3D, (f32, f32, f32))> = if realistic {
+        render_realistic_hdr_stars(ctx, &cp, rect, &view, state, pivot, hover_pos, &mut stats)
+    } else {
+        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(5, 7, 13));
+        None
+    };
+
+    // 1. Subtle Galactic Plane (Z=0) reference rings & distance cutoff shell
+    if state.settings.show_galactic_grid {
+        draw_galactic_grid(&cp, &view, &state.settings);
+    }
+    if state.settings.show_cutoff_rings {
+        draw_cutoff_shell_rings(&cp, &view, &state.settings, pivot);
+    }
+    // 1b. Optional 3D Constellation Stick Figures (respects distance cutoff; stretches into true 3D depth!)
+    if state.settings.show_constellations && !state.settings.use_focus_cutoff {
+        draw_3d_constellations(&cp, &view, &state.constellations, &state.settings);
+    }
+
+    // 2. Subtle Sun -> M7 guide sightline & M7 3D cluster halo
+    if state.settings.show_m7_guide {
+        if let Some(m7) = state.landmarks.iter().find(|l| l.id == "m7") {
+            draw_m7_guide(&cp, &view, m7);
+        }
+    }
+
+    // 3. Render stars (Data-Viz batched PSF sprites) OR radial error bars (both modes when AllVisible)
+    let brightness = state.settings.brightness;
+    let size_mult = state.settings.star_size;
+    let include_cones = state.settings.include_deep_cones;
+    let use_jitter =
+        state.settings.transverse_jitter_experiment && state.settings.transverse_jitter_scale > 0.0;
+    let jitter_scale = state.settings.transverse_jitter_scale;
+    let jitter_seed = state.settings.transverse_jitter_seed;
+    let mut err_bars_drawn = 0usize;
+    const MAX_ALL_ERROR_BARS: usize = 9_000;
+
+    if !realistic {
+        let sprite_id = state.ensure_star_sprite(ctx);
+        let pad = 28.0_f32;
+        let min_x = rect.left() - pad;
+        let max_x = rect.right() + pad;
+        let min_y = rect.top() - pad;
+        let max_y = rect.bottom() + pad;
+
+        // Split into 2 quick draw passes (dimmer/smaller stars first, bright stars on top) to keep star cores crisp
+        const MAX_QUADS_PER_MESH: usize = 12_000;
+        let mut dim_mesh = egui::Mesh::with_texture(sprite_id);
+        let mut bright_mesh = egui::Mesh::with_texture(sprite_id);
+        let mut flush_meshes: Vec<egui::Mesh> = Vec::new();
+
+        for (star_idx, star) in state.stars.iter().enumerate() {
+            if !include_cones && star.layer == LAYER_CONE {
+                continue;
+            }
+            if !state.settings.star_passes_cutoff(star, pivot) {
+                continue;
+            }
+            stats.stars_in_cutoff += 1;
+
+            let (ox, oy, oz) = if use_jitter {
+                transverse_jitter_offset(star, star_idx, jitter_seed, jitter_scale)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let px = star.x + ox;
+            let py = star.y + oy;
+            let pz = star.z + oz;
+
+            let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
+                continue;
+            };
+            if sx < min_x || sx > max_x || sy < min_y || sy > max_y {
+                continue;
+            }
+
+            // Physical apparent magnitude as seen from the 3D camera's current eye position!
+            let app_mag = star.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
+            let [r0, g0, b0] = star.color_rgb;
             let lum = (11.5 - app_mag).clamp(0.2, 13.5);
             let radius = ((0.65 + 0.125 * lum * lum) * size_mult).clamp(1.2, 15.0);
             let alpha_f = ((0.18 + 0.085 * lum) * brightness).clamp(0.08, 1.0);
@@ -2210,109 +2452,160 @@ pub fn render_gaia_3d_viewport(
             let r = (r0 as f32 + (255.0 - r0 as f32) * core_lift).round() as u8;
             let g = (g0 as f32 + (255.0 - g0 as f32) * core_lift).round() as u8;
             let b = (b0 as f32 + (255.0 - b0 as f32) * core_lift).round() as u8;
-            (lum, radius, alpha, r, g, b)
-        };
-        let col = egui::Color32::from_rgba_unmultiplied(r, g, b, alpha);
+            let col = egui::Color32::from_rgba_unmultiplied(r, g, b, alpha);
 
-        // Optional radial parallax error bar along the Solar System -> Star sightline (drawn behind stars!)
-        if draw_all_err_bars && err_bars_drawn < MAX_ALL_ERROR_BARS && star.plx_err_mas > 1e-6 && star.dist_pc > 0.05 {
+            // Optional radial parallax error bar along the Solar System -> Star sightline (drawn behind stars!)
+            if draw_all_err_bars && err_bars_drawn < MAX_ALL_ERROR_BARS && star.plx_err_mas > 1e-6 && star.dist_pc > 0.05 {
+                let (d_near, d_far) = star.dist_bounds_sigma(err_sigma);
+                let s_near = d_near / star.dist_pc;
+                let s_far = d_far / star.dist_pc;
+                if let (Some((nx, ny, _)), Some((fx, fy, _))) = (
+                    view.project_f32(star.x * s_near + ox, star.y * s_near + oy, star.z * s_near + oz),
+                    view.project_f32(star.x * s_far + ox, star.y * s_far + oy, star.z * s_far + oz),
+                ) {
+                    let dx = fx - nx;
+                    let dy = fy - ny;
+                    let len2 = dx * dx + dy * dy;
+                    if len2 >= 2.5 && len2 <= 1800.0 * 1800.0 {
+                        let bar_a = ((0.22 + 0.045 * lum) * brightness * 255.0).clamp(32.0, 150.0) as u8;
+                        cp.line_segment(
+                            [egui::pos2(nx, ny), egui::pos2(fx, fy)],
+                            egui::Stroke::new(
+                                0.9_f32,
+                                egui::Color32::from_rgba_unmultiplied(r0, g0, b0, bar_a),
+                            ),
+                        );
+                        err_bars_drawn += 1;
+                    }
+                }
+            }
+
+            let target_mesh = if lum >= 5.2 {
+                if bright_mesh.vertices.len() >= MAX_QUADS_PER_MESH * 4 {
+                    flush_meshes.push(std::mem::replace(
+                        &mut bright_mesh,
+                        egui::Mesh::with_texture(sprite_id),
+                    ));
+                }
+                &mut bright_mesh
+            } else {
+                if dim_mesh.vertices.len() >= MAX_QUADS_PER_MESH * 4 {
+                    flush_meshes.push(std::mem::replace(
+                        &mut dim_mesh,
+                        egui::Mesh::with_texture(sprite_id),
+                    ));
+                }
+                &mut dim_mesh
+            };
+
+            let base = target_mesh.vertices.len() as u32;
+            target_mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(sx - radius, sy - radius),
+                uv: egui::pos2(0.0, 0.0),
+                color: col,
+            });
+            target_mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(sx + radius, sy - radius),
+                uv: egui::pos2(1.0, 0.0),
+                color: col,
+            });
+            target_mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(sx + radius, sy + radius),
+                uv: egui::pos2(1.0, 1.0),
+                color: col,
+            });
+            target_mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(sx - radius, sy + radius),
+                uv: egui::pos2(0.0, 1.0),
+                color: col,
+            });
+            target_mesh.indices.extend_from_slice(&[
+                base,
+                base + 1,
+                base + 2,
+                base,
+                base + 2,
+                base + 3,
+            ]);
+            stats.stars_drawn += 1;
+
+            if let Some(hp) = hover_pos {
+                let d2 = (sx - hp.x) * (sx - hp.x) + (sy - hp.y) * (sy - hp.y);
+                let pick_r = (radius + 5.0).max(8.0);
+                if d2 <= pick_r * pick_r {
+                    let score = d2 - lum * 2.0;
+                    if best_hover.map_or(true, |(bs, _, _)| score < bs) {
+                        best_hover = Some((score, *star, (ox, oy, oz)));
+                    }
+                }
+            }
+        }
+
+        for m in flush_meshes {
+            if !m.indices.is_empty() {
+                cp.add(egui::Shape::mesh(m));
+            }
+        }
+        if !dim_mesh.indices.is_empty() {
+            cp.add(egui::Shape::mesh(dim_mesh));
+        }
+        if !bright_mesh.indices.is_empty() {
+            cp.add(egui::Shape::mesh(bright_mesh));
+        }
+    } else if draw_all_err_bars {
+        // Draw radial parallax error bars for visible stars in Realistic Night-Sky mode too!
+        let m_lim = state.settings.limiting_mag();
+        for (star_idx, star) in state.stars.iter().enumerate() {
+            if err_bars_drawn >= MAX_ALL_ERROR_BARS {
+                break;
+            }
+            if (!include_cones && star.layer == LAYER_CONE)
+                || !state.settings.star_passes_cutoff(star, pivot)
+                || star.plx_err_mas <= 1e-6
+                || star.dist_pc <= 0.05
+            {
+                continue;
+            }
+            let (ox, oy, oz) = if use_jitter {
+                transverse_jitter_offset(star, star_idx, jitter_seed, jitter_scale)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let Some((_, _, cz)) = view.project_f32(star.x + ox, star.y + oy, star.z + oz) else {
+                continue;
+            };
+            let app_mag = star.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
+            if app_mag > m_lim + 1.0 {
+                continue;
+            }
             let (d_near, d_far) = star.dist_bounds_sigma(err_sigma);
             let s_near = d_near / star.dist_pc;
             let s_far = d_far / star.dist_pc;
-            if let (Some((nx, ny, _)), Some((fx, fy, _))) = (
-                view.project_f32(star.x * s_near + ox, star.y * s_near + oy, star.z * s_near + oz),
-                view.project_f32(star.x * s_far + ox, star.y * s_far + oy, star.z * s_far + oz),
+            if let Some((p0, p1)) = view.project_segment(
+                Vec3::new(
+                    (star.x * s_near + ox) as f64,
+                    (star.y * s_near + oy) as f64,
+                    (star.z * s_near + oz) as f64,
+                ),
+                Vec3::new(
+                    (star.x * s_far + ox) as f64,
+                    (star.y * s_far + oy) as f64,
+                    (star.z * s_far + oz) as f64,
+                ),
             ) {
-                let dx = fx - nx;
-                let dy = fy - ny;
-                let len2 = dx * dx + dy * dy;
-                // Only draw bars spanning >= 1.6 px on screen (keeps tight pinpoint stars crisp!)
-                if len2 >= 2.5 && len2 <= 1800.0 * 1800.0 {
-                    let bar_a = ((0.22 + 0.045 * lum) * brightness * 255.0).clamp(32.0, 150.0) as u8;
+                if (p1 - p0).length_sq() >= 2.5 {
+                    let [r0, g0, b0] = star.color_rgb;
                     cp.line_segment(
-                        [egui::pos2(nx, ny), egui::pos2(fx, fy)],
+                        [p0, p1],
                         egui::Stroke::new(
                             0.9_f32,
-                            egui::Color32::from_rgba_unmultiplied(r0, g0, b0, bar_a),
+                            egui::Color32::from_rgba_unmultiplied(r0, g0, b0, 85),
                         ),
                     );
                     err_bars_drawn += 1;
                 }
             }
         }
-
-        let target_mesh = if lum >= 5.2 {
-            if bright_mesh.vertices.len() >= MAX_QUADS_PER_MESH * 4 {
-                flush_meshes.push(std::mem::replace(
-                    &mut bright_mesh,
-                    egui::Mesh::with_texture(sprite_id),
-                ));
-            }
-            &mut bright_mesh
-        } else {
-            if dim_mesh.vertices.len() >= MAX_QUADS_PER_MESH * 4 {
-                flush_meshes.push(std::mem::replace(
-                    &mut dim_mesh,
-                    egui::Mesh::with_texture(sprite_id),
-                ));
-            }
-            &mut dim_mesh
-        };
-
-        let base = target_mesh.vertices.len() as u32;
-        target_mesh.vertices.push(egui::epaint::Vertex {
-            pos: egui::pos2(sx - radius, sy - radius),
-            uv: egui::pos2(0.0, 0.0),
-            color: col,
-        });
-        target_mesh.vertices.push(egui::epaint::Vertex {
-            pos: egui::pos2(sx + radius, sy - radius),
-            uv: egui::pos2(1.0, 0.0),
-            color: col,
-        });
-        target_mesh.vertices.push(egui::epaint::Vertex {
-            pos: egui::pos2(sx + radius, sy + radius),
-            uv: egui::pos2(1.0, 1.0),
-            color: col,
-        });
-        target_mesh.vertices.push(egui::epaint::Vertex {
-            pos: egui::pos2(sx - radius, sy + radius),
-            uv: egui::pos2(0.0, 1.0),
-            color: col,
-        });
-        target_mesh.indices.extend_from_slice(&[
-            base,
-            base + 1,
-            base + 2,
-            base,
-            base + 2,
-            base + 3,
-        ]);
-        stats.stars_drawn += 1;
-
-        if let Some(hp) = hover_pos {
-            let d2 = (sx - hp.x) * (sx - hp.x) + (sy - hp.y) * (sy - hp.y);
-            let pick_r = (radius + 5.0).max(8.0);
-            if d2 <= pick_r * pick_r {
-                // Favor closer-to-cursor & brighter stars
-                let score = d2 - lum * 2.0;
-                if best_hover.map_or(true, |(bs, _, _)| score < bs) {
-                    best_hover = Some((score, *star, (ox, oy, oz)));
-                }
-            }
-        }
-    }
-
-    for m in flush_meshes {
-        if !m.indices.is_empty() {
-            cp.add(egui::Shape::mesh(m));
-        }
-    }
-    if !dim_mesh.indices.is_empty() {
-        cp.add(egui::Shape::mesh(dim_mesh));
-    }
-    if !bright_mesh.indices.is_empty() {
-        cp.add(egui::Shape::mesh(bright_mesh));
     }
 
     // 4. Clean, non-noisy 3D landmarks (Solar System, M7, major nearby clusters)
@@ -2809,8 +3102,9 @@ fn draw_3d_hud(
     if state.settings.realistic_photometry {
         lines.push((
             format!(
-                "NIGHT-SKY PHOTOMETRY: Exposure {:+.1} EV  (limiting mag m ≤ {:.1}) [N]",
+                "LINEAR HDR NIGHT-SKY: {:+.1} EV  •  CIE Glare {:.1}×  •  m_lim ≈ {:.1} [N]",
                 state.settings.exposure_ev,
+                state.settings.cie_glare_strength,
                 state.settings.limiting_mag(),
             ),
             egui::Color32::from_rgb(155, 232, 190),

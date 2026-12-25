@@ -1018,7 +1018,15 @@ impl StarMapApp {
                         .fixed_decimals(1),
                 )
                 .on_hover_text(
-                    "True photographic exposure: +1 EV = 2× photons = +0.75 mag deeper. 0.0 EV ≈ dark-sky naked eye (m ≤ 6.5); +4 EV ≈ binoculars (m ≤ 9.5)",
+                    "True linear photographic exposure (2^EV flux): +1 EV = 2× photons = +0.75 mag deeper. 0.0 EV ≈ dark-sky naked eye",
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.gaia3d.settings.cie_glare_strength, 0.0..=2.2)
+                        .text("CIE Eye Glare")
+                        .fixed_decimals(2),
+                )
+                .on_hover_text(
+                    "CIE 146 / Spencer 1995 r^-2.5 ocular veiling glare veil: 1.0 = healthy dark-adapted eye (~18% scatter), 0.0 = diffraction core only, 1.5–2.0 = enhanced perceptual brightness on SDR monitors",
                 );
                 ui.horizontal(|ui| {
                     ui.label(
