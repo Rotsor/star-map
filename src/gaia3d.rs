@@ -1822,34 +1822,44 @@ pub fn render_gaia_3d_viewport(
         let [r0, g0, b0] = star.color_rgb;
         let (lum, radius, alpha, r, g, b) = if realistic {
             // REALISTIC PHOTOMETRIC NIGHT-SKY MODE:
-            // True exponential photon flux F = 10^(-0.4 * (m - m_lim)), NO artificial floor lifting dim stars!
-            if app_mag > m_lim + 0.65 {
+            // True exponential photon flux F = 10^(-0.4 * (m - m_lim)), with a smooth zero-pop
+            // detection threshold (reaches exact 0.0 at m_lim + 1.5 instead of hard-clipping!).
+            const FADE_MARGIN_MAG: f32 = 1.5;
+            if app_mag >= m_lim + FADE_MARGIN_MAG {
                 continue;
             }
             let rel_flux = 10.0_f32.powf(-0.4 * (app_mag - m_lim));
-            // Smooth roll-off to zero opacity right below limiting magnitude
-            let alpha_f = (rel_flux.powf(0.68) * 0.34).clamp(0.0, 1.0);
-            if alpha_f < 0.015 {
+            // Subtract exact flux at the fade-out margin (10^(-0.4 * 1.5) ≈ 0.2512) so opacity
+            // approaches 0 smoothly and continuously with ZERO abrupt pop!
+            let floor_flux = 0.25118864_f32;
+            let net_flux = (rel_flux - floor_flux).max(0.0);
+            if net_flux <= 1e-4 {
                 continue;
             }
-            // Pinpoint PSF for faint stars; gentle optical diffraction/glare growth for bright stars
-            let radius = if rel_flux <= 8.0 {
-                (1.25 + 0.32 * rel_flux.sqrt()) * size_mult
-            } else {
-                (2.15 + 1.15 * (rel_flux / 8.0).powf(0.24)) * size_mult
-            }
-            .clamp(1.1, 18.0);
+            // Calibrated so m = m_lim (net_flux = 0.75) is a genuinely faint ~8% threshold speck,
+            // m_lim - 2 is ~39%, m_lim - 3 is ~72%, and m_lim - 3.6+ saturates to 100% + optical halo.
+            let alpha_f = (net_flux.powf(0.72) * 0.098).clamp(0.0, 1.0);
             let alpha = (alpha_f * 255.0).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+            // Pinpoint PSF for faint stars; gentle optical diffraction/glare growth once saturated
+            let radius = if rel_flux <= 16.0 {
+                (1.15 + 0.26 * net_flux.sqrt().min(4.0)) * size_mult
+            } else {
+                (2.19 + 1.25 * (rel_flux / 16.0).powf(0.24)) * size_mult
+            }
+            .clamp(1.05, 18.0);
 
             // Human scotopic (rod) vision: faint stars near m_lim look slightly silvery; bright stars show vivid color
-            let sat = ((rel_flux / 10.0).clamp(0.0, 1.0)).powf(0.45) * 0.50 + 0.50;
+            let sat = ((rel_flux / 16.0).clamp(0.0, 1.0)).powf(0.45) * 0.55 + 0.45;
             let gray = 0.299 * r0 as f32 + 0.587 * g0 as f32 + 0.114 * b0 as f32;
             let sr = gray + (r0 as f32 - gray) * sat;
             let sg = gray + (g0 as f32 - gray) * sat;
             let sb = gray + (b0 as f32 - gray) * sat;
 
-            // Incandescent white core highlight on bright saturated stars (rel_flux > 15)
-            let core_lift = (((rel_flux.max(1.0).log10() - 1.0) / 2.2).clamp(0.0, 0.72));
+            // Incandescent white core highlight on bright saturated stars (rel_flux > 20)
+            let core_lift = ((rel_flux.max(1.0).log10() - 1.2) / 2.1).clamp(0.0, 0.72);
             let r = (sr + (255.0 - sr) * core_lift).round().clamp(0.0, 255.0) as u8;
             let g = (sg + (255.0 - sg) * core_lift).round().clamp(0.0, 255.0) as u8;
             let b = (sb + (255.0 - sb) * core_lift).round().clamp(0.0, 255.0) as u8;
