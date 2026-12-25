@@ -1737,6 +1737,8 @@ pub struct Gaia3DSettings {
     pub brightness: f32,
     pub star_size: f32,
     pub show_landmarks: bool,
+    /// When true, only Solar System + M7 (and any explicitly selected landmark) are labeled (zero clutter).
+    pub minimal_landmarks: bool,
     pub show_constellations: bool,
     pub always_show_sun: bool,
     pub show_galactic_grid: bool,
@@ -1765,6 +1767,7 @@ impl Default for Gaia3DSettings {
             brightness: 1.05,
             star_size: 1.0,
             show_landmarks: true,
+            minimal_landmarks: false,
             show_constellations: true,
             always_show_sun: true,
             show_galactic_grid: true,
@@ -2152,6 +2155,93 @@ impl Gaia3DState {
                 1.05,
             ));
         }
+    }
+
+    /// Preset 1: Just M7 (Ptolemy's Cluster) — isolated 3D cluster ball, no constellations,
+    /// minimal landmarks (only Solar System + M7 + Sun sightline), Data Viz mode so all cluster members shine.
+    pub fn apply_preset_just_m7(&mut self, now: f64) {
+        if let Some(idx) = self.landmarks.iter().position(|l| l.id == "m7") {
+            self.request_cluster_cone(idx);
+            self.selected_landmark = Some(idx);
+            let pos = self.landmarks[idx].pos_pc();
+            // Frame M7 cleanly at ~65 pc with an angled view showing its 3D depth & Sunward sightline
+            let yaw = pos.y.atan2(pos.x) - 0.85;
+            self.animation = Some(Camera3DAnimation::new(
+                &self.camera,
+                pos,
+                65.0,
+                yaw,
+                0.28,
+                now,
+                1.0,
+            ));
+            self.settings.realistic_photometry = false;
+            self.settings.show_constellations = false;
+            self.settings.show_galactic_grid = false;
+            self.settings.show_cutoff_rings = true;
+            self.settings.show_m7_guide = true;
+            self.settings.show_landmarks = true;
+            self.settings.minimal_landmarks = true;
+            self.settings.always_show_sun = true;
+            self.settings.min_dist_pc = 235.0;
+            self.settings.max_dist_pc = 325.0;
+            self.settings.use_focus_cutoff = true;
+            self.settings.focus_radius_pc = 38.0;
+        }
+    }
+
+    /// Preset 2: Solar System & Local Neighborhood — full Data Viz 3D star map centered on the Sun.
+    pub fn apply_preset_solar_neighborhood(&mut self, now: f64) {
+        if let Some(sun_idx) = self.landmarks.iter().position(|l| l.id == "solar_system") {
+            self.selected_landmark = Some(sun_idx);
+        }
+        self.animation = Some(Camera3DAnimation::new(
+            &self.camera,
+            Vec3::new(0.0, 0.0, 0.0),
+            240.0,
+            -0.78,
+            0.42,
+            now,
+            1.0,
+        ));
+        self.settings.realistic_photometry = false;
+        self.settings.show_constellations = false;
+        self.settings.show_galactic_grid = true;
+        self.settings.show_cutoff_rings = true;
+        self.settings.show_m7_guide = true;
+        self.settings.show_landmarks = true;
+        self.settings.minimal_landmarks = false;
+        self.settings.always_show_sun = true;
+        self.settings.min_dist_pc = 0.0;
+        self.settings.max_dist_pc = 500.0;
+        self.settings.use_focus_cutoff = false;
+    }
+
+    /// Preset 3: View from Earth — placed at the Solar System (0.02 pc) with Realistic Night-Sky
+    /// linear HDR photometry (0.0 EV) and 18 glowing constellations.
+    pub fn apply_preset_view_from_earth(&mut self, now: f64) {
+        self.selected_landmark = None;
+        self.animation = Some(Camera3DAnimation::new(
+            &self.camera,
+            Vec3::new(0.0, 0.0, 0.0),
+            0.02,
+            -0.07,
+            0.08,
+            now,
+            1.0,
+        ));
+        self.settings.realistic_photometry = true;
+        self.settings.exposure_ev = 0.0;
+        self.settings.cie_glare_strength = 1.0;
+        self.settings.show_constellations = true;
+        self.settings.show_galactic_grid = false;
+        self.settings.show_cutoff_rings = false;
+        self.settings.show_m7_guide = false;
+        self.settings.show_landmarks = false;
+        self.settings.minimal_landmarks = false;
+        self.settings.min_dist_pc = 0.0;
+        self.settings.max_dist_pc = 5000.0;
+        self.settings.use_focus_cutoff = false;
     }
 
     /// One-click preset: fly straight to M7 (Ptolemy's Cluster) and set a clean distance shell around it.
@@ -3066,15 +3156,15 @@ fn draw_m7_guide(painter: &egui::Painter, view: &View3D, m7: &Landmark3D) {
     let pos = m7.pos_pc();
     let plane_foot = Vec3::new(pos.x, pos.y, 0.0);
 
-    // Subtle dashed sightline from Solar System -> M7 so you can immediately orient M7 in 3D space
-    let steps = 28;
+    // Subtle dashed sightline from Solar System -> M7 (near-plane clipped so it stays visible even when Sun is off-screen!)
+    let steps = 36;
     let line_col = egui::Color32::from_rgba_unmultiplied(105, 224, 255, 85);
     for i in (0..steps).step_by(2) {
         let t0 = i as f64 / steps as f64;
         let t1 = (i + 1) as f64 / steps as f64;
         let p0 = sun.add(pos.sub(sun).scale(t0));
         let p1 = sun.add(pos.sub(sun).scale(t1));
-        if let (Some((s0, _)), Some((s1, _))) = (view.project(p0), view.project(p1)) {
+        if let Some((s0, s1)) = view.project_segment(p0, p1) {
             painter.line_segment([s0, s1], egui::Stroke::new(1.0_f32, line_col));
         }
     }
@@ -3132,6 +3222,10 @@ fn draw_3d_landmarks(
         let is_sun = lm.id == "solar_system";
         let is_m7 = lm.id == "m7";
         let is_selected = selected_landmark == Some(idx);
+
+        if settings.minimal_landmarks && !is_sun && !is_m7 && !is_selected {
+            continue;
+        }
 
         // Respect distance cutoff unless it's Solar System (anchor) or M7 (when guide enabled) or selected
         let in_heliocentric = (lm.dist_pc as f32 >= settings.min_dist_pc

@@ -423,7 +423,7 @@ impl StarMapApp {
                     self.gaia3d.settings.show_constellations = !self.gaia3d.settings.show_constellations;
                 }
                 if i.key_pressed(egui::Key::M) {
-                    self.gaia3d.focus_and_isolate_m7(now, false);
+                    self.gaia3d.apply_preset_just_m7(now);
                 }
                 if i.key_pressed(egui::Key::P) {
                     self.gaia3d.settings.error_bar_mode =
@@ -743,75 +743,85 @@ impl StarMapApp {
     fn draw_3d_sidebar_body(&mut self, ui: &mut egui::Ui, now: f64) {
         let mut jump_2d_coords: Option<(f64, f64, f64)> = None;
 
-        // 1. M7 & Quick Navigation Hero Card
+        // 1. Curated 3D View Presets Card
         Self::layer_card(ui, true, rgb(COLOR_ROMAN), |ui| {
-            ui.label(
-                egui::RichText::new("FIND M7 & QUICK NAVIGATION")
-                    .strong()
-                    .size(11.0)
-                    .color(rgb(COLOR_ROMAN)),
-            );
-            ui.label(
-                egui::RichText::new(
-                    "M7 (Ptolemy's Cluster) lies ~280 pc (913 ly) toward the Milky Way bulge. Use the distance cutoff below to strip away foreground & bulge stars!",
-                )
-                .size(10.0)
-                .color(egui::Color32::from_rgb(160, 178, 204)),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("3D VIEW PRESETS")
+                        .strong()
+                        .size(11.0)
+                        .color(rgb(COLOR_ROMAN)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("M7 in 2D →")
+                        .on_hover_text("Switch back to 2D Sky Map centered on M7 (Ptolemy's Cluster)")
+                        .clicked()
+                    {
+                        jump_2d_coords = Some((268.463, -34.793, 2.4));
+                    }
+                });
+            });
             ui.add_space(4.0);
 
+            // Preset 1: Just M7 (isolated cluster, no constellations, Sun anchor & sightline visible, Data Viz)
             if ui
                 .add_sized(
                     [ui.available_width(), 26.0],
                     egui::Button::new(
-                        egui::RichText::new("✦ Find M7 — Ptolemy's Cluster [M]")
+                        egui::RichText::new("✦ Just M7 Cluster  [M]")
                             .strong()
                             .size(11.5)
                             .color(rgb(COLOR_ROMAN)),
                     ),
                 )
-                .on_hover_text("Fly smoothly to M7 and set a 245–315 pc heliocentric distance shell so the cluster stands out cleanly")
+                .on_hover_text(
+                    "Isolates M7 (Ptolemy's Cluster, 38 pc sphere) in Data Viz mode — no constellations, minimal landmarks (only M7 & Solar System position/sightline)",
+                )
                 .clicked()
             {
-                self.gaia3d.focus_and_isolate_m7(now, false);
+                self.gaia3d.apply_preset_just_m7(now);
             }
-
             ui.add_space(3.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .small_button("Isolate M7 Core (36 pc)")
-                    .on_hover_text("Fly to M7 and cut off everything outside a 36 pc sphere around the cluster")
-                    .clicked()
-                {
-                    self.gaia3d.focus_and_isolate_m7(now, true);
-                }
-                if ui
-                    .small_button("☀ Solar System")
-                    .on_hover_text("Center 3D orbit camera on the Solar System (0, 0, 0)")
-                    .clicked()
-                {
-                    if let Some(sun_idx) = self
-                        .gaia3d
-                        .landmarks
-                        .iter()
-                        .position(|l| l.id == "solar_system")
-                    {
-                        self.gaia3d.fly_to_landmark(sun_idx, now);
-                        self.gaia3d.settings.use_focus_cutoff = false;
-                        self.gaia3d.settings.min_dist_pc = 0.0;
-                        if self.gaia3d.settings.max_dist_pc < 100.0 {
-                            self.gaia3d.settings.max_dist_pc = 350.0;
-                        }
-                    }
-                }
-                if ui
-                    .small_button("M7 in 2D Sky →")
-                    .on_hover_text("Switch back to 2D Sky Map centered on M7 (Ptolemy's Cluster)")
-                    .clicked()
-                {
-                    jump_2d_coords = Some((268.463, -34.793, 2.4));
-                }
-            });
+
+            // Preset 2: Solar System & Local Neighborhood (Data Viz mode)
+            if ui
+                .add_sized(
+                    [ui.available_width(), 26.0],
+                    egui::Button::new(
+                        egui::RichText::new("☀ Solar Neighborhood  (Data Viz)")
+                            .strong()
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(255, 214, 108)),
+                    ),
+                )
+                .on_hover_text(
+                    "Full 3D neighborhood around the Solar System (0–500 pc) in Data Viz mode with Galactic rings & curated landmarks",
+                )
+                .clicked()
+            {
+                self.gaia3d.apply_preset_solar_neighborhood(now);
+            }
+            ui.add_space(3.0);
+
+            // Preset 3: View from Earth (Constellations + Realistic Night-Sky linear HDR mode)
+            if ui
+                .add_sized(
+                    [ui.available_width(), 26.0],
+                    egui::Button::new(
+                        egui::RichText::new("👁 View from Earth  (Night-Sky)")
+                            .strong()
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(155, 232, 190)),
+                    ),
+                )
+                .on_hover_text(
+                    "Stands inside the Solar System (0.02 pc) in Realistic Night-Sky linear HDR mode (0.0 EV, CIE glare) with constellations enabled",
+                )
+                .clicked()
+            {
+                self.gaia3d.apply_preset_view_from_earth(now);
+            }
         });
 
         // 2. Distance Cutoff Card
@@ -1057,22 +1067,10 @@ impl StarMapApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .small_button("👁 From Earth")
-                            .on_hover_text("Place camera at the Solar System (0.02 pc) looking toward M7 & Galactic Center at dark-sky naked-eye exposure (0 EV)")
+                            .on_hover_text("Apply View from Earth preset (0.02 pc, 0 EV Night-Sky + constellations)")
                             .clicked()
                         {
-                            self.gaia3d.settings.exposure_ev = 0.0;
-                            self.gaia3d.settings.min_dist_pc = 0.0;
-                            self.gaia3d.settings.max_dist_pc = 5000.0;
-                            self.gaia3d.settings.use_focus_cutoff = false;
-                            self.gaia3d.animation = Some(Camera3DAnimation::new(
-                                &self.gaia3d.camera,
-                                crate::wcs::Vec3::new(0.0, 0.0, 0.0),
-                                0.02,
-                                -0.07,
-                                0.08,
-                                now,
-                                1.0,
-                            ));
+                            self.gaia3d.apply_preset_view_from_earth(now);
                         }
                     });
                 });
@@ -2462,11 +2460,11 @@ impl eframe::App for StarMapApp {
 
                     if self.view_mode == ViewMode::Gaia3D {
                         if ui
-                            .small_button("✦ Find M7 [M]")
-                            .on_hover_text("Fly to M7 (Ptolemy's Cluster) and isolate its distance shell")
+                            .small_button("✦ Just M7 [M]")
+                            .on_hover_text("Apply Just M7 Cluster preset")
                             .clicked()
                         {
-                            self.gaia3d.focus_and_isolate_m7(now, false);
+                            self.gaia3d.apply_preset_just_m7(now);
                         }
                         ui.separator();
                         if let Some((msg, until)) = &self.toast_msg {
