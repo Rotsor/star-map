@@ -72,7 +72,7 @@ cargo test
 | **`1`–`6`** / **`7`–`8`** / **`9`** | Fly to Roman First Images / Rubin fields / Pillars of Creation |
 | **`0`** | Fly out to full-sky view |
 | **`Space`** / **`U`** / **`H`** | Toggle Roman / Rubin / Hubble & JWST overlays |
-| **`S`** / **`G`** / **`F`** / **`L`** | Split compare / RA-Dec grid / Footprints / Landmarks |
+| **`S`** / **`G`** / **`K`** / **`F`** / **`L`** | Split compare / RA-Dec grid / Constellations / Footprints / Landmarks |
 | **`C`** / **`Tab`** / **`V`** | Copy viewport config / Toggle sidebar / Switch to **3D Gaia** |
 
 ### 3D Gaia Star Map
@@ -83,9 +83,10 @@ cargo test
 | **Scroll Wheel / Pinch** | Zoom closer / farther from pivot |
 | **`W A S D` + `Q E`** | Free-fly pivot through 3D space |
 | **`M`** | Fly to **M7 (Ptolemy's Cluster)** and isolate its distance shell |
+| **`N`** | Toggle **Realistic Night-Sky** photometric mode (`Exposure EV`, no dim-star floor) |
 | **`P`** | Cycle radial parallax error bars (`Hover` / `All Visible` / `Off`) |
 | **`J`** | Toggle **Transverse $\sigma_r$ Jitter Experiment** |
-| **`L`** / **`G`** / **`0`** / **`V`** | Landmarks / Galactic grid / Overview / Switch to **2D Sky** |
+| **`K`** / **`L`** / **`G`** / **`0`** / **`V`** | Constellations / Landmarks / Galactic grid / Overview / Switch to **2D Sky** |
 
 ## Data Credits
 Imagery and catalogs are streamed from public astronomical archives: **STScI** (Nancy Grace Roman Space Telescope, JWST, Hubble), **ESA/Webb & ESA/Hubble**, **NSF–DOE Vera C. Rubin Observatory**, **ESA Euclid**, **CDS Strasbourg HiPS / Aladin** (DSS2, 2MASS, WISE, PanSTARRS, DESI, DECaPS, Chandra, Fermi, Gaia DR3), **ESA Gaia Archive**, and **NASA/IPAC IRSA**.
