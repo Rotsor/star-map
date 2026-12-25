@@ -1,0 +1,91 @@
+# Star Map Explorer (Rust)
+
+A vastly zoomable (`450,000×+` continuous zoom) native GPU Rust desktop **2D Sky & 3D Gaia Star Map Explorer**. Overlay official **Nancy Grace Roman Space Telescope** gigapixel imagery alongside **JWST**, **Hubble**, **Vera C. Rubin Observatory**, **ESA Euclid**, **Chandra X-Ray**, and deep ground surveys on top of live all-sky surveys — or switch into an interactive **3D Milky Way Gaia DR3 Star Map** with distance cutoffs and radial parallax error bars.
+
+## Highlights
+
+### 2D Deep-Zoom Multi-Observatory Sky Map
+- **All 6 Official Nancy Grace Roman First Images (Local Linear-Light Mip Pyramids + 100% Gigapixel DZI)**:
+  1. **Galactic Center** (`10.5 GP`, 97,501 × 107,819) — Sagittarius
+  2. **Orion Nebula (M42)** (`3.2 GP`, 55,320 × 57,844) — Orion
+  3. **Carina Nebula Complex (Gum 31)** (`1.3 GP`, 45,680 × 28,406) — Carina
+  4. **Large Magellanic Cloud (LMC)** (`1.6 GP`, 52,205 × 31,171) — Dorado
+  5. **Fornax A (NGC 1316 / 1317)** (`604 MP`, 30,237 × 19,976) — Fornax
+  6. **Abell 3128 Galaxy Cluster** (`651 MP`, 31,000 × 21,000) — Horologium
+- **20 Standalone Hubble & JWST High-Res WCS Pictures**: Individually toggleable and stackable (including all 5 overlapping **Pillars of Creation** observations: HST Visible, HST IR, HST Eagle Spire, JWST NIRCam, JWST MIRI) with toggleable **Gaia DR3 astrometry corrections** (`~0.2″` RMS alignment).
+- **Live Transparent HiPS Overlays**:
+  - **Vera C. Rubin First Look** (`0.2″/px`: Virgo Cluster Treasure Chest & Trifid–Lagoon)
+  - **ESA Euclid ERO** (`0.1″/px`: Horsehead, Perseus, M78, IC 342, Abell 2390, NGC 6397)
+  - **DESI Legacy Surveys DR10**, **DECaPS DR2** (3.3B stars), **Chandra X-Ray RGB**, and optional **Hubble All-Sky EPO HiPS**
+- **12 All-Sky Base Surveys (CDS HiPS / HEALPix + 32-bit Float FITS HDR)**:
+  - **DSS2 Color**, **PanSTARRS DR1**, **2MASS Color**, **AllWISE RGB**, **unWISE Color**, **Mellinger RGB**, **Fermi Gamma-Ray**
+  - **Gaia DR3 All-Sky Color**, **Star Density**, **Radial Velocity**, plus live **32-bit Float FITS HDR** (`Gaia DR3 HDR Color` & `Gaia DR3 HDR Density`) with real-time Lupton color-preserving `asinh` tone-mapping, linear PSF softening, and smooth mip-level cross-fading.
+- **Observatory Tools**: Double-precision (`f64`) Stereographic / Gnomonic / Orthographic projections, draggable **Split-Screen Swipe Curtain (`S`)**, unified per-observatory footprint colors (`F`), RA/Dec graticule (`G`), 55+ J2000 landmarks (`L`), Copy/Paste viewport state (`C` / `--view`), and a floating **Network Diagnostics & Retry** panel.
+
+### 3D Gaia DR3 Star Map (`[V]` or `--3d`)
+- **Real Gaia DR3 3D Coordinates & Colors**: Streams and caches (`data/gaia3d/`, compact `G3D2` binary cache) real Gaia DR3 all-sky bright stars (`G < 8.2`), the Solar Neighborhood (`< 67 pc`), and deep cluster cones (starting with **M7 — Ptolemy's Cluster / NGC 6475** and on-demand streaming for Pleiades, Hyades, M6, Orion, Beehive) in heliocentric Galactic Cartesian coordinates.
+- **Distance Cutoff Controls**: Heliocentric `Min` / `Max` distance shell sliders (`pc` or `ly`) + optional **Focus Sphere Cutoff** around your orbit pivot to strip away foreground and Milky Way bulge stars and isolate clusters like **M7** (`245–315 pc`) in 3D space.
+- **Parallax Uncertainty & Error Bars (`[P]`)**: Displays exact asymmetric radial distance bounds ($d = 1000 / (\varpi \pm k\sigma_\varpi)$) along the Solar System → Star sightline on hover or across all visible stars (`1σ / 2σ / 3σ / 5σ`), plus a live **`Max σ_ϖ/ϖ (%)`** precision filter.
+- **Transverse $\sigma_r$ Jitter Experiment (`[J]`)**: Optional toggle that adds independent deterministic Gaussian offsets perpendicular to the Sun–star line matching each star's own 1σ radial parallax uncertainty, letting you visually test how much of a cluster's radial "Finger of God" elongation is caused by parallax error.
+
+## Quick Start
+
+### Build & Run
+```bash
+cargo run --release
+```
+
+Launch directly into **3D Gaia** mode:
+```bash
+cargo run --release -- --3d
+```
+
+### Pre-Download Local Assets via CLI (Optional — Everything Also Downloads On Demand in the UI)
+```bash
+# Pre-download all 6 Roman First Images (high-res JPEGs + local tile pyramids)
+cargo run --release -- --download all --tier highres
+
+# Pre-download the 5 overlapping Pillars of Creation images (HST + JWST)
+cargo run --release -- --download pillars
+
+# Pre-download the default 3D Gaia DR3 catalogs (All-Sky, Solar Neighborhood, M7 Deep Cone)
+cargo run --release -- --download-gaia3d
+
+# Render an offscreen WCS alignment verification PNG over DSS2 Color
+cargo run --release -- --verify-alignment orion_nebula
+```
+
+### Run Unit Tests
+```bash
+cargo test
+```
+
+## Controls & Shortcuts
+
+### 2D Sky Map
+| Input | Action |
+|---|---|
+| **Drag** | Pan across the celestial sphere |
+| **Scroll Wheel / Pinch** | Smooth cursor-anchored zoom (`175°` → `1.4″`) |
+| **Double-Click** | Smoothly zoom toward clicked object |
+| **Shift + Drag** / **`R`** | Roll orientation / reset North-Up |
+| **`1`–`6`** / **`7`–`8`** / **`9`** | Fly to Roman First Images / Rubin fields / Pillars of Creation |
+| **`0`** | Fly out to full-sky view |
+| **`Space`** / **`U`** / **`H`** | Toggle Roman / Rubin / Hubble & JWST overlays |
+| **`S`** / **`G`** / **`F`** / **`L`** | Split compare / RA-Dec grid / Footprints / Landmarks |
+| **`C`** / **`Tab`** / **`V`** | Copy viewport config / Toggle sidebar / Switch to **3D Gaia** |
+
+### 3D Gaia Star Map
+| Input | Action |
+|---|---|
+| **Left-Drag** | Orbit around current 3D pivot |
+| **Right / Middle / Shift-Drag** | Pan pivot point in 3D |
+| **Scroll Wheel / Pinch** | Zoom closer / farther from pivot |
+| **`W A S D` + `Q E`** | Free-fly pivot through 3D space |
+| **`M`** | Fly to **M7 (Ptolemy's Cluster)** and isolate its distance shell |
+| **`P`** | Cycle radial parallax error bars (`Hover` / `All Visible` / `Off`) |
+| **`J`** | Toggle **Transverse $\sigma_r$ Jitter Experiment** |
+| **`L`** / **`G`** / **`0`** / **`V`** | Landmarks / Galactic grid / Overview / Switch to **2D Sky** |
+
+## Data Credits
+Imagery and catalogs are streamed from public astronomical archives: **STScI** (Nancy Grace Roman Space Telescope, JWST, Hubble), **ESA/Webb & ESA/Hubble**, **NSF–DOE Vera C. Rubin Observatory**, **ESA Euclid**, **CDS Strasbourg HiPS / Aladin** (DSS2, 2MASS, WISE, PanSTARRS, DESI, DECaPS, Chandra, Fermi, Gaia DR3), **ESA Gaia Archive**, and **NASA/IPAC IRSA**.

@@ -1,0 +1,328 @@
+mod app;
+mod catalog;
+mod gaia3d;
+mod hips;
+mod landmarks;
+mod renderer;
+mod roman_tiles;
+mod wcs;
+
+use anyhow::Result;
+use catalog::{all_sky_surveys, all_wcs_targets};
+use hips::{fetch_hips_tile_image, healpix_cell_dxdy_to_icrs};
+use image::{Rgba, RgbaImage};
+use roman_tiles::{apply_border_black_transparency, download_and_build_pyramid_sync};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use wcs::{vec_to_radec_rad, Projection, SkyCamera};
+
+fn resolve_data_root(args: &[String]) -> PathBuf {
+    if let Some(pos) = args.iter().position(|a| a == "--data") {
+        if let Some(path) = args.get(pos + 1) {
+            return PathBuf::from(path);
+        }
+    }
+    // Prefer the canonical project-root `data/` when launched from `target/release` or `target/debug`
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            let repo_data = parent.join("data");
+            if repo_data.join("roman").exists() {
+                return repo_data;
+            }
+        }
+    }
+    let cwd_data = PathBuf::from("data");
+    if cwd_data.join("roman").exists() {
+        return cwd_data;
+    }
+    cwd_data
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let data_root = resolve_data_root(&args);
+
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return Ok(());
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--download") {
+        let filter = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("all");
+        let tier = args
+            .iter()
+            .position(|a| a == "--tier")
+            .and_then(|i| args.get(i + 1))
+            .map(|s| s.as_str())
+            .unwrap_or("highres");
+        return run_cli_download(&data_root, filter, tier);
+    }
+
+    if args.iter().any(|a| a == "--download-gaia3d") {
+        return gaia3d::download_default_gaia3d_sync(&data_root);
+    }
+
+    if args.iter().any(|a| a == "--verify-alignment") {
+        let target_id = args
+            .iter()
+            .position(|a| a == "--verify-alignment")
+            .and_then(|i| args.get(i + 1))
+            .map(|s| s.as_str())
+            .unwrap_or("fornax_a");
+        return run_verify_alignment(&data_root, target_id);
+    }
+
+    let start_3d = args.iter().any(|a| a == "--3d");
+    let initial_view = args
+        .iter()
+        .position(|a| a == "--view")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+
+    // Launch interactive GPU desktop Star Map Explorer
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Roman Star Map Explorer — Nancy Grace Roman Space Telescope")
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([860.0, 560.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Roman Star Map Explorer",
+        native_options,
+        Box::new(move |cc| {
+            let mut app = app::StarMapApp::new(cc, data_root, initial_view);
+            if start_3d {
+                app.enter_3d_mode();
+            }
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("eframe error: {}", e))
+}
+
+fn print_help() {
+    println!(
+        r#"Roman Star Map Explorer — Nancy Grace Roman Space Telescope
+
+USAGE:
+    roman-star-map                                Launch interactive GPU Star Map Explorer
+    roman-star-map --3d                           Launch directly into 3D Gaia Star Map mode
+    roman-star-map --download-gaia3d              Pre-download real Gaia DR3 3D catalogs (All-Sky, Local, M7)
+    roman-star-map --download [all|pillars|hubble|<id>] [--tier preview|highres|ultrares]
+                                                  Download official STScI/ESA JPEGs & build local tile pyramids
+    roman-star-map --verify-alignment [<id>]      Render an offscreen WCS alignment verification composite PNG
+
+ROMAN TARGETS (--download all):
+    galactic_center  (Milky Way Core, 10.5 GP)
+    orion_nebula     (Orion Nebula M42, 3.2 GP)
+    carina_nebula    (Carina Nebula Complex, 1.3 GP)
+    lmc              (Large Magellanic Cloud, 1.6 GP)
+    fornax_a         (Fornax A NGC 1316/1317, 604 MP)
+    abell_3128       (Abell 3128 Galaxy Cluster, 651 MP)
+
+PILLARS OF CREATION 5-PACK (--download pillars):
+    hst_pillars_vis      (Hubble Visible 2014, 6780x7071)
+    hst_pillars_ir       (Hubble Infrared 2014, 3249x3045)
+    hst_eagle_spire      (Hubble Eagle Spire, 3857x7804)
+    jwst_pillars_nircam  (JWST NIRCam Pillars, 8423x14589)
+    jwst_pillars_miri    (JWST MIRI Pillars, 1987x1817)
+"#
+    );
+}
+
+fn is_pillars_target(id: &str) -> bool {
+    matches!(
+        id,
+        "hst_pillars_vis"
+            | "hst_pillars_ir"
+            | "hst_eagle_spire"
+            | "jwst_pillars_nircam"
+            | "jwst_pillars_miri"
+    )
+}
+
+fn run_cli_download(data_root: &Path, filter: &str, tier_id: &str) -> Result<()> {
+    let targets = all_wcs_targets();
+    let roman_dir = data_root.join("roman");
+    let pyr_root = data_root.join("cache").join("roman_pyramid");
+
+    for target in &targets {
+        let selected = match filter {
+            "all" | "roman" => target.observatory == "Roman",
+            "pillars" => is_pillars_target(target.id),
+            "hubble" | "jwst" => target.observatory != "Roman",
+            "everything" => true,
+            id => target.id == id,
+        };
+        if !selected {
+            continue;
+        }
+        let tier = target
+            .jpeg_tiers
+            .iter()
+            .find(|t| t.id == tier_id)
+            .unwrap_or_else(|| target.default_highres_tier());
+
+        let jpeg_path = roman_dir.join(format!("{}_{}.jpg", target.id, tier.id));
+        let pyr_dir = pyr_root.join(format!("{}_{}", target.id, tier.id));
+
+        println!(
+            "==> [{} • {}] {} ({} — {:.1} MB)...",
+            target.observatory, target.id, target.name, tier.label, tier.size_mb
+        );
+        let dl = AtomicU64::new(0);
+        let tot = AtomicU64::new((tier.size_mb * 1_048_576.0) as u64);
+        let meta = download_and_build_pyramid_sync(
+            target.id,
+            tier.id,
+            tier.url,
+            &jpeg_path,
+            &pyr_dir,
+            Some((&dl, &tot)),
+            None,
+            None,
+        )?;
+        println!(
+            "    Done! {}x{} ({} pyramid levels, AVM WCS: {}, {:.1} MB downloaded)",
+            meta.width,
+            meta.height,
+            meta.levels,
+            if meta.avm_wcs.is_some() { "YES" } else { "catalog" },
+            dl.load(Ordering::Relaxed) as f64 / 1_048_576.0
+        );
+    }
+    Ok(())
+}
+
+/// Offscreen software-rasterized verification image showing a WCS JPEG overlaid at 55%/95% opacity
+/// on top of DSS2 Color HiPS HEALPix tiles to verify exact star-to-star WCS & HEALPix UV alignment!
+fn run_verify_alignment(data_root: &Path, target_id: &str) -> Result<()> {
+    let targets = all_wcs_targets();
+    let target = targets
+        .iter()
+        .find(|t| t.id == target_id)
+        .ok_or_else(|| anyhow::anyhow!("Unknown target '{}'", target_id))?;
+
+    let surveys = all_sky_surveys();
+    let dss = &surveys[0]; // DSS2 Color
+
+    // Find any local JPEG for this target (preferring highres, else preview)
+    let roman_dir = data_root.join("roman");
+    let jpeg_path = ["highres", "ultrares", "preview"]
+        .iter()
+        .map(|tier| roman_dir.join(format!("{}_{}.jpg", target.id, tier)))
+        .find(|p| p.exists())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "No downloaded JPEG found for {} in {:?}; run --download first",
+                target.id,
+                roman_dir
+            )
+        })?;
+
+    println!("Loading {:?} for alignment verification...", jpeg_path);
+    let bytes = std::fs::read(&jpeg_path)?;
+    let wcs = wcs::parse_avm_wcs_from_bytes(&bytes).unwrap_or(target.wcs);
+    let mut roman_img = image::load_from_memory(&bytes)?.to_rgba8();
+    if target.observatory == "Roman" {
+        apply_border_black_transparency(&mut roman_img, 6);
+    }
+    let (rw, rh) = roman_img.dimensions();
+
+    let (ra_c, dec_c) = wcs.center_radec();
+    let (w_deg, h_deg) = wcs.angular_size_deg();
+    let out_w = 1200u32;
+    let out_h = 800u32;
+
+    let cam = SkyCamera {
+        ra_deg: ra_c,
+        dec_deg: dec_c,
+        fov_deg: w_deg.max(h_deg) * 1.45,
+        roll_deg: 0.0,
+        projection: Projection::Stereographic,
+    };
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(out_w as f32, out_h as f32));
+    let view = cam.build_view(rect, 1.0);
+
+    let order = hips::HipsManager::choose_order(dss, &view);
+    let cells = hips::HipsManager::visible_cells(dss, &view, order);
+    println!(
+        "Fetching {} DSS2 Color HiPS tiles at Norder{}...",
+        cells.len(),
+        order
+    );
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent("RomanStarMapExplorer/0.1")
+        .build()?;
+    let hips_cache = data_root.join("cache").join("hips");
+    let mut tile_map = std::collections::HashMap::new();
+    for &ipix in &cells {
+        if let Some(img) = fetch_hips_tile_image(&client, dss, order, ipix, &hips_cache) {
+            tile_map.insert(ipix, img);
+        }
+    }
+
+    let layer = cdshealpix::nested::get(order);
+    let mut out = RgbaImage::new(out_w, out_h);
+
+    for py in 0..out_h {
+        for px in 0..out_w {
+            let mut bg = [6u8, 8, 14];
+            if let Some(sky) = view.unproject(px as f64 + 0.5, py as f64 + 0.5) {
+                // Sample DSS2 HiPS tile via exact cdshealpix hash_with_dxdy
+                let (lon, lat) = vec_to_radec_rad(sky);
+                let (ipix, dx, dy) = layer.hash_with_dxdy(lon, lat);
+                if let Some(tile) = tile_map.get(&ipix) {
+                    let (tw, th) = tile.dimensions();
+                    let u = dy.clamp(0.0, 0.999999);
+                    let v = dx.clamp(0.0, 0.999999);
+                    let tx = (u * tw as f64) as u32;
+                    let ty = (v * th as f64) as u32;
+                    let p = tile.get_pixel(tx, ty);
+                    bg = [p[0], p[1], p[2]];
+                }
+
+                // Overlay Roman image: left half 100% Roman, right half 55% blended with DSS2 so stars can be verified!
+                if let Some((u, v)) = wcs.vec_to_uv(sky) {
+                    if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                        let rx = (u * rw as f64).min((rw - 1) as f64) as u32;
+                        let ry = (v * rh as f64).min((rh - 1) as f64) as u32;
+                        let rp = roman_img.get_pixel(rx, ry);
+                        let mask_a = rp[3] as f32 / 255.0;
+                        let blend = if px < out_w / 2 { 0.95 } else { 0.55 } * mask_a;
+                        for c in 0..3 {
+                            bg[c] = (bg[c] as f32 * (1.0 - blend) + rp[c] as f32 * blend)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+            // Subtle center divider line
+            if px == out_w / 2 {
+                bg = [90, 215, 255];
+            }
+            out.put_pixel(px, py, Rgba([bg[0], bg[1], bg[2], 255]));
+        }
+    }
+
+    // Quick sanity check that our mesh helper matches hash_with_dxdy
+    let sample_ipix = cells[0];
+    let v_mesh = healpix_cell_dxdy_to_icrs(order, sample_ipix, 0.25, 0.75, dss.frame);
+    let (lon, lat) = vec_to_radec_rad(v_mesh);
+    let (chk_ipix, chk_dx, chk_dy) = layer.hash_with_dxdy(lon, lat);
+    println!(
+        "HEALPix consistency check: ipix {} == {}, dx {:.4} (~0.25), dy {:.4} (~0.75)",
+        sample_ipix, chk_ipix, chk_dx, chk_dy
+    );
+
+    let out_path = data_root.join(format!("verify_alignment_{}.png", target.id));
+    out.save(&out_path)?;
+    println!("Saved alignment verification image to {:?}", out_path);
+    Ok(())
+}

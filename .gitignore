@@ -1,0 +1,12 @@
+# Rust build outputs
+/target
+**/*.rs.bk
+
+# Downloaded telescope imagery, HiPS/DZI/pyramid caches, Gaia 3D binary caches & diagnostic PNGs
+/data
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+*.tmp
+*.log

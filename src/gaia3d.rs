@@ -1,0 +1,2290 @@
+use crate::wcs::{icrs_to_galactic, radec_deg_to_vec, Vec3};
+use anyhow::{anyhow, Result};
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const PC_TO_LY: f64 = 3.261563777;
+const CACHE_MAGIC: &[u8; 4] = b"G3D2";
+const STAR_RECORD_BYTES: usize = 33;
+
+const IRSA_TAP_URL: &str = "https://irsa.ipac.caltech.edu/TAP/sync";
+const ESA_TAP_URL: &str = "https://gea.esac.esa.int/tap-server/tap/sync";
+
+/// Source layer tag for a 3D star.
+pub const LAYER_ALLSKY: u8 = 0;
+pub const LAYER_LOCAL: u8 = 1;
+pub const LAYER_CONE: u8 = 2;
+pub const LAYER_CURATED: u8 = 3;
+
+/// Single 3D star in heliocentric Galactic Cartesian coordinates (parsecs).
+/// `+X` points toward the Galactic Center (l=0°, b=0°),
+/// `+Y` points along Galactic rotation (l=90°, b=0°),
+/// `+Z` points toward the North Galactic Pole (b=+90°).
+#[derive(Debug, Clone, Copy)]
+pub struct Star3D {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub dist_pc: f32,
+    /// Gaia DR3 parallax 1-sigma uncertainty in milliarcseconds (mas).
+    pub plx_err_mas: f32,
+    pub abs_mag: f32,
+    pub g_mag: f32,
+    pub bp_rp: f32,
+    pub color_rgb: [u8; 3],
+    pub layer: u8,
+}
+
+impl Star3D {
+    pub fn from_icrs(
+        ra_deg: f64,
+        dec_deg: f64,
+        dist_pc: f64,
+        plx_err_mas: f32,
+        g_mag: f32,
+        bp_rp: f32,
+        layer: u8,
+    ) -> Self {
+        let g = icrs_to_galactic(radec_deg_to_vec(ra_deg, dec_deg));
+        let d = dist_pc.max(0.01);
+        let abs_mag = g_mag - 5.0 * (d as f32).log10() + 5.0;
+        let clean_bprp = if bp_rp.is_finite() { bp_rp } else { 0.82 };
+        let clean_err = if plx_err_mas.is_finite() && plx_err_mas >= 0.0 {
+            plx_err_mas
+        } else {
+            0.0
+        };
+        Self {
+            x: (g.x * d) as f32,
+            y: (g.y * d) as f32,
+            z: (g.z * d) as f32,
+            dist_pc: d as f32,
+            plx_err_mas: clean_err,
+            abs_mag,
+            g_mag,
+            bp_rp: clean_bprp,
+            color_rgb: bp_rp_to_rgb(clean_bprp),
+            layer,
+        }
+    }
+
+    /// Parallax in milliarcseconds (`1000 / dist_pc`).
+    #[inline]
+    pub fn parallax_mas(&self) -> f32 {
+        1000.0 / self.dist_pc.max(0.01)
+    }
+
+    /// Relative parallax uncertainty (`sigma_plx / plx`, e.g. `0.02` = 2%).
+    #[inline]
+    pub fn parallax_rel_err(&self) -> f32 {
+        if self.plx_err_mas <= 0.0 {
+            return 0.0;
+        }
+        (self.plx_err_mas / self.parallax_mas()).clamp(0.0, 1.0)
+    }
+
+    /// Asymmetric radial distance bounds `(d_near_pc, d_far_pc)` at `±sigma * parallax_error`
+    /// along the Solar System -> Star line of sight.
+    #[inline]
+    pub fn dist_bounds_sigma(&self, sigma: f32) -> (f32, f32) {
+        if self.plx_err_mas <= 1e-6 || sigma <= 0.0 {
+            return (self.dist_pc, self.dist_pc);
+        }
+        let plx = self.parallax_mas();
+        let dp = self.plx_err_mas * sigma;
+        let d_near = 1000.0 / (plx + dp);
+        // Clamp denominator gently when sigma*err approaches plx (e.g. 3σ on noisy distant star)
+        let plx_low = (plx - dp).max(plx * 0.25).max(0.05);
+        let d_far = 1000.0 / plx_low;
+        (d_near, d_far)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn pos(&self) -> Vec3 {
+        Vec3::new(self.x as f64, self.y as f64, self.z as f64)
+    }
+}
+
+/// Convert Gaia `BP - RP` color index into an accurate, visually rich stellar RGB color.
+pub fn bp_rp_to_rgb(bp_rp: f32) -> [u8; 3] {
+    // Control stops: (bp_rp, R, G, B)
+    const STOPS: &[(f32, [f32; 3])] = &[
+        (-0.50, [145.0, 188.0, 255.0]), // O / early B scorching blue
+        (0.00, [198.0, 222.0, 255.0]),  // A0 Vega blue-white
+        (0.45, [242.0, 246.0, 255.0]),  // F5 pure white
+        (0.82, [255.0, 240.0, 214.0]),  // G2 Sun warm white
+        (1.30, [255.0, 206.0, 146.0]),  // K2 golden orange
+        (2.00, [255.0, 158.0, 96.0]),   // K7/M0 orange-red
+        (3.40, [255.0, 112.0, 72.0]),   // M4+ deep red dwarf
+    ];
+    let c = bp_rp.clamp(STOPS[0].0, STOPS[STOPS.len() - 1].0);
+    for w in STOPS.windows(2) {
+        let (x0, c0) = w[0];
+        let (x1, c1) = w[1];
+        if c <= x1 {
+            let t = ((c - x0) / (x1 - x0)).clamp(0.0, 1.0);
+            return [
+                (c0[0] + (c1[0] - c0[0]) * t).round().clamp(0.0, 255.0) as u8,
+                (c0[1] + (c1[1] - c0[1]) * t).round().clamp(0.0, 255.0) as u8,
+                (c0[2] + (c1[2] - c0[2]) * t).round().clamp(0.0, 255.0) as u8,
+            ];
+        }
+    }
+    [255, 240, 214]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Landmark3DKind {
+    SolarSystem,
+    OpenCluster,
+    Nebula,
+    Star,
+    GalacticCenter,
+}
+
+impl Landmark3DKind {
+    pub fn color(self) -> egui::Color32 {
+        match self {
+            Landmark3DKind::SolarSystem => egui::Color32::from_rgb(255, 214, 92),
+            Landmark3DKind::OpenCluster => egui::Color32::from_rgb(105, 224, 255),
+            Landmark3DKind::Nebula => egui::Color32::from_rgb(255, 148, 212),
+            Landmark3DKind::Star => egui::Color32::from_rgb(235, 232, 198),
+            Landmark3DKind::GalacticCenter => egui::Color32::from_rgb(255, 130, 115),
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Landmark3DKind::SolarSystem => "☀",
+            Landmark3DKind::OpenCluster => "✦",
+            Landmark3DKind::Nebula => "◇",
+            Landmark3DKind::Star => "★",
+            Landmark3DKind::GalacticCenter => "◎",
+        }
+    }
+}
+
+/// Optional deep Gaia DR3 cone-search specification for a 3D cluster/nebula landmark.
+#[derive(Debug, Clone, Copy)]
+pub struct DeepConeSpec {
+    pub radius_deg: f64,
+    pub min_plx: f64,
+    pub max_plx: f64,
+    pub max_g: f32,
+    pub max_rows: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Landmark3D {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub short_name: &'static str,
+    pub kind: Landmark3DKind,
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub dist_pc: f64,
+    /// Characteristic physical radius in parsecs (used for cluster halo / fly-to framing).
+    pub radius_pc: f64,
+    /// Higher priority wins when labels compete for screen space.
+    pub priority: u8,
+    pub note: &'static str,
+    pub deep_cone: Option<DeepConeSpec>,
+}
+
+impl Landmark3D {
+    pub fn pos_pc(&self) -> Vec3 {
+        if self.dist_pc <= 1e-6 {
+            return Vec3::new(0.0, 0.0, 0.0);
+        }
+        let g = icrs_to_galactic(radec_deg_to_vec(self.ra_deg, self.dec_deg));
+        g.scale(self.dist_pc)
+    }
+
+    pub fn ideal_cam_distance(&self) -> f64 {
+        match self.kind {
+            Landmark3DKind::SolarSystem => 180.0,
+            Landmark3DKind::OpenCluster => (self.radius_pc * 5.2).clamp(25.0, 140.0),
+            Landmark3DKind::Nebula => (self.radius_pc * 5.5).clamp(35.0, 220.0),
+            Landmark3DKind::Star => (self.dist_pc * 0.35).clamp(12.0, 90.0),
+            Landmark3DKind::GalacticCenter => 1800.0,
+        }
+    }
+}
+
+/// Curated, non-noisy set of 3D Milky Way landmarks (Solar System, M7, major nearby clusters & reference stars).
+pub fn all_3d_landmarks() -> Vec<Landmark3D> {
+    vec![
+        Landmark3D {
+            id: "solar_system",
+            name: "Solar System (Sun)",
+            short_name: "Solar System",
+            kind: Landmark3DKind::SolarSystem,
+            ra_deg: 0.0,
+            dec_deg: 0.0,
+            dist_pc: 0.0,
+            radius_pc: 0.5,
+            priority: 100,
+            note: "Origin (0, 0, 0) of our heliocentric Galactic 3D map.",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "m7",
+            name: "M7 — Ptolemy's Cluster (NGC 6475)",
+            short_name: "M7 (Ptolemy's Cluster)",
+            kind: Landmark3DKind::OpenCluster,
+            ra_deg: 268.463,
+            dec_deg: -34.793,
+            dist_pc: 280.0,
+            radius_pc: 11.0,
+            priority: 99,
+            note: "Brilliant ~220-Myr open cluster in Scorpius (~280 pc / 913 ly), sitting right in front of the Milky Way bulge. Tighten the distance cutoff to ~245–315 pc to strip away background bulge stars!",
+            deep_cone: Some(DeepConeSpec {
+                radius_deg: 1.8,
+                min_plx: 1.5,
+                max_plx: 8.0,
+                max_g: 15.5,
+                max_rows: 15000,
+            }),
+        },
+        Landmark3D {
+            id: "pleiades",
+            name: "Pleiades (M45)",
+            short_name: "Pleiades (M45)",
+            kind: Landmark3DKind::OpenCluster,
+            ra_deg: 56.75,
+            dec_deg: 24.117,
+            dist_pc: 136.0,
+            radius_pc: 6.5,
+            priority: 90,
+            note: "Iconic Seven Sisters open cluster of hot blue B-type stars (~136 pc / 444 ly).",
+            deep_cone: Some(DeepConeSpec {
+                radius_deg: 2.5,
+                min_plx: 5.0,
+                max_plx: 11.0,
+                max_g: 15.0,
+                max_rows: 12000,
+            }),
+        },
+        Landmark3D {
+            id: "hyades",
+            name: "Hyades Cluster",
+            short_name: "Hyades",
+            kind: Landmark3DKind::OpenCluster,
+            ra_deg: 66.75,
+            dec_deg: 15.87,
+            dist_pc: 47.0,
+            radius_pc: 5.5,
+            priority: 87,
+            note: "Nearest open star cluster to the Solar System (~47 pc / 153 ly) in Taurus.",
+            deep_cone: Some(DeepConeSpec {
+                radius_deg: 5.0,
+                min_plx: 15.0,
+                max_plx: 32.0,
+                max_g: 14.5,
+                max_rows: 10000,
+            }),
+        },
+        Landmark3D {
+            id: "m6",
+            name: "M6 — Butterfly Cluster (NGC 6405)",
+            short_name: "M6 (Butterfly)",
+            kind: Landmark3DKind::OpenCluster,
+            ra_deg: 265.083,
+            dec_deg: -32.253,
+            dist_pc: 487.0,
+            radius_pc: 7.0,
+            priority: 86,
+            note: "M7's sky neighbor in Scorpius — looks right beside M7 in 2D, yet lies ~207 pc farther behind it in 3D!",
+            deep_cone: Some(DeepConeSpec {
+                radius_deg: 1.0,
+                min_plx: 1.4,
+                max_plx: 3.3,
+                max_g: 15.5,
+                max_rows: 10000,
+            }),
+        },
+        Landmark3D {
+            id: "orion_m42",
+            name: "Orion Nebula (M42)",
+            short_name: "Orion (M42)",
+            kind: Landmark3DKind::Nebula,
+            ra_deg: 83.822,
+            dec_deg: -5.391,
+            dist_pc: 412.0,
+            radius_pc: 12.0,
+            priority: 88,
+            note: "Nearest massive star-forming complex (~412 pc / 1,344 ly) in the Orion Arm.",
+            deep_cone: Some(DeepConeSpec {
+                radius_deg: 1.4,
+                min_plx: 1.7,
+                max_plx: 3.6,
+                max_g: 15.5,
+                max_rows: 12000,
+            }),
+        },
+        Landmark3D {
+            id: "beehive_m44",
+            name: "Beehive Cluster (M44 / Praesepe)",
+            short_name: "Beehive (M44)",
+            kind: Landmark3DKind::OpenCluster,
+            ra_deg: 130.10,
+            dec_deg: 19.67,
+            dist_pc: 186.0,
+            radius_pc: 5.5,
+            priority: 82,
+            note: "Rich nearby open cluster in Cancer (~186 pc / 607 ly).",
+            deep_cone: Some(DeepConeSpec {
+                radius_deg: 2.0,
+                min_plx: 4.0,
+                max_plx: 7.5,
+                max_g: 15.0,
+                max_rows: 10000,
+            }),
+        },
+        Landmark3D {
+            id: "antares",
+            name: "Antares (α Scorpii)",
+            short_name: "Antares",
+            kind: Landmark3DKind::Star,
+            ra_deg: 247.352,
+            dec_deg: -26.432,
+            dist_pc: 170.0,
+            radius_pc: 3.0,
+            priority: 76,
+            note: "Red supergiant heart of Scorpius (~170 pc / 554 ly), part of the Scorpius-Centaurus OB association on the way toward M7.",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "sirius",
+            name: "Sirius (α Canis Majoris)",
+            short_name: "Sirius",
+            kind: Landmark3DKind::Star,
+            ra_deg: 101.287,
+            dec_deg: -16.716,
+            dist_pc: 2.64,
+            radius_pc: 0.4,
+            priority: 74,
+            note: "Brightest star in Earth's night sky (~2.64 pc / 8.6 ly).",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "alpha_cen",
+            name: "Alpha Centauri",
+            short_name: "α Centauri",
+            kind: Landmark3DKind::Star,
+            ra_deg: 219.902,
+            dec_deg: -60.834,
+            dist_pc: 1.34,
+            radius_pc: 0.3,
+            priority: 72,
+            note: "Closest star system to the Solar System (~1.34 pc / 4.37 ly).",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "vega",
+            name: "Vega (α Lyrae)",
+            short_name: "Vega",
+            kind: Landmark3DKind::Star,
+            ra_deg: 279.235,
+            dec_deg: 38.784,
+            dist_pc: 7.68,
+            radius_pc: 0.5,
+            priority: 66,
+            note: "Bright A0V standard star (~7.68 pc / 25.0 ly) in Lyra.",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "arcturus",
+            name: "Arcturus (α Boötis)",
+            short_name: "Arcturus",
+            kind: Landmark3DKind::Star,
+            ra_deg: 213.915,
+            dec_deg: 19.182,
+            dist_pc: 11.26,
+            radius_pc: 0.6,
+            priority: 64,
+            note: "Brightest orange giant in the northern celestial hemisphere (~11.3 pc / 36.7 ly).",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "betelgeuse",
+            name: "Betelgeuse (α Orionis)",
+            short_name: "Betelgeuse",
+            kind: Landmark3DKind::Star,
+            ra_deg: 88.793,
+            dec_deg: 7.407,
+            dist_pc: 168.0,
+            radius_pc: 3.0,
+            priority: 69,
+            note: "Red supergiant shoulder of Orion (~168 pc / 548 ly).",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "rigel",
+            name: "Rigel (β Orionis)",
+            short_name: "Rigel",
+            kind: Landmark3DKind::Star,
+            ra_deg: 78.634,
+            dec_deg: -8.202,
+            dist_pc: 264.0,
+            radius_pc: 3.0,
+            priority: 65,
+            note: "Blue supergiant illuminating the Witch Head Nebula (~264 pc / 860 ly).",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "lagoon_m8",
+            name: "Lagoon Nebula (M8)",
+            short_name: "Lagoon (M8)",
+            kind: Landmark3DKind::Nebula,
+            ra_deg: 270.904,
+            dec_deg: -24.387,
+            dist_pc: 1250.0,
+            radius_pc: 25.0,
+            priority: 77,
+            note: "Giant emission nebula in the Sagittarius Arm (~1,250 pc / 4,075 ly).",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "carina_ngc3372",
+            name: "Carina Nebula (NGC 3372)",
+            short_name: "Carina Nebula",
+            kind: Landmark3DKind::Nebula,
+            ra_deg: 161.265,
+            dec_deg: -59.684,
+            dist_pc: 2350.0,
+            radius_pc: 35.0,
+            priority: 75,
+            note: "Colossal star-forming complex in the Carina-Sagittarius Arm (~2,350 pc / 7,660 ly).",
+            deep_cone: None,
+        },
+        Landmark3D {
+            id: "galactic_center",
+            name: "Galactic Center (Sgr A*)",
+            short_name: "Galactic Center",
+            kind: Landmark3DKind::GalacticCenter,
+            ra_deg: 266.417,
+            dec_deg: -29.008,
+            dist_pc: 8178.0,
+            radius_pc: 120.0,
+            priority: 83,
+            note: "Dynamical center of the Milky Way (~8,178 pc / 26,670 ly along Galactic +X).",
+            deep_cone: None,
+        },
+    ]
+}
+
+/// Curated bright stars (G < 3.0) where Gaia DR3 saturates or drops sources, ensuring iconic
+/// naked-eye stars (Sirius, Alpha Centauri, Canopus, Betelgeuse, Antares, Shaula, etc.) are present.
+pub fn curated_bright_stars() -> Vec<Star3D> {
+    // (ra_deg, dec_deg, dist_pc, plx_err_mas, g_mag, bp_rp) — Hipparcos/VLBI literature uncertainties
+    const BRIGHT: &[(f64, f64, f64, f32, f32, f32)] = &[
+        (101.287, -16.716, 2.64, 1.34, -1.46, 0.00),   // Sirius
+        (95.988, -52.696, 95.0, 0.56, -0.74, 0.25),    // Canopus
+        (219.902, -60.834, 1.34, 1.30, -0.01, 0.85),   // Alpha Centauri A
+        (213.915, 19.182, 11.26, 0.54, -0.05, 1.45),   // Arcturus
+        (279.235, 38.784, 7.68, 0.36, 0.03, 0.00),     // Vega
+        (79.172, 45.998, 13.12, 0.46, 0.08, 0.98),     // Capella
+        (78.634, -8.202, 264.0, 0.34, 0.13, -0.03),    // Rigel
+        (114.825, 5.225, 3.51, 0.85, 0.34, 0.55),      // Procyon
+        (24.429, -57.237, 42.8, 0.57, 0.46, -0.18),    // Achernar
+        (88.793, 7.407, 168.0, 0.76, 0.50, 2.15),      // Betelgeuse (famously wide distance bar!)
+        (210.956, -60.373, 120.0, 0.51, 0.61, -0.25),  // Hadar
+        (297.696, 8.868, 5.13, 0.53, 0.76, 0.28),      // Altair
+        (186.650, -63.099, 98.0, 0.67, 0.76, -0.26),   // Acrux
+        (68.980, 16.509, 20.4, 0.80, 0.86, 1.85),      // Aldebaran
+        (247.352, -26.432, 170.0, 0.64, 0.96, 2.18),   // Antares
+        (201.298, -11.161, 77.0, 0.86, 0.97, -0.26),   // Spica
+        (116.329, 28.026, 10.36, 0.27, 1.14, 1.18),    // Pollux
+        (344.413, -29.622, 7.70, 0.48, 1.16, 0.10),    // Fomalhaut
+        (310.358, 45.280, 802.0, 0.20, 1.25, 0.12),    // Deneb
+        (191.930, -59.689, 85.0, 0.55, 1.25, -0.25),   // Mimosa
+        (152.093, 11.967, 24.3, 0.35, 1.35, -0.12),    // Regulus
+        (263.402, -37.104, 175.0, 0.65, 1.62, -0.24),  // Shaula (Scorpius stinger, near M7!)
+        (264.330, -42.998, 92.0, 0.42, 1.86, 0.52),    // Sargas (Scorpius tail, near M7!)
+        (276.043, -34.385, 44.0, 0.45, 1.85, -0.02),   // Kaus Australis (near M7!)
+        (37.954, 89.264, 133.0, 0.11, 1.98, 0.76),     // Polaris
+        (81.283, 6.350, 77.0, 0.50, 1.64, -0.24),      // Bellatrix
+        (84.053, -1.202, 610.0, 0.25, 1.69, -0.20),    // Alnilam
+        (85.190, -1.943, 387.0, 0.40, 1.77, -0.22),    // Alnitak
+    ];
+    BRIGHT
+        .iter()
+        .map(|&(ra, dec, d, err, g, bprp)| Star3D::from_icrs(ra, dec, d, err, g, bprp, LAYER_CURATED))
+        .collect()
+}
+
+// =========================================================================
+// BINARY CACHE (`G3D2`, includes Gaia DR3 parallax_error) & TAP DOWNLOADER
+// =========================================================================
+
+pub fn save_stars_cache(path: &Path, stars: &[Star3D]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut buf = Vec::with_capacity(8 + stars.len() * STAR_RECORD_BYTES);
+    buf.extend_from_slice(CACHE_MAGIC);
+    buf.extend_from_slice(&(stars.len() as u32).to_le_bytes());
+    for s in stars {
+        buf.extend_from_slice(&s.x.to_le_bytes());
+        buf.extend_from_slice(&s.y.to_le_bytes());
+        buf.extend_from_slice(&s.z.to_le_bytes());
+        buf.extend_from_slice(&s.dist_pc.to_le_bytes());
+        buf.extend_from_slice(&s.plx_err_mas.to_le_bytes());
+        buf.extend_from_slice(&s.abs_mag.to_le_bytes());
+        buf.extend_from_slice(&s.g_mag.to_le_bytes());
+        buf.extend_from_slice(&s.bp_rp.to_le_bytes());
+        buf.push(s.layer);
+    }
+    let tmp = path.with_extension("bin.tmp");
+    fs::write(&tmp, &buf)?;
+    let _ = fs::rename(&tmp, path).or_else(|_| {
+        fs::copy(&tmp, path)?;
+        let _ = fs::remove_file(&tmp);
+        Ok::<(), std::io::Error>(())
+    });
+    Ok(())
+}
+
+pub fn load_stars_cache(path: &Path) -> Result<Vec<Star3D>> {
+    let bytes = fs::read(path)?;
+    if bytes.len() < 8 || &bytes[0..4] != CACHE_MAGIC {
+        return Err(anyhow!("Outdated or invalid Gaia3D cache header in {:?}", path));
+    }
+    let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let expected = 8 + count * STAR_RECORD_BYTES;
+    if bytes.len() != expected {
+        return Err(anyhow!(
+            "Truncated Gaia3D cache {:?}: {} != {}",
+            path,
+            bytes.len(),
+            expected
+        ));
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut off = 8;
+    for _ in 0..count {
+        let f = |o: usize| f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let x = f(off);
+        let y = f(off + 4);
+        let z = f(off + 8);
+        let dist_pc = f(off + 12);
+        let plx_err_mas = f(off + 16);
+        let abs_mag = f(off + 20);
+        let g_mag = f(off + 24);
+        let bp_rp = f(off + 28);
+        let layer = bytes[off + 32];
+        off += STAR_RECORD_BYTES;
+        out.push(Star3D {
+            x,
+            y,
+            z,
+            dist_pc,
+            plx_err_mas,
+            abs_mag,
+            g_mag,
+            bp_rp,
+            color_rgb: bp_rp_to_rgb(bp_rp),
+            layer,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_gaia_csv(csv: &str, layer: u8) -> Vec<Star3D> {
+    let mut out = Vec::new();
+    let mut lines = csv.lines();
+    let Some(_header) = lines.next() else {
+        return out;
+    };
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split(',');
+        let Some(ra) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(dec) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(plx) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let plx_err = cols
+            .next()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let Some(g_mag) = cols.next().and_then(|s| s.trim().parse::<f32>().ok()) else {
+            continue;
+        };
+        let bp_rp = cols
+            .next()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.82);
+        if !plx.is_finite() || plx <= 0.05 || !ra.is_finite() || !dec.is_finite() {
+            continue;
+        }
+        let dist_pc = 1000.0 / plx;
+        if dist_pc > 15000.0 {
+            continue;
+        }
+        out.push(Star3D::from_icrs(
+            ra, dec, dist_pc, plx_err, g_mag, bp_rp, layer,
+        ));
+    }
+    out
+}
+
+fn run_tap_query(client: &reqwest::blocking::Client, url: &str, adql: &str) -> Result<String> {
+    let resp = client
+        .post(url)
+        .form(&[
+            ("REQUEST", "doQuery"),
+            ("LANG", "ADQL"),
+            ("FORMAT", "csv"),
+            ("QUERY", adql),
+        ])
+        .send()?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("TAP {} returned HTTP {}", url, resp.status()));
+    }
+    let body = resp.text()?;
+    if !body.starts_with("ra,") && !body.starts_with("\"ra\"") {
+        let snippet: String = body.chars().take(160).collect();
+        return Err(anyhow!("Unexpected TAP response: {}", snippet));
+    }
+    Ok(body)
+}
+
+#[derive(Debug, Clone)]
+pub enum CatalogJobKind {
+    AllSkyBright,
+    SolarNeighborhood,
+    ClusterCone {
+        id: String,
+        label: String,
+        ra_deg: f64,
+        dec_deg: f64,
+        spec: DeepConeSpec,
+    },
+}
+
+impl CatalogJobKind {
+    pub fn cache_filename(&self) -> String {
+        match self {
+            CatalogJobKind::AllSkyBright => "allsky_g82.bin".to_string(),
+            CatalogJobKind::SolarNeighborhood => "local_65pc.bin".to_string(),
+            CatalogJobKind::ClusterCone { id, .. } => format!("cone_{}.bin", id),
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            CatalogJobKind::AllSkyBright => "All-Sky Gaia DR3 (G < 8.2)".to_string(),
+            CatalogJobKind::SolarNeighborhood => "Solar Neighborhood (< 67 pc)".to_string(),
+            CatalogJobKind::ClusterCone { label, .. } => format!("Deep Cone: {}", label),
+        }
+    }
+
+    pub fn layer_tag(&self) -> u8 {
+        match self {
+            CatalogJobKind::AllSkyBright => LAYER_ALLSKY,
+            CatalogJobKind::SolarNeighborhood => LAYER_LOCAL,
+            CatalogJobKind::ClusterCone { .. } => LAYER_CONE,
+        }
+    }
+}
+
+/// Fetch a Gaia DR3 dataset synchronously (with cache + IRSA/ESA TAP fallback).
+pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Result<Vec<Star3D>> {
+    let cache_path = cache_dir.join(job.cache_filename());
+    if cache_path.exists() {
+        if let Ok(stars) = load_stars_cache(&cache_path) {
+            if !stars.is_empty() {
+                return Ok(stars);
+            }
+        }
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(75))
+        .user_agent("RomanStarMapExplorer/0.2")
+        .build()?;
+
+    let csv = match job {
+        CatalogJobKind::AllSkyBright => {
+            // IRSA is fastest for global magnitude-limited queries (~8s for ~76k stars)
+            let q_irsa = "SELECT ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE phot_g_mean_mag < 8.2 AND parallax > 0.1 AND parallax_over_error > 5";
+            let q_esa = "SELECT TOP 80000 ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE phot_g_mean_mag < 8.2 AND parallax > 0.1 AND parallax_over_error > 5";
+            run_tap_query(&client, IRSA_TAP_URL, q_irsa)
+                .or_else(|_| run_tap_query(&client, ESA_TAP_URL, q_esa))?
+        }
+        CatalogJobKind::SolarNeighborhood => {
+            // Strictly disjoint from AllSkyBright (G < 8.2) so zero nearby stars are double-drawn
+            let q_irsa = "SELECT ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE parallax >= 15.0 AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.2 AND phot_g_mean_mag < 12.5";
+            let q_esa = "SELECT TOP 35000 ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE parallax >= 15.0 AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.2 AND phot_g_mean_mag < 12.5";
+            run_tap_query(&client, IRSA_TAP_URL, q_irsa)
+                .or_else(|_| run_tap_query(&client, ESA_TAP_URL, q_esa))?
+        }
+        CatalogJobKind::ClusterCone {
+            ra_deg,
+            dec_deg,
+            spec,
+            ..
+        } => {
+            // ESA Gaia Q3C spatial index is super fast for cone searches (~5–12s); retry once on transient 503, then fallback to IRSA
+            let q_esa = format!(
+                "SELECT TOP {} ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3})) AND parallax BETWEEN {:.3} AND {:.3} AND parallax_over_error > 5 AND phot_g_mean_mag < {:.2}",
+                spec.max_rows, ra_deg, dec_deg, spec.radius_deg, spec.min_plx, spec.max_plx, spec.max_g
+            );
+            let q_irsa = format!(
+                "SELECT TOP {} ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3}))=1 AND parallax BETWEEN {:.3} AND {:.3} AND parallax_over_error > 5 AND phot_g_mean_mag < {:.2}",
+                spec.max_rows, ra_deg, dec_deg, spec.radius_deg, spec.min_plx, spec.max_plx, spec.max_g
+            );
+            run_tap_query(&client, ESA_TAP_URL, &q_esa)
+                .or_else(|_| {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    run_tap_query(&client, ESA_TAP_URL, &q_esa)
+                })
+                .or_else(|_| run_tap_query(&client, IRSA_TAP_URL, &q_irsa))?
+        }
+    };
+
+    let stars = parse_gaia_csv(&csv, job.layer_tag());
+    if stars.is_empty() {
+        return Err(anyhow!("TAP returned 0 valid Gaia DR3 stars for {}", job.display_label()));
+    }
+    let _ = save_stars_cache(&cache_path, &stars);
+    Ok(stars)
+}
+
+/// CLI helper to pre-download all default 3D Gaia DR3 catalogs (All-Sky, Solar Neighborhood, M7 Deep Cone).
+pub fn download_default_gaia3d_sync(data_root: &Path) -> Result<()> {
+    let cache_dir = data_root.join("gaia3d");
+    let landmarks = all_3d_landmarks();
+    let m7 = landmarks
+        .iter()
+        .find(|l| l.id == "m7")
+        .expect("M7 landmark present");
+    let jobs = vec![
+        CatalogJobKind::AllSkyBright,
+        CatalogJobKind::SolarNeighborhood,
+        CatalogJobKind::ClusterCone {
+            id: m7.id.to_string(),
+            label: m7.short_name.to_string(),
+            ra_deg: m7.ra_deg,
+            dec_deg: m7.dec_deg,
+            spec: m7.deep_cone.unwrap(),
+        },
+    ];
+    for job in &jobs {
+        println!("==> Fetching 3D Gaia DR3 dataset: {}...", job.display_label());
+        let stars = fetch_or_load_gaia3d_job(&cache_dir, job)?;
+        println!(
+            "    Cached {} real Gaia DR3 stars -> {:?}",
+            stars.len(),
+            cache_dir.join(job.cache_filename())
+        );
+    }
+    Ok(())
+}
+
+// =========================================================================
+// 3D ORBIT CAMERA & ANIMATION
+// =========================================================================
+
+#[derive(Debug, Clone)]
+pub struct Camera3D {
+    /// 3D pivot point in Galactic Cartesian parsecs.
+    pub target: Vec3,
+    /// Orbit distance from pivot in parsecs.
+    pub distance: f64,
+    /// Azimuth around Galactic +Z (radians). `yaw = 0` places camera on -X looking toward +X (Galactic Center).
+    pub yaw: f64,
+    /// Elevation above Galactic plane (radians, clamped to -88°..+88°).
+    pub pitch: f64,
+    /// Vertical field of view (degrees).
+    pub fov_deg: f64,
+}
+
+impl Default for Camera3D {
+    fn default() -> Self {
+        // Frame both the Solar System (0,0,0) and M7 (+278,-20,-22) cleanly on first entry!
+        Self {
+            target: Vec3::new(135.0, -10.0, -10.0),
+            distance: 460.0,
+            yaw: -0.78,
+            pitch: 0.44,
+            fov_deg: 50.0,
+        }
+    }
+}
+
+impl Camera3D {
+    pub const MIN_DIST_PC: f64 = 0.6;
+    pub const MAX_DIST_PC: f64 = 12000.0;
+
+    pub fn clamp(&mut self) {
+        self.distance = self.distance.clamp(Self::MIN_DIST_PC, Self::MAX_DIST_PC);
+        let lim = 88.5_f64.to_radians();
+        self.pitch = self.pitch.clamp(-lim, lim);
+    }
+
+    /// Forward unit vector from camera toward `target`.
+    pub fn basis(&self) -> (Vec3, Vec3, Vec3, Vec3) {
+        let cp = self.pitch.cos();
+        let sp = self.pitch.sin();
+        let cy = self.yaw.cos();
+        let sy = self.yaw.sin();
+        // Offset from target to camera eye
+        let eye_dir = Vec3::new(-cp * cy, -cp * sy, sp).normalize();
+        let eye = self.target.add(eye_dir.scale(self.distance));
+        let forward = eye_dir.scale(-1.0); // points from eye -> target
+        let world_up = Vec3::new(0.0, 0.0, 1.0);
+        let right = forward.cross(world_up).normalize();
+        let up = right.cross(forward).normalize();
+        (eye, right, up, forward)
+    }
+
+    pub fn build_view(&self, rect: egui::Rect) -> View3D {
+        let (eye, right, up, forward) = self.basis();
+        let half_h = (rect.height() as f64) * 0.5;
+        let focal_px = half_h / (self.fov_deg.to_radians() * 0.5).tan();
+        View3D {
+            eye,
+            right,
+            up,
+            forward,
+            center: rect.center(),
+            focal_px,
+            rect,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct View3D {
+    pub eye: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub forward: Vec3,
+    pub center: egui::Pos2,
+    pub focal_px: f64,
+    pub rect: egui::Rect,
+}
+
+impl View3D {
+    /// Project a Galactic Cartesian 3D point (parsecs) into screen coordinates and camera depth (pc).
+    #[inline]
+    pub fn project(&self, p: Vec3) -> Option<(egui::Pos2, f64)> {
+        let rel = p.sub(self.eye);
+        let z = rel.dot(self.forward);
+        if z <= 0.05 {
+            return None;
+        }
+        let inv_z = self.focal_px / z;
+        let sx = self.center.x as f64 + rel.dot(self.right) * inv_z;
+        let sy = self.center.y as f64 - rel.dot(self.up) * inv_z;
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        Some((egui::pos2(sx as f32, sy as f32), z))
+    }
+
+    #[inline]
+    pub fn project_f32(&self, x: f32, y: f32, z: f32) -> Option<(f32, f32, f32)> {
+        let rx = x as f64 - self.eye.x;
+        let ry = y as f64 - self.eye.y;
+        let rz = z as f64 - self.eye.z;
+        let cz = rx * self.forward.x + ry * self.forward.y + rz * self.forward.z;
+        if cz <= 0.05 {
+            return None;
+        }
+        let inv_z = self.focal_px / cz;
+        let cx = rx * self.right.x + ry * self.right.y + rz * self.right.z;
+        let cy = rx * self.up.x + ry * self.up.y + rz * self.up.z;
+        let sx = self.center.x + (cx * inv_z) as f32;
+        let sy = self.center.y - (cy * inv_z) as f32;
+        Some((sx, sy, cz as f32))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Camera3DAnimation {
+    pub start_target: Vec3,
+    pub end_target: Vec3,
+    pub start_log_dist: f64,
+    pub end_log_dist: f64,
+    pub start_yaw: f64,
+    pub delta_yaw: f64,
+    pub start_pitch: f64,
+    pub end_pitch: f64,
+    pub start_time: f64,
+    pub duration: f64,
+}
+
+impl Camera3DAnimation {
+    pub fn new(
+        cam: &Camera3D,
+        end_target: Vec3,
+        end_dist: f64,
+        end_yaw: f64,
+        end_pitch: f64,
+        now: f64,
+        duration: f64,
+    ) -> Self {
+        let mut dy = (end_yaw - cam.yaw) % (2.0 * PI);
+        if dy > PI {
+            dy -= 2.0 * PI;
+        } else if dy < -PI {
+            dy += 2.0 * PI;
+        }
+        Self {
+            start_target: cam.target,
+            end_target,
+            start_log_dist: cam.distance.max(0.1).ln(),
+            end_log_dist: end_dist.clamp(Camera3D::MIN_DIST_PC, Camera3D::MAX_DIST_PC).ln(),
+            start_yaw: cam.yaw,
+            delta_yaw: dy,
+            start_pitch: cam.pitch,
+            end_pitch,
+            start_time: now,
+            duration: duration.max(0.1),
+        }
+    }
+
+    pub fn apply(&self, cam: &mut Camera3D, now: f64) -> bool {
+        let t = ((now - self.start_time) / self.duration).clamp(0.0, 1.0);
+        // Smooth cubic ease-in-out
+        let e = if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
+        };
+        cam.target = Vec3::new(
+            self.start_target.x + (self.end_target.x - self.start_target.x) * e,
+            self.start_target.y + (self.end_target.y - self.start_target.y) * e,
+            self.start_target.z + (self.end_target.z - self.start_target.z) * e,
+        );
+        cam.distance = (self.start_log_dist + (self.end_log_dist - self.start_log_dist) * e).exp();
+        cam.yaw = self.start_yaw + self.delta_yaw * e;
+        cam.pitch = self.start_pitch + (self.end_pitch - self.start_pitch) * e;
+        cam.clamp();
+        t < 1.0
+    }
+}
+
+// =========================================================================
+// 3D SETTINGS, STATE & BACKGROUND MANAGER
+// =========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorBarMode {
+    Off,
+    HoverOnly,
+    AllVisible,
+}
+
+impl ErrorBarMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ErrorBarMode::Off => "Off",
+            ErrorBarMode::HoverOnly => "Hover",
+            ErrorBarMode::AllVisible => "All Visible",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ErrorBarMode::HoverOnly => ErrorBarMode::AllVisible,
+            ErrorBarMode::AllVisible => ErrorBarMode::Off,
+            ErrorBarMode::Off => ErrorBarMode::HoverOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Gaia3DSettings {
+    /// Minimum heliocentric distance from Solar System (parsecs).
+    pub min_dist_pc: f32,
+    /// Maximum heliocentric distance from Solar System (parsecs).
+    pub max_dist_pc: f32,
+    /// Optional spherical cutoff around current 3D orbit pivot (isolates a single cluster in 3D!).
+    pub use_focus_cutoff: bool,
+    pub focus_radius_pc: f32,
+    /// Maximum allowed relative parallax error (%, e.g. 20.0 = SNR >= 5, 2.0 = SNR >= 50).
+    pub max_plx_rel_err_pct: f32,
+    /// How to render radial parallax uncertainty bars along the Solar System -> Star sightline.
+    pub error_bar_mode: ErrorBarMode,
+    /// Sigma multiplier for radial parallax error bars (1.0 = 1σ, 2.0 = 2σ, 3.0 = 3σ).
+    pub error_bar_sigma: f32,
+    /// Optional experiment: add independent Gaussian random offsets on the two axes perpendicular
+    /// to the Sun->Star line with std = 1σ radial parallax uncertainty (tests if cluster stretchiness is purely parallax error!).
+    pub transverse_jitter_experiment: bool,
+    /// Multiplier for the transverse jitter experiment (1.0 = exact match to 1σ radial uncertainty).
+    pub transverse_jitter_scale: f32,
+    /// Deterministic PRNG seed for the transverse jitter realization (click Reseed to redraw).
+    pub transverse_jitter_seed: u64,
+    /// Show distances in light-years as primary unit instead of parsecs.
+    pub use_light_years: bool,
+    pub brightness: f32,
+    pub star_size: f32,
+    pub show_landmarks: bool,
+    pub always_show_sun: bool,
+    pub show_galactic_grid: bool,
+    pub show_cutoff_rings: bool,
+    pub show_m7_guide: bool,
+    pub include_deep_cones: bool,
+}
+
+impl Default for Gaia3DSettings {
+    fn default() -> Self {
+        Self {
+            min_dist_pc: 0.0,
+            max_dist_pc: 600.0,
+            use_focus_cutoff: false,
+            focus_radius_pc: 40.0,
+            max_plx_rel_err_pct: 20.0,
+            error_bar_mode: ErrorBarMode::HoverOnly,
+            error_bar_sigma: 1.0,
+            transverse_jitter_experiment: false,
+            transverse_jitter_scale: 1.0,
+            transverse_jitter_seed: 1,
+            use_light_years: false,
+            brightness: 1.05,
+            star_size: 1.0,
+            show_landmarks: true,
+            always_show_sun: true,
+            show_galactic_grid: true,
+            show_cutoff_rings: true,
+            show_m7_guide: true,
+            include_deep_cones: true,
+        }
+    }
+}
+
+impl Gaia3DSettings {
+    #[inline]
+    pub fn star_passes_cutoff(&self, star: &Star3D, pivot: Vec3) -> bool {
+        if star.dist_pc < self.min_dist_pc || star.dist_pc > self.max_dist_pc {
+            return false;
+        }
+        if self.max_plx_rel_err_pct < 19.95 && star.plx_err_mas > 0.0 {
+            if star.parallax_rel_err() * 100.0 > self.max_plx_rel_err_pct {
+                return false;
+            }
+        }
+        if self.use_focus_cutoff {
+            let dx = star.x - pivot.x as f32;
+            let dy = star.y - pivot.y as f32;
+            let dz = star.z - pivot.z as f32;
+            let r2 = self.focus_radius_pc * self.focus_radius_pc;
+            if dx * dx + dy * dy + dz * dz > r2 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn format_dist(&self, pc: f64) -> String {
+        if self.use_light_years {
+            let ly = pc * PC_TO_LY;
+            if ly >= 100.0 {
+                format!("{:.0} ly", ly)
+            } else {
+                format!("{:.1} ly", ly)
+            }
+        } else if pc >= 100.0 {
+            format!("{:.0} pc", pc)
+        } else {
+            format!("{:.1} pc", pc)
+        }
+    }
+}
+
+struct FetchResult {
+    key: String,
+    label: String,
+    result: Result<Vec<Star3D>, String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Gaia3DFrameStats {
+    pub stars_total: usize,
+    pub stars_in_cutoff: usize,
+    pub stars_drawn: usize,
+    pub landmarks_drawn: usize,
+    pub hovered_star: Option<Star3D>,
+    pub clickable_landmarks: Vec<(usize, egui::Rect)>,
+}
+
+pub struct Gaia3DState {
+    pub cache_dir: PathBuf,
+    pub camera: Camera3D,
+    pub animation: Option<Camera3DAnimation>,
+    pub settings: Gaia3DSettings,
+    pub landmarks: Vec<Landmark3D>,
+    pub selected_landmark: Option<usize>,
+
+    /// Loaded star buckets keyed by dataset ID (`"curated"`, `"allsky"`, `"local"`, `"cone_m7"`, ...).
+    pub datasets: HashMap<String, Vec<Star3D>>,
+    /// Flattened array for blazing-fast inner-loop rendering.
+    pub stars: Vec<Star3D>,
+    pub loading_keys: HashSet<String>,
+    pub failed_messages: HashMap<String, String>,
+    pub initialized: bool,
+
+    pub last_stats: Gaia3DFrameStats,
+
+    star_sprite: Option<egui::TextureHandle>,
+    tx: Sender<FetchResult>,
+    rx: Receiver<FetchResult>,
+    egui_ctx: Option<egui::Context>,
+}
+
+impl Gaia3DState {
+    pub fn new(data_root: &Path, egui_ctx: Option<egui::Context>) -> Self {
+        let (tx, rx) = unbounded();
+        let landmarks = all_3d_landmarks();
+        let m7_idx = landmarks.iter().position(|l| l.id == "m7");
+        let mut datasets = HashMap::new();
+        datasets.insert("curated".to_string(), curated_bright_stars());
+
+        let mut s = Self {
+            cache_dir: data_root.join("gaia3d"),
+            camera: Camera3D::default(),
+            animation: None,
+            settings: Gaia3DSettings::default(),
+            landmarks,
+            selected_landmark: m7_idx,
+            datasets,
+            stars: Vec::new(),
+            loading_keys: HashSet::new(),
+            failed_messages: HashMap::new(),
+            initialized: false,
+            last_stats: Gaia3DFrameStats::default(),
+            star_sprite: None,
+            tx,
+            rx,
+            egui_ctx,
+        };
+        s.rebuild_flat_stars();
+        s
+    }
+
+    /// Ensure the default real Gaia DR3 3D datasets (All-Sky, Solar Neighborhood, M7 Deep Cone)
+    /// are loaded from disk cache or streamed in background threads.
+    pub fn ensure_default_loaded(&mut self) {
+        if self.initialized {
+            return;
+        }
+        self.initialized = true;
+        self.request_job("allsky", CatalogJobKind::AllSkyBright);
+        self.request_job("local", CatalogJobKind::SolarNeighborhood);
+        if let Some(m7) = self.landmarks.iter().find(|l| l.id == "m7").cloned() {
+            if let Some(spec) = m7.deep_cone {
+                self.request_job(
+                    "cone_m7",
+                    CatalogJobKind::ClusterCone {
+                        id: m7.id.to_string(),
+                        label: m7.short_name.to_string(),
+                        ra_deg: m7.ra_deg,
+                        dec_deg: m7.dec_deg,
+                        spec,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn request_cluster_cone(&mut self, lm_idx: usize) {
+        if let Some(lm) = self.landmarks.get(lm_idx).cloned() {
+            if let Some(spec) = lm.deep_cone {
+                let key = format!("cone_{}", lm.id);
+                self.request_job(
+                    &key,
+                    CatalogJobKind::ClusterCone {
+                        id: lm.id.to_string(),
+                        label: lm.short_name.to_string(),
+                        ra_deg: lm.ra_deg,
+                        dec_deg: lm.dec_deg,
+                        spec,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn retry_failed(&mut self) {
+        self.failed_messages.clear();
+        self.initialized = false;
+        self.ensure_default_loaded();
+    }
+
+    fn request_job(&mut self, key: &str, job: CatalogJobKind) {
+        if self.datasets.contains_key(key) || self.loading_keys.contains(key) {
+            return;
+        }
+        // Fast synchronous load if binary cache already exists on disk!
+        let cache_path = self.cache_dir.join(job.cache_filename());
+        if cache_path.exists() {
+            if let Ok(stars) = load_stars_cache(&cache_path) {
+                if !stars.is_empty() {
+                    self.datasets.insert(key.to_string(), stars);
+                    self.rebuild_flat_stars();
+                    return;
+                }
+            }
+        }
+
+        // Otherwise fetch asynchronously from IRSA/ESA Gaia DR3 TAP
+        self.loading_keys.insert(key.to_string());
+        self.failed_messages.remove(key);
+        let key_s = key.to_string();
+        let label = job.display_label();
+        let cache_dir = self.cache_dir.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let res = fetch_or_load_gaia3d_job(&cache_dir, &job).map_err(|e| e.to_string());
+            let _ = tx.send(FetchResult {
+                key: key_s,
+                label,
+                result: res,
+            });
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
+    pub fn poll_background(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.rx.try_recv() {
+            self.loading_keys.remove(&msg.key);
+            match msg.result {
+                Ok(stars) => {
+                    self.failed_messages.remove(&msg.key);
+                    self.datasets.insert(msg.key, stars);
+                    changed = true;
+                }
+                Err(e) => {
+                    self.failed_messages
+                        .insert(msg.key, format!("{}: {}", msg.label, e));
+                }
+            }
+        }
+        if changed {
+            self.rebuild_flat_stars();
+        }
+        changed
+    }
+
+    fn rebuild_flat_stars(&mut self) {
+        let total: usize = self.datasets.values().map(|v| v.len()).sum();
+        let has_allsky = self.datasets.contains_key("allsky");
+        let mut flat = Vec::with_capacity(total);
+        // Draw fainter / wider layers first, curated bright stars last
+        for key in ["allsky", "local"] {
+            if let Some(v) = self.datasets.get(key) {
+                flat.extend_from_slice(v);
+            }
+        }
+        for (k, v) in &self.datasets {
+            if k.starts_with("cone_") {
+                if has_allsky {
+                    // Avoid double-drawing bright G < 8.2 stars already in AllSkyBright
+                    flat.extend(v.iter().copied().filter(|s| s.g_mag >= 8.2));
+                } else {
+                    flat.extend_from_slice(v);
+                }
+            }
+        }
+        if let Some(v) = self.datasets.get("curated") {
+            flat.extend_from_slice(v);
+        }
+        self.stars = flat;
+    }
+
+    pub fn fly_to_landmark(&mut self, idx: usize, now: f64) {
+        if let Some(lm) = self.landmarks.get(idx).cloned() {
+            self.selected_landmark = Some(idx);
+            let pos = lm.pos_pc();
+            let dist = lm.ideal_cam_distance();
+            // Choose a graceful angled 3/4 view looking slightly down on the Galactic plane
+            let yaw = if lm.id == "solar_system" {
+                -0.78
+            } else {
+                // Position camera slightly sunward & to the side so you see depth + Solar System direction
+                pos.y.atan2(pos.x) - 0.55
+            };
+            let pitch = if lm.id == "m7" { 0.32 } else { 0.38 };
+            self.animation = Some(Camera3DAnimation::new(
+                &self.camera,
+                pos,
+                dist,
+                yaw,
+                pitch,
+                now,
+                1.05,
+            ));
+        }
+    }
+
+    /// One-click preset: fly straight to M7 (Ptolemy's Cluster) and set a clean distance shell around it.
+    pub fn focus_and_isolate_m7(&mut self, now: f64, isolate_sphere: bool) {
+        if let Some(idx) = self.landmarks.iter().position(|l| l.id == "m7") {
+            self.request_cluster_cone(idx);
+            self.fly_to_landmark(idx, now);
+            self.settings.show_m7_guide = true;
+            if isolate_sphere {
+                self.settings.min_dist_pc = 235.0;
+                self.settings.max_dist_pc = 325.0;
+                self.settings.use_focus_cutoff = true;
+                self.settings.focus_radius_pc = 36.0;
+            } else {
+                // Heliocentric shell around M7 (245–315 pc) strips Milky Way bulge & foreground!
+                self.settings.min_dist_pc = 245.0;
+                self.settings.max_dist_pc = 315.0;
+                self.settings.use_focus_cutoff = false;
+            }
+        }
+    }
+
+    /// Build a crisp procedural 64x64 radial star PSF sprite texture once.
+    fn ensure_star_sprite(&mut self, ctx: &egui::Context) -> egui::TextureId {
+        let tex = self.star_sprite.get_or_insert_with(|| {
+            let n = 64usize;
+            let mut pixels = vec![egui::Color32::TRANSPARENT; n * n];
+            let half = (n as f32 - 1.0) * 0.5;
+            for y in 0..n {
+                for x in 0..n {
+                    let dx = (x as f32 - half) / half;
+                    let dy = (y as f32 - half) / half;
+                    let r2 = dx * dx + dy * dy;
+                    if r2 >= 1.0 {
+                        continue;
+                    }
+                    // Hot Airy-like core + soft Gaussian halo
+                    let core = (-r2 * 16.0).exp();
+                    let halo = (-r2 * 3.8).exp() * 0.42;
+                    let falloff = (1.0 - r2).powi(2);
+                    let intensity = ((core + halo) * falloff).clamp(0.0, 1.0);
+                    let a = (intensity * 255.0).round() as u8;
+                    // White tintable sprite with smooth alpha
+                    let v = (intensity.powf(0.55) * 255.0).round() as u8;
+                    pixels[y * n + x] = egui::Color32::from_rgba_unmultiplied(v, v, v, a);
+                }
+            }
+            let img = egui::ColorImage {
+                size: [n, n],
+                pixels,
+            };
+            ctx.load_texture("gaia3d_star_psf", img, egui::TextureOptions::LINEAR)
+        });
+        tex.id()
+    }
+}
+
+// =========================================================================
+// 3D GAIA STAR MAP RENDERER (60 FPS BATCHED QUAD MESH + CLEAN LANDMARKS)
+// =========================================================================
+
+/// Fast deterministic SplitMix64 hash -> two independent standard normal N(0, 1) draws via Box-Muller.
+#[inline]
+fn deterministic_gaussian_pair(index: u64, seed: u64) -> (f32, f32) {
+    #[inline]
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+    let h1 = splitmix64(index.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ seed);
+    let h2 = splitmix64(h1 ^ seed.wrapping_mul(0x94D0_49BB_1331_11EB));
+    // Map to (0, 1) strictly away from 0 to avoid ln(0)
+    let u1 = (((h1 >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)).clamp(1e-12, 1.0 - 1e-12);
+    let u2 = ((h2 >> 11) as f64) / ((1u64 << 53) as f64);
+    let r = (-2.0 * u1.ln()).sqrt();
+    let theta = 2.0 * PI * u2;
+    ((r * theta.cos()) as f32, (r * theta.sin()) as f32)
+}
+
+/// Compute a 3D transverse displacement perpendicular to the Solar System -> Star radial vector,
+/// using two independent Gaussian draws scaled by the star's 1σ radial parallax uncertainty.
+#[inline]
+pub fn transverse_jitter_offset(star: &Star3D, star_idx: usize, seed: u64, scale: f32) -> (f32, f32, f32) {
+    if scale <= 0.0 || star.plx_err_mas <= 1e-6 || star.dist_pc <= 0.05 {
+        return (0.0, 0.0, 0.0);
+    }
+    let (d_near, d_far) = star.dist_bounds_sigma(1.0);
+    let sigma_r = 0.5 * (d_far - d_near) * scale;
+    if sigma_r <= 1e-6 {
+        return (0.0, 0.0, 0.0);
+    }
+    let inv_d = 1.0 / star.dist_pc;
+    let rx = star.x * inv_d;
+    let ry = star.y * inv_d;
+    let rz = star.z * inv_d;
+
+    // Orthonormal tangent basis (t1, t2) strictly perpendicular to radial unit vector r
+    let (t1x, t1y, t1z) = if rz.abs() < 0.9 {
+        // r x (0, 0, 1) = (ry, -rx, 0)
+        let n = (ry * ry + rx * rx).sqrt().max(1e-6);
+        (ry / n, -rx / n, 0.0)
+    } else {
+        // r x (1, 0, 0) = (0, rz, -ry)
+        let n = (rz * rz + ry * ry).sqrt().max(1e-6);
+        (0.0, rz / n, -ry / n)
+    };
+    // t2 = r x t1 (already unit length)
+    let t2x = ry * t1z - rz * t1y;
+    let t2y = rz * t1x - rx * t1z;
+    let t2z = rx * t1y - ry * t1x;
+
+    let (g1, g2) = deterministic_gaussian_pair(star_idx as u64, seed);
+    let a = g1 * sigma_r;
+    let b = g2 * sigma_r;
+    (
+        t1x * a + t2x * b,
+        t1y * a + t2y * b,
+        t1z * a + t2z * b,
+    )
+}
+
+pub fn render_gaia_3d_viewport(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    state: &mut Gaia3DState,
+    hover_pos: Option<egui::Pos2>,
+) -> Gaia3DFrameStats {
+    let mut stats = Gaia3DFrameStats {
+        stars_total: state.stars.len(),
+        ..Default::default()
+    };
+
+    // Deep space observatory background with subtle vertical gradient feel
+    painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(5, 7, 13));
+    let cp = painter.with_clip_rect(rect);
+
+    let view = state.camera.build_view(rect);
+    let pivot = state.camera.target;
+
+    // 1. Subtle Galactic Plane (Z=0) reference rings & distance cutoff shell
+    if state.settings.show_galactic_grid {
+        draw_galactic_grid(&cp, &view, &state.settings);
+    }
+    if state.settings.show_cutoff_rings {
+        draw_cutoff_shell_rings(&cp, &view, &state.settings, pivot);
+    }
+
+    // 2. Subtle Sun -> M7 guide sightline & M7 3D cluster halo (behind stars so stars pop cleanly!)
+    if state.settings.show_m7_guide {
+        if let Some(m7) = state.landmarks.iter().find(|l| l.id == "m7") {
+            draw_m7_guide(&cp, &view, m7);
+        }
+    }
+
+    // 3. Render real Gaia DR3 3D stars as batched GPU textured PSF quads
+    let sprite_id = state.ensure_star_sprite(ctx);
+    let pad = 28.0_f32;
+    let min_x = rect.left() - pad;
+    let max_x = rect.right() + pad;
+    let min_y = rect.top() - pad;
+    let max_y = rect.bottom() + pad;
+
+    let brightness = state.settings.brightness;
+    let size_mult = state.settings.star_size;
+    let include_cones = state.settings.include_deep_cones;
+    let draw_all_err_bars = state.settings.error_bar_mode == ErrorBarMode::AllVisible;
+    let err_sigma = state.settings.error_bar_sigma;
+    let use_jitter = state.settings.transverse_jitter_experiment && state.settings.transverse_jitter_scale > 0.0;
+    let jitter_scale = state.settings.transverse_jitter_scale;
+    let jitter_seed = state.settings.transverse_jitter_seed;
+    let mut err_bars_drawn = 0usize;
+    const MAX_ALL_ERROR_BARS: usize = 9_000;
+
+    // Split into 2 quick draw passes (dimmer/smaller stars first, bright stars on top) to keep star cores crisp
+    const MAX_QUADS_PER_MESH: usize = 12_000;
+    let mut dim_mesh = egui::Mesh::with_texture(sprite_id);
+    let mut bright_mesh = egui::Mesh::with_texture(sprite_id);
+    let mut flush_meshes: Vec<egui::Mesh> = Vec::new();
+
+    let mut best_hover: Option<(f32, Star3D, (f32, f32, f32))> = None;
+
+    for (star_idx, star) in state.stars.iter().enumerate() {
+        if !include_cones && star.layer == LAYER_CONE {
+            continue;
+        }
+        if !state.settings.star_passes_cutoff(star, pivot) {
+            continue;
+        }
+        stats.stars_in_cutoff += 1;
+
+        let (ox, oy, oz) = if use_jitter {
+            transverse_jitter_offset(star, star_idx, jitter_seed, jitter_scale)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let px = star.x + ox;
+        let py = star.y + oy;
+        let pz = star.z + oz;
+
+        let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
+            continue;
+        };
+        if sx < min_x || sx > max_x || sy < min_y || sy > max_y {
+            continue;
+        }
+
+        // Physical apparent magnitude as seen from the 3D camera's current eye position!
+        let app_mag = star.abs_mag + 5.0 * cz.max(0.25).log10() - 5.0;
+        // Map apparent magnitude smoothly into screen PSF radius & opacity
+        // Bright stars (app_mag <= 2) get lush 7-14px glows; faint stars (app_mag ~ 11) get crisp 1.4-2.5px points.
+        let lum = (11.5 - app_mag).clamp(0.2, 13.5);
+        let radius = ((0.65 + 0.125 * lum * lum) * size_mult).clamp(1.2, 15.0);
+        let alpha_f = ((0.18 + 0.085 * lum) * brightness).clamp(0.08, 1.0);
+        let alpha = (alpha_f * 255.0).round() as u8;
+
+        // Slightly lift bright star core toward white for authentic HDR stellar perception
+        let core_lift = ((lum - 6.0) / 8.0).clamp(0.0, 0.55);
+        let [r0, g0, b0] = star.color_rgb;
+        let r = (r0 as f32 + (255.0 - r0 as f32) * core_lift).round() as u8;
+        let g = (g0 as f32 + (255.0 - g0 as f32) * core_lift).round() as u8;
+        let b = (b0 as f32 + (255.0 - b0 as f32) * core_lift).round() as u8;
+        let col = egui::Color32::from_rgba_unmultiplied(r, g, b, alpha);
+
+        // Optional radial parallax error bar along the Solar System -> Star sightline (drawn behind stars!)
+        if draw_all_err_bars && err_bars_drawn < MAX_ALL_ERROR_BARS && star.plx_err_mas > 1e-6 && star.dist_pc > 0.05 {
+            let (d_near, d_far) = star.dist_bounds_sigma(err_sigma);
+            let s_near = d_near / star.dist_pc;
+            let s_far = d_far / star.dist_pc;
+            if let (Some((nx, ny, _)), Some((fx, fy, _))) = (
+                view.project_f32(star.x * s_near + ox, star.y * s_near + oy, star.z * s_near + oz),
+                view.project_f32(star.x * s_far + ox, star.y * s_far + oy, star.z * s_far + oz),
+            ) {
+                let dx = fx - nx;
+                let dy = fy - ny;
+                let len2 = dx * dx + dy * dy;
+                // Only draw bars spanning >= 1.6 px on screen (keeps tight pinpoint stars crisp!)
+                if len2 >= 2.5 && len2 <= 1800.0 * 1800.0 {
+                    let bar_a = ((0.22 + 0.045 * lum) * brightness * 255.0).clamp(32.0, 150.0) as u8;
+                    cp.line_segment(
+                        [egui::pos2(nx, ny), egui::pos2(fx, fy)],
+                        egui::Stroke::new(
+                            0.9_f32,
+                            egui::Color32::from_rgba_unmultiplied(r0, g0, b0, bar_a),
+                        ),
+                    );
+                    err_bars_drawn += 1;
+                }
+            }
+        }
+
+        let target_mesh = if lum >= 5.2 {
+            if bright_mesh.vertices.len() >= MAX_QUADS_PER_MESH * 4 {
+                flush_meshes.push(std::mem::replace(
+                    &mut bright_mesh,
+                    egui::Mesh::with_texture(sprite_id),
+                ));
+            }
+            &mut bright_mesh
+        } else {
+            if dim_mesh.vertices.len() >= MAX_QUADS_PER_MESH * 4 {
+                flush_meshes.push(std::mem::replace(
+                    &mut dim_mesh,
+                    egui::Mesh::with_texture(sprite_id),
+                ));
+            }
+            &mut dim_mesh
+        };
+
+        let base = target_mesh.vertices.len() as u32;
+        target_mesh.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(sx - radius, sy - radius),
+            uv: egui::pos2(0.0, 0.0),
+            color: col,
+        });
+        target_mesh.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(sx + radius, sy - radius),
+            uv: egui::pos2(1.0, 0.0),
+            color: col,
+        });
+        target_mesh.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(sx + radius, sy + radius),
+            uv: egui::pos2(1.0, 1.0),
+            color: col,
+        });
+        target_mesh.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(sx - radius, sy + radius),
+            uv: egui::pos2(0.0, 1.0),
+            color: col,
+        });
+        target_mesh.indices.extend_from_slice(&[
+            base,
+            base + 1,
+            base + 2,
+            base,
+            base + 2,
+            base + 3,
+        ]);
+        stats.stars_drawn += 1;
+
+        if let Some(hp) = hover_pos {
+            let d2 = (sx - hp.x) * (sx - hp.x) + (sy - hp.y) * (sy - hp.y);
+            let pick_r = (radius + 5.0).max(8.0);
+            if d2 <= pick_r * pick_r {
+                // Favor closer-to-cursor & brighter stars
+                let score = d2 - lum * 2.0;
+                if best_hover.map_or(true, |(bs, _, _)| score < bs) {
+                    best_hover = Some((score, *star, (ox, oy, oz)));
+                }
+            }
+        }
+    }
+
+    for m in flush_meshes {
+        if !m.indices.is_empty() {
+            cp.add(egui::Shape::mesh(m));
+        }
+    }
+    if !dim_mesh.indices.is_empty() {
+        cp.add(egui::Shape::mesh(dim_mesh));
+    }
+    if !bright_mesh.indices.is_empty() {
+        cp.add(egui::Shape::mesh(bright_mesh));
+    }
+
+    // 4. Clean, non-noisy 3D landmarks (Solar System, M7, major nearby clusters)
+    if state.settings.show_landmarks {
+        draw_3d_landmarks(
+            &cp,
+            &view,
+            &state.landmarks,
+            &state.settings,
+            pivot,
+            state.selected_landmark,
+            hover_pos,
+            &mut stats,
+        );
+    }
+
+    // 5. Highlight hovered star gently + draw its crisp 3D radial parallax error bar with end caps
+    if let Some((_, st, (ox, oy, oz))) = best_hover {
+        stats.hovered_star = Some(st);
+        if state.settings.error_bar_mode != ErrorBarMode::Off && st.plx_err_mas > 1e-6 && st.dist_pc > 0.05 {
+            let (d_near, d_far) = st.dist_bounds_sigma(err_sigma);
+            let s_near = d_near / st.dist_pc;
+            let s_far = d_far / st.dist_pc;
+            if let (Some((nx, ny, _)), Some((fx, fy, _))) = (
+                view.project_f32(st.x * s_near + ox, st.y * s_near + oy, st.z * s_near + oz),
+                view.project_f32(st.x * s_far + ox, st.y * s_far + oy, st.z * s_far + oz),
+            ) {
+                let p_near = egui::pos2(nx, ny);
+                let p_far = egui::pos2(fx, fy);
+                let bar_col = egui::Color32::from_rgba_unmultiplied(125, 232, 255, 225);
+                cp.line_segment([p_near, p_far], egui::Stroke::new(1.6_f32, bar_col));
+                let dir = p_far - p_near;
+                let len = dir.length();
+                if len > 2.0 {
+                    let perp = egui::vec2(-dir.y / len, dir.x / len) * 4.0;
+                    cp.line_segment([p_near - perp, p_near + perp], egui::Stroke::new(1.3_f32, bar_col));
+                    cp.line_segment([p_far - perp, p_far + perp], egui::Stroke::new(1.3_f32, bar_col));
+                }
+            }
+        }
+        if let Some((sx, sy, _)) = view.project_f32(st.x + ox, st.y + oy, st.z + oz) {
+            cp.circle_stroke(
+                egui::pos2(sx, sy),
+                7.5,
+                egui::Stroke::new(1.1_f32, egui::Color32::from_rgba_unmultiplied(180, 230, 255, 190)),
+            );
+        }
+    }
+
+    // 6. Subtle top-left HUD badge (Active cutoff summary + 3D controls hint)
+    draw_3d_hud(&cp, rect, state, &stats);
+
+    stats
+}
+
+fn draw_3d_ring(
+    painter: &egui::Painter,
+    view: &View3D,
+    center: Vec3,
+    radius: f64,
+    segments: usize,
+    stroke: egui::Stroke,
+    plane_xz: bool,
+) {
+    let mut prev: Option<egui::Pos2> = None;
+    for i in 0..=segments {
+        let a = (i as f64 / segments as f64) * 2.0 * PI;
+        let p = if plane_xz {
+            Vec3::new(
+                center.x + radius * a.cos(),
+                center.y,
+                center.z + radius * a.sin(),
+            )
+        } else {
+            Vec3::new(
+                center.x + radius * a.cos(),
+                center.y + radius * a.sin(),
+                center.z,
+            )
+        };
+        let cur = view.project(p).map(|(pt, _)| pt);
+        if let (Some(p0), Some(p1)) = (prev, cur) {
+            if (p0 - p1).length() < view.rect.width().max(view.rect.height()) * 1.5 {
+                painter.line_segment([p0, p1], stroke);
+            }
+        }
+        prev = cur;
+    }
+}
+
+fn draw_galactic_grid(painter: &egui::Painter, view: &View3D, settings: &Gaia3DSettings) {
+    let origin = Vec3::new(0.0, 0.0, 0.0);
+    let max_r = (settings.max_dist_pc as f64).max(100.0);
+    // Pick 3–4 clean concentric rings appropriate for the active max cutoff
+    let candidates: &[f64] = &[25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0];
+    let ring_stroke = egui::Stroke::new(0.85_f32, egui::Color32::from_rgba_unmultiplied(68, 94, 138, 48));
+    for &r in candidates {
+        if r > max_r * 1.05 || r < max_r * 0.06 {
+            continue;
+        }
+        draw_3d_ring(painter, view, origin, r, 96, ring_stroke, false);
+        // Subtle distance tick label on the +Y side of the ring
+        if let Some((pt, _)) = view.project(Vec3::new(0.0, r, 0.0)) {
+            if view.rect.contains(pt) {
+                painter.text(
+                    pt + egui::vec2(4.0, -2.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    settings.format_dist(r),
+                    egui::FontId::monospace(9.5),
+                    egui::Color32::from_rgba_unmultiplied(110, 140, 185, 115),
+                );
+            }
+        }
+    }
+
+    // Subtle Galactic +X (toward Galactic Center) & +Y (rotation) axes through the Solar System
+    let axis_len = max_r.min(1200.0).max(120.0);
+    if let (Some((p0, _)), Some((px, _))) = (
+        view.project(Vec3::new(-axis_len * 0.35, 0.0, 0.0)),
+        view.project(Vec3::new(axis_len, 0.0, 0.0)),
+    ) {
+        painter.line_segment(
+            [p0, px],
+            egui::Stroke::new(0.9_f32, egui::Color32::from_rgba_unmultiplied(255, 150, 115, 55)),
+        );
+        if view.rect.shrink(16.0).contains(px) {
+            painter.text(
+                px + egui::vec2(5.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                "→ Galactic Center (+X)",
+                egui::FontId::proportional(10.0),
+                egui::Color32::from_rgba_unmultiplied(255, 165, 135, 130),
+            );
+        }
+    }
+    if let (Some((p0, _)), Some((py, _))) = (
+        view.project(Vec3::new(0.0, -axis_len * 0.35, 0.0)),
+        view.project(Vec3::new(0.0, axis_len * 0.75, 0.0)),
+    ) {
+        painter.line_segment(
+            [p0, py],
+            egui::Stroke::new(0.85_f32, egui::Color32::from_rgba_unmultiplied(95, 155, 225, 48)),
+        );
+    }
+}
+
+fn draw_cutoff_shell_rings(
+    painter: &egui::Painter,
+    view: &View3D,
+    settings: &Gaia3DSettings,
+    pivot: Vec3,
+) {
+    let origin = Vec3::new(0.0, 0.0, 0.0);
+    // Max heliocentric cutoff boundary ring in Galactic plane
+    if settings.max_dist_pc < 4950.0 {
+        draw_3d_ring(
+            painter,
+            view,
+            origin,
+            settings.max_dist_pc as f64,
+            112,
+            egui::Stroke::new(1.1_f32, egui::Color32::from_rgba_unmultiplied(95, 205, 255, 95)),
+            false,
+        );
+    }
+    // Min heliocentric cutoff inner ring when > 0
+    if settings.min_dist_pc > 1.0 {
+        draw_3d_ring(
+            painter,
+            view,
+            origin,
+            settings.min_dist_pc as f64,
+            96,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 198, 92, 90)),
+            false,
+        );
+    }
+    // Optional focus sphere rings around current pivot
+    if settings.use_focus_cutoff {
+        let r = settings.focus_radius_pc as f64;
+        let stroke = egui::Stroke::new(1.15_f32, egui::Color32::from_rgba_unmultiplied(110, 245, 195, 115));
+        draw_3d_ring(painter, view, pivot, r, 80, stroke, false);
+        draw_3d_ring(
+            painter,
+            view,
+            pivot,
+            r,
+            80,
+            egui::Stroke::new(0.85_f32, egui::Color32::from_rgba_unmultiplied(110, 245, 195, 65)),
+            true,
+        );
+    }
+}
+
+fn draw_m7_guide(painter: &egui::Painter, view: &View3D, m7: &Landmark3D) {
+    let sun = Vec3::new(0.0, 0.0, 0.0);
+    let pos = m7.pos_pc();
+    let plane_foot = Vec3::new(pos.x, pos.y, 0.0);
+
+    // Subtle dashed sightline from Solar System -> M7 so you can immediately orient M7 in 3D space
+    let steps = 28;
+    let line_col = egui::Color32::from_rgba_unmultiplied(105, 224, 255, 85);
+    for i in (0..steps).step_by(2) {
+        let t0 = i as f64 / steps as f64;
+        let t1 = (i + 1) as f64 / steps as f64;
+        let p0 = sun.add(pos.sub(sun).scale(t0));
+        let p1 = sun.add(pos.sub(sun).scale(t1));
+        if let (Some((s0, _)), Some((s1, _))) = (view.project(p0), view.project(p1)) {
+            painter.line_segment([s0, s1], egui::Stroke::new(1.0_f32, line_col));
+        }
+    }
+
+    // Vertical drop-line from M7 down/up to the Galactic plane Z=0 (M7 sits ~22 pc south of the plane!)
+    if let (Some((pm, _)), Some((pf, _))) = (view.project(pos), view.project(plane_foot)) {
+        painter.line_segment(
+            [pm, pf],
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(105, 224, 255, 110)),
+        );
+        painter.circle_filled(
+            pf,
+            2.4,
+            egui::Color32::from_rgba_unmultiplied(105, 224, 255, 120),
+        );
+    }
+
+    // Delicate 3D wireframe halo (~12 pc tidal core) around M7
+    draw_3d_ring(
+        painter,
+        view,
+        pos,
+        m7.radius_pc,
+        48,
+        egui::Stroke::new(1.15_f32, egui::Color32::from_rgba_unmultiplied(105, 228, 255, 145)),
+        false,
+    );
+    draw_3d_ring(
+        painter,
+        view,
+        pos,
+        m7.radius_pc,
+        48,
+        egui::Stroke::new(0.9_f32, egui::Color32::from_rgba_unmultiplied(105, 228, 255, 90)),
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_3d_landmarks(
+    painter: &egui::Painter,
+    view: &View3D,
+    landmarks: &[Landmark3D],
+    settings: &Gaia3DSettings,
+    pivot: Vec3,
+    selected_landmark: Option<usize>,
+    hover_pos: Option<egui::Pos2>,
+    stats: &mut Gaia3DFrameStats,
+) {
+    // Filter landmarks cleanly by active distance cutoff & priority to keep view serene & uncluttered!
+    const MAX_LABELS_ON_SCREEN: usize = 9;
+    let mut candidates: Vec<(usize, &Landmark3D, egui::Pos2, f64, bool)> = Vec::new();
+
+    for (idx, lm) in landmarks.iter().enumerate() {
+        let is_sun = lm.id == "solar_system";
+        let is_m7 = lm.id == "m7";
+        let is_selected = selected_landmark == Some(idx);
+
+        // Respect distance cutoff unless it's Solar System (anchor) or M7 (when guide enabled) or selected
+        let in_heliocentric = (lm.dist_pc as f32 >= settings.min_dist_pc
+            && lm.dist_pc as f32 <= settings.max_dist_pc)
+            || (is_sun && settings.always_show_sun)
+            || (is_m7 && settings.show_m7_guide)
+            || is_selected;
+
+        if !in_heliocentric {
+            // Allow Galactic Center directional marker only when max_dist >= 400 pc
+            if !(lm.kind == Landmark3DKind::GalacticCenter && settings.max_dist_pc >= 400.0) {
+                continue;
+            }
+        }
+
+        let pos = lm.pos_pc();
+        let in_focus = if settings.use_focus_cutoff && !is_sun && !is_m7 && !is_selected {
+            pos.sub(pivot).norm() <= settings.focus_radius_pc as f64 * 1.25
+        } else {
+            true
+        };
+        if !in_focus {
+            continue;
+        }
+
+        // Clamp Galactic Center marker direction to visible range if far away
+        let draw_pos = if lm.kind == Landmark3DKind::GalacticCenter && settings.max_dist_pc < 4000.0 {
+            pos.normalize().scale((settings.max_dist_pc as f64 * 1.05).max(320.0))
+        } else {
+            pos
+        };
+
+        let Some((pt, depth)) = view.project(draw_pos) else {
+            continue;
+        };
+        if !view.rect.shrink(6.0).contains(pt) {
+            continue;
+        }
+        candidates.push((idx, lm, pt, depth, is_selected));
+    }
+
+    // Sort by priority (highest first), then closer to camera
+    candidates.sort_by(|a, b| {
+        b.4.cmp(&a.4)
+            .then_with(|| b.1.priority.cmp(&a.1.priority))
+            .then_with(|| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let mut placed_rects: Vec<egui::Rect> = Vec::new();
+    let mut drawn = 0usize;
+
+    for (idx, lm, pt, _depth, is_selected) in candidates {
+        let is_sun = lm.id == "solar_system";
+        let is_m7 = lm.id == "m7";
+        let col = lm.kind.color();
+
+        // Always draw subtle marker dot/crosshair for Solar System & M7; cap full text labels to avoid clutter
+        if is_sun {
+            painter.circle_filled(pt, 3.6, col);
+            painter.circle_stroke(
+                pt,
+                8.5,
+                egui::Stroke::new(1.2_f32, col.gamma_multiply(0.8)),
+            );
+            // Delicate cardinal rays
+            let r1 = 10.5;
+            let r2 = 14.0;
+            for &(dx, dy) in &[(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                painter.line_segment(
+                    [
+                        pt + egui::vec2(dx * r1, dy * r1),
+                        pt + egui::vec2(dx * r2, dy * r2),
+                    ],
+                    egui::Stroke::new(1.0_f32, col.gamma_multiply(0.65)),
+                );
+            }
+        } else if is_m7 {
+            painter.circle_stroke(pt, 6.5, egui::Stroke::new(1.5_f32, col));
+            painter.circle_filled(pt, 2.3, col);
+        } else {
+            painter.circle_stroke(pt, 3.8, egui::Stroke::new(1.0_f32, col.gamma_multiply(0.8)));
+        }
+
+        if drawn >= MAX_LABELS_ON_SCREEN && !is_sun && !is_m7 && !is_selected {
+            continue;
+        }
+
+        let label = if is_sun {
+            "☀ Solar System".to_string()
+        } else {
+            format!(
+                "{} {}  {}",
+                lm.kind.glyph(),
+                lm.short_name,
+                settings.format_dist(lm.dist_pc)
+            )
+        };
+        let font = if is_sun || is_m7 || is_selected {
+            egui::FontId::proportional(11.5)
+        } else {
+            egui::FontId::proportional(10.5)
+        };
+        let galley = painter.layout_no_wrap(label, font, col);
+        let pad_x = 5.0;
+        let pad_y = 2.0;
+        let offset = if is_sun {
+            egui::vec2(14.0, -10.0)
+        } else {
+            egui::vec2(9.0, -8.0)
+        };
+        let pill_min = pt + offset;
+        let pill_rect = egui::Rect::from_min_size(
+            pill_min,
+            galley.size() + egui::vec2(pad_x * 2.0, pad_y * 2.0),
+        );
+
+        // Collision check against already placed labels (+14px breathing room!)
+        let padded = pill_rect.expand2(egui::vec2(10.0, 8.0));
+        if !is_sun && !is_m7 && placed_rects.iter().any(|r| r.intersects(padded)) {
+            continue;
+        }
+
+        let hovered = hover_pos.map_or(false, |hp| pill_rect.expand(4.0).contains(hp));
+        let bg_alpha = if hovered || is_m7 || is_sun { 205 } else { 150 };
+        painter.rect_filled(
+            pill_rect,
+            4.0,
+            egui::Color32::from_rgba_unmultiplied(9, 13, 22, bg_alpha),
+        );
+        if is_sun || is_m7 || is_selected || hovered {
+            painter.rect_stroke(
+                pill_rect,
+                4.0,
+                egui::Stroke::new(
+                    if is_m7 || hovered { 1.1_f32 } else { 0.85_f32 },
+                    col.gamma_multiply(if hovered { 0.95 } else { 0.65 }),
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
+        painter.galley(pill_min + egui::vec2(pad_x, pad_y), galley, col);
+        placed_rects.push(pill_rect);
+        stats.clickable_landmarks.push((idx, pill_rect.expand(4.0)));
+        drawn += 1;
+    }
+    stats.landmarks_drawn = drawn;
+}
+
+fn draw_3d_hud(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    state: &Gaia3DState,
+    stats: &Gaia3DFrameStats,
+) {
+    let mut lines = Vec::new();
+    let cutoff_str = if state.settings.use_focus_cutoff {
+        format!(
+            "3D GAIA DR3  •  Shell {}–{}  •  Focus ≤ {}  •  {} stars",
+            state.settings.format_dist(state.settings.min_dist_pc as f64),
+            state.settings.format_dist(state.settings.max_dist_pc as f64),
+            state.settings.format_dist(state.settings.focus_radius_pc as f64),
+            stats.stars_in_cutoff,
+        )
+    } else {
+        format!(
+            "3D GAIA DR3  •  Distance {}–{}  •  {} stars",
+            state.settings.format_dist(state.settings.min_dist_pc as f64),
+            state.settings.format_dist(state.settings.max_dist_pc as f64),
+            stats.stars_in_cutoff,
+        )
+    };
+    lines.push((cutoff_str, egui::Color32::from_rgb(135, 220, 255)));
+
+    if !state.loading_keys.is_empty() {
+        lines.push((
+            format!("Streaming {} Gaia DR3 catalog(s)...", state.loading_keys.len()),
+            egui::Color32::from_rgb(255, 206, 115),
+        ));
+    }
+
+    if state.settings.transverse_jitter_experiment {
+        lines.push((
+            format!(
+                "EXPERIMENT ON: +{:.2}× σ_r random transverse jitter (seed #{}) [J]",
+                state.settings.transverse_jitter_scale,
+                state.settings.transverse_jitter_seed,
+            ),
+            egui::Color32::from_rgb(255, 196, 98),
+        ));
+    }
+
+    if let Some(st) = stats.hovered_star {
+        let sigma = state.settings.error_bar_sigma;
+        let (d_near, d_far) = st.dist_bounds_sigma(sigma);
+        let unit_scale = if state.settings.use_light_years {
+            PC_TO_LY as f32
+        } else {
+            1.0
+        };
+        let unit_lbl = if state.settings.use_light_years { "ly" } else { "pc" };
+        let err_txt = if st.plx_err_mas > 1e-6 {
+            let plus = (d_far - st.dist_pc) * unit_scale;
+            let minus = (st.dist_pc - d_near) * unit_scale;
+            format!(
+                " (+{:.1} / -{:.1} {}, {:.0}σ | ϖ={:.2}±{:.2} mas, {:.1}%)",
+                plus,
+                minus,
+                unit_lbl,
+                sigma,
+                st.parallax_mas(),
+                st.plx_err_mas,
+                st.parallax_rel_err() * 100.0,
+            )
+        } else {
+            String::new()
+        };
+        lines.push((
+            format!(
+                "Star: {}{}  |  G={:.2}  M_G={:.2}  BP-RP={:+.2}",
+                state.settings.format_dist(st.dist_pc as f64),
+                err_txt,
+                st.g_mag,
+                st.abs_mag,
+                st.bp_rp,
+            ),
+            egui::Color32::from_rgb(220, 232, 248),
+        ));
+    }
+
+    let font = egui::FontId::monospace(11.0);
+    let mut y = rect.top() + 10.0;
+    let x = rect.left() + 12.0;
+    for (text, col) in lines {
+        let galley = painter.layout_no_wrap(text, font.clone(), col);
+        let box_rect = egui::Rect::from_min_size(
+            egui::pos2(x, y),
+            galley.size() + egui::vec2(12.0, 6.0),
+        );
+        painter.rect_filled(
+            box_rect,
+            5.0,
+            egui::Color32::from_rgba_unmultiplied(8, 12, 22, 185),
+        );
+        painter.rect_stroke(
+            box_rect,
+            5.0,
+            egui::Stroke::new(0.8_f32, egui::Color32::from_rgba_unmultiplied(65, 95, 140, 120)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(egui::pos2(x + 6.0, y + 3.0), galley, col);
+        y += box_rect.height() + 4.0;
+    }
+
+    // Bottom-right subtle control hint
+    let hint = "Left-Drag: Orbit  •  Right/Shift-Drag: Pan  •  Scroll: Zoom  •  WASD/QE: Move  •  [P]: Error Bars  •  [V]: 2D Sky";
+    let g_hint = painter.layout_no_wrap(
+        hint.to_string(),
+        egui::FontId::proportional(10.5),
+        egui::Color32::from_rgba_unmultiplied(150, 168, 196, 175),
+    );
+    let h_pos = egui::pos2(
+        rect.right() - g_hint.size().x - 14.0,
+        rect.bottom() - g_hint.size().y - 10.0,
+    );
+    let h_rect = egui::Rect::from_min_size(h_pos - egui::vec2(6.0, 3.0), g_hint.size() + egui::vec2(12.0, 6.0));
+    painter.rect_filled(
+        h_rect,
+        4.0,
+        egui::Color32::from_rgba_unmultiplied(7, 10, 18, 155),
+    );
+    painter.galley(h_pos, g_hint, egui::Color32::from_rgb(165, 182, 208));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_m7_galactic_coordinates_and_cutoff() {
+        let landmarks = all_3d_landmarks();
+        let m7 = landmarks.iter().find(|l| l.id == "m7").expect("M7 exists");
+        let pos = m7.pos_pc();
+        // M7 sits at l ≈ 355.9°, b ≈ -4.5°, d ≈ 280 pc -> X ≈ +278, Y ≈ -20, Z ≈ -22 pc
+        assert!((pos.norm() - 280.0).abs() < 0.1);
+        assert!(pos.x > 270.0 && pos.x < 281.0, "M7 X should be ~278 pc, got {}", pos.x);
+        assert!(pos.y > -30.0 && pos.y < -10.0, "M7 Y should be ~-20 pc, got {}", pos.y);
+        assert!(pos.z > -30.0 && pos.z < -15.0, "M7 Z should be ~-22 pc, got {}", pos.z);
+
+        let m7_star = Star3D::from_icrs(m7.ra_deg, m7.dec_deg, 280.0, 0.04, 6.0, 0.05, LAYER_CONE);
+        let bg_bulge = Star3D::from_icrs(m7.ra_deg, m7.dec_deg, 1800.0, 0.06, 9.0, 1.4, LAYER_ALLSKY);
+        let fg_star = Star3D::from_icrs(m7.ra_deg, m7.dec_deg, 80.0, 0.02, 7.0, 0.8, LAYER_ALLSKY);
+
+        // Verify asymmetric 1σ radial parallax bounds on M7 star (ϖ ≈ 3.571 ± 0.04 mas -> ~±3.1 pc)
+        let (dn, df) = m7_star.dist_bounds_sigma(1.0);
+        assert!(dn < 278.0 && dn > 275.0, "d_near expected ~276.9 pc, got {}", dn);
+        assert!(df > 282.0 && df < 285.0, "d_far expected ~283.2 pc, got {}", df);
+        assert!(df - 280.0 > 280.0 - dn, "1/(ϖ-σ) far tail should be slightly wider than near tail");
+
+        let mut cfg = Gaia3DSettings::default();
+        cfg.min_dist_pc = 245.0;
+        cfg.max_dist_pc = 315.0;
+        assert!(cfg.star_passes_cutoff(&m7_star, pos));
+        assert!(!cfg.star_passes_cutoff(&bg_bulge, pos));
+        assert!(!cfg.star_passes_cutoff(&fg_star, pos));
+
+        // Focus sphere cutoff around M7 rejects a star at 280 pc on the opposite side of the sky
+        let opposite_280pc = Star3D::from_icrs(88.0, 34.0, 280.0, 0.04, 6.5, 0.4, LAYER_ALLSKY);
+        cfg.use_focus_cutoff = true;
+        cfg.focus_radius_pc = 35.0;
+        assert!(cfg.star_passes_cutoff(&m7_star, pos));
+        assert!(!cfg.star_passes_cutoff(&opposite_280pc, pos));
+    }
+
+    #[test]
+    fn test_bp_rp_color_temperature_and_cache_roundtrip() {
+        let blue = bp_rp_to_rgb(-0.3);
+        let red = bp_rp_to_rgb(2.8);
+        assert!(blue[2] > blue[0], "Hot O/B star should be blue-dominant: {:?}", blue);
+        assert!(red[0] > red[2], "Cool M star should be red-dominant: {:?}", red);
+
+        let sample = vec![
+            Star3D::from_icrs(268.463, -34.793, 280.0, 0.042, 6.2, 0.05, LAYER_CONE),
+            Star3D::from_icrs(101.287, -16.716, 2.64, 1.34, -1.46, 0.0, LAYER_CURATED),
+        ];
+        let tmp_path = std::env::temp_dir().join("gaia3d_unit_test_cache.bin");
+        save_stars_cache(&tmp_path, &sample).expect("save cache");
+        let loaded = load_stars_cache(&tmp_path).expect("load cache");
+        let _ = fs::remove_file(&tmp_path);
+
+        assert_eq!(loaded.len(), 2);
+        assert!((loaded[0].dist_pc - 280.0).abs() < 1e-3);
+        assert!((loaded[0].plx_err_mas - 0.042).abs() < 1e-5);
+        assert_eq!(loaded[0].layer, LAYER_CONE);
+        assert!((loaded[1].g_mag - (-1.46)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_transverse_jitter_orthogonal_and_matches_sigma_r() {
+        let star = Star3D::from_icrs(268.463, -34.793, 280.0, 0.05, 11.0, 0.7, LAYER_CONE);
+        let (dn, df) = star.dist_bounds_sigma(1.0);
+        let sigma_r = 0.5 * (df - dn);
+        let n = 4000usize;
+        let mut sum_sq = 0.0_f64;
+        for i in 0..n {
+            let (ox, oy, oz) = transverse_jitter_offset(&star, i, 42, 1.0);
+            // Must be strictly perpendicular to the radial Sun->Star vector
+            let dot = (ox * star.x + oy * star.y + oz * star.z) / star.dist_pc;
+            assert!(dot.abs() < 1e-3, "Jitter offset should be orthogonal to radial axis, dot={}", dot);
+            sum_sq += (ox * ox + oy * oy + oz * oz) as f64;
+        }
+        // E[|offset|^2] = E[g1^2 + g2^2] * sigma_r^2 = 2 * sigma_r^2
+        let rms_per_axis = (sum_sq / (2.0 * n as f64)).sqrt();
+        let rel_diff = (rms_per_axis - sigma_r as f64).abs() / sigma_r as f64;
+        assert!(
+            rel_diff < 0.05,
+            "Transverse per-axis RMS ({:.3} pc) should match radial sigma_r ({:.3} pc)",
+            rms_per_axis,
+            sigma_r
+        );
+    }
+}
