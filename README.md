@@ -83,7 +83,8 @@ cargo test
 | **Scroll Wheel / Pinch** | Zoom closer / farther from pivot |
 | **`W A S D` + `Q E`** | Free-fly pivot through 3D space |
 | **`M`** | Fly to **M7 (Ptolemy's Cluster)** and isolate its distance shell |
-| **`N`** | Toggle **Realistic Night-Sky** photometric mode (`Exposure EV`, no dim-star floor) |
+| **`N`** | Toggle **Realistic Night-Sky** linear HDR mode (`Exposure EV` + `CIE Eye Glare`) |
+| **`C`** / **Click Star** | Copy hovered/pinned star name & Gaia DR3 / HIP ID to clipboard / Pin star |
 | **`P`** | Cycle radial parallax error bars (`Hover` / `All Visible` / `Off`) |
 | **`J`** | Toggle **Transverse $\sigma_r$ Jitter Experiment** |
 | **`K`** / **`L`** / **`G`** / **`0`** / **`V`** | Constellations / Landmarks / Galactic grid / Overview / Switch to **2D Sky** |

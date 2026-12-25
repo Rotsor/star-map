@@ -437,6 +437,9 @@ impl StarMapApp {
                     self.gaia3d.settings.realistic_photometry =
                         !self.gaia3d.settings.realistic_photometry;
                 }
+                if i.key_pressed(egui::Key::Escape) {
+                    self.gaia3d.selected_star = None;
+                }
                 if i.key_pressed(egui::Key::Num0) {
                     let def = Camera3D::default();
                     self.gaia3d.animation = Some(Camera3DAnimation::new(
@@ -450,6 +453,19 @@ impl StarMapApp {
                     ));
                 }
             });
+            let copy_star_pressed = ctx.input(|i| i.key_pressed(egui::Key::C) && !i.modifiers.ctrl && !i.modifiers.command);
+            if copy_star_pressed {
+                if let Some(st) = self
+                    .gaia3d
+                    .last_stats
+                    .hovered_star
+                    .or(self.gaia3d.selected_star)
+                {
+                    let (_, copy_txt) = st.identity_and_copy_text();
+                    ctx.copy_text(copy_txt.clone());
+                    self.toast_msg = Some((format!("Copied \"{}\" to clipboard!", copy_txt), now + 2.5));
+                }
+            }
             return;
         }
         ctx.input(|i| {
@@ -2453,6 +2469,39 @@ impl eframe::App for StarMapApp {
                             self.gaia3d.focus_and_isolate_m7(now, false);
                         }
                         ui.separator();
+                        if let Some((msg, until)) = &self.toast_msg {
+                            if now < *until {
+                                ui.label(
+                                    egui::RichText::new(msg)
+                                        .strong()
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(115, 245, 175)),
+                                );
+                                ui.separator();
+                            }
+                        }
+                        if let Some(sel) = self.gaia3d.selected_star {
+                            let (disp, copy_txt) = sel.identity_and_copy_text();
+                            ui.label(
+                                egui::RichText::new(format!("📌 {}", disp))
+                                    .strong()
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(255, 224, 130)),
+                            );
+                            if ui
+                                .small_button("Copy [C]")
+                                .on_hover_text(format!("Copy \"{}\" to clipboard", copy_txt))
+                                .clicked()
+                            {
+                                ctx.copy_text(copy_txt.clone());
+                                self.toast_msg =
+                                    Some((format!("Copied \"{}\" to clipboard!", copy_txt), now + 2.5));
+                            }
+                            if ui.small_button("✕").on_hover_text("Unpin star [Esc]").clicked() {
+                                self.gaia3d.selected_star = None;
+                            }
+                            ui.separator();
+                        }
                         let p = self.gaia3d.camera.target;
                         let p_dist = p.norm();
                         ui.label(
@@ -2774,14 +2823,20 @@ impl eframe::App for StarMapApp {
 
                     if response.clicked() {
                         if let Some(cp) = response.interact_pointer_pos() {
+                            let mut hit_landmark = false;
                             for &(lm_idx, lm_rect) in &stats3d.clickable_landmarks {
                                 if lm_rect.contains(cp) {
                                     self.gaia3d.fly_to_landmark(lm_idx, now);
                                     if self.gaia3d.landmarks[lm_idx].deep_cone.is_some() {
                                         self.gaia3d.request_cluster_cone(lm_idx);
                                     }
+                                    hit_landmark = true;
                                     break;
                                 }
+                            }
+                            if !hit_landmark {
+                                // Click a star to pin it (for easy Copy [C]); click empty space to unpin
+                                self.gaia3d.selected_star = stats3d.hovered_star;
                             }
                         }
                     }

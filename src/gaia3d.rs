@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const PC_TO_LY: f64 = 3.261563777;
-const CACHE_MAGIC: &[u8; 4] = b"G3D2";
-const STAR_RECORD_BYTES: usize = 33;
+const CACHE_MAGIC: &[u8; 4] = b"G3D3";
+const STAR_RECORD_BYTES: usize = 41;
 
 const IRSA_TAP_URL: &str = "https://irsa.ipac.caltech.edu/TAP/sync";
 const ESA_TAP_URL: &str = "https://gea.esac.esa.int/tap-server/tap/sync";
@@ -37,6 +37,8 @@ pub const LAYER_CURATED: u8 = 3;
 /// `+Z` points toward the North Galactic Pole (b=+90°).
 #[derive(Debug, Clone, Copy)]
 pub struct Star3D {
+    /// Official Gaia DR3 64-bit `source_id` (when `layer != LAYER_CURATED`) or Hipparcos `HIP` number (when `layer == LAYER_CURATED`).
+    pub catalog_id: u64,
     pub x: f32,
     pub y: f32,
     pub z: f32,
@@ -51,7 +53,9 @@ pub struct Star3D {
 }
 
 impl Star3D {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_icrs(
+        catalog_id: u64,
         ra_deg: f64,
         dec_deg: f64,
         dist_pc: f64,
@@ -70,6 +74,7 @@ impl Star3D {
             0.0
         };
         Self {
+            catalog_id,
             x: (g.x * d) as f32,
             y: (g.y * d) as f32,
             z: (g.z * d) as f32,
@@ -80,6 +85,38 @@ impl Star3D {
             bp_rp: clean_bprp,
             color_rgb: bp_rp_to_rgb(clean_bprp),
             layer,
+        }
+    }
+
+    /// Official catalog designation (`"HIP 32349"` or `"Gaia DR3 40399..."`).
+    pub fn catalog_designation(&self) -> String {
+        if self.catalog_id == 0 {
+            if self.layer == LAYER_CURATED {
+                "Hipparcos Star".to_string()
+            } else {
+                "Gaia DR3 Star".to_string()
+            }
+        } else if self.layer == LAYER_CURATED {
+            format!("HIP {}", self.catalog_id)
+        } else {
+            format!("Gaia DR3 {}", self.catalog_id)
+        }
+    }
+
+    /// Human-readable display identity and concise copyable text:
+    /// e.g. `("Sirius (α CMa • HIP 32349)", "Sirius (HIP 32349)")` or `("Gaia DR3 4039...", "Gaia DR3 4039...")`.
+    pub fn identity_and_copy_text(&self) -> (String, String) {
+        let cat = self.catalog_designation();
+        if let Some((name, bayer)) = lookup_star_common_name(self) {
+            let disp = if bayer.is_empty() {
+                format!("{} ({})", name, cat)
+            } else {
+                format!("{} ({} • {})", name, bayer, cat)
+            };
+            let copy = format!("{} ({})", name, cat);
+            (disp, copy)
+        } else {
+            (cat.clone(), cat)
         }
     }
 
@@ -722,48 +759,188 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
     ]
 }
 
-/// Curated bright stars (G < 3.0) where Gaia DR3 saturates or drops sources, ensuring iconic
-/// naked-eye stars (Sirius, Alpha Centauri, Canopus, Betelgeuse, Antares, Shaula, etc.) are present.
+/// Match bright / famous stars against an embedded IAU Proper Name + Bayer designation table
+/// (works seamlessly for both Hipparcos and Gaia DR3 stars via J2000 ICRS direction).
+pub fn lookup_star_common_name(star: &Star3D) -> Option<(&'static str, &'static str)> {
+    // (ra_deg, dec_deg, max_mag, name, bayer)
+    const NAMED: &[(f64, f64, f32, &str, &str)] = &[
+        (101.287, -16.716, 1.5, "Sirius", "α CMa"),
+        (95.988, -52.696, 1.5, "Canopus", "α Car"),
+        (219.902, -60.834, 2.0, "Alpha Centauri", "α Cen"),
+        (213.915, 19.182, 1.5, "Arcturus", "α Boo"),
+        (279.235, 38.784, 1.5, "Vega", "α Lyr"),
+        (79.172, 45.998, 1.5, "Capella", "α Aur"),
+        (78.634, -8.202, 1.5, "Rigel", "β Ori"),
+        (114.825, 5.225, 2.0, "Procyon", "α CMi"),
+        (24.429, -57.237, 2.0, "Achernar", "α Eri"),
+        (88.793, 7.407, 2.0, "Betelgeuse", "α Ori"),
+        (210.956, -60.373, 2.0, "Hadar", "β Cen"),
+        (297.696, 8.868, 2.0, "Altair", "α Aql"),
+        (186.650, -63.099, 2.5, "Acrux", "α Cru"),
+        (68.980, 16.509, 2.5, "Aldebaran", "α Tau"),
+        (247.352, -26.432, 2.5, "Antares", "α Sco"),
+        (201.298, -11.161, 2.5, "Spica", "α Vir"),
+        (116.329, 28.026, 2.5, "Pollux", "β Gem"),
+        (344.413, -29.622, 2.5, "Fomalhaut", "α PsA"),
+        (310.358, 45.280, 2.5, "Deneb", "α Cyg"),
+        (191.930, -59.689, 2.5, "Mimosa", "β Cru"),
+        (152.093, 11.967, 2.5, "Regulus", "α Leo"),
+        (104.656, -28.972, 3.0, "Adhara", "ε CMa"),
+        (113.649, 31.888, 3.0, "Castor", "α Gem"),
+        (187.791, -57.113, 3.0, "Gacrux", "γ Cru"),
+        (263.402, -37.104, 3.0, "Shaula", "λ Sco"),
+        (81.283, 6.350, 3.0, "Bellatrix", "γ Ori"),
+        (81.573, 28.607, 3.0, "Elnath", "β Tau"),
+        (138.300, -69.717, 3.0, "Miaplacidus", "β Car"),
+        (84.053, -1.202, 3.0, "Alnilam", "ε Ori"),
+        (332.058, -46.961, 3.0, "Alnair", "α Gru"),
+        (85.190, -1.943, 3.0, "Alnitak", "ζ Ori"),
+        (193.507, 55.960, 3.0, "Alioth", "ε UMa"),
+        (165.932, 61.751, 3.0, "Dubhe", "α UMa"),
+        (51.081, 49.861, 3.0, "Mirfak", "α Per"),
+        (107.098, -26.393, 3.0, "Wezen", "δ CMa"),
+        (264.330, -42.998, 3.0, "Sargas", "θ Sco"),
+        (276.043, -34.385, 3.0, "Kaus Australis", "ε Sgr"),
+        (125.629, -59.510, 3.0, "Avior", "ε Car"),
+        (206.885, 49.313, 3.0, "Alkaid", "η UMa"),
+        (89.882, 44.947, 3.0, "Menkalinan", "β Aur"),
+        (252.166, -69.028, 3.0, "Atria", "α TrA"),
+        (99.428, 16.399, 3.0, "Alhena", "γ Gem"),
+        (306.412, -56.735, 3.0, "Peacock", "α Pav"),
+        (131.176, -54.709, 3.0, "Alsephina", "δ Vel"),
+        (95.675, -17.956, 3.2, "Mirzam", "β CMa"),
+        (141.897, -8.659, 3.2, "Alphard", "α Hya"),
+        (37.954, 89.264, 3.2, "Polaris", "α UMi"),
+        (31.793, 23.462, 3.2, "Hamal", "α Ari"),
+        (154.993, 19.841, 3.2, "Algieba", "γ Leo"),
+        (10.897, -17.987, 3.2, "Diphda", "β Cet"),
+        (283.816, -26.297, 3.2, "Nunki", "σ Sgr"),
+        (211.671, -36.370, 3.2, "Menkent", "θ Cen"),
+        (17.433, 35.621, 3.2, "Mirach", "β And"),
+        (2.097, 29.091, 3.2, "Alpheratz", "α And"),
+        (86.939, -9.670, 3.2, "Saiph", "κ Ori"),
+        (222.676, 74.156, 3.2, "Kochab", "β UMi"),
+        (263.734, 12.560, 3.2, "Rasalhague", "α Oph"),
+        (47.042, 40.956, 3.5, "Algol", "β Per"),
+        (30.975, 42.330, 3.5, "Almach", "γ And"),
+        (177.265, 14.572, 3.5, "Denebola", "β Leo"),
+        (10.127, 56.537, 3.5, "Schedar", "α Cas"),
+        (2.295, 59.150, 3.5, "Caph", "β Cas"),
+        (14.177, 60.717, 3.5, "Tsih (Gamma Cas)", "γ Cas"),
+        (21.454, 60.235, 3.8, "Ruchbah", "δ Cas"),
+        (28.599, 63.670, 4.5, "Segin", "ε Cas"),
+        (165.460, 56.382, 3.5, "Merak", "β UMa"),
+        (178.458, 53.695, 3.5, "Phecda", "γ UMa"),
+        (183.857, 57.033, 4.5, "Megrez", "δ UMa"),
+        (200.981, 54.925, 3.5, "Mizar", "ζ UMa"),
+        (83.002, -0.299, 3.5, "Mintaka", "δ Ori"),
+        (83.784, 9.934, 4.5, "Meissa", "λ Ori"),
+        (305.557, 40.257, 3.5, "Sadr", "γ Cyg"),
+        (292.680, 27.960, 4.2, "Albireo", "β Cyg"),
+        (311.553, 33.970, 3.8, "Gienah Cygni", "ε Cyg"),
+        (296.244, 45.131, 4.0, "Fawaris", "δ Cyg"),
+        (241.359, -19.805, 3.8, "Acrab (Graffias)", "β Sco"),
+        (240.083, -22.622, 3.5, "Dschubba", "δ Sco"),
+        (262.691, -37.296, 3.8, "Lesath", "υ Sco"),
+        (252.541, -34.293, 3.5, "Larawag", "ε Sco"),
+        (275.249, -29.828, 3.8, "Kaus Media", "δ Sgr"),
+        (276.993, -25.422, 3.8, "Kaus Borealis", "λ Sgr"),
+        (271.452, -30.424, 4.0, "Alnasl", "γ Sgr"),
+        (285.653, -29.880, 3.8, "Ascella", "ζ Sgr"),
+        (346.190, 15.205, 3.8, "Markab", "α Peg"),
+        (345.944, 28.083, 3.8, "Scheat", "β Peg"),
+        (3.309, 15.184, 3.8, "Algenib", "γ Peg"),
+        (326.046, 9.875, 3.8, "Enif", "ε Peg"),
+        (168.527, 20.524, 3.8, "Zosma", "δ Leo"),
+        (168.560, 15.430, 4.5, "Chertan", "θ Leo"),
+        (296.565, 10.613, 4.0, "Tarazed", "γ Aql"),
+        (298.828, 6.407, 4.8, "Alshain", "β Aql"),
+        (282.520, 33.363, 4.5, "Sheliak", "β Lyr"),
+        (284.736, 32.690, 4.5, "Sulafat", "γ Lyr"),
+        (110.031, 21.982, 4.5, "Wasat", "δ Gem"),
+        (100.983, 25.131, 4.2, "Mebsuta", "ε Gem"),
+        (95.740, 22.514, 4.2, "Tejat", "μ Gem"),
+        (183.786, -58.749, 4.0, "Imai", "δ Cru"),
+        (139.273, -59.275, 3.5, "Aspidiske", "ι Car"),
+        (190.379, -48.960, 3.5, "Muhlifain", "γ Cen"),
+        (230.182, 71.834, 4.2, "Pherkad", "γ UMi"),
+        (263.054, 86.586, 5.2, "Yildun", "δ UMi"),
+        (111.024, -29.303, 3.8, "Aludra", "η CMa"),
+        (84.411, 21.143, 4.0, "Tianguan", "ζ Tau"),
+        (67.154, 19.180, 4.5, "Ain", "ε Tau"),
+        (64.948, 15.628, 4.8, "Prima Hyadum", "γ Tau"),
+        (56.871, 24.105, 4.0, "Alcyone (Pleiades)", "η Tau"),
+        (269.452, 4.693, 10.5, "Barnard's Star", ""),
+    ];
+    if star.dist_pc <= 0.05 {
+        return None;
+    }
+    let inv = 1.0 / star.dist_pc;
+    let icrs = galactic_to_icrs(Vec3::new(
+        (star.x * inv) as f64,
+        (star.y * inv) as f64,
+        (star.z * inv) as f64,
+    ))
+    .normalize();
+    // 0.045 deg (~160") catches high-proper-motion stars across J1991.25 -> J2016.0
+    let cos_tol = 0.045_f64.to_radians().cos();
+    let mut best: Option<(f64, (&'static str, &'static str))> = None;
+    for &(ra, dec, max_mag, name, bayer) in NAMED {
+        if star.g_mag > max_mag {
+            continue;
+        }
+        let u = radec_deg_to_vec(ra, dec);
+        let dot = icrs.dot(u);
+        if dot >= cos_tol && best.map_or(true, |(bd, _)| dot > bd) {
+            best = Some((dot, (name, bayer)));
+        }
+    }
+    best.map(|(_, pair)| pair)
+}
+
+/// Curated bright stars (G < 3.0) fallback used only while Hipparcos catalog loads.
 pub fn curated_bright_stars() -> Vec<Star3D> {
-    // (ra_deg, dec_deg, dist_pc, plx_err_mas, g_mag, bp_rp) — Hipparcos/VLBI literature uncertainties
-    const BRIGHT: &[(f64, f64, f64, f32, f32, f32)] = &[
-        (101.287, -16.716, 2.64, 1.34, -1.46, 0.00),   // Sirius
-        (95.988, -52.696, 95.0, 0.56, -0.74, 0.25),    // Canopus
-        (219.902, -60.834, 1.34, 1.30, -0.01, 0.85),   // Alpha Centauri A
-        (213.915, 19.182, 11.26, 0.54, -0.05, 1.45),   // Arcturus
-        (279.235, 38.784, 7.68, 0.36, 0.03, 0.00),     // Vega
-        (79.172, 45.998, 13.12, 0.46, 0.08, 0.98),     // Capella
-        (78.634, -8.202, 264.0, 0.34, 0.13, -0.03),    // Rigel
-        (114.825, 5.225, 3.51, 0.85, 0.34, 0.55),      // Procyon
-        (24.429, -57.237, 42.8, 0.57, 0.46, -0.18),    // Achernar
-        (88.793, 7.407, 168.0, 0.76, 0.50, 2.15),      // Betelgeuse (famously wide distance bar!)
-        (210.956, -60.373, 120.0, 0.51, 0.61, -0.25),  // Hadar
-        (297.696, 8.868, 5.13, 0.53, 0.76, 0.28),      // Altair
-        (186.650, -63.099, 98.0, 0.67, 0.76, -0.26),   // Acrux
-        (68.980, 16.509, 20.4, 0.80, 0.86, 1.85),      // Aldebaran
-        (247.352, -26.432, 170.0, 0.64, 0.96, 2.18),   // Antares
-        (201.298, -11.161, 77.0, 0.86, 0.97, -0.26),   // Spica
-        (116.329, 28.026, 10.36, 0.27, 1.14, 1.18),    // Pollux
-        (344.413, -29.622, 7.70, 0.48, 1.16, 0.10),    // Fomalhaut
-        (310.358, 45.280, 802.0, 0.20, 1.25, 0.12),    // Deneb
-        (191.930, -59.689, 85.0, 0.55, 1.25, -0.25),   // Mimosa
-        (152.093, 11.967, 24.3, 0.35, 1.35, -0.12),    // Regulus
-        (263.402, -37.104, 175.0, 0.65, 1.62, -0.24),  // Shaula (Scorpius stinger, near M7!)
-        (264.330, -42.998, 92.0, 0.42, 1.86, 0.52),    // Sargas (Scorpius tail, near M7!)
-        (276.043, -34.385, 44.0, 0.45, 1.85, -0.02),   // Kaus Australis (near M7!)
-        (37.954, 89.264, 133.0, 0.11, 1.98, 0.76),     // Polaris
-        (81.283, 6.350, 77.0, 0.50, 1.64, -0.24),      // Bellatrix
-        (84.053, -1.202, 610.0, 0.25, 1.69, -0.20),    // Alnilam
-        (85.190, -1.943, 387.0, 0.40, 1.77, -0.22),    // Alnitak
+    // (hipno, ra_deg, dec_deg, dist_pc, plx_err_mas, g_mag, bp_rp)
+    const BRIGHT: &[(u64, f64, f64, f64, f32, f32, f32)] = &[
+        (32349, 101.287, -16.716, 2.64, 1.34, -1.46, 0.00),   // Sirius
+        (30438, 95.988, -52.696, 95.0, 0.56, -0.74, 0.25),    // Canopus
+        (71683, 219.902, -60.834, 1.34, 1.30, -0.01, 0.85),   // Alpha Centauri A
+        (69673, 213.915, 19.182, 11.26, 0.54, -0.05, 1.45),   // Arcturus
+        (91262, 279.235, 38.784, 7.68, 0.36, 0.03, 0.00),     // Vega
+        (24608, 79.172, 45.998, 13.12, 0.46, 0.08, 0.98),     // Capella
+        (24436, 78.634, -8.202, 264.0, 0.34, 0.13, -0.03),    // Rigel
+        (37279, 114.825, 5.225, 3.51, 0.85, 0.34, 0.55),      // Procyon
+        (7588, 24.429, -57.237, 42.8, 0.57, 0.46, -0.18),     // Achernar
+        (27989, 88.793, 7.407, 168.0, 0.76, 0.50, 2.15),      // Betelgeuse
+        (68702, 210.956, -60.373, 120.0, 0.51, 0.61, -0.25),  // Hadar
+        (97649, 297.696, 8.868, 5.13, 0.53, 0.76, 0.28),      // Altair
+        (60718, 186.650, -63.099, 98.0, 0.67, 0.76, -0.26),   // Acrux
+        (21421, 68.980, 16.509, 20.4, 0.80, 0.86, 1.85),      // Aldebaran
+        (80763, 247.352, -26.432, 170.0, 0.64, 0.96, 2.18),   // Antares
+        (65474, 201.298, -11.161, 77.0, 0.86, 0.97, -0.26),   // Spica
+        (37826, 116.329, 28.026, 10.36, 0.27, 1.14, 1.18),    // Pollux
+        (113368, 344.413, -29.622, 7.70, 0.48, 1.16, 0.10),   // Fomalhaut
+        (102098, 310.358, 45.280, 802.0, 0.20, 1.25, 0.12),   // Deneb
+        (62434, 191.930, -59.689, 85.0, 0.55, 1.25, -0.25),   // Mimosa
+        (49669, 152.093, 11.967, 24.3, 0.35, 1.35, -0.12),    // Regulus
+        (85927, 263.402, -37.104, 175.0, 0.65, 1.62, -0.24),  // Shaula
+        (86228, 264.330, -42.998, 92.0, 0.42, 1.86, 0.52),    // Sargas
+        (90185, 276.043, -34.385, 44.0, 0.45, 1.85, -0.02),   // Kaus Australis
+        (11767, 37.954, 89.264, 133.0, 0.11, 1.98, 0.76),     // Polaris
+        (25336, 81.283, 6.350, 77.0, 0.50, 1.64, -0.24),      // Bellatrix
+        (26311, 84.053, -1.202, 610.0, 0.25, 1.69, -0.20),    // Alnilam
+        (26727, 85.190, -1.943, 387.0, 0.40, 1.77, -0.22),    // Alnitak
     ];
     BRIGHT
         .iter()
-        .map(|&(ra, dec, d, err, g, bprp)| Star3D::from_icrs(ra, dec, d, err, g, bprp, LAYER_CURATED))
+        .map(|&(hip, ra, dec, d, err, g, bprp)| {
+            Star3D::from_icrs(hip, ra, dec, d, err, g, bprp, LAYER_CURATED)
+        })
         .collect()
 }
 
 // =========================================================================
-// BINARY CACHE (`G3D2`, includes Gaia DR3 parallax_error) & TAP DOWNLOADER
+// BINARY CACHE (`G3D3`, includes Gaia source_id / HIP ID & parallax_error)
 // =========================================================================
 
 pub fn save_stars_cache(path: &Path, stars: &[Star3D]) -> Result<()> {
@@ -774,6 +951,7 @@ pub fn save_stars_cache(path: &Path, stars: &[Star3D]) -> Result<()> {
     buf.extend_from_slice(CACHE_MAGIC);
     buf.extend_from_slice(&(stars.len() as u32).to_le_bytes());
     for s in stars {
+        buf.extend_from_slice(&s.catalog_id.to_le_bytes());
         buf.extend_from_slice(&s.x.to_le_bytes());
         buf.extend_from_slice(&s.y.to_le_bytes());
         buf.extend_from_slice(&s.z.to_le_bytes());
@@ -813,17 +991,28 @@ pub fn load_stars_cache(path: &Path) -> Result<Vec<Star3D>> {
     let mut off = 8;
     for _ in 0..count {
         let f = |o: usize| f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-        let x = f(off);
-        let y = f(off + 4);
-        let z = f(off + 8);
-        let dist_pc = f(off + 12);
-        let plx_err_mas = f(off + 16);
-        let abs_mag = f(off + 20);
-        let g_mag = f(off + 24);
-        let bp_rp = f(off + 28);
-        let layer = bytes[off + 32];
+        let catalog_id = u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]);
+        let x = f(off + 8);
+        let y = f(off + 12);
+        let z = f(off + 16);
+        let dist_pc = f(off + 20);
+        let plx_err_mas = f(off + 24);
+        let abs_mag = f(off + 28);
+        let g_mag = f(off + 32);
+        let bp_rp = f(off + 36);
+        let layer = bytes[off + 40];
         off += STAR_RECORD_BYTES;
         out.push(Star3D {
+            catalog_id,
             x,
             y,
             z,
@@ -851,6 +1040,10 @@ fn parse_gaia_csv(csv: &str, layer: u8) -> Vec<Star3D> {
             continue;
         }
         let mut cols = line.split(',');
+        let catalog_id = cols
+            .next()
+            .and_then(|s| s.trim().trim_matches('"').parse::<u64>().ok())
+            .unwrap_or(0);
         let Some(ra) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
             continue;
         };
@@ -879,7 +1072,7 @@ fn parse_gaia_csv(csv: &str, layer: u8) -> Vec<Star3D> {
             continue;
         }
         out.push(Star3D::from_icrs(
-            ra, dec, dist_pc, plx_err, g_mag, bp_rp, layer,
+            catalog_id, ra, dec, dist_pc, plx_err, g_mag, bp_rp, layer,
         ));
     }
     out
@@ -899,7 +1092,8 @@ fn run_tap_query(client: &reqwest::blocking::Client, url: &str, adql: &str) -> R
         return Err(anyhow!("TAP {} returned HTTP {}", url, resp.status()));
     }
     let body = resp.text()?;
-    if !body.starts_with("ra,") && !body.starts_with("\"ra\"") {
+    let head = body.lines().next().unwrap_or("").to_ascii_lowercase();
+    if !head.contains("ra") || !head.contains("dec") {
         let snippet: String = body.chars().take(160).collect();
         return Err(anyhow!("Unexpected TAP response: {}", snippet));
     }
@@ -961,6 +1155,10 @@ fn parse_hipparcos_gavo_csv(csv: &str) -> Vec<Star3D> {
             continue;
         }
         let mut cols = line.split(',');
+        let hipno = cols
+            .next()
+            .and_then(|s| s.trim().trim_matches('"').parse::<u64>().ok())
+            .unwrap_or(0);
         let Some(ra) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
             continue;
         };
@@ -982,6 +1180,7 @@ fn parse_hipparcos_gavo_csv(csv: &str) -> Vec<Star3D> {
         let dist_pc = (1000.0 / plx_mas).clamp(0.5, 4500.0);
         let bp_rp = sptype_to_bp_rp(sptype);
         out.push(Star3D::from_icrs(
+            hipno,
             ra,
             dec,
             dist_pc,
@@ -1006,6 +1205,10 @@ fn parse_hipparcos_esa_csv(csv: &str) -> Vec<Star3D> {
             continue;
         }
         let mut cols = line.split(',');
+        let hipno = cols
+            .next()
+            .and_then(|s| s.trim().trim_matches('"').parse::<u64>().ok())
+            .unwrap_or(0);
         let Some(ra) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
             continue;
         };
@@ -1024,6 +1227,7 @@ fn parse_hipparcos_esa_csv(csv: &str) -> Vec<Star3D> {
         let dist_pc = (1000.0 / plx_mas).clamp(0.5, 4500.0);
         let bp_rp = (bv * 1.28).clamp(-0.5, 3.6);
         out.push(Star3D::from_icrs(
+            hipno,
             ra,
             dec,
             dist_pc,
@@ -1097,8 +1301,8 @@ pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Resul
         .build()?;
 
     if matches!(job, CatalogJobKind::HipparcosBright) {
-        let q_gavo = "SELECT ra, dec, parallax, e_parallax, vmag, sptype FROM hipparcos.main WHERE vmag < 5.0";
-        let q_esa = "SELECT ra, dec, plx, e_plx, hpmag, b_v FROM public.hipparcos_newreduction WHERE hpmag < 5.0";
+        let q_gavo = "SELECT hipno, ra, dec, parallax, e_parallax, vmag, sptype FROM hipparcos.main WHERE vmag < 5.0";
+        let q_esa = "SELECT hip, ra, dec, plx, e_plx, hpmag, b_v FROM public.hipparcos_newreduction WHERE hpmag < 5.0";
         let stars = match run_tap_query(&client, GAVO_TAP_URL, q_gavo) {
             Ok(csv) => parse_hipparcos_gavo_csv(&csv),
             Err(_) => {
@@ -1117,15 +1321,15 @@ pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Resul
         CatalogJobKind::HipparcosBright => unreachable!(),
         CatalogJobKind::AllSkyBright => {
             // IRSA is fastest for global magnitude-limited queries (~8s for ~76k stars)
-            let q_irsa = "SELECT ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE phot_g_mean_mag < 8.2 AND parallax > 0.1 AND parallax_over_error > 5";
-            let q_esa = "SELECT TOP 80000 ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE phot_g_mean_mag < 8.2 AND parallax > 0.1 AND parallax_over_error > 5";
+            let q_irsa = "SELECT source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE phot_g_mean_mag < 8.2 AND parallax > 0.1 AND parallax_over_error > 5";
+            let q_esa = "SELECT TOP 80000 source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE phot_g_mean_mag < 8.2 AND parallax > 0.1 AND parallax_over_error > 5";
             run_tap_query(&client, IRSA_TAP_URL, q_irsa)
                 .or_else(|_| run_tap_query(&client, ESA_TAP_URL, q_esa))?
         }
         CatalogJobKind::SolarNeighborhood => {
             // Strictly disjoint from AllSkyBright (G < 8.2) so zero nearby stars are double-drawn
-            let q_irsa = "SELECT ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE parallax >= 15.0 AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.2 AND phot_g_mean_mag < 12.5";
-            let q_esa = "SELECT TOP 35000 ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE parallax >= 15.0 AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.2 AND phot_g_mean_mag < 12.5";
+            let q_irsa = "SELECT source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE parallax >= 15.0 AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.2 AND phot_g_mean_mag < 12.5";
+            let q_esa = "SELECT TOP 35000 source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE parallax >= 15.0 AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.2 AND phot_g_mean_mag < 12.5";
             run_tap_query(&client, IRSA_TAP_URL, q_irsa)
                 .or_else(|_| run_tap_query(&client, ESA_TAP_URL, q_esa))?
         }
@@ -1137,11 +1341,11 @@ pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Resul
         } => {
             // ESA Gaia Q3C spatial index is super fast for cone searches (~5–12s); retry once on transient 503, then fallback to IRSA
             let q_esa = format!(
-                "SELECT TOP {} ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3})) AND parallax BETWEEN {:.3} AND {:.3} AND parallax_over_error > 5 AND phot_g_mean_mag < {:.2}",
+                "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3})) AND parallax BETWEEN {:.3} AND {:.3} AND parallax_over_error > 5 AND phot_g_mean_mag < {:.2}",
                 spec.max_rows, ra_deg, dec_deg, spec.radius_deg, spec.min_plx, spec.max_plx, spec.max_g
             );
             let q_irsa = format!(
-                "SELECT TOP {} ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3}))=1 AND parallax BETWEEN {:.3} AND {:.3} AND parallax_over_error > 5 AND phot_g_mean_mag < {:.2}",
+                "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3}))=1 AND parallax BETWEEN {:.3} AND {:.3} AND parallax_over_error > 5 AND phot_g_mean_mag < {:.2}",
                 spec.max_rows, ra_deg, dec_deg, spec.radius_deg, spec.min_plx, spec.max_plx, spec.max_g
             );
             run_tap_query(&client, ESA_TAP_URL, &q_esa)
@@ -1640,6 +1844,8 @@ pub struct Gaia3DState {
     pub landmarks: Vec<Landmark3D>,
     pub constellations: Vec<Constellation>,
     pub selected_landmark: Option<usize>,
+    /// Star pinned by clicking in 3D view (for easy inspection & clipboard copy).
+    pub selected_star: Option<Star3D>,
 
     /// Loaded star buckets keyed by dataset ID (`"curated"`, `"allsky"`, `"local"`, `"cone_m7"`, ...).
     pub datasets: HashMap<String, Vec<Star3D>>,
@@ -1682,6 +1888,7 @@ impl Gaia3DState {
             landmarks,
             constellations,
             selected_landmark: m7_idx,
+            selected_star: None,
             datasets,
             stars: Vec::new(),
             missing_bright_2d: Vec::new(),
@@ -2622,7 +2829,13 @@ pub fn render_gaia_3d_viewport(
         );
     }
 
-    // 5. Highlight hovered star gently + draw its crisp 3D radial parallax error bar with end caps
+    // 5. Highlight pinned star (gold reticle) & hovered star (cyan reticle + radial error bar)
+    if let Some(sel) = state.selected_star {
+        if let Some((sx, sy, _)) = view.project_f32(sel.x, sel.y, sel.z) {
+            let gold = egui::Color32::from_rgba_unmultiplied(255, 214, 96, 225);
+            cp.circle_stroke(egui::pos2(sx, sy), 9.5, egui::Stroke::new(1.3_f32, gold));
+        }
+    }
     if let Some((_, st, (ox, oy, oz))) = best_hover {
         stats.hovered_star = Some(st);
         if state.settings.error_bar_mode != ErrorBarMode::Off && st.plx_err_mas > 1e-6 && st.dist_pc > 0.05 {
@@ -3122,7 +3335,12 @@ fn draw_3d_hud(
         ));
     }
 
-    if let Some(st) = stats.hovered_star {
+    let active_star = stats
+        .hovered_star
+        .map(|s| (s, false))
+        .or_else(|| state.selected_star.map(|s| (s, true)));
+    if let Some((st, is_pinned)) = active_star {
+        let (ident, _) = st.identity_and_copy_text();
         let sigma = state.settings.error_bar_sigma;
         let (d_near, d_far) = st.dist_bounds_sigma(sigma);
         let unit_scale = if state.settings.use_light_years {
@@ -3147,16 +3365,23 @@ fn draw_3d_hud(
         } else {
             String::new()
         };
+        let prefix = if is_pinned { "📌" } else { "★" };
         lines.push((
             format!(
-                "Star: {}{}  |  G={:.2}  M_G={:.2}  BP-RP={:+.2}",
+                "{} {}  |  {}{}  |  G={:.2}  M_G={:.2}  BP-RP={:+.2}  [C: Copy]",
+                prefix,
+                ident,
                 state.settings.format_dist(st.dist_pc as f64),
                 err_txt,
                 st.g_mag,
                 st.abs_mag,
                 st.bp_rp,
             ),
-            egui::Color32::from_rgb(220, 232, 248),
+            if is_pinned {
+                egui::Color32::from_rgb(255, 224, 130)
+            } else {
+                egui::Color32::from_rgb(220, 236, 255)
+            },
         ));
     }
 
@@ -3185,7 +3410,7 @@ fn draw_3d_hud(
     }
 
     // Bottom-right subtle control hint
-    let hint = "Left-Drag: Orbit  •  Right/Shift-Drag: Pan  •  Scroll: Zoom  •  WASD/QE: Move  •  [P]: Error Bars  •  [V]: 2D Sky";
+    let hint = "Left-Drag: Orbit  •  Right/Shift-Drag: Pan  •  Scroll: Zoom  •  Click Star: Pin  •  [C]: Copy Star  •  [N]: Night-Sky  •  [V]: 2D";
     let g_hint = painter.layout_no_wrap(
         hint.to_string(),
         egui::FontId::proportional(10.5),
@@ -3219,9 +3444,9 @@ mod tests {
         assert!(pos.y > -30.0 && pos.y < -10.0, "M7 Y should be ~-20 pc, got {}", pos.y);
         assert!(pos.z > -30.0 && pos.z < -15.0, "M7 Z should be ~-22 pc, got {}", pos.z);
 
-        let m7_star = Star3D::from_icrs(m7.ra_deg, m7.dec_deg, 280.0, 0.04, 6.0, 0.05, LAYER_CONE);
-        let bg_bulge = Star3D::from_icrs(m7.ra_deg, m7.dec_deg, 1800.0, 0.06, 9.0, 1.4, LAYER_ALLSKY);
-        let fg_star = Star3D::from_icrs(m7.ra_deg, m7.dec_deg, 80.0, 0.02, 7.0, 0.8, LAYER_ALLSKY);
+        let m7_star = Star3D::from_icrs(4039978718000001, m7.ra_deg, m7.dec_deg, 280.0, 0.04, 6.0, 0.05, LAYER_CONE);
+        let bg_bulge = Star3D::from_icrs(4039978718000002, m7.ra_deg, m7.dec_deg, 1800.0, 0.06, 9.0, 1.4, LAYER_ALLSKY);
+        let fg_star = Star3D::from_icrs(4039978718000003, m7.ra_deg, m7.dec_deg, 80.0, 0.02, 7.0, 0.8, LAYER_ALLSKY);
 
         // Verify asymmetric 1σ radial parallax bounds on M7 star (ϖ ≈ 3.571 ± 0.04 mas -> ~±3.1 pc)
         let (dn, df) = m7_star.dist_bounds_sigma(1.0);
@@ -3237,7 +3462,7 @@ mod tests {
         assert!(!cfg.star_passes_cutoff(&fg_star, pos));
 
         // Focus sphere cutoff around M7 rejects a star at 280 pc on the opposite side of the sky
-        let opposite_280pc = Star3D::from_icrs(88.0, 34.0, 280.0, 0.04, 6.5, 0.4, LAYER_ALLSKY);
+        let opposite_280pc = Star3D::from_icrs(999, 88.0, 34.0, 280.0, 0.04, 6.5, 0.4, LAYER_ALLSKY);
         cfg.use_focus_cutoff = true;
         cfg.focus_radius_pc = 35.0;
         assert!(cfg.star_passes_cutoff(&m7_star, pos));
@@ -3252,8 +3477,8 @@ mod tests {
         assert!(red[0] > red[2], "Cool M star should be red-dominant: {:?}", red);
 
         let sample = vec![
-            Star3D::from_icrs(268.463, -34.793, 280.0, 0.042, 6.2, 0.05, LAYER_CONE),
-            Star3D::from_icrs(101.287, -16.716, 2.64, 1.34, -1.46, 0.0, LAYER_CURATED),
+            Star3D::from_icrs(4039978718123456, 268.463, -34.793, 280.0, 0.042, 6.2, 0.05, LAYER_CONE),
+            Star3D::from_icrs(32349, 101.287, -16.716, 2.64, 1.34, -1.46, 0.0, LAYER_CURATED),
         ];
         let tmp_path = std::env::temp_dir().join("gaia3d_unit_test_cache.bin");
         save_stars_cache(&tmp_path, &sample).expect("save cache");
@@ -3261,15 +3486,25 @@ mod tests {
         let _ = fs::remove_file(&tmp_path);
 
         assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].catalog_id, 4039978718123456);
+        assert_eq!(loaded[1].catalog_id, 32349);
         assert!((loaded[0].dist_pc - 280.0).abs() < 1e-3);
         assert!((loaded[0].plx_err_mas - 0.042).abs() < 1e-5);
         assert_eq!(loaded[0].layer, LAYER_CONE);
         assert!((loaded[1].g_mag - (-1.46)).abs() < 1e-4);
+
+        let (disp_gaia, copy_gaia) = loaded[0].identity_and_copy_text();
+        assert_eq!(disp_gaia, "Gaia DR3 4039978718123456");
+        assert_eq!(copy_gaia, "Gaia DR3 4039978718123456");
+
+        let (disp_sirius, copy_sirius) = loaded[1].identity_and_copy_text();
+        assert!(disp_sirius.contains("Sirius") && disp_sirius.contains("HIP 32349"), "got {}", disp_sirius);
+        assert_eq!(copy_sirius, "Sirius (HIP 32349)");
     }
 
     #[test]
     fn test_transverse_jitter_orthogonal_and_matches_sigma_r() {
-        let star = Star3D::from_icrs(268.463, -34.793, 280.0, 0.05, 11.0, 0.7, LAYER_CONE);
+        let star = Star3D::from_icrs(123456789, 268.463, -34.793, 280.0, 0.05, 11.0, 0.7, LAYER_CONE);
         let (dn, df) = star.dist_bounds_sigma(1.0);
         let sigma_r = 0.5 * (df - dn);
         let n = 4000usize;
@@ -3303,15 +3538,15 @@ mod tests {
         let mut st = Gaia3DState::new(Path::new("data"), None);
         st.datasets.insert(
             "allsky".to_string(),
-            vec![Star3D::from_icrs(10.0, 20.0, 50.0, 0.05, 3.8, 0.5, LAYER_ALLSKY)],
+            vec![Star3D::from_icrs(5550001, 10.0, 20.0, 50.0, 0.05, 3.8, 0.5, LAYER_ALLSKY)],
         );
         st.datasets.insert(
             "hipparcos".to_string(),
             vec![
                 // Same star as Gaia DR3 (shifted 10 arcsec by proper motion) -> should be deduplicated
-                Star3D::from_icrs(10.002, 20.001, 50.2, 0.4, 3.85, 0.5, LAYER_CURATED),
+                Star3D::from_icrs(1001, 10.002, 20.001, 50.2, 0.4, 3.85, 0.5, LAYER_CURATED),
                 // Sirius (not in Gaia DR3) -> must be kept in BOTH 3D and 2D patch!
-                Star3D::from_icrs(101.287, -16.716, 2.64, 1.34, -1.44, 0.0, LAYER_CURATED),
+                Star3D::from_icrs(32349, 101.287, -16.716, 2.64, 1.34, -1.44, 0.0, LAYER_CURATED),
             ],
         );
         st.rebuild_flat_stars();
