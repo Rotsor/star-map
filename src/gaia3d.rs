@@ -3474,9 +3474,7 @@ impl Gaia3DState {
             self.settings.show_landmarks = true;
             self.settings.minimal_landmarks = true;
             self.settings.always_show_sun = true;
-            self.settings.use_dist_cutoff = true;
-            self.settings.min_dist_pc = 235.0;
-            self.settings.max_dist_pc = 325.0;
+            self.settings.use_dist_cutoff = false;
             self.settings.use_focus_cutoff = true;
             self.settings.focus_radius_pc = 38.0;
         }
@@ -3544,14 +3542,13 @@ impl Gaia3DState {
             self.request_cluster_cone(idx);
             self.fly_to_landmark(idx, now);
             self.settings.show_m7_guide = true;
-            self.settings.use_dist_cutoff = true;
             if isolate_sphere {
-                self.settings.min_dist_pc = 235.0;
-                self.settings.max_dist_pc = 325.0;
+                self.settings.use_dist_cutoff = false;
                 self.settings.use_focus_cutoff = true;
                 self.settings.focus_radius_pc = 36.0;
             } else {
                 // Heliocentric shell around M7 (245–315 pc) strips Milky Way bulge & foreground!
+                self.settings.use_dist_cutoff = true;
                 self.settings.min_dist_pc = 245.0;
                 self.settings.max_dist_pc = 315.0;
                 self.settings.use_focus_cutoff = false;
