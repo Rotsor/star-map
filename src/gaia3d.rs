@@ -2459,8 +2459,35 @@ pub struct Gaia3DFrameStats {
     pub clickable_landmarks: Vec<(usize, egui::Rect)>,
 }
 
+/// Active 3D Gaia spatial cache backend (live-switchable in the 3D Catalogs panel for A/B comparison).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheBackend3D {
+    /// Option-A scale-invariant M_G tiered Cartesian octree (`T0..T5`: `640..20 pc`, `1.5 mag` steps).
+    TieredMg,
+    /// Legacy untiered `40 pc` Cartesian cache (`data/gaia3d/cells/c40_*.bin`, `115 pc` bubble).
+    Legacy40pc,
+}
+
+impl CacheBackend3D {
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            CacheBackend3D::TieredMg => "tiered",
+            CacheBackend3D::Legacy40pc => "legacy",
+        }
+    }
+
+    pub fn from_cli_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tiered" | "mg" | "new" => Some(CacheBackend3D::TieredMg),
+            "legacy" | "old" | "40pc" => Some(CacheBackend3D::Legacy40pc),
+            _ => None,
+        }
+    }
+}
+
 pub struct Gaia3DState {
     pub cache_dir: PathBuf,
+    pub cache_backend: CacheBackend3D,
     pub camera: Camera3D,
     pub animation: Option<Camera3DAnimation>,
     pub settings: Gaia3DSettings,
@@ -2504,6 +2531,18 @@ pub struct Gaia3DState {
     pub tiered_raw_rows_downloaded: usize,
     pub tiered_kept_rows: usize,
 
+    // Legacy 40 pc Cartesian cache backend (kept warm alongside TieredMg for 1-click A/B comparison!)
+    pub legacy_cell_queue: Vec<CellKey>,
+    pub legacy_unloaded_visible: Vec<(CellKey, bool)>,
+    pub legacy_batches_in_flight: HashSet<BatchKey>,
+    legacy_failed_until: HashMap<BatchKey, f64>,
+    legacy_truncated_batches: HashSet<BatchKey>,
+    legacy_cached_empty: HashSet<CellKey>,
+    legacy_known_disk_cells: HashSet<CellKey>,
+    pub legacy_inner_shell_done: bool,
+    pub legacy_mid_shell_done: bool,
+    pub legacy_cells_loaded_count: usize,
+
     pub last_stats: Gaia3DFrameStats,
 
     star_sprite: Option<egui::TextureHandle>,
@@ -2514,6 +2553,8 @@ pub struct Gaia3DState {
     rx: Receiver<FetchResult>,
     tiered_tx: Sender<TieredFetchMsg>,
     tiered_rx: Receiver<TieredFetchMsg>,
+    batch_tx: Sender<BatchFetchMsg>,
+    batch_rx: Receiver<BatchFetchMsg>,
     egui_ctx: Option<egui::Context>,
 }
 
@@ -2521,6 +2562,7 @@ impl Gaia3DState {
     pub fn new(data_root: &Path, egui_ctx: Option<egui::Context>) -> Self {
         let (tx, rx) = unbounded();
         let (tiered_tx, tiered_rx) = unbounded();
+        let (batch_tx, batch_rx) = unbounded();
         let landmarks = all_3d_landmarks();
         let constellations = all_constellations();
         let sun_idx = landmarks.iter().position(|l| l.id == "solar_system");
@@ -2538,9 +2580,22 @@ impl Gaia3DState {
                 }
             }
         }
+        let mut legacy_known_disk_cells = HashSet::new();
+        if let Ok(entries) = fs::read_dir(cache_dir.join("cells")) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(ck) = CellKey::from_cache_filename(name) {
+                        legacy_known_disk_cells.insert(ck);
+                    }
+                }
+            }
+        }
+        let legacy_inner_shell_done = cache_dir.join("cells").join(".inner_shell_220.done").exists();
+        let legacy_mid_shell_done = cache_dir.join("cells").join(".mid_shell_295.done").exists();
 
         let mut s = Self {
             cache_dir,
+            cache_backend: CacheBackend3D::TieredMg,
             camera: Camera3D::default(),
             animation: None,
             settings: Gaia3DSettings::default(),
@@ -2573,6 +2628,16 @@ impl Gaia3DState {
             batches_net_fetched: 0,
             tiered_raw_rows_downloaded: 0,
             tiered_kept_rows: 0,
+            legacy_cell_queue: Vec::new(),
+            legacy_unloaded_visible: Vec::new(),
+            legacy_batches_in_flight: HashSet::new(),
+            legacy_failed_until: HashMap::new(),
+            legacy_truncated_batches: HashSet::new(),
+            legacy_cached_empty: HashSet::new(),
+            legacy_known_disk_cells,
+            legacy_inner_shell_done,
+            legacy_mid_shell_done,
+            legacy_cells_loaded_count: 0,
             last_stats: Gaia3DFrameStats::default(),
             star_sprite: None,
             hdr_buf: Vec::new(),
@@ -2582,6 +2647,8 @@ impl Gaia3DState {
             rx,
             tiered_tx,
             tiered_rx,
+            batch_tx,
+            batch_rx,
             egui_ctx,
         };
         s.rebuild_flat_stars();
@@ -2614,36 +2681,211 @@ impl Gaia3DState {
     pub fn retry_failed(&mut self) {
         self.failed_messages.clear();
         self.tiered_failed_until.clear();
+        self.legacy_failed_until.clear();
         self.initialized = false;
         self.ensure_default_loaded();
     }
 
-    /// Total tiered M_G cubes permanently cached on disk in `data/gaia3d/tiered_cells/`.
+    /// Instantly switch between the new Tiered M_G octree (`tiered_cells/`) and Legacy 40 pc cache (`cells/`).
+    pub fn set_cache_backend(&mut self, backend: CacheBackend3D) {
+        if self.cache_backend == backend {
+            return;
+        }
+        self.cache_backend = backend;
+        self.last_cam_sig.0 = f64::NAN;
+        self.rebuild_flat_stars();
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Active backend's permanently cached cube count on disk.
     pub fn disk_cached_cells_count(&self) -> usize {
-        self.known_disk_cells.len()
+        match self.cache_backend {
+            CacheBackend3D::TieredMg => self.known_disk_cells.len(),
+            CacheBackend3D::Legacy40pc => self.legacy_known_disk_cells.len(),
+        }
     }
 
-    /// Active tiered fetch jobs currently running in the background.
+    pub fn active_ram_loaded_count(&self) -> usize {
+        match self.cache_backend {
+            CacheBackend3D::TieredMg => self.cells_loaded_count,
+            CacheBackend3D::Legacy40pc => self.legacy_cells_loaded_count,
+        }
+    }
+
+    pub fn active_unloaded_count(&self) -> usize {
+        match self.cache_backend {
+            CacheBackend3D::TieredMg => self.unloaded_visible_cells.len(),
+            CacheBackend3D::Legacy40pc => self.legacy_unloaded_visible.len(),
+        }
+    }
+
+    pub fn active_streaming_unloaded_count(&self) -> usize {
+        match self.cache_backend {
+            CacheBackend3D::TieredMg => self
+                .unloaded_visible_cells
+                .iter()
+                .filter(|(_, inf)| *inf)
+                .count(),
+            CacheBackend3D::Legacy40pc => self
+                .legacy_unloaded_visible
+                .iter()
+                .filter(|(_, inf)| *inf)
+                .count(),
+        }
+    }
+
+    pub fn active_queue_len(&self) -> usize {
+        match self.cache_backend {
+            CacheBackend3D::TieredMg => self.cell_queue.len(),
+            CacheBackend3D::Legacy40pc => self.legacy_cell_queue.len(),
+        }
+    }
+
+    /// Active network fetch jobs currently running for the selected backend.
     pub fn active_tiered_jobs_count(&self) -> usize {
-        self.tiered_jobs_in_flight.len()
+        match self.cache_backend {
+            CacheBackend3D::TieredMg => self.tiered_jobs_in_flight.len(),
+            CacheBackend3D::Legacy40pc => self.legacy_batches_in_flight.len(),
+        }
     }
 
-    /// Total tiered cubes covered by all in-flight jobs (1 per SingleCell, 8 per OriginOctant).
+    /// Total cubes covered by all in-flight jobs of the selected backend.
     pub fn in_flight_leaf_cells(&self) -> usize {
-        self.tiered_jobs_in_flight
-            .iter()
-            .map(|j| match j {
-                TieredFetchJob::SingleCell(_) => 1,
-                TieredFetchJob::OriginOctant(_) => 8,
-            })
-            .sum()
+        match self.cache_backend {
+            CacheBackend3D::TieredMg => self
+                .tiered_jobs_in_flight
+                .iter()
+                .map(|j| match j {
+                    TieredFetchJob::SingleCell(_) => 1,
+                    TieredFetchJob::OriginOctant(_) => 8,
+                })
+                .sum(),
+            CacheBackend3D::Legacy40pc => self
+                .legacy_batches_in_flight
+                .iter()
+                .map(|b| b.leaf_count())
+                .sum(),
+        }
     }
 
     pub fn set_offline_mode(&mut self, offline: bool) {
         self.offline_mode = offline;
         if offline {
             self.cell_queue.clear();
+            self.legacy_cell_queue.clear();
         }
+    }
+
+    /// Legacy 40 pc streaming bubble parameters (`(r_eye, r_pivot, pivot_weight)`), used ONLY when
+    /// `cache_backend == CacheBackend3D::Legacy40pc`.
+    pub fn legacy_streaming_bubble_radii(&self) -> (f64, f64, f64) {
+        let r_eye = 115.0_f64;
+        let t_piv = ((360.0 - self.camera.distance) / (360.0 - 260.0)).clamp(0.0, 1.0);
+        let pivot_weight = t_piv * t_piv * (3.0 - 2.0 * t_piv);
+        let r_pivot = if self.settings.use_focus_cutoff {
+            (self.settings.focus_radius_pc as f64 + CELL_HALF_PC).min(125.0)
+        } else {
+            (self.camera.distance * 0.65).clamp(55.0, 125.0)
+        };
+        (r_eye, r_pivot, pivot_weight)
+    }
+
+    fn choose_legacy_batch_for_cell(&self, cell: CellKey, now: f64) -> Option<BatchKey> {
+        if !self.legacy_inner_shell_done && BatchKey::cell_fits_inner_shell(cell) {
+            let shell = BatchKey::inner_shell();
+            let ok = !self.legacy_truncated_batches.contains(&shell)
+                && !self.legacy_failed_until.get(&shell).is_some_and(|&u| now < u)
+                && !self.legacy_batches_in_flight.iter().any(|&inf| inf.overlaps(shell));
+            if ok {
+                let mut uncached = 0usize;
+                for c in BatchKey::inner_shell_cells() {
+                    if !self.legacy_cached_empty.contains(&c)
+                        && !self.datasets.contains_key(&c.dataset_key())
+                        && !self.legacy_known_disk_cells.contains(&c)
+                    {
+                        uncached += 1;
+                        if uncached >= 4 {
+                            return Some(shell);
+                        }
+                    }
+                }
+            }
+        }
+        if !self.legacy_mid_shell_done && BatchKey::cell_fits_mid_shell(cell) {
+            let shell = BatchKey::mid_shell();
+            let ok = !self.legacy_truncated_batches.contains(&shell)
+                && !self.legacy_failed_until.get(&shell).is_some_and(|&u| now < u)
+                && !self.legacy_batches_in_flight.iter().any(|&inf| inf.overlaps(shell));
+            if ok {
+                let mut uncached = 0usize;
+                for c in BatchKey::mid_shell_cells() {
+                    if !self.legacy_cached_empty.contains(&c)
+                        && !self.datasets.contains_key(&c.dataset_key())
+                        && !self.legacy_known_disk_cells.contains(&c)
+                    {
+                        uncached += 1;
+                        if uncached >= 12 {
+                            return Some(shell);
+                        }
+                    }
+                }
+            }
+        }
+        for &span in &[8_i32, 4, 2, 1] {
+            let b = BatchKey::enclosing(cell, span);
+            if b.tap_bounding_query().is_none()
+                || self.legacy_truncated_batches.contains(&b)
+                || self.legacy_failed_until.get(&b).is_some_and(|&u| now < u)
+                || self.legacy_batches_in_flight.iter().any(|&inf| inf.overlaps(b))
+            {
+                continue;
+            }
+            if span > 1 {
+                let min_uncached = match span {
+                    8 => 24,
+                    4 => 6,
+                    _ => 2,
+                };
+                let mut uncached = 0usize;
+                for child in b.child_cells() {
+                    if self.legacy_cached_empty.contains(&child)
+                        || self.datasets.contains_key(&child.dataset_key())
+                        || self.legacy_known_disk_cells.contains(&child)
+                    {
+                        continue;
+                    }
+                    uncached += 1;
+                    if uncached >= min_uncached {
+                        break;
+                    }
+                }
+                if uncached < min_uncached {
+                    continue;
+                }
+            }
+            return Some(b);
+        }
+        None
+    }
+
+    fn launch_legacy_batch(&mut self, batch: BatchKey) {
+        if self.offline_mode {
+            return;
+        }
+        self.legacy_batches_in_flight.insert(batch);
+        self.failed_messages.remove(&batch.display_label());
+        let cache_dir = self.cache_dir.clone();
+        let tx = self.batch_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let res = fetch_spatial_batch(&cache_dir, batch).map_err(|e| e.to_string());
+            let _ = tx.send(BatchFetchMsg { batch, result: res });
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
     }
 
     fn launch_tiered_job(&mut self, job: TieredFetchJob) {
@@ -2664,15 +2906,219 @@ impl Gaia3DState {
         });
     }
 
-    /// Track unloaded visible tiered M_G cubes every frame (using exact inverse-square physics
-    /// `M_lo(tier) + 5*log10(d_cam_near) - 5 <= vis_lim` with ZERO arbitrary distance bubble!),
-    /// load disk-cached cubes immediately, and politely stream uncached cubes when online.
+    /// Dispatch per-frame streaming & unloaded-cube tracking to the selected 3D cache backend.
     pub fn update_visible_cell_streaming(&mut self, rect: egui::Rect, now: f64) {
         if !self.initialized {
             self.cell_queue.clear();
             self.unloaded_visible_cells.clear();
+            self.legacy_cell_queue.clear();
+            self.legacy_unloaded_visible.clear();
             return;
         }
+        match self.cache_backend {
+            CacheBackend3D::TieredMg => {
+                self.legacy_cell_queue.clear();
+                self.legacy_unloaded_visible.clear();
+                self.update_tiered_cell_streaming(rect, now);
+            }
+            CacheBackend3D::Legacy40pc => {
+                self.cell_queue.clear();
+                self.unloaded_visible_cells.clear();
+                self.update_legacy_cell_streaming(rect, now);
+            }
+        }
+    }
+
+    fn update_legacy_cell_streaming(&mut self, rect: egui::Rect, now: f64) {
+        let cam_sig = (
+            self.camera.target.x,
+            self.camera.target.y,
+            self.camera.target.z,
+            self.camera.distance,
+            self.camera.yaw,
+            self.camera.pitch,
+        );
+        let moved = self.last_cam_sig.0.is_nan()
+            || (cam_sig.0 - self.last_cam_sig.0).abs() > 0.25
+            || (cam_sig.1 - self.last_cam_sig.1).abs() > 0.25
+            || (cam_sig.2 - self.last_cam_sig.2).abs() > 0.25
+            || (cam_sig.3 - self.last_cam_sig.3).abs() > 0.25
+            || (cam_sig.4 - self.last_cam_sig.4).abs() > 0.005
+            || (cam_sig.5 - self.last_cam_sig.5).abs() > 0.005;
+        if moved || self.animation.is_some() {
+            self.last_cam_sig = cam_sig;
+            self.last_cam_move_time = now;
+            if !self.offline_mode && self.settings.stream_visible_cells {
+                if let Some(ctx) = &self.egui_ctx {
+                    ctx.request_repaint_after(Duration::from_millis(400));
+                }
+            }
+        }
+
+        let idle_s = now - self.last_cam_move_time;
+        let view = self.camera.build_view(rect);
+        let eye = view.eye;
+        let pivot = self.camera.target;
+        let vis_lim: f64 = if self.settings.realistic_photometry {
+            self.settings.limiting_mag() as f64 + 0.50
+        } else {
+            self.settings.viz_mag_limit as f64 + 0.70
+        };
+        let (r_eye, r_pivot, pivot_weight) = self.legacy_streaming_bubble_radii();
+        let mut candidates: HashSet<CellKey> = HashSet::new();
+        let mut add_box = |center: Vec3, radius_pc: f64| {
+            let ix0 = ((center.x - radius_pc) / CELL_SIZE_PC).floor() as i32;
+            let ix1 = ((center.x + radius_pc) / CELL_SIZE_PC).floor() as i32;
+            let iy0 = ((center.y - radius_pc) / CELL_SIZE_PC).floor() as i32;
+            let iy1 = ((center.y + radius_pc) / CELL_SIZE_PC).floor() as i32;
+            let iz0 = ((center.z - radius_pc) / CELL_SIZE_PC).floor() as i32;
+            let iz1 = ((center.z + radius_pc) / CELL_SIZE_PC).floor() as i32;
+            for ix in ix0..=ix1 {
+                for iy in iy0..=iy1 {
+                    for iz in iz0..=iz1 {
+                        candidates.insert(CellKey { ix, iy, iz });
+                    }
+                }
+            }
+        };
+        add_box(eye, r_eye + CELL_CIRCUMRADIUS_PC);
+        if pivot_weight > 0.001 {
+            add_box(pivot, r_pivot + CELL_CIRCUMRADIUS_PC);
+        }
+
+        let (min_d, max_d) = if self.settings.use_dist_cutoff {
+            (
+                self.settings.min_dist_pc as f64,
+                self.settings.max_dist_pc as f64,
+            )
+        } else {
+            (0.0, CELL_MAX_CENTER_DIST_PC + 500.0)
+        };
+        let focus_r = self.settings.focus_radius_pc as f64;
+
+        let mut ranked: Vec<(f64, CellKey, bool)> = Vec::new();
+        for cell in candidates {
+            if self.legacy_cached_empty.contains(&cell) || self.datasets.contains_key(&cell.dataset_key()) {
+                continue;
+            }
+            let Some(q) = cell.tap_bounding_query() else {
+                continue;
+            };
+            if q.d_far_pc < min_d || q.d_near_pc > max_d {
+                continue;
+            }
+            let center = cell.center_pc();
+            if self.settings.use_focus_cutoff && center.sub(pivot).norm() > focus_r + CELL_CIRCUMRADIUS_PC {
+                continue;
+            }
+            let d_eye = center.sub(eye).norm();
+            let d_pivot = center.sub(pivot).norm();
+            if d_eye > r_eye + CELL_CIRCUMRADIUS_PC
+                && !(pivot_weight > 0.001 && d_pivot <= r_pivot + CELL_CIRCUMRADIUS_PC)
+            {
+                continue;
+            }
+            if !view.sphere_in_frustum(center, CELL_CIRCUMRADIUS_PC) {
+                continue;
+            }
+            let d_sun = center.norm().max(1.0);
+            let d_cam_min = (d_eye - CELL_CIRCUMRADIUS_PC).max(1.0);
+            if 8.2 + 5.0 * (d_cam_min / d_sun).log10() >= vis_lim {
+                continue;
+            }
+            let in_flight = self
+                .legacy_batches_in_flight
+                .iter()
+                .any(|&b| b.contains_cell(cell));
+            let rel = center.sub(eye);
+            let fwd_cos = if d_eye > 1e-3 {
+                rel.dot(view.forward) / d_eye
+            } else {
+                1.0
+            };
+            ranked.push((d_pivot.min(d_eye) + (1.0 - fwd_cos.clamp(0.0, 1.0)) * 80.0, cell, in_flight));
+        }
+        ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut disk_loaded = 0usize;
+        let mut net_needed = Vec::new();
+        let mut unloaded_vis = Vec::new();
+        for &(_, cell, in_flight) in &ranked {
+            if self.legacy_known_disk_cells.contains(&cell) {
+                if disk_loaded < 32 {
+                    match load_stars_cache(&self.cache_dir.join(cell.cache_rel_path())) {
+                        Ok(stars) => {
+                            self.legacy_cells_loaded_count += 1;
+                            if stars.is_empty() {
+                                self.legacy_cached_empty.insert(cell);
+                            } else {
+                                self.datasets.insert(cell.dataset_key(), stars);
+                            }
+                            disk_loaded += 1;
+                        }
+                        Err(_) => {
+                            self.legacy_known_disk_cells.remove(&cell);
+                            unloaded_vis.push((cell, in_flight));
+                            if !in_flight {
+                                net_needed.push(cell);
+                            }
+                        }
+                    }
+                } else {
+                    unloaded_vis.push((cell, true));
+                }
+            } else {
+                unloaded_vis.push((cell, in_flight));
+                if !in_flight {
+                    net_needed.push(cell);
+                }
+            }
+        }
+        if disk_loaded > 0 {
+            self.rebuild_flat_stars();
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+        self.legacy_unloaded_visible = unloaded_vis;
+        if self.offline_mode || !self.settings.stream_visible_cells || moved || self.animation.is_some() {
+            self.legacy_cell_queue.clear();
+            return;
+        }
+        self.legacy_cell_queue = net_needed;
+        const MAX_CONCURRENT_BATCHES: usize = 4;
+        if !self.legacy_cell_queue.is_empty()
+            && self.legacy_batches_in_flight.len() < MAX_CONCURRENT_BATCHES
+        {
+            if idle_s >= 0.35 && (now - self.last_cell_launch_time) >= 0.30 {
+                if let Some(batch) = self
+                    .legacy_cell_queue
+                    .iter()
+                    .find_map(|&c| self.choose_legacy_batch_for_cell(c, now))
+                {
+                    self.last_cell_launch_time = now;
+                    self.launch_legacy_batch(batch);
+                    self.legacy_cell_queue.retain(|&c| !batch.contains_cell(c));
+                    for (c, inf) in &mut self.legacy_unloaded_visible {
+                        if batch.contains_cell(*c) {
+                            *inf = true;
+                        }
+                    }
+                    if !self.legacy_cell_queue.is_empty()
+                        && self.legacy_batches_in_flight.len() < MAX_CONCURRENT_BATCHES
+                    {
+                        if let Some(ctx) = &self.egui_ctx {
+                            ctx.request_repaint_after(Duration::from_millis(320));
+                        }
+                    }
+                }
+            } else if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+    }
+
+    fn update_tiered_cell_streaming(&mut self, rect: egui::Rect, now: f64) {
 
         let cam_sig = (
             self.camera.target.x,
@@ -3008,6 +3454,37 @@ impl Gaia3DState {
                 }
             }
         }
+        while let Ok(msg) = self.batch_rx.try_recv() {
+            self.legacy_batches_in_flight.remove(&msg.batch);
+            let lbl = msg.batch.display_label();
+            match msg.result {
+                Ok(BatchOutcome::TruncatedNeedsSplit) => {
+                    self.legacy_truncated_batches.insert(msg.batch);
+                    self.failed_messages.remove(&lbl);
+                    if let Some(ctx) = &self.egui_ctx {
+                        ctx.request_repaint();
+                    }
+                }
+                Ok(BatchOutcome::PopulatedDiskCells(cells)) => {
+                    self.failed_messages.remove(&lbl);
+                    if msg.batch.is_inner_shell() {
+                        self.legacy_inner_shell_done = true;
+                    } else if msg.batch.is_mid_shell() {
+                        self.legacy_mid_shell_done = true;
+                    }
+                    for cell in cells {
+                        self.legacy_known_disk_cells.insert(cell);
+                    }
+                    if let Some(ctx) = &self.egui_ctx {
+                        ctx.request_repaint();
+                    }
+                }
+                Err(e) => {
+                    self.legacy_failed_until.insert(msg.batch, now + 45.0);
+                    self.failed_messages.insert(lbl.clone(), format!("{}: {}", lbl, e));
+                }
+            }
+        }
         if changed {
             self.rebuild_flat_stars();
         }
@@ -3032,11 +3509,15 @@ impl Gaia3DState {
             }
         }
 
-        // 2. Lazily streamed Tiered M_G Cartesian cubes (`tcell_*`) and any legacy `cell_*` test datasets
+        // 2. Lazily streamed 3D spatial cells for the ACTIVE cache backend (`tcell_*` vs `cell_*`)
+        let prefix = match self.cache_backend {
+            CacheBackend3D::TieredMg => "tcell_",
+            CacheBackend3D::Legacy40pc => "cell_",
+        };
         let mut cell_keys: Vec<&String> = self
             .datasets
             .keys()
-            .filter(|k| k.starts_with("tcell_") || k.starts_with("cell_"))
+            .filter(|k| k.starts_with(prefix))
             .collect();
         cell_keys.sort();
         for k in cell_keys {
@@ -3905,11 +4386,11 @@ pub fn render_gaia_3d_viewport(
         }
     }
 
-    // 3b. Honest missing-data visualization inside unloaded visible 40 pc blocks
+    // 3b. Honest missing-data visualization inside unloaded visible cubes
     // (None / Translucent Hatched Cubes / Whole Cube '?' / Visible Parts '?' / Soft Fog of War).
-    stats.unloaded_blocks_visible = state.unloaded_visible_cells.len();
+    stats.unloaded_blocks_visible = state.active_unloaded_count();
     if state.settings.missing_viz_mode != MissingDataVizMode::Off
-        && !state.unloaded_visible_cells.is_empty()
+        && stats.unloaded_blocks_visible > 0
     {
         draw_unloaded_block_placeholders(ctx, &cp, &view, state, pivot);
     }
@@ -4139,6 +4620,66 @@ fn smoothstep_desc(outer: f64, inner: f64, x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Unified cube descriptor shared by all missing-data visualizers for BOTH `TieredMg` and `Legacy40pc`.
+#[derive(Clone, Copy)]
+struct UnloadedBox {
+    bounds: ((f64, f64), (f64, f64), (f64, f64)),
+    center: Vec3,
+    size_pc: f64,
+    seed: u64,
+    tier: Option<u8>,
+    brightest_app_mag: f64,
+    in_flight: bool,
+}
+
+fn collect_unloaded_boxes(state: &Gaia3DState, eye: Vec3) -> Vec<UnloadedBox> {
+    match state.cache_backend {
+        CacheBackend3D::TieredMg => state
+            .unloaded_visible_cells
+            .iter()
+            .map(|&(cell, in_flight)| UnloadedBox {
+                bounds: cell.bounds_pc(),
+                center: cell.center_pc(),
+                size_pc: cell.size_pc(),
+                seed: splitmix64(
+                    splitmix64(
+                        splitmix64(
+                            splitmix64(cell.tier as u64)
+                                ^ (cell.ix as i64 as u64).wrapping_mul(0x517cc1b727220a95),
+                        ) ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
+                    ) ^ (cell.iz as i64 as u64).wrapping_mul(0xbf58476d1ce4e5b9),
+                ),
+                tier: Some(cell.tier),
+                brightest_app_mag: cell.brightest_possible_app_mag_from(eye),
+                in_flight,
+            })
+            .collect(),
+        CacheBackend3D::Legacy40pc => state
+            .legacy_unloaded_visible
+            .iter()
+            .map(|&(cell, in_flight)| {
+                let center = cell.center_pc();
+                let d_eye = center.sub(eye).norm().max(1.0);
+                let d_sun = center.norm().max(1.0);
+                UnloadedBox {
+                    bounds: cell.bounds_pc(),
+                    center,
+                    size_pc: CELL_SIZE_PC,
+                    seed: splitmix64(
+                        splitmix64(
+                            splitmix64(cell.ix as i64 as u64)
+                                ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
+                        ) ^ (cell.iz as i64 as u64).wrapping_mul(0xbf58476d1ce4e5b9),
+                    ),
+                    tier: None,
+                    brightest_app_mag: 8.2 + 5.0 * (d_eye / d_sun).log10(),
+                    in_flight,
+                }
+            })
+            .collect(),
+    }
+}
+
 /// Dispatch unloaded-block missing-data visualization according to `settings.missing_viz_mode`.
 fn draw_unloaded_block_placeholders(
     ctx: &egui::Context,
@@ -4164,13 +4705,12 @@ fn draw_unloaded_block_placeholders(
     }
 }
 
-/// Mode 1: Translucent 3D hatched/tinted cubes showing exact unloaded tiered octree cube bounds
-/// (`640 / 320 / 160 / 80 / 40 / 20 pc` depending on the unloaded `M_G` tier!).
+/// Mode 1: Translucent 3D hatched/tinted cubes showing exact unloaded cube bounds.
 fn draw_missing_translucent_cubes(
     painter: &egui::Painter,
     view: &View3D,
     state: &Gaia3DState,
-    _pivot: Vec3,
+    pivot: Vec3,
 ) {
     const MAX_CUBES: usize = 160;
     let settings = &state.settings;
@@ -4182,13 +4722,12 @@ fn draw_missing_translucent_cubes(
     } else {
         settings.viz_mag_limit as f64 + 0.60
     };
+    let (r_eye, r_pivot, pivot_weight) = state.legacy_streaming_bubble_radii();
 
-    // Sort back-to-front so translucent faces alpha-blend cleanly
-    let mut ordered: Vec<(f64, TieredCellKey, bool)> = state
-        .unloaded_visible_cells
-        .iter()
+    let mut ordered: Vec<(f64, UnloadedBox)> = collect_unloaded_boxes(state, eye)
+        .into_iter()
         .take(MAX_CUBES)
-        .map(|&(cell, inf)| (cell.center_pc().sub(eye).norm(), cell, inf))
+        .map(|b| (b.center.sub(eye).norm(), b))
         .collect();
     ordered.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -4208,15 +4747,25 @@ fn draw_missing_translucent_cubes(
         ([1, 3, 7, 5], [1.0, 0.0, 0.0]),  // +X
     ];
 
-    for (_d_eye, cell, is_in_flight) in ordered {
-        let m_brightest = cell.brightest_possible_app_mag_from(eye);
-        let mag_fade = ((vis_lim - m_brightest) / 2.2).clamp(0.0, 1.0) as f32;
-        let strength = (mag_fade * opacity_mult).clamp(0.0, 1.4);
+    for (d_eye, bx) in ordered {
+        let bubble_fade = if bx.tier.is_some() {
+            1.0_f32
+        } else {
+            let w_eye = smoothstep_desc(r_eye, r_eye * 0.58, d_eye);
+            let w_piv = if pivot_weight > 0.001 {
+                pivot_weight * smoothstep_desc(r_pivot, r_pivot * 0.58, bx.center.sub(pivot).norm())
+            } else {
+                0.0
+            };
+            w_eye.max(w_piv) as f32
+        };
+        let mag_fade = ((vis_lim - bx.brightest_app_mag) / 2.2).clamp(0.0, 1.0) as f32;
+        let strength = (bubble_fade * mag_fade * opacity_mult).clamp(0.0, 1.4);
         if strength <= 0.015 {
             continue;
         }
-
-        let ((x0, x1), (y0, y1), (z0, z1)) = cell.bounds_pc();
+        let is_in_flight = bx.in_flight;
+        let ((x0, x1), (y0, y1), (z0, z1)) = bx.bounds;
         let corners_3d = [
             Vec3::new(x0, y0, z0),
             Vec3::new(x1, y0, z0),
@@ -4296,9 +4845,8 @@ fn draw_missing_translucent_cubes(
     }
 }
 
-/// Modes 2 & 3: Deterministic 3D `?` glyphs sampled in each unloaded tiered cube's TRUE `M_G` band!
-/// (`only_visible_parts = false` fills the cube broadly; `only_visible_parts = true` only draws `?`
-/// where a star from that tier's actual `[M_lo, M_hi)` band would exceed the active visibility limit!)
+/// Modes 2 & 3: Deterministic 3D `?` glyphs sampled inside each unloaded cube (works for BOTH
+/// `TieredMg` using the tier's true `[M_lo, M_hi)` band AND `Legacy40pc` using `G >= 8.2`!).
 fn draw_missing_question_marks(
     painter: &egui::Painter,
     view: &View3D,
@@ -4318,31 +4866,33 @@ fn draw_missing_question_marks(
     let max_d = settings.max_dist_pc;
     let use_focus = settings.use_focus_cutoff;
     let focus_r2 = settings.focus_radius_pc * settings.focus_radius_pc;
+    let (r_eye, r_pivot, pivot_weight) = state.legacy_streaming_bubble_radii();
+    let eye = view.eye;
     let rect = view.rect.expand(12.0);
+    let boxes = collect_unloaded_boxes(state, eye);
 
     let mut drawn = 0usize;
-    for &(cell, is_in_flight) in &state.unloaded_visible_cells {
+    for bx in boxes {
         if drawn >= MAX_GLYPHS {
             break;
         }
-        let spec = tier_spec(cell.tier);
-        let size = spec.size_pc;
-        let ((x0, _), (y0, _), (z0, _)) = cell.bounds_pc();
-        let base_seed = splitmix64(
-            splitmix64(
-                splitmix64(
-                    splitmix64(cell.tier as u64)
-                        ^ (cell.ix as i64 as u64).wrapping_mul(0x517cc1b727220a95),
-                ) ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
-            ) ^ (cell.iz as i64 as u64).wrapping_mul(0xbf58476d1ce4e5b9),
-        );
+        let is_in_flight = bx.in_flight;
+        let size = bx.size_pc;
+        let ((x0, _), (y0, _), (z0, _)) = bx.bounds;
+        let (min_sun_d, max_sun_d) = match bx.tier {
+            Some(t) => {
+                let sp = tier_spec(t);
+                (sp.min_sun_dist_pc as f32, sp.max_sun_dist_pc as f32)
+            }
+            None => (66.7_f32, 12_500.0_f32),
+        };
 
         let sample_count = if only_visible_parts { 14usize } else { 6usize };
         for k in 0..sample_count {
             if drawn >= MAX_GLYPHS {
                 break;
             }
-            let s = splitmix64(base_seed ^ (k as u64).wrapping_mul(0x517cc1b727220a95));
+            let s = splitmix64(bx.seed ^ (k as u64).wrapping_mul(0x517cc1b727220a95));
             let ux = hash_unit_f64(s.wrapping_add(0x9e3779b97f4a7c15));
             let uy = hash_unit_f64(s.wrapping_add(0xbf58476d1ce4e5b9));
             let uz = hash_unit_f64(s.wrapping_add(0x94d049bb133111eb));
@@ -4354,8 +4904,8 @@ fn draw_missing_question_marks(
             let pz = pz64 as f32;
 
             let d_sun = (px * px + py * py + pz * pz).sqrt();
-            if d_sun < spec.min_sun_dist_pc as f32
-                || d_sun > spec.max_sun_dist_pc as f32
+            if d_sun < min_sun_d
+                || d_sun > max_sun_d
                 || (settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d))
             {
                 continue;
@@ -4369,6 +4919,22 @@ fn draw_missing_question_marks(
                 }
             }
 
+            let bubble_fade = if bx.tier.is_some() {
+                1.0_f32
+            } else {
+                let pv = Vec3::new(px64, py64, pz64);
+                let w_eye = smoothstep_desc(r_eye, r_eye * 0.62, pv.sub(eye).norm());
+                let w_piv = if pivot_weight > 0.001 {
+                    pivot_weight * smoothstep_desc(r_pivot, r_pivot * 0.62, pv.sub(pivot).norm())
+                } else {
+                    0.0
+                };
+                w_eye.max(w_piv) as f32
+            };
+            if bubble_fade <= 0.004 {
+                continue;
+            }
+
             let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
                 continue;
             };
@@ -4377,20 +4943,24 @@ fn draw_missing_question_marks(
                 continue;
             }
 
-            // Sample true absolute magnitude M_G inside this tier's valid band at `d_sun`!
-            let dm_sun = 5.0 * d_sun.max(0.1).log10() - 5.0;
-            let m_lo_from_g82 = TIERED_MIN_G - dm_sun;
-            let m_hi_from_g152 = TIERED_MAX_G - dm_sun;
-            let m_lo_eff = spec
-                .mg_lo
-                .map_or(m_lo_from_g82.max(-5.5), |lo| (lo as f32).max(m_lo_from_g82));
-            let m_hi_eff = (spec.mg_hi as f32).min(m_hi_from_g152);
-            if m_hi_eff <= m_lo_eff + 0.01 {
-                continue;
-            }
             let u = hash_unit_f64(s.wrapping_add(0x2545f4914f6cdd1d)) as f32;
-            let sample_mg = m_lo_eff + (m_hi_eff - m_lo_eff) * u * u;
-            let app_mag = sample_mg + 5.0 * cz.max(0.05).log10() - 5.0;
+            let app_mag = if let Some(t) = bx.tier {
+                let spec = tier_spec(t);
+                let dm_sun = 5.0 * d_sun.max(0.1).log10() - 5.0;
+                let m_lo_from_g82 = TIERED_MIN_G - dm_sun;
+                let m_hi_from_g152 = TIERED_MAX_G - dm_sun;
+                let m_lo_eff = spec
+                    .mg_lo
+                    .map_or(m_lo_from_g82.max(-5.5), |lo| (lo as f32).max(m_lo_from_g82));
+                let m_hi_eff = (spec.mg_hi as f32).min(m_hi_from_g152);
+                if m_hi_eff <= m_lo_eff + 0.01 {
+                    continue;
+                }
+                let sample_mg = m_lo_eff + (m_hi_eff - m_lo_eff) * u * u;
+                sample_mg + 5.0 * cz.max(0.05).log10() - 5.0
+            } else {
+                (8.2 + 2.2 * u * u) + 5.0 * (cz.max(0.05) / d_sun).log10()
+            };
 
             let (font_px, alpha_u8) = if only_visible_parts {
                 let cutoff = if realistic { m_lim } else { settings.viz_mag_limit };
@@ -4399,7 +4969,7 @@ fn draw_missing_question_marks(
                     continue;
                 }
                 let vis_ramp = (excess / 1.8).clamp(0.0, 1.0);
-                let a = ((1.0 - (-0.55 * excess).exp()) * vis_ramp * opacity_mult * 195.0)
+                let a = ((1.0 - (-0.55 * excess).exp()) * vis_ramp * bubble_fade * opacity_mult * 195.0)
                     .round()
                     .clamp(0.0, 225.0) as u8;
                 let px_sz = (6.8 + 1.15 * excess * size_mult.sqrt()).clamp(6.8, 15.0);
@@ -4409,7 +4979,7 @@ fn draw_missing_question_marks(
                 if excess <= 0.0 {
                     continue;
                 }
-                let a = ((1.0 - (-0.42 * excess).exp()) * opacity_mult * 215.0)
+                let a = ((1.0 - (-0.42 * excess).exp()) * bubble_fade * opacity_mult * 215.0)
                     .round()
                     .clamp(0.0, 225.0) as u8;
                 let px_sz = (7.5 + 1.35 * excess).clamp(7.5, 16.0);
@@ -4423,6 +4993,7 @@ fn draw_missing_question_marks(
                 let lum = ((viz_lim + 0.5) - app_mag).clamp(0.2, 13.5);
                 let a = (((0.18 + 0.085 * lum) * brightness).clamp(0.08, 0.85)
                     * vis_fade
+                    * bubble_fade
                     * opacity_mult
                     * 255.0)
                     .round()
@@ -4451,7 +5022,7 @@ fn draw_missing_question_marks(
     }
 }
 
-/// Mode 4: Soft volumetric "Fog of War" mist clouds scaled to each unloaded tier's cube size.
+/// Mode 4: Soft volumetric "Fog of War" mist clouds scaled to each unloaded cube's size.
 fn draw_missing_fog_of_war(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -4475,31 +5046,31 @@ fn draw_missing_fog_of_war(
     let max_d = settings.max_dist_pc;
     let use_focus = settings.use_focus_cutoff;
     let focus_r2 = settings.focus_radius_pc * settings.focus_radius_pc;
+    let (r_eye, r_pivot, pivot_weight) = state.legacy_streaming_bubble_radii();
     let eye = view.eye;
     let focal = view.focal_px as f32;
     let rect = view.rect.expand(160.0);
+    let boxes = collect_unloaded_boxes(state, eye);
 
     let mut mesh = egui::Mesh::with_texture(sprite_id);
-    for &(cell, is_in_flight) in state.unloaded_visible_cells.iter().take(MAX_CELLS) {
-        let spec = tier_spec(cell.tier);
-        let size = spec.size_pc;
-        let m_brightest = cell.brightest_possible_app_mag_from(eye);
-        let mag_fade = ((cutoff - m_brightest) / 2.4).clamp(0.0, 1.0) as f32;
+    for bx in boxes.into_iter().take(MAX_CELLS) {
+        let is_in_flight = bx.in_flight;
+        let size = bx.size_pc;
+        let mag_fade = ((cutoff - bx.brightest_app_mag) / 2.4).clamp(0.0, 1.0) as f32;
         if mag_fade <= 0.01 {
             continue;
         }
-        let ((x0, _), (y0, _), (z0, _)) = cell.bounds_pc();
-        let base_seed = splitmix64(
-            splitmix64(
-                splitmix64(
-                    splitmix64(cell.tier as u64)
-                        ^ (cell.ix as i64 as u64).wrapping_mul(0x517cc1b727220a95),
-                ) ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
-            ) ^ (cell.iz as i64 as u64).wrapping_mul(0xbf58476d1ce4e5b9),
-        );
+        let ((x0, _), (y0, _), (z0, _)) = bx.bounds;
+        let (min_sun_d, max_sun_d) = match bx.tier {
+            Some(t) => {
+                let sp = tier_spec(t);
+                (sp.min_sun_dist_pc as f32, sp.max_sun_dist_pc as f32)
+            }
+            None => (66.7_f32, 12_500.0_f32),
+        };
 
         for k in 0..PUFFS_PER_CELL {
-            let s = splitmix64(base_seed ^ (k as u64).wrapping_mul(0x94d049bb133111eb));
+            let s = splitmix64(bx.seed ^ (k as u64).wrapping_mul(0x94d049bb133111eb));
             let ux = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0x9e3779b97f4a7c15));
             let uy = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0xbf58476d1ce4e5b9));
             let uz = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0x94d049bb133111eb));
@@ -4511,8 +5082,8 @@ fn draw_missing_fog_of_war(
             let pz = pz64 as f32;
 
             let d_sun = (px * px + py * py + pz * pz).sqrt();
-            if d_sun < spec.min_sun_dist_pc as f32
-                || d_sun > spec.max_sun_dist_pc as f32
+            if d_sun < min_sun_d
+                || d_sun > max_sun_d
                 || (settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d))
             {
                 continue;
@@ -4526,6 +5097,22 @@ fn draw_missing_fog_of_war(
                 }
             }
 
+            let bubble_fade = if bx.tier.is_some() {
+                1.0_f32
+            } else {
+                let pv = Vec3::new(px64, py64, pz64);
+                let w_eye = smoothstep_desc(r_eye, r_eye * 0.58, pv.sub(eye).norm());
+                let w_piv = if pivot_weight > 0.001 {
+                    pivot_weight * smoothstep_desc(r_pivot, r_pivot * 0.58, pv.sub(pivot).norm())
+                } else {
+                    0.0
+                };
+                w_eye.max(w_piv) as f32
+            };
+            if bubble_fade <= 0.005 {
+                continue;
+            }
+
             let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
                 continue;
             };
@@ -4534,7 +5121,7 @@ fn draw_missing_fog_of_war(
             }
 
             let rad = ((0.65 * size as f32) * focal / cz.max(5.0)).clamp(10.0, 150.0);
-            let alpha = (mag_fade * opacity_mult * 34.0)
+            let alpha = (bubble_fade * mag_fade * opacity_mult * 34.0)
                 .round()
                 .clamp(0.0, 88.0) as u8;
             if alpha == 0 {
@@ -5224,6 +5811,7 @@ mod tests {
         assert!(loaded.is_empty(), "Empty 0-star G3D3 cache must round-trip cleanly");
 
         let mut st = Gaia3DState::new(Path::new("data"), None);
+        st.cache_backend = CacheBackend3D::Legacy40pc;
         let m7_star = Star3D::from_icrs(900001, 268.463, -34.793, 280.0, 0.03, 10.5, 0.2, LAYER_CELL);
         let dup_star = Star3D::from_icrs(900001, 268.463, -34.793, 280.0, 0.03, 10.5, 0.2, LAYER_LOCAL);
         let cell_key = CellKey::from_pos(m7_star.pos()).dataset_key();
