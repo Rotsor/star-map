@@ -106,6 +106,7 @@ impl CellKey {
         format!("cells/c40_{}_{}_{}.bin", self.ix, self.iy, self.iz)
     }
 
+    #[allow(dead_code)]
     pub fn from_dataset_key(key: &str) -> Option<Self> {
         let rest = key.strip_prefix("cell_")?;
         let mut parts = rest.split('_');
@@ -392,7 +393,11 @@ fn fetch_spatial_batch(cache_dir: &Path, batch: BatchKey) -> Result<BatchOutcome
         return Ok(BatchOutcome::Populated(Vec::new()));
     };
 
-    let timeout_secs = if batch.span >= 4 { 65 } else { 45 };
+    let timeout_secs = match batch.span {
+        4 => 120,
+        2 => 80,
+        _ => 45,
+    };
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(timeout_secs))
