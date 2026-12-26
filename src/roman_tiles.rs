@@ -175,6 +175,8 @@ pub struct RomanTileManager {
     pub total_disk_hits: usize,
     pub total_errors: usize,
     pub recent_errors: VecDeque<NetworkErrorEntry>,
+    /// When true, serves cached local pyramids & disk DZI tiles but pauses all new network downloads.
+    pub offline_mode: bool,
 }
 
 impl RomanTileManager {
@@ -271,9 +273,27 @@ impl RomanTileManager {
             total_disk_hits: 0,
             total_errors: 0,
             recent_errors: VecDeque::new(),
+            offline_mode: false,
         };
         mgr.scan_existing_pyramids();
         mgr
+    }
+
+    pub fn set_offline_mode(&mut self, offline: bool) {
+        if self.offline_mode == offline {
+            return;
+        }
+        self.offline_mode = offline;
+        if offline {
+            self.queue_generation.fetch_add(1, Ordering::Relaxed);
+            let (lock, _) = &*self.pending_queue;
+            let mut q = lock.lock().unwrap();
+            for job in q.drain(..) {
+                self.in_flight.remove(&job.key);
+            }
+            self.queued_count = 0;
+            self.dzi_in_flight = 0;
+        }
     }
 
     /// Flush stale DZI/local tile queue, reset HTTP connection pool, and clear failure cooldowns.
@@ -682,6 +702,9 @@ impl RomanTileManager {
                 .join(target_id)
                 .join(format!("L{}", level))
                 .join(format!("{}_{}.{}", col, row, dzi.format));
+            if self.offline_mode && !path.exists() {
+                return None;
+            }
             let url = dzi.tile_url(level, col, row);
             let generation = self.queue_generation.load(Ordering::Relaxed);
             self.enqueue_tile_job(TileLoadJob {

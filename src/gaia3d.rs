@@ -106,6 +106,18 @@ impl CellKey {
         format!("cells/c40_{}_{}_{}.bin", self.ix, self.iy, self.iz)
     }
 
+    pub fn from_cache_filename(name: &str) -> Option<Self> {
+        let stem = name.strip_prefix("c40_")?.strip_suffix(".bin")?;
+        let mut parts = stem.split('_');
+        let ix = parts.next()?.parse::<i32>().ok()?;
+        let iy = parts.next()?.parse::<i32>().ok()?;
+        let iz = parts.next()?.parse::<i32>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self { ix, iy, iz })
+    }
+
     #[allow(dead_code)]
     pub fn from_dataset_key(key: &str) -> Option<Self> {
         let rest = key.strip_prefix("cell_")?;
@@ -2176,6 +2188,8 @@ pub struct Gaia3DSettings {
     pub clip_cones_to_sphere: bool,
     /// Lazily stream & permanently cache 40 pc Gaia DR3 3D voxels visible around the camera (up to 4 concurrent TAP workers).
     pub stream_visible_cells: bool,
+    /// Fill unloaded visible 40 pc voxels with magnitude-calibrated `?` markers indicating missing faint-star data.
+    pub show_missing_placeholders: bool,
 }
 
 impl Default for Gaia3DSettings {
@@ -2207,6 +2221,7 @@ impl Default for Gaia3DSettings {
             include_deep_cones: true,
             clip_cones_to_sphere: true,
             stream_visible_cells: true,
+            show_missing_placeholders: true,
         }
     }
 }
@@ -2268,6 +2283,7 @@ pub struct Gaia3DFrameStats {
     pub stars_in_cutoff: usize,
     pub stars_drawn: usize,
     pub landmarks_drawn: usize,
+    pub unloaded_blocks_visible: usize,
     pub hovered_star: Option<Star3D>,
     pub clickable_landmarks: Vec<(usize, egui::Rect)>,
 }
@@ -2297,14 +2313,19 @@ pub struct Gaia3DState {
     bright_patch_requested: bool,
 
     // Lazy in-app 3D octree-subtree batch streamer (up to 4 concurrent ESA TAP workers + permanent leaf cache)
+    pub offline_mode: bool,
     last_cam_sig: (f64, f64, f64, f64, f64, f64),
     last_cam_move_time: f64,
     pub cell_queue: Vec<CellKey>,
+    /// Unloaded visible 40 pc blocks in the current viewport (`(cell, is_currently_fetching)`), updated every frame!
+    pub unloaded_visible_cells: Vec<(CellKey, bool)>,
     pub batches_in_flight: HashSet<BatchKey>,
     last_cell_launch_time: f64,
     batch_failed_until: HashMap<BatchKey, f64>,
     truncated_batches: HashSet<BatchKey>,
     cached_empty_cells: HashSet<CellKey>,
+    /// In-memory index of `data/gaia3d/cells/c40_*.bin` files on disk (O(1) lookup, zero per-frame syscalls).
+    known_disk_cells: HashSet<CellKey>,
     pub cells_loaded_count: usize,
     pub cells_net_fetched: usize,
     pub cells_disk_hits: usize,
@@ -2333,8 +2354,20 @@ impl Gaia3DState {
         let mut datasets = HashMap::new();
         datasets.insert("curated".to_string(), curated_bright_stars());
 
+        let cache_dir = data_root.join("gaia3d");
+        let mut known_disk_cells = HashSet::new();
+        if let Ok(entries) = fs::read_dir(cache_dir.join("cells")) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(ck) = CellKey::from_cache_filename(name) {
+                        known_disk_cells.insert(ck);
+                    }
+                }
+            }
+        }
+
         let mut s = Self {
-            cache_dir: data_root.join("gaia3d"),
+            cache_dir,
             camera: Camera3D::default(),
             animation: None,
             settings: Gaia3DSettings::default(),
@@ -2350,14 +2383,17 @@ impl Gaia3DState {
             failed_messages: HashMap::new(),
             initialized: false,
             bright_patch_requested: false,
+            offline_mode: false,
             last_cam_sig: (f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0),
             last_cam_move_time: -10.0,
             cell_queue: Vec::new(),
+            unloaded_visible_cells: Vec::new(),
             batches_in_flight: HashSet::new(),
             last_cell_launch_time: -10.0,
             batch_failed_until: HashMap::new(),
             truncated_batches: HashSet::new(),
             cached_empty_cells: HashSet::new(),
+            known_disk_cells,
             cells_loaded_count: 0,
             cells_net_fetched: 0,
             cells_disk_hits: 0,
@@ -2469,12 +2505,11 @@ impl Gaia3DState {
                 for child in b.child_cells() {
                     if self.cached_empty_cells.contains(&child)
                         || self.datasets.contains_key(&child.dataset_key())
+                        || self.known_disk_cells.contains(&child)
                     {
                         continue;
                     }
-                    if !self.cache_dir.join(child.cache_rel_path()).exists() {
-                        uncached += 1;
-                    }
+                    uncached += 1;
                 }
                 let min_uncached = if span == 4 { 6 } else { 2 };
                 if uncached < min_uncached {
@@ -2486,7 +2521,17 @@ impl Gaia3DState {
         None
     }
 
+    pub fn set_offline_mode(&mut self, offline: bool) {
+        self.offline_mode = offline;
+        if offline {
+            self.cell_queue.clear();
+        }
+    }
+
     fn launch_spatial_batch(&mut self, batch: BatchKey) {
+        if self.offline_mode {
+            return;
+        }
         self.batches_in_flight.insert(batch);
         self.failed_messages.remove(&batch.display_label());
         let cache_dir = self.cache_dir.clone();
@@ -2501,11 +2546,12 @@ impl Gaia3DState {
         });
     }
 
-    /// Lazily load disk-cached 40 pc voxels immediately and stream uncached visible regions in
-    /// distance-adaptive octree batches (`1×1×1`, `2×2×2` = 8 cells, or `4×4×4` = 64 cells per ESA TAP query).
+    /// Track unloaded visible 40 pc voxels every frame (for honest `?` placeholders), load
+    /// disk-cached voxels immediately, and politely stream uncached octree batches when online.
     pub fn update_visible_cell_streaming(&mut self, rect: egui::Rect, now: f64) {
-        if !self.initialized || !self.settings.stream_visible_cells {
+        if !self.initialized {
             self.cell_queue.clear();
+            self.unloaded_visible_cells.clear();
             return;
         }
 
@@ -2527,26 +2573,19 @@ impl Gaia3DState {
         if moved || self.animation.is_some() {
             self.last_cam_sig = cam_sig;
             self.last_cam_move_time = now;
-            self.cell_queue.clear();
-            if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint_after(Duration::from_millis(400));
+            if !self.offline_mode && self.settings.stream_visible_cells {
+                if let Some(ctx) = &self.egui_ctx {
+                    ctx.request_repaint_after(Duration::from_millis(400));
+                }
             }
-            return;
         }
 
         let idle_s = now - self.last_cam_move_time;
-        if idle_s < 0.18 {
-            if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint_after(Duration::from_millis(180));
-            }
-            return;
-        }
-
         let view = self.camera.build_view(rect);
         let eye = view.eye;
         let pivot = self.camera.target;
 
-        // Visibility threshold: stream cells where allsky (G < 8.2) isn't already deep enough from our eye
+        // Visibility threshold: blocks where allsky (G < 8.2) isn't already deep enough from our eye
         let vis_lim: f64 = if self.settings.realistic_photometry {
             self.settings.limiting_mag() as f64 + 0.6
         } else {
@@ -2585,12 +2624,9 @@ impl Gaia3DState {
         let max_d = self.settings.max_dist_pc as f64;
         let focus_r = self.settings.focus_radius_pc as f64;
 
-        let mut ranked: Vec<(f64, CellKey)> = Vec::new();
+        let mut ranked: Vec<(f64, CellKey, bool)> = Vec::new();
         for cell in candidates {
             if self.cached_empty_cells.contains(&cell) {
-                continue;
-            }
-            if self.batches_in_flight.iter().any(|&b| b.contains_cell(cell)) {
                 continue;
             }
             let key = cell.dataset_key();
@@ -2621,6 +2657,7 @@ impl Gaia3DState {
                 continue;
             }
 
+            let in_flight = self.batches_in_flight.iter().any(|&b| b.contains_cell(cell));
             let d_pivot = center.sub(pivot).norm();
             let rel = center.sub(eye);
             let fwd_cos = if d_eye > 1e-3 {
@@ -2630,18 +2667,19 @@ impl Gaia3DState {
             };
             let center_penalty = (1.0 - fwd_cos.clamp(0.0, 1.0)) * 80.0;
             let score = d_pivot.min(d_eye) + center_penalty;
-            ranked.push((score, cell));
+            ranked.push((score, cell, in_flight));
         }
 
         ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-        // 1) Immediately load any disk-cached visible cells (up to 16/frame for zero UI hitch)
+        // 1) Immediately load any disk-cached visible cells (works offline too! zero syscalls via known_disk_cells)
         let mut disk_loaded = 0usize;
         let mut net_needed: Vec<CellKey> = Vec::new();
-        for &(_, cell) in &ranked {
-            let cache_path = self.cache_dir.join(cell.cache_rel_path());
-            if cache_path.exists() {
+        let mut unloaded_vis: Vec<(CellKey, bool)> = Vec::new();
+        for &(_, cell, in_flight) in &ranked {
+            if self.known_disk_cells.contains(&cell) {
                 if disk_loaded < 16 {
+                    let cache_path = self.cache_dir.join(cell.cache_rel_path());
                     match load_stars_cache(&cache_path) {
                         Ok(stars) => {
                             self.cells_disk_hits += 1;
@@ -2654,13 +2692,22 @@ impl Gaia3DState {
                             disk_loaded += 1;
                         }
                         Err(_) => {
-                            net_needed.push(cell);
+                            self.known_disk_cells.remove(&cell);
+                            unloaded_vis.push((cell, in_flight));
+                            if !in_flight {
+                                net_needed.push(cell);
+                            }
                         }
                     }
+                } else {
+                    // Still waiting for next frame's disk-read batch; mark as in-flight cyan briefly
+                    unloaded_vis.push((cell, true));
                 }
             } else {
-                // Keep TRUE uncached visible leaf count (no artificial 16-item truncation!)
-                net_needed.push(cell);
+                unloaded_vis.push((cell, in_flight));
+                if !in_flight {
+                    net_needed.push(cell);
+                }
             }
         }
         if disk_loaded > 0 {
@@ -2670,13 +2717,20 @@ impl Gaia3DState {
             }
         }
 
+        self.unloaded_visible_cells = unloaded_vis;
+
+        if self.offline_mode || !self.settings.stream_visible_cells || moved || self.animation.is_some()
+        {
+            self.cell_queue.clear();
+            return;
+        }
+
         self.cell_queue = net_needed;
 
         // 2) Polite concurrent octree-batch TAP fetch: wait >= 0.35s idle, up to 4 in-flight batches, 0.30s stagger
         const MAX_CONCURRENT_BATCHES: usize = 4;
         if !self.cell_queue.is_empty() && self.batches_in_flight.len() < MAX_CONCURRENT_BATCHES {
             if idle_s >= 0.35 && (now - self.last_cell_launch_time) >= 0.30 {
-                // Pick the highest-priority visible leaf that yields a launchable non-overlapping octree batch
                 let chosen = self
                     .cell_queue
                     .iter()
@@ -2684,8 +2738,13 @@ impl Gaia3DState {
                 if let Some(batch) = chosen {
                     self.last_cell_launch_time = now;
                     self.launch_spatial_batch(batch);
-                    // Remove covered cells from current queue display immediately
                     self.cell_queue.retain(|&c| !batch.contains_cell(c));
+                    // Immediately tint covered placeholders cyan
+                    for (c, inf) in &mut self.unloaded_visible_cells {
+                        if batch.contains_cell(*c) {
+                            *inf = true;
+                        }
+                    }
                     if !self.cell_queue.is_empty()
                         && self.batches_in_flight.len() < MAX_CONCURRENT_BATCHES
                     {
@@ -2714,6 +2773,9 @@ impl Gaia3DState {
                     return;
                 }
             }
+        }
+        if self.offline_mode {
+            return;
         }
 
         // Otherwise fetch asynchronously from IRSA/ESA Gaia DR3 TAP
@@ -2769,6 +2831,7 @@ impl Gaia3DState {
                     self.failed_messages.remove(&lbl);
                     self.batches_net_fetched += 1;
                     for (cell, stars) in leaves {
+                        self.known_disk_cells.insert(cell);
                         let key = cell.dataset_key();
                         if self.datasets.contains_key(&key)
                             || self.cached_empty_cells.contains(&cell)
@@ -3736,6 +3799,13 @@ pub fn render_gaia_3d_viewport(
         }
     }
 
+    // 3b. Honest missing-data placeholders (`?`) inside unloaded visible 40 pc blocks,
+    // sized & illuminated to match the apparent brightness of the missing faint stars (G >= 8.2).
+    stats.unloaded_blocks_visible = state.unloaded_visible_cells.len();
+    if state.settings.show_missing_placeholders && !state.unloaded_visible_cells.is_empty() {
+        draw_unloaded_block_placeholders(&cp, &view, state, pivot);
+    }
+
     // 4. Clean, non-noisy 3D landmarks (Solar System, M7, major nearby clusters)
     if state.settings.show_landmarks {
         draw_3d_landmarks(
@@ -3931,6 +4001,128 @@ fn draw_galactic_grid(painter: &egui::Painter, view: &View3D, settings: &Gaia3DS
             [p0, py],
             egui::Stroke::new(0.85_f32, egui::Color32::from_rgba_unmultiplied(95, 155, 225, 48)),
         );
+    }
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_unit_f64(seed: u64) -> f64 {
+    ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// Fill unloaded visible 40 pc voxels with deterministic 3D `?` glyphs whose size and brightness
+/// match the apparent magnitude of the missing faint stars (`G >= 8.2`) from the current camera eye.
+fn draw_unloaded_block_placeholders(
+    painter: &egui::Painter,
+    view: &View3D,
+    state: &Gaia3DState,
+    pivot: Vec3,
+) {
+    const SAMPLES_PER_CELL: usize = 6;
+    const DM_LEVELS: [f32; SAMPLES_PER_CELL] = [0.15, 0.55, 0.95, 1.35, 1.80, 2.25];
+    const MAX_GLYPHS: usize = 900;
+
+    let settings = &state.settings;
+    let realistic = settings.realistic_photometry;
+    let m_lim = settings.limiting_mag();
+    let brightness = settings.brightness;
+    let size_mult = settings.star_size;
+    let min_d = settings.min_dist_pc;
+    let max_d = settings.max_dist_pc;
+    let use_focus = settings.use_focus_cutoff;
+    let focus_r2 = settings.focus_radius_pc * settings.focus_radius_pc;
+    let rect = view.rect.expand(12.0);
+
+    let mut drawn = 0usize;
+    for &(cell, is_in_flight) in &state.unloaded_visible_cells {
+        if drawn >= MAX_GLYPHS {
+            break;
+        }
+        let ((x0, _), (y0, _), (z0, _)) = cell.bounds_pc();
+        let base_seed = ((cell.ix as i64 as u64).wrapping_mul(73856093))
+            ^ ((cell.iy as i64 as u64).wrapping_mul(19349663))
+            ^ ((cell.iz as i64 as u64).wrapping_mul(83492791));
+
+        for (k, &dm) in DM_LEVELS.iter().enumerate() {
+            if drawn >= MAX_GLYPHS {
+                break;
+            }
+            let s = base_seed.wrapping_add((k as u64).wrapping_mul(0x517cc1b727220a95));
+            let ux = 0.10 + 0.80 * hash_unit_f64(s ^ 1);
+            let uy = 0.10 + 0.80 * hash_unit_f64(s ^ 2);
+            let uz = 0.10 + 0.80 * hash_unit_f64(s ^ 3);
+            let px = (x0 + ux * CELL_SIZE_PC) as f32;
+            let py = (y0 + uy * CELL_SIZE_PC) as f32;
+            let pz = (z0 + uz * CELL_SIZE_PC) as f32;
+
+            let d_sun = (px * px + py * py + pz * pz).sqrt();
+            if d_sun < min_d || d_sun > max_d || d_sun < 66.7 {
+                continue;
+            }
+            if use_focus {
+                let dx = px - pivot.x as f32;
+                let dy = py - pivot.y as f32;
+                let dz = pz - pivot.z as f32;
+                if dx * dx + dy * dy + dz * dz > focus_r2 {
+                    continue;
+                }
+            }
+
+            let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
+                continue;
+            };
+            let pos = egui::pos2(sx, sy);
+            if !rect.contains(pos) {
+                continue;
+            }
+
+            // Apparent magnitude of a missing star (`G = 8.2 + dm`) as seen from the 3D camera eye
+            let app_mag = (8.2 + dm) + 5.0 * (cz.max(0.05) / d_sun).log10();
+
+            let (font_px, alpha_u8) = if realistic {
+                let excess = (m_lim + 0.35) - app_mag;
+                if excess <= 0.0 {
+                    continue;
+                }
+                let a = ((1.0 - (-0.42 * excess).exp()) * 215.0).round().clamp(14.0, 215.0) as u8;
+                let px_sz = (7.5 + 1.35 * excess).clamp(7.5, 16.0);
+                (px_sz, a)
+            } else {
+                let vis_fade = ((11.6 - app_mag) / 2.2).clamp(0.0, 1.0);
+                if vis_fade <= 0.03 {
+                    continue;
+                }
+                let lum = (11.5 - app_mag).clamp(0.2, 13.5);
+                let a = (((0.18 + 0.085 * lum) * brightness).clamp(0.08, 0.85) * vis_fade * 255.0)
+                    .round()
+                    .clamp(12.0, 220.0) as u8;
+                let px_sz = (7.2 + 0.72 * lum * size_mult).clamp(7.2, 15.5);
+                (px_sz, a)
+            };
+
+            let col = if is_in_flight {
+                // Actively streaming right now: cool cyan `?`
+                egui::Color32::from_rgba_unmultiplied(110, 215, 255, alpha_u8)
+            } else {
+                // Unloaded / offline / paused: warm amber `?` clearly flagging missing data
+                egui::Color32::from_rgba_unmultiplied(255, 198, 108, alpha_u8)
+            };
+            painter.text(
+                pos,
+                egui::Align2::CENTER_CENTER,
+                "?",
+                egui::FontId::monospace(font_px),
+                col,
+            );
+            drawn += 1;
+        }
     }
 }
 
@@ -4675,5 +4867,48 @@ mod tests {
         st.truncated_batches.insert(chosen2);
         let chosen1 = st.choose_batch_for_cell(m6_cell, 10.0).unwrap();
         assert_eq!(chosen1.span, 1);
+    }
+
+    #[test]
+    fn test_offline_mode_tracks_unloaded_blocks_without_network_fetches() {
+        assert_eq!(
+            CellKey::from_cache_filename("c40_-10_7_1.bin"),
+            Some(CellKey {
+                ix: -10,
+                iy: 7,
+                iz: 1
+            })
+        );
+        assert_eq!(CellKey::from_cache_filename("other.bin"), None);
+
+        let mut st = Gaia3DState::new(Path::new("__nonexistent_offline_test__"), None);
+        st.initialized = true;
+        st.set_offline_mode(true);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+
+        // 1. Flying near M7 (~280 pc) while offline: must flag unloaded blocks ('?') & launch ZERO batches
+        st.camera.target = Vec3::new(278.4, -20.2, -21.9);
+        st.camera.distance = 65.0;
+        st.update_visible_cell_streaming(rect, 1.0);
+        st.update_visible_cell_streaming(rect, 2.0);
+        assert!(
+            !st.unloaded_visible_cells.is_empty(),
+            "Unloaded 40 pc blocks around M7 must be flagged for '?' placeholders while offline"
+        );
+        assert!(
+            st.batches_in_flight.is_empty(),
+            "Offline mode must never launch network TAP batches"
+        );
+
+        // 2. View from Earth at 0.0 EV (naked eye): allsky G < 8.2 already covers every visible star -> ZERO '?' blocks!
+        st.apply_preset_view_from_earth(2.0);
+        st.animation = None;
+        st.camera.target = Vec3::new(0.0, 0.0, 0.0);
+        st.camera.distance = 0.02;
+        st.update_visible_cell_streaming(rect, 3.0);
+        assert!(
+            st.unloaded_visible_cells.is_empty(),
+            "View from Earth at 0.0 EV needs no unloaded blocks (allsky G<8.2 covers m_lim=6.5)"
+        );
     }
 }

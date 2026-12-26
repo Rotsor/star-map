@@ -89,6 +89,8 @@ pub struct StarMapApp {
 
     view_mode: ViewMode,
     gaia3d: Gaia3DState,
+    /// Global offline / pause-all-downloads mode (serves disk cache only across 2D HiPS, DZI, and 3D Gaia).
+    offline_mode: bool,
 
     // Sidebar & diagnostics window state
     sidebar_open: bool,
@@ -187,6 +189,7 @@ impl StarMapApp {
             cursor_radec: None,
             view_mode: ViewMode::Sky2D,
             gaia3d,
+            offline_mode: false,
             sidebar_open: true,
             active_tab: SidebarTab::Layers,
             pic_filter: PictureFilter::All,
@@ -209,6 +212,21 @@ impl StarMapApp {
     pub fn enter_3d_mode(&mut self) {
         self.view_mode = ViewMode::Gaia3D;
         self.gaia3d.ensure_default_loaded();
+    }
+
+    pub fn set_offline_mode(&mut self, offline: bool, now: f64) {
+        self.offline_mode = offline;
+        self.hips.set_offline_mode(offline);
+        self.roman.set_offline_mode(offline);
+        self.gaia3d.set_offline_mode(offline);
+        self.toast_msg = Some((
+            if offline {
+                "⏸ All network downloads paused (Offline mode — disk cache only)".to_string()
+            } else {
+                "▶ Network downloads resumed".to_string()
+            },
+            now + 2.8,
+        ));
     }
 
     /// Format the current viewport + survey + overlay state as a compact copyable config string.
@@ -1105,6 +1123,8 @@ impl StarMapApp {
                 }
                 ui.toggle_value(&mut self.gaia3d.settings.stream_visible_cells, "Live 3D Stream")
                     .on_hover_text("Lazily stream & permanently cache 40 pc Gaia DR3 voxels in adaptive octree batches (1×1×1, 2×2×2 = 8 cells, or 4×4×4 = 64 cells per ESA TAP query)");
+                ui.toggle_value(&mut self.gaia3d.settings.show_missing_placeholders, "Missing ?")
+                    .on_hover_text("Fill unloaded visible 40 pc blocks with magnitude-calibrated '?' markers showing where faint star data (G >= 8.2) is missing");
             });
         });
 
@@ -1219,18 +1239,23 @@ impl StarMapApp {
                     {
                         self.gaia3d.retry_failed();
                     }
-                    let pause_lbl = if self.gaia3d.settings.stream_visible_cells {
-                        "⏸ Pause"
+                    let pause_lbl = if self.offline_mode {
+                        "▶ Resume Net"
                     } else {
-                        "▶ Resume"
+                        "⏸ Pause All"
                     };
                     if ui
-                        .small_button(pause_lbl)
-                        .on_hover_text("Pause or resume automatic 3D Gaia voxel streaming")
+                        .small_button(
+                            egui::RichText::new(pause_lbl).color(if self.offline_mode {
+                                egui::Color32::from_rgb(255, 198, 102)
+                            } else {
+                                egui::Color32::from_rgb(190, 210, 235)
+                            }),
+                        )
+                        .on_hover_text("Pause or resume ALL network downloads across 2D & 3D (offline test mode — disk cache still loads)")
                         .clicked()
                     {
-                        self.gaia3d.settings.stream_visible_cells =
-                            !self.gaia3d.settings.stream_visible_cells;
+                        self.set_offline_mode(!self.offline_mode, now);
                     }
                 });
             });
@@ -1249,7 +1274,15 @@ impl StarMapApp {
             );
             let active_batches = self.gaia3d.batches_in_flight.len();
             let active_leaves = self.gaia3d.in_flight_leaf_cells();
-            let cell_status = if active_batches > 0 {
+            let missing_vis = self.gaia3d.unloaded_visible_cells.len();
+            let cell_status = if self.offline_mode {
+                format!(
+                    "⏸ OFFLINE • {} unloaded visible blocks ('?') • {} loaded ({} disk)",
+                    missing_vis,
+                    self.gaia3d.cells_loaded_count,
+                    self.gaia3d.cells_disk_hits,
+                )
+            } else if active_batches > 0 {
                 format!(
                     "⏳ {}/4 batches ({} cells) • {} rem • {} loaded ({} disk / {} net in {} req)",
                     active_batches,
@@ -1269,6 +1302,13 @@ impl StarMapApp {
                     self.gaia3d.cells_net_fetched,
                     self.gaia3d.batches_net_fetched,
                 )
+            } else if missing_vis > 0 {
+                format!(
+                    "⚠ {} unloaded visible blocks ('?') • {} loaded ({} disk)",
+                    missing_vis,
+                    self.gaia3d.cells_loaded_count,
+                    self.gaia3d.cells_disk_hits,
+                )
             } else {
                 format!(
                     "3D Octree Cache (40 pc): {} loaded ({} disk / {} net in {} req)",
@@ -1282,8 +1322,12 @@ impl StarMapApp {
                 egui::RichText::new(cell_status)
                     .monospace()
                     .size(9.5)
-                    .color(if active_batches > 0 {
+                    .color(if self.offline_mode {
+                        egui::Color32::from_rgb(255, 196, 102)
+                    } else if active_batches > 0 {
                         egui::Color32::from_rgb(120, 225, 255)
+                    } else if missing_vis > 0 {
+                        egui::Color32::from_rgb(255, 196, 102)
                     } else {
                         egui::Color32::from_rgb(135, 195, 165)
                     }),
@@ -2248,6 +2292,7 @@ impl StarMapApp {
         let mut do_retry_404 = false;
         let mut do_cancel_all_dl = false;
         let mut do_clear_log = false;
+        let mut do_toggle_offline = false;
         let mut cancel_dl_id: Option<String> = None;
 
         egui::Window::new("🌐 Network Diagnostics & Retry")
@@ -2258,6 +2303,22 @@ impl StarMapApp {
             .show(ctx, |ui| {
                 // Top quick-action bar
                 ui.horizontal_wrapped(|ui| {
+                    let off_lbl = if self.offline_mode {
+                        "▶ Resume All Downloads (Offline)"
+                    } else {
+                        "⏸ Pause All Downloads (Offline Mode)"
+                    };
+                    if ui
+                        .button(egui::RichText::new(off_lbl).color(if self.offline_mode {
+                            egui::Color32::from_rgb(255, 198, 102)
+                        } else {
+                            egui::Color32::from_rgb(200, 220, 240)
+                        }))
+                        .on_hover_text("Pause all network fetches across 2D HiPS, DZI, and 3D Gaia to test offline/unloaded behavior while keeping disk cache active")
+                        .clicked()
+                    {
+                        do_toggle_offline = true;
+                    }
                     if ui
                         .button("↻ Retry & Reset Connections")
                         .on_hover_text(
@@ -2440,6 +2501,9 @@ impl StarMapApp {
             });
 
         self.network_panel_open = open;
+        if do_toggle_offline {
+            self.set_offline_mode(!self.offline_mode, now);
+        }
         if do_retry {
             self.reset_all_network(false, now);
         }
@@ -2598,38 +2662,70 @@ impl eframe::App for StarMapApp {
                         );
                         let active_batches = self.gaia3d.batches_in_flight.len();
                         let active_leaves = self.gaia3d.in_flight_leaf_cells();
-                        if active_batches > 0
-                            || !self.gaia3d.cell_queue.is_empty()
-                            || self.gaia3d.cells_loaded_count > 0
-                        {
-                            ui.separator();
-                            let (txt, col) = if active_batches > 0 {
-                                (
-                                    format!(
-                                        "⏳ 3D Octree: {}/4 req ({} cells) / {} rem • {} cached",
-                                        active_batches,
-                                        active_leaves,
-                                        self.gaia3d.cell_queue.len(),
-                                        self.gaia3d.cells_loaded_count
-                                    ),
-                                    egui::Color32::from_rgb(120, 225, 255),
-                                )
-                            } else if !self.gaia3d.cell_queue.is_empty() {
-                                (
-                                    format!(
-                                        "⏳ 3D Octree: {} rem • {} cached",
-                                        self.gaia3d.cell_queue.len(),
-                                        self.gaia3d.cells_loaded_count
-                                    ),
-                                    egui::Color32::from_rgb(155, 210, 240),
-                                )
+                        let missing_vis = self.gaia3d.unloaded_visible_cells.len();
+                        let mut toggle_offline_3d = false;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (btn_txt, btn_col) = if self.offline_mode {
+                                ("⏸ OFFLINE", egui::Color32::from_rgb(255, 198, 102))
                             } else {
-                                (
-                                    format!("✓ {} 3D cells", self.gaia3d.cells_loaded_count),
-                                    egui::Color32::from_rgb(125, 205, 160),
-                                )
+                                ("⏸ Pause Net", egui::Color32::from_rgb(165, 185, 210))
                             };
-                            ui.label(egui::RichText::new(txt).monospace().size(10.5).color(col));
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(btn_txt)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(btn_col),
+                                    )
+                                    .selected(self.offline_mode),
+                                )
+                                .on_hover_text("Pause or resume ALL network downloads across 2D & 3D (offline test mode — disk cache still loads)")
+                                .clicked()
+                            {
+                                toggle_offline_3d = true;
+                            }
+
+                            if self.offline_mode || active_batches > 0 || missing_vis > 0 || self.gaia3d.cells_loaded_count > 0 {
+                                ui.separator();
+                                let (txt, col) = if self.offline_mode {
+                                    (
+                                        format!(
+                                            "⚠ {} missing blocks ('?') • {} cached",
+                                            missing_vis, self.gaia3d.cells_loaded_count
+                                        ),
+                                        egui::Color32::from_rgb(255, 198, 102),
+                                    )
+                                } else if active_batches > 0 {
+                                    (
+                                        format!(
+                                            "⏳ 3D Octree: {}/4 req ({} cells) / {} rem • {} cached",
+                                            active_batches,
+                                            active_leaves,
+                                            self.gaia3d.cell_queue.len(),
+                                            self.gaia3d.cells_loaded_count
+                                        ),
+                                        egui::Color32::from_rgb(120, 225, 255),
+                                    )
+                                } else if missing_vis > 0 {
+                                    (
+                                        format!(
+                                            "⚠ {} missing blocks ('?') • {} cached",
+                                            missing_vis, self.gaia3d.cells_loaded_count
+                                        ),
+                                        egui::Color32::from_rgb(255, 198, 102),
+                                    )
+                                } else {
+                                    (
+                                        format!("✓ {} 3D cells", self.gaia3d.cells_loaded_count),
+                                        egui::Color32::from_rgb(125, 205, 160),
+                                    )
+                                };
+                                ui.label(egui::RichText::new(txt).monospace().size(10.5).color(col));
+                            }
+                        });
+                        if toggle_offline_3d {
+                            self.set_offline_mode(!self.offline_mode, now);
                         }
                         return;
                     }
@@ -2729,7 +2825,29 @@ impl eframe::App for StarMapApp {
                     ui.label(egui::RichText::new(mode_text).strong().size(11.0).color(mode_col));
 
                     let mut trigger_quick_retry = false;
+                    let mut trigger_toggle_offline = false;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (off_txt, off_col) = if self.offline_mode {
+                            ("⏸ OFFLINE", egui::Color32::from_rgb(255, 198, 102))
+                        } else {
+                            ("⏸ Pause Net", egui::Color32::from_rgb(165, 185, 210))
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(off_txt)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(off_col),
+                                )
+                                .selected(self.offline_mode),
+                            )
+                            .on_hover_text("Pause or resume ALL network downloads across 2D & 3D (offline test mode)")
+                            .clicked()
+                        {
+                            trigger_toggle_offline = true;
+                        }
+
                         let active_w =
                             self.hips.active_worker_count + self.roman.active_worker_count;
                         let queued_w = self.hips.queued_count + self.roman.queued_count;
@@ -2795,6 +2913,9 @@ impl eframe::App for StarMapApp {
                             .color(egui::Color32::from_rgb(140, 155, 180)),
                         );
                     });
+                    if trigger_toggle_offline {
+                        self.set_offline_mode(!self.offline_mode, now);
+                    }
                     if trigger_quick_retry {
                         self.reset_all_network(false, now);
                     }

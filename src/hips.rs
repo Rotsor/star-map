@@ -179,6 +179,8 @@ pub struct HipsManager {
     pub in_flight_count: usize,
     pub queued_count: usize,
     pub active_worker_count: usize,
+    /// When true, serves already-cached disk tiles normally but pauses all new network HTTP fetches.
+    pub offline_mode: bool,
 }
 
 impl HipsManager {
@@ -279,6 +281,24 @@ impl HipsManager {
             in_flight_count: 0,
             queued_count: 0,
             active_worker_count: 0,
+            offline_mode: false,
+        }
+    }
+
+    pub fn set_offline_mode(&mut self, offline: bool) {
+        if self.offline_mode == offline {
+            return;
+        }
+        self.offline_mode = offline;
+        if offline {
+            // Flush queued network jobs immediately while preserving disk cache
+            self.queue_generation.fetch_add(1, Ordering::Relaxed);
+            let (lock, _) = &*self.pending_queue;
+            let mut q = lock.lock().unwrap();
+            for job in q.drain(..) {
+                self.in_flight.remove(&job.key);
+            }
+            self.queued_count = 0;
         }
     }
 
@@ -715,6 +735,17 @@ impl HipsManager {
                 FetchKind::Image { url, cache_path }
             }
         };
+
+        if self.offline_mode {
+            let on_disk = match &kind {
+                FetchKind::Image { cache_path, .. } => cache_path.exists(),
+                FetchKind::FitsScalar { cache_path, .. } => cache_path.exists(),
+                FetchKind::FitsRgb { cache_paths, .. } => cache_paths.iter().all(|p| p.exists()),
+            };
+            if !on_disk {
+                return;
+            }
+        }
 
         let generation = self.queue_generation.load(Ordering::Relaxed);
         let (lock, cvar) = &*self.pending_queue;
