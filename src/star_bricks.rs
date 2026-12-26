@@ -11,11 +11,12 @@
 use crate::gaia3d::{
     load_stars_cache, save_stars_cache, CacheBackend3D, CellKey, Gaia3DSettings, Star3D,
 };
-use crate::gaia_hpx_tiered::{filter_stars_for_tiered_cell, HpxTieredKey};
-use crate::gaia_tiered::{TieredCellKey, NUM_TIERS};
+use crate::gaia_boxes::{BoxKey, NUM_BOX_TIERS};
+use crate::gaia_hpx_tiered::filter_stars_for_tiered_cell;
+use crate::gaia_tiered::TieredCellKey;
 use crate::wcs::Vec3;
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -36,7 +37,9 @@ pub fn sort_brightest_first(stars: &mut [Star3D]) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BrickKey {
-    Hpx(HpxTieredKey),
+    Box(BoxKey),
+    /// Those stars of a box that is not downloaded that incomplete older files have.
+    Placeholder(BoxKey),
     Cube(TieredCellKey),
     Legacy(CellKey),
 }
@@ -44,7 +47,7 @@ pub enum BrickKey {
 impl BrickKey {
     pub fn backend(self) -> CacheBackend3D {
         match self {
-            BrickKey::Hpx(_) => CacheBackend3D::DirectHpx,
+            BrickKey::Box(_) | BrickKey::Placeholder(_) => CacheBackend3D::DirectHpx,
             BrickKey::Cube(_) => CacheBackend3D::TieredMg,
             BrickKey::Legacy(_) => CacheBackend3D::Legacy40pc,
         }
@@ -52,7 +55,7 @@ impl BrickKey {
 
     fn tier(self) -> Option<u8> {
         match self {
-            BrickKey::Hpx(k) => Some(k.tier),
+            BrickKey::Box(k) | BrickKey::Placeholder(k) => Some(k.tier),
             BrickKey::Cube(k) => Some(k.tier),
             BrickKey::Legacy(_) => None,
         }
@@ -120,7 +123,7 @@ struct Slot {
 pub struct BrickStore {
     // Ordered, so stars are always drawn in the same order.
     slots: BTreeMap<BrickKey, Slot>,
-    empty: HashSet<BrickKey>,
+    empty: BTreeSet<BrickKey>,
     stars_total: usize,
     frame: u64,
 }
@@ -165,14 +168,35 @@ impl BrickStore {
         }
     }
 
-    /// Drop bricks finer than `key` that a newly fetched coarser chunk now replaces.
-    pub fn remove_hpx_descendants(&mut self, key: HpxTieredKey) {
-        let inside = |k: &BrickKey| {
-            matches!(k, BrickKey::Hpx(h) if h.tier == key.tier && h.shell == key.shell
-                && h.order > key.order && h.at_order(key.order) == key)
-        };
-        let stale: Vec<BrickKey> =
-            self.slots.keys().chain(self.empty.iter()).copied().filter(inside).collect();
+    /// Drop the bricks that a box makes superfluous: smaller boxes in it, and all placeholders that
+    /// have stars in common with it.
+    pub fn remove_replaced_by_box(&mut self, key: BoxKey) {
+        self.remove_box_bricks(BrickKey::Box, |k| k != key && k.is_within(key), key);
+        self.remove_box_bricks(BrickKey::Placeholder, |k| k.overlaps(key), key);
+    }
+
+    /// Drop placeholders of other sizes that have stars in common with the placeholder `key`.
+    pub fn remove_replaced_by_placeholder(&mut self, key: BoxKey) {
+        self.remove_box_bricks(BrickKey::Placeholder, |k| k != key && k.overlaps(key), key);
+    }
+
+    /// Drop bricks of the same tier and shell as `like`.
+    fn remove_box_bricks(
+        &mut self,
+        kind: fn(BoxKey) -> BrickKey,
+        stale: impl Fn(BoxKey) -> bool,
+        like: BoxKey,
+    ) {
+        let first = kind(BoxKey { order: 0, ipix: 0, part: 0, ..like });
+        let last = kind(BoxKey { order: u8::MAX, ipix: u64::MAX, part: u32::MAX, ..like });
+        let stale: Vec<BrickKey> = self
+            .slots
+            .range(first..=last)
+            .map(|(k, _)| k)
+            .chain(self.empty.range(first..=last))
+            .filter(|k| matches!(k, BrickKey::Box(b) | BrickKey::Placeholder(b) if stale(*b)))
+            .copied()
+            .collect();
         for k in &stale {
             self.remove(k);
         }
@@ -218,8 +242,8 @@ impl BrickStore {
         self.bricks(backend).count()
     }
 
-    pub fn bricks_per_tier(&self, backend: CacheBackend3D) -> [usize; NUM_TIERS as usize] {
-        let mut out = [0; NUM_TIERS as usize];
+    pub fn bricks_per_tier(&self, backend: CacheBackend3D) -> [usize; NUM_BOX_TIERS as usize] {
+        let mut out = [0; NUM_BOX_TIERS as usize];
         for k in self.slots.keys().filter(|k| k.backend() == backend) {
             if let Some(t) = k.tier() {
                 out[t as usize] += 1;
@@ -260,6 +284,8 @@ impl BrickStore {
 pub enum BrickSource {
     /// Read one cache file.
     File(PathBuf),
+    /// Collect the stars of a placeholder from the files of the old cache that overlap it.
+    PartOfFiles(Vec<PathBuf>),
     /// Assemble a Cartesian cube from HEALPix chunk files and save it as `cube_path`.
     CubeFromChunks { chunk_paths: Vec<PathBuf>, cube_path: PathBuf },
 }
@@ -421,9 +447,18 @@ fn load(req: &LoadRequest) -> Result<Vec<Star3D>, PathBuf> {
             let _ = save_stars_cache(cube_path, &stars);
             Ok(stars)
         }
+        (BrickSource::PartOfFiles(paths), BrickKey::Placeholder(key) | BrickKey::Box(key)) => {
+            let mut stars = Vec::new();
+            for path in paths {
+                // Neighbouring boxes share these files, too.
+                stars.extend(chunk_cached(path)?.iter().filter(|s| key.contains(s)));
+            }
+            Ok(stars)
+        }
         (BrickSource::CubeFromChunks { cube_path: path, .. } | BrickSource::File(path), _) => {
             load_stars_cache(path).map_err(|_| path.clone())
         }
+        (BrickSource::PartOfFiles(_), _) => Ok(Vec::new()),
     }
 }
 
@@ -472,7 +507,7 @@ mod tests {
     }
 
     fn hpx(order: u8, ipix: u64) -> BrickKey {
-        BrickKey::Hpx(HpxTieredKey { tier: 3, shell: 4, order, ipix })
+        BrickKey::Box(BoxKey { tier: 3, shell: 4, order, ipix, part: 0 })
     }
 
     #[test]
@@ -519,7 +554,7 @@ mod tests {
         store.insert(hpx(2, 36), StarBrick::new(stars(10, 1)));
         store.insert(hpx(2, 37), StarBrick::new(Vec::new()));
         store.insert(hpx(2, 40), StarBrick::new(stars(10, 100)));
-        store.remove_hpx_descendants(HpxTieredKey { tier: 3, shell: 4, order: 1, ipix: 9 });
+        store.remove_replaced_by_box(BoxKey { tier: 3, shell: 4, order: 1, ipix: 9, part: 0 });
         assert!(!store.is_settled(&hpx(2, 36)) && !store.is_settled(&hpx(2, 37)));
         assert!(store.is_settled(&hpx(2, 40)));
         assert_eq!(store.stars_total, 10);

@@ -10,7 +10,7 @@ use crate::gaia3d::{
 use crate::night_sky::StarGlow;
 use crate::wcs::Vec3;
 use anyhow::{anyhow, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Channel difference (of 255) that rounding and blending order can explain for sprites.
@@ -54,6 +54,7 @@ fn cases() -> Vec<Case> {
         case("faintest limit", sun, 240.0, |s| s.viz_mag_limit = 13.5),
         case("M7 close-up", m7, 65.0, |_| {}),
         case("far overview", sun, 3000.0, |_| {}),
+        case("2000 pc away", Place::At(Vec3::new(1_180.0, 1_615.0, 20.0)), 240.0, |_| {}),
         case("distance slice", sun, 700.0, |s| {
             (s.use_dist_cutoff, s.min_dist_pc, s.max_dist_pc) = (true, 200.0, 400.0);
         }),
@@ -107,6 +108,8 @@ struct Verify {
     frames_in_phase: usize,
     gpu: Option<(Arc<egui::ColorImage>, usize)>,
     failures: Arc<Mutex<Vec<String>>>,
+    /// Where to write the IDs of the stars in each view (`--ids <folder>`).
+    ids_dir: Option<PathBuf>,
 }
 
 impl Verify {
@@ -204,7 +207,22 @@ impl eframe::App for Verify {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
-                let count = self.state.star_counter.count_now().unwrap_or(0);
+                let mut ids = self.state.star_counter.drawn_ids();
+                let count = ids.len();
+                ids.sort_unstable();
+                let twice = ids.windows(2).filter(|w| w[0] == w[1] && w[0].1 != 0).count();
+                if twice > 0 {
+                    let label = self.cases[self.index].label;
+                    println!("{}: {} stars are drawn twice", label, twice);
+                    self.failures.lock().unwrap().push(format!("{} (stars drawn twice)", label));
+                }
+                if let Some(dir) = &self.ids_dir {
+                    let bytes: Vec<u8> = ids.iter().flat_map(|(_, id)| id.to_le_bytes()).collect();
+                    let name = self.cases[self.index].label.replace([' ', '%', '+', ','], "_");
+                    if let Err(e) = std::fs::write(dir.join(name + ".ids"), bytes) {
+                        println!("Cannot write the list of stars: {}", e);
+                    }
+                }
                 self.gpu = Some((image, count));
                 self.enter(Phase::Cpu);
             } else {
@@ -244,6 +262,9 @@ pub fn run(data_root: &Path) -> Result<()> {
         ..Default::default()
     };
     let data_root = data_root.to_path_buf();
+    let args: Vec<String> = std::env::args().collect();
+    let ids_dir = args.iter().position(|a| a == "--ids").and_then(|i| args.get(i + 1));
+    let ids_dir = ids_dir.map(PathBuf::from);
     let failures: Arc<Mutex<Vec<String>>> = Arc::default();
     let found = failures.clone();
     eframe::run_native(
@@ -262,6 +283,7 @@ pub fn run(data_root: &Path) -> Result<()> {
                 frames_in_phase: 0,
                 gpu: None,
                 failures: found,
+                ids_dir,
             }))
         }),
     )

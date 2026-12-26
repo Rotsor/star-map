@@ -237,6 +237,10 @@ impl StarScene {
 
     /// Number of stars drawn, on the calling thread only.
     fn count_drawn(&self) -> usize {
+        self.drawn().count()
+    }
+
+    fn drawn(&self) -> impl Iterator<Item = &Star3D> {
         self.bricks
             .iter()
             .flat_map(|b| {
@@ -244,7 +248,7 @@ impl StarScene {
                 projected(stars, &self.settings, &self.view, self.pivot, self.bounds)
             })
             .filter(|(star, .., app_mag)| self.is_drawn(star, *app_mag))
-            .count()
+            .map(|(star, ..)| star)
     }
 }
 
@@ -295,6 +299,12 @@ impl StarCounter {
     /// Count the last frame's stars right now. `None` if the GPU did not draw it.
     pub fn count_now(&self) -> Option<usize> {
         self.latest.as_ref().map(|scene| scene.count_drawn())
+    }
+
+    /// Layer and catalog ID of every star in the last frame. Empty if the GPU did not draw it.
+    pub fn drawn_ids(&self) -> Vec<(u8, u64)> {
+        let stars = self.latest.iter().flat_map(|scene| scene.drawn());
+        stars.map(|star| (star.layer, star.catalog_id)).collect()
     }
 }
 

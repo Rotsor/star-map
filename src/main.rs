@@ -4,6 +4,7 @@ mod catalog;
 mod constellations;
 mod esa_tap;
 mod gaia3d;
+mod gaia_boxes;
 mod gaia_hpx;
 mod gaia_hpx_columns;
 mod gaia_hpx_tiered;

@@ -10,7 +10,7 @@
 //! includes the GPU. Add `--cpu-stars` to measure it with stars projected on the CPU.
 //!
 //! `--bench-populate` measures the other half: how long the live archive takes to fill an empty cache
-//! for two views.
+//! for three views.
 
 use crate::gaia3d::{render_gaia_3d_viewport, CacheBackend3D, Gaia3DState};
 use crate::wcs::Vec3;
@@ -19,6 +19,8 @@ use std::path::Path;
 use std::time::Instant;
 
 const FRAMES_PER_STAGE: usize = 60;
+/// A place in the Galactic plane, 2,000 pc from the Sun and 54 degrees from the Galactic centre.
+const DISTANT_VIEW: (f64, f64, f64) = (1_180.0, 1_615.0, 20.0);
 
 struct Stage {
     label: &'static str,
@@ -38,6 +40,7 @@ fn stages() -> Vec<Stage> {
     let m7 = Vec3::new(278.4, -20.2, -21.9);
     let m6 = Vec3::new(480.0, -35.0, -10.0);
     let lagoon = Vec3::new(1240.0, 120.0, -25.0);
+    let distant = Vec3::new(DISTANT_VIEW.0, DISTANT_VIEW.1, DISTANT_VIEW.2);
     let viz = |label, target, dist, mag_limit, yaw_step| Stage {
         label,
         target,
@@ -59,6 +62,7 @@ fn stages() -> Vec<Stage> {
         viz("M7 close-up", m7, 65.0, 11.0, 0.05),
         viz("M6 mid-range", m6, 140.0, 11.5, 0.05),
         viz("Lagoon", lagoon, 300.0, 11.5, 0.05),
+        viz("2000 pc away", distant, 240.0, 11.0, 0.05),
         viz("3000 pc overview", sun, 3000.0, 11.0, 0.05),
         viz("deep neighborhood", sun, 240.0, 13.0, 0.05),
         Stage { preload: true, ..viz("faintest limit", sun, 240.0, 13.5, 0.05) },
@@ -254,7 +258,7 @@ pub fn run_in_window(data_root: &Path, backend: &str) -> Result<()> {
     .map_err(|e| anyhow!("eframe error: {}", e))
 }
 
-/// Fill an empty scratch cache from the live ESA archive for two views, and report how fast missing
+/// Fill an empty scratch cache from the live ESA archive for three views, and report how fast missing
 /// chunks arrive. Only the small base catalogs are copied over from `data_root`.
 pub fn run_populate(data_root: &Path, backend: &str) -> Result<()> {
     const TIME_LIMIT_S: f64 = 90.0;
@@ -276,6 +280,7 @@ pub fn run_populate(data_root: &Path, backend: &str) -> Result<()> {
     for (label, target, dist) in [
         ("solar neighborhood", Vec3::new(0.0, 0.0, 0.0), 240.0),
         ("M7 close-up", Vec3::new(278.4, -20.2, -21.9), 65.0),
+        ("2000 pc away", Vec3::new(DISTANT_VIEW.0, DISTANT_VIEW.1, DISTANT_VIEW.2), 240.0),
     ] {
         state.camera.target = target;
         state.camera.distance = dist;

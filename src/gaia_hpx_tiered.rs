@@ -20,6 +20,7 @@ use crate::gaia3d::{
     load_stars_cache, parse_gaia_csv, run_esa_tap_resilient, save_stars_cache, Star3D,
     CELL_MAX_CENTER_DIST_PC, LAYER_CELL,
 };
+use crate::gaia_boxes::{box_tier, BoxKey};
 use crate::gaia_hpx::{
     compare_star_sets_bit_exact, hpx_source_id_range, shell_plx_bounds, source_id_to_hpx_ipix,
     BitExactReport, HpxFetchStats, MAX_HPX_ORDER, NUM_SHELLS,
@@ -202,10 +203,13 @@ pub fn hpx_dxdy_to_galactic(order: u8, ipix: u64, dx: f64, dy: f64) -> Vec3 {
 }
 
 /// Phase 3: Exact 3D curved spherical-frustum geometry & conservative physics bounds for one
-/// curved-coordinate `HpxTieredKey { tier, shell, order, ipix }` brick.
+/// curved-coordinate brick: a HEALPix patch of sky between two distances from the Sun.
 #[derive(Debug, Clone, Copy)]
 pub struct HpxFrustum3D {
-    pub key: HpxTieredKey,
+    pub order: u8,
+    pub ipix: u64,
+    /// Absolute magnitude of the brightest star the brick can hold, if that is known.
+    pub mg_lo: Option<f64>,
     pub d_near: f64,
     pub d_far: f64,
     /// Unit Galactic direction of the HEALPix diamond center `(dx=0.5, dy=0.5)`.
@@ -219,11 +223,17 @@ pub struct HpxFrustum3D {
 }
 
 impl HpxFrustum3D {
+    #[cfg(test)]
     pub fn from_key(key: HpxTieredKey) -> Option<Self> {
-        let (d_near, d_far) = effective_radial_bounds(key.tier, key.shell)?;
-        let order = key.order;
-        let ipix = key.ipix;
+        let bounds = effective_radial_bounds(key.tier, key.shell)?;
+        Some(Self::new(key.order, key.ipix, bounds, tier_spec(key.tier).mg_lo))
+    }
 
+    pub fn from_box(key: BoxKey) -> Option<Self> {
+        Some(Self::new(key.order, key.ipix, key.radial_bounds()?, box_tier(key.tier).mg_lo))
+    }
+
+    fn new(order: u8, ipix: u64, (d_near, d_far): (f64, f64), mg_lo: Option<f64>) -> Self {
         let u_center = hpx_dxdy_to_galactic(order, ipix, 0.5, 0.5);
         let corners_u = [
             hpx_dxdy_to_galactic(order, ipix, 0.0, 0.0),
@@ -293,7 +303,10 @@ impl HpxFrustum3D {
         let sagitta_frac = match order {
             0 => 0.030,
             1 => 0.015,
-            _ => 0.006,
+            2 => 0.006,
+            3 => 0.003,
+            // Never less than fast stars have moved since their `source_id` was assigned.
+            _ => 0.0015,
         };
         let pad = d_far * sagitta_frac;
         let aabb = (
@@ -305,19 +318,13 @@ impl HpxFrustum3D {
         let ang_pad = match order {
             0 => 0.025,
             1 => 0.012,
-            _ => 0.005,
+            2 => 0.005,
+            3 => 0.0025,
+            _ => 0.0015,
         };
         let theta_max = (min_dot_center.acos() + ang_pad).min(PI);
 
-        Some(Self {
-            key,
-            d_near,
-            d_far,
-            u_center,
-            theta_max,
-            corners_u,
-            aabb,
-        })
+        Self { order, ipix, mg_lo, d_near, d_far, u_center, theta_max, corners_u, aabb }
     }
 
     #[inline]
@@ -328,14 +335,14 @@ impl HpxFrustum3D {
     /// Approximate angular width of this HEALPix cell in radians (`~pi/3` at order 0, halving per order).
     #[inline]
     pub fn angular_width_rad(&self) -> f64 {
-        (PI / 3.0) / (1u64 << self.key.order) as f64
+        (PI / 3.0) / (1u64 << self.order) as f64
     }
 
     /// True iff Galactic unit direction `u` hashes into this HEALPix NESTED `(order, ipix)` diamond.
     #[inline]
     pub fn contains_galactic_dir(&self, u: Vec3) -> bool {
         let (ra, dec) = vec_to_radec_rad(galactic_to_icrs(u));
-        cdshealpix::nested::get(self.key.order).hash(ra, dec) == self.key.ipix
+        cdshealpix::nested::get(self.order).hash(ra, dec) == self.ipix
     }
 
     /// True iff 3D Galactic point `p` lies strictly inside this curved spherical frustum.
@@ -380,19 +387,23 @@ impl HpxFrustum3D {
     /// 2. `G >= 8.2`           -> `m_cam >= 8.2 + 5*log10(d_cam_near / min(d_far, d_cam_near + |eye|))`
     #[inline]
     pub fn brightest_possible_app_mag_from(&self, eye: Vec3) -> f64 {
-        let spec = tier_spec(self.key.tier);
+        self.brightest_app_mag_with_g_from(eye, TIERED_MIN_G)
+    }
+
+    /// The same for only those stars that have `G >= g_min` as seen from Earth.
+    pub fn brightest_app_mag_with_g_from(&self, eye: Vec3, g_min: f32) -> f64 {
         let r_eye = eye.norm();
         let d_cam_near = self.min_dist_to_point(eye).max(0.05);
 
-        let m_from_tier = match spec.mg_lo {
+        let m_from_tier = match self.mg_lo {
             Some(m_lo) => m_lo + 5.0 * d_cam_near.log10() - 5.0,
             None => f64::NEG_INFINITY,
         };
 
         let max_d_sun = self.d_far.min(d_cam_near + r_eye).max(d_cam_near);
-        let m_from_g82 = (TIERED_MIN_G as f64) + 5.0 * (d_cam_near / max_d_sun).log10();
+        let m_from_g = g_min as f64 + 5.0 * (d_cam_near / max_d_sun).log10();
 
-        m_from_tier.max(m_from_g82)
+        m_from_tier.max(m_from_g)
     }
 }
 
