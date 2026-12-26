@@ -14,7 +14,7 @@ const CACHE_MAGIC: &[u8; 4] = b"G3D3";
 const STAR_RECORD_BYTES: usize = 41;
 
 const IRSA_TAP_URL: &str = "https://irsa.ipac.caltech.edu/TAP/sync";
-const ESA_TAP_URL: &str = "https://gea.esac.esa.int/tap-server/tap/sync";
+pub(crate) const ESA_TAP_URL: &str = "https://gea.esac.esa.int/tap-server/tap/sync";
 const GAVO_TAP_URL: &str = "https://dc.g-vo.org/tap/sync";
 
 /// Precomputed bright Hipparcos star missing from Gaia DR3, ready for 2D Gaia sky-map patching.
@@ -541,6 +541,16 @@ struct BatchFetchMsg {
     result: Result<BatchOutcome, String>,
 }
 
+/// Format the exact ESA Gaia DR3 ADQL cone+parallax query for a Cartesian `CellTapQuery`.
+/// Shared between live Cartesian batch streaming and the Step-2 HEALPix differential verifier
+/// so both sides execute the exact same SQL predicate.
+pub(crate) fn format_cell_tap_sql(q: &CellTapQuery, max_rows: usize) -> String {
+    format!(
+        "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3})) AND parallax >= {:.4} AND parallax < {:.4} AND parallax_over_error > 5 AND phot_g_mean_mag >= {:.2} AND phot_g_mean_mag < {:.2}",
+        max_rows, q.ra_deg, q.dec_deg, q.radius_deg, q.min_plx, q.max_plx, q.min_g, q.max_g
+    )
+}
+
 /// Fetch either the one-shot all-sky `66.7–220 pc` spherical parallax shell OR an octree super-block
 /// (`1×1×1`, `2×2×2`, `4×4×4`, or `8×8×8` of 40 pc voxels) in a SINGLE ESA Gaia TAP query,
 /// detect `TOP N` truncation losslessly, partition into exact 40 pc leaf cells, and persist all leaves to disk.
@@ -646,10 +656,7 @@ fn fetch_spatial_batch(cache_dir: &Path, batch: BatchKey) -> Result<BatchOutcome
         .user_agent("RomanStarMapExplorer/0.2")
         .build()?;
 
-    let q_esa = format!(
-        "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3})) AND parallax >= {:.4} AND parallax < {:.4} AND parallax_over_error > 5 AND phot_g_mean_mag >= {:.2} AND phot_g_mean_mag < {:.2}",
-        q.max_rows, q.ra_deg, q.dec_deg, q.radius_deg, q.min_plx, q.max_plx, q.min_g, q.max_g
-    );
+    let q_esa = format_cell_tap_sql(&q, q.max_rows);
 
     // ESA Q3C spatial index ONLY (IRSA times out on spatial CONTAINS cones, stalling worker slots for 75s!).
     // Pass MAXREC explicitly so ESA does NOT silently truncate responses at its 50,000-row default!
@@ -1576,7 +1583,7 @@ pub fn load_stars_cache(path: &Path) -> Result<Vec<Star3D>> {
     Ok(out)
 }
 
-fn parse_gaia_csv(csv: &str, layer: u8) -> Vec<Star3D> {
+pub(crate) fn parse_gaia_csv(csv: &str, layer: u8) -> Vec<Star3D> {
     let mut out = Vec::new();
     let mut lines = csv.lines();
     let Some(_header) = lines.next() else {
@@ -1630,7 +1637,7 @@ fn run_tap_query(client: &reqwest::blocking::Client, url: &str, adql: &str) -> R
     run_tap_query_maxrec(client, url, adql, 100_000)
 }
 
-fn run_tap_query_maxrec(
+pub(crate) fn run_tap_query_maxrec(
     client: &reqwest::blocking::Client,
     url: &str,
     adql: &str,
