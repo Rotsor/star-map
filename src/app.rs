@@ -229,8 +229,38 @@ impl StarMapApp {
         ));
     }
 
-    /// Format the current viewport + survey + overlay state as a compact copyable config string.
+    /// Format the current 2D or 3D viewport state as a compact copyable config string.
     pub fn format_viewport_config(&self, dpi: f32) -> String {
+        if self.view_mode == ViewMode::Gaia3D {
+            let c = &self.gaia3d.camera;
+            let s = &self.gaia3d.settings;
+            return format!(
+                "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} glare={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} cones={} clip={} miss={} offline={} size={}x{} dpi={:.2}",
+                c.target.x,
+                c.target.y,
+                c.target.z,
+                c.distance,
+                c.yaw,
+                c.pitch,
+                c.fov_deg,
+                if s.realistic_photometry { "hdr" } else { "dataviz" },
+                s.exposure_ev,
+                s.cie_glare_strength,
+                s.viz_mag_limit,
+                if s.use_dist_cutoff { 1 } else { 0 },
+                s.min_dist_pc,
+                s.max_dist_pc,
+                if s.use_focus_cutoff { 1 } else { 0 },
+                s.focus_radius_pc,
+                if s.include_deep_cones { 1 } else { 0 },
+                if s.clip_cones_to_sphere { 1 } else { 0 },
+                if s.show_missing_placeholders { 1 } else { 0 },
+                if self.offline_mode { 1 } else { 0 },
+                self.last_viewport_size.x.round() as u32,
+                self.last_viewport_size.y.round() as u32,
+                dpi,
+            );
+        }
         let proj = match self.camera.projection {
             Projection::Stereographic => "Stereographic",
             Projection::Gnomonic => "Gnomonic",
@@ -257,8 +287,51 @@ impl StarMapApp {
         )
     }
 
-    /// Parse and apply a viewport config string produced by `Copy View [C]`.
+    /// Parse and apply a 2D or 3D viewport config string produced by `Copy View [C]`.
     pub fn apply_viewport_config(&mut self, cfg: &str) -> bool {
+        let is_3d = cfg
+            .split_whitespace()
+            .any(|t| t == "mode=3d" || t.starts_with("tx=") || t.starts_with("yaw="));
+        if is_3d {
+            self.enter_3d_mode();
+            self.gaia3d.animation = None;
+            let mut applied_any = false;
+            for token in cfg.split_whitespace() {
+                if let Some((k, v)) = token.split_once('=') {
+                    let b = v != "0" && v != "false";
+                    match k {
+                        "tx" => if let Ok(val) = v.parse::<f64>() { self.gaia3d.camera.target.x = val; applied_any = true; },
+                        "ty" => if let Ok(val) = v.parse::<f64>() { self.gaia3d.camera.target.y = val; applied_any = true; },
+                        "tz" => if let Ok(val) = v.parse::<f64>() { self.gaia3d.camera.target.z = val; applied_any = true; },
+                        "dist" => if let Ok(val) = v.parse::<f64>() { self.gaia3d.camera.distance = val; applied_any = true; },
+                        "yaw" => if let Ok(val) = v.parse::<f64>() { self.gaia3d.camera.yaw = val; applied_any = true; },
+                        "pitch" => if let Ok(val) = v.parse::<f64>() { self.gaia3d.camera.pitch = val; applied_any = true; },
+                        "fov" => if let Ok(val) = v.parse::<f64>() { self.gaia3d.camera.fov_deg = val.clamp(15.0, 110.0); applied_any = true; },
+                        "viz" => self.gaia3d.settings.realistic_photometry = v.eq_ignore_ascii_case("hdr"),
+                        "ev" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.exposure_ev = val; },
+                        "glare" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.cie_glare_strength = val; },
+                        "mlim" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.viz_mag_limit = val; },
+                        "slice" => self.gaia3d.settings.use_dist_cutoff = b,
+                        "dmin" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.min_dist_pc = val; },
+                        "dmax" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.max_dist_pc = val; },
+                        "focus" => self.gaia3d.settings.use_focus_cutoff = b,
+                        "fr" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.focus_radius_pc = val; },
+                        "cones" => self.gaia3d.settings.include_deep_cones = b,
+                        "clip" => { self.gaia3d.settings.clip_cones_to_sphere = b; self.gaia3d.rebuild_flat_stars(); },
+                        "miss" => self.gaia3d.settings.show_missing_placeholders = b,
+                        "offline" => {
+                            self.offline_mode = b;
+                            self.hips.set_offline_mode(b);
+                            self.roman.set_offline_mode(b);
+                            self.gaia3d.set_offline_mode(b);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.gaia3d.camera.clamp();
+            return applied_any;
+        }
         let mut applied_any = false;
         self.animation = None;
         for token in cfg.split_whitespace() {
@@ -471,17 +544,29 @@ impl StarMapApp {
                     ));
                 }
             });
-            let copy_star_pressed = ctx.input(|i| i.key_pressed(egui::Key::C) && !i.modifiers.ctrl && !i.modifiers.command);
-            if copy_star_pressed {
-                if let Some(st) = self
-                    .gaia3d
-                    .last_stats
-                    .hovered_star
-                    .or(self.gaia3d.selected_star)
-                {
-                    let (_, copy_txt) = st.identity_and_copy_text();
-                    ctx.copy_text(copy_txt.clone());
-                    self.toast_msg = Some((format!("Copied \"{}\" to clipboard!", copy_txt), now + 2.5));
+            let (copy_c, shift_held) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::C) && !i.modifiers.ctrl && !i.modifiers.command,
+                    i.modifiers.shift,
+                )
+            });
+            if copy_c {
+                if !shift_held {
+                    if let Some(st) = self
+                        .gaia3d
+                        .last_stats
+                        .hovered_star
+                        .or(self.gaia3d.selected_star)
+                    {
+                        let (_, copy_txt) = st.identity_and_copy_text();
+                        ctx.copy_text(copy_txt.clone());
+                        self.toast_msg =
+                            Some((format!("Copied \"{}\" to clipboard!", copy_txt), now + 2.5));
+                    } else {
+                        self.copy_viewport_to_clipboard(ctx, now);
+                    }
+                } else {
+                    self.copy_viewport_to_clipboard(ctx, now);
                 }
             }
             return;
@@ -1392,6 +1477,22 @@ impl StarMapApp {
                         .color(egui::Color32::from_rgb(255, 145, 125)),
                 );
             }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.paste_view_str)
+                        .hint_text("Paste 3D/2D view config...")
+                        .desired_width(ui.available_width() - 52.0),
+                );
+                if ui.small_button("Apply").clicked() {
+                    let s = self.paste_view_str.clone();
+                    if self.apply_viewport_config(&s) {
+                        self.toast_msg = Some(("Applied pasted viewport config!".to_string(), now + 2.5));
+                    } else {
+                        self.toast_msg = Some(("Could not parse viewport config".to_string(), now + 2.5));
+                    }
+                }
+            });
         });
 
         if let Some((ra, dec, fov)) = jump_2d_coords {
@@ -2639,6 +2740,13 @@ impl eframe::App for StarMapApp {
                     }
 
                     if self.view_mode == ViewMode::Gaia3D {
+                        if ui
+                            .small_button("Copy View [Shift+C]")
+                            .on_hover_text("Copy current 3D camera & display config to clipboard (pressing C with no hovered/pinned star also copies 3D view)")
+                            .clicked()
+                        {
+                            trigger_copy_view = true;
+                        }
                         if ui
                             .small_button("✦ Just M7 [M]")
                             .on_hover_text("Apply Just M7 Cluster preset")
