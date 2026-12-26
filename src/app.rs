@@ -1292,7 +1292,7 @@ impl StarMapApp {
                         ),
                         (
                             MissingDataVizMode::TranslucentCubes,
-                            "Translucent 3D hatched/tinted wireframe cubes showing exact unloaded 40 pc voxel bounds",
+                            "Translucent 3D hatched/tinted wireframe cubes (or curved HEALPix frustums in Direct HPX mode) showing exact unloaded bounds",
                         ),
                         (
                             MissingDataVizMode::WholeCubeQuestionMarks,
@@ -1423,7 +1423,7 @@ impl StarMapApp {
                 });
             });
             let cur_backend = self.gaia3d.cache_backend;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new("Cache:")
                         .size(10.0)
@@ -1431,10 +1431,20 @@ impl StarMapApp {
                 );
                 if ui
                     .selectable_label(
-                        cur_backend == crate::gaia3d::CacheBackend3D::TieredMg,
-                        egui::RichText::new("Tiered M_G (T0–T5)").size(10.0),
+                        cur_backend == crate::gaia3d::CacheBackend3D::DirectHpx,
+                        egui::RichText::new("Direct HPX").size(10.0),
                     )
-                    .on_hover_text("Option-A scale-invariant M_G octree (640..20 pc cubes, 1.5 mag steps, physics visibility horizon)")
+                    .on_hover_text("Phase 3: Direct straight-to-HEALPix 3D frustum culling & streaming from data/gaia3d/hpx_tiered/ (zero Cartesian materialization, zero boundary over-fetch)")
+                    .clicked()
+                {
+                    self.gaia3d.set_cache_backend(crate::gaia3d::CacheBackend3D::DirectHpx);
+                }
+                if ui
+                    .selectable_label(
+                        cur_backend == crate::gaia3d::CacheBackend3D::TieredMg,
+                        egui::RichText::new("Tiered Cart").size(10.0),
+                    )
+                    .on_hover_text("Option-A scale-invariant M_G Cartesian octree (640..20 pc cubes materialized from HPX L1, 1.5 mag steps)")
                     .clicked()
                 {
                     self.gaia3d.set_cache_backend(crate::gaia3d::CacheBackend3D::TieredMg);
@@ -1468,9 +1478,18 @@ impl StarMapApp {
             let queue_len = self.gaia3d.active_queue_len();
             let disk_total = self.gaia3d.disk_cached_cells_count();
             let ram_loaded = self.gaia3d.active_ram_loaded_count();
-            let mode_tag = match self.gaia3d.cache_backend {
-                crate::gaia3d::CacheBackend3D::TieredMg => "M_G Octree (T0–T5)",
-                crate::gaia3d::CacheBackend3D::Legacy40pc => "Legacy 40 pc Cache",
+            let (mode_tag, unit_lbl, max_slots) = match self.gaia3d.cache_backend {
+                crate::gaia3d::CacheBackend3D::DirectHpx => (
+                    "Direct HPX (T0–T5)",
+                    "bands",
+                    if crate::gaia3d::esa_signed_in_user().is_some() { 5 } else { 4 },
+                ),
+                crate::gaia3d::CacheBackend3D::TieredMg => (
+                    "M_G Octree (T0–T5)",
+                    "bands",
+                    if crate::gaia3d::esa_signed_in_user().is_some() { 5 } else { 4 },
+                ),
+                crate::gaia3d::CacheBackend3D::Legacy40pc => ("Legacy 40 pc Cache", "cubes", 4),
             };
             let cell_status = if self.offline_mode {
                 format!(
@@ -1479,8 +1498,8 @@ impl StarMapApp {
                 )
             } else if active_batches > 0 {
                 format!(
-                    "⏳ {}/4 jobs ({} cubes) • {} rem • {} on disk ({} in RAM)",
-                    active_batches, active_leaves, queue_len, disk_total, ram_loaded,
+                    "⏳ {}/{} jobs ({} {}) • {} rem • {} on disk ({} in RAM)",
+                    active_batches, max_slots, active_leaves, unit_lbl, queue_len, disk_total, ram_loaded,
                 )
             } else if queue_len > 0 {
                 format!(
@@ -1512,18 +1531,34 @@ impl StarMapApp {
                         egui::Color32::from_rgb(135, 195, 165)
                     }),
             );
-            if self.gaia3d.cache_backend == crate::gaia3d::CacheBackend3D::TieredMg {
-                let t = self.gaia3d.tiered_loaded_per_tier;
-                let hpx_n = self.gaia3d.hpx_disk_cached_chunks_count();
-                ui.label(
-                    egui::RichText::new(format!(
-                        "HPX L1: {} chunks (async, 0% waste) • T0:{} T1:{} T2:{} T3:{} T4:{} T5:{}",
-                        hpx_n, t[0], t[1], t[2], t[3], t[4], t[5]
-                    ))
-                    .monospace()
-                    .size(9.0)
-                    .color(egui::Color32::from_rgb(132, 194, 170)),
-                );
+            match self.gaia3d.cache_backend {
+                crate::gaia3d::CacheBackend3D::DirectHpx => {
+                    let t = self.gaia3d.direct_hpx_loaded_per_tier;
+                    let hpx_n = self.gaia3d.hpx_disk_cached_chunks_count();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Direct HPX: {} bricks (0% over-fetch) • T0:{} T1:{} T2:{} T3:{} T4:{} T5:{}",
+                            hpx_n, t[0], t[1], t[2], t[3], t[4], t[5]
+                        ))
+                        .monospace()
+                        .size(9.0)
+                        .color(egui::Color32::from_rgb(125, 210, 225)),
+                    );
+                }
+                crate::gaia3d::CacheBackend3D::TieredMg => {
+                    let t = self.gaia3d.tiered_loaded_per_tier;
+                    let hpx_n = self.gaia3d.hpx_disk_cached_chunks_count();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "HPX L1: {} chunks (async, 0% waste) • T0:{} T1:{} T2:{} T3:{} T4:{} T5:{}",
+                            hpx_n, t[0], t[1], t[2], t[3], t[4], t[5]
+                        ))
+                        .monospace()
+                        .size(9.0)
+                        .color(egui::Color32::from_rgb(132, 194, 170)),
+                    );
+                }
+                crate::gaia3d::CacheBackend3D::Legacy40pc => {}
             }
             // Optional ESA Gaia Archive Account sign-in (dedicated 5-slot async queue, 120m timeout)
             ui.horizontal(|ui| {

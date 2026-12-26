@@ -1,7 +1,9 @@
 use crate::constellations::{all_constellations, Constellation};
+use crate::gaia_hpx::{MAX_HPX_ORDER, NUM_SHELLS};
 use crate::gaia_hpx_tiered::{
-    covering_hpx_tiered_chunks_for_cell, fetch_hpx_band_for_app, filter_stars_for_tiered_cell,
-    load_hpx_tiered_chunk_from_disk, HpxBandFetchMsg, HpxBandJob, HpxTieredKey,
+    covering_hpx_tiered_chunks_for_cell, default_order_for_tier_shell, effective_radial_bounds,
+    fetch_hpx_band_for_app, filter_stars_for_tiered_cell, hpx_dxdy_to_galactic,
+    load_hpx_tiered_chunk_from_disk, HpxBandFetchMsg, HpxBandJob, HpxFrustum3D, HpxTieredKey,
 };
 use crate::gaia_tiered::{
     tier_spec, TieredCellKey, NUM_TIERS, TIERED_MAX_G, TIERED_MIN_G,
@@ -3000,6 +3002,9 @@ pub struct Gaia3DFrameStats {
 /// Active 3D Gaia spatial cache backend (live-switchable in the 3D Catalogs panel for A/B comparison).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheBackend3D {
+    /// Phase 3: Direct straight-to-HEALPix 3D frustum culling, streaming & rendering from `hpx_tiered/`
+    /// (zero Cartesian `.bin` materialization, zero boundary over-fetching).
+    DirectHpx,
     /// Option-A scale-invariant M_G tiered Cartesian octree (`T0..T5`: `640..20 pc`, `1.5 mag` steps).
     TieredMg,
     /// Legacy untiered `40 pc` Cartesian cache (`data/gaia3d/cells/c40_*.bin`, `115 pc` bubble).
@@ -3009,6 +3014,7 @@ pub enum CacheBackend3D {
 impl CacheBackend3D {
     pub fn cli_name(self) -> &'static str {
         match self {
+            CacheBackend3D::DirectHpx => "hpx",
             CacheBackend3D::TieredMg => "tiered",
             CacheBackend3D::Legacy40pc => "legacy",
         }
@@ -3016,7 +3022,8 @@ impl CacheBackend3D {
 
     pub fn from_cli_name(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "tiered" | "mg" | "new" => Some(CacheBackend3D::TieredMg),
+            "hpx" | "direct" | "direct_hpx" | "healpix" => Some(CacheBackend3D::DirectHpx),
+            "tiered" | "mg" | "new" | "cart" => Some(CacheBackend3D::TieredMg),
             "legacy" | "old" | "40pc" => Some(CacheBackend3D::Legacy40pc),
             _ => None,
         }
@@ -3072,6 +3079,12 @@ pub struct Gaia3DState {
     pub cells_materialized_from_hpx: usize,
     pub hpx_chunks_net_fetched: usize,
     pub hpx_rows_downloaded: usize,
+
+    // Phase-3 Direct Straight-to-HEALPix 3D backend (zero Cartesian materialization, shares `hpx_tiered/` L1!)
+    pub direct_hpx_unloaded_visible: Vec<(HpxTieredKey, bool)>,
+    direct_hpx_cached_empty: HashSet<HpxTieredKey>,
+    pub direct_hpx_loaded_per_tier: [usize; NUM_TIERS as usize],
+    pub direct_hpx_loaded_count: usize,
 
     // Legacy 40 pc Cartesian cache backend (kept warm alongside TieredMg for 1-click A/B comparison!)
     pub legacy_cell_queue: Vec<CellKey>,
@@ -3188,6 +3201,10 @@ impl Gaia3DState {
             cells_materialized_from_hpx: 0,
             hpx_chunks_net_fetched: 0,
             hpx_rows_downloaded: 0,
+            direct_hpx_unloaded_visible: Vec::new(),
+            direct_hpx_cached_empty: HashSet::new(),
+            direct_hpx_loaded_per_tier: [0; NUM_TIERS as usize],
+            direct_hpx_loaded_count: 0,
             legacy_cell_queue: Vec::new(),
             legacy_unloaded_visible: Vec::new(),
             legacy_batches_in_flight: HashSet::new(),
@@ -3289,9 +3306,10 @@ impl Gaia3DState {
         }
     }
 
-    /// Active backend's permanently cached cube count on disk.
+    /// Active backend's permanently cached cube/brick count on disk.
     pub fn disk_cached_cells_count(&self) -> usize {
         match self.cache_backend {
+            CacheBackend3D::DirectHpx => self.known_hpx_chunks.len(),
             CacheBackend3D::TieredMg => self.known_disk_cells.len(),
             CacheBackend3D::Legacy40pc => self.legacy_known_disk_cells.len(),
         }
@@ -3299,6 +3317,7 @@ impl Gaia3DState {
 
     pub fn active_ram_loaded_count(&self) -> usize {
         match self.cache_backend {
+            CacheBackend3D::DirectHpx => self.direct_hpx_loaded_count,
             CacheBackend3D::TieredMg => self.cells_loaded_count,
             CacheBackend3D::Legacy40pc => self.legacy_cells_loaded_count,
         }
@@ -3306,6 +3325,7 @@ impl Gaia3DState {
 
     pub fn active_unloaded_count(&self) -> usize {
         match self.cache_backend {
+            CacheBackend3D::DirectHpx => self.direct_hpx_unloaded_visible.len(),
             CacheBackend3D::TieredMg => self.unloaded_visible_cells.len(),
             CacheBackend3D::Legacy40pc => self.legacy_unloaded_visible.len(),
         }
@@ -3313,6 +3333,11 @@ impl Gaia3DState {
 
     pub fn active_streaming_unloaded_count(&self) -> usize {
         match self.cache_backend {
+            CacheBackend3D::DirectHpx => self
+                .direct_hpx_unloaded_visible
+                .iter()
+                .filter(|(_, inf)| *inf)
+                .count(),
             CacheBackend3D::TieredMg => self
                 .unloaded_visible_cells
                 .iter()
@@ -3328,7 +3353,7 @@ impl Gaia3DState {
 
     pub fn active_queue_len(&self) -> usize {
         match self.cache_backend {
-            CacheBackend3D::TieredMg => self.hpx_queue.len(),
+            CacheBackend3D::DirectHpx | CacheBackend3D::TieredMg => self.hpx_queue.len(),
             CacheBackend3D::Legacy40pc => self.legacy_cell_queue.len(),
         }
     }
@@ -3336,7 +3361,7 @@ impl Gaia3DState {
     /// Active network fetch jobs currently running for the selected backend.
     pub fn active_tiered_jobs_count(&self) -> usize {
         match self.cache_backend {
-            CacheBackend3D::TieredMg => self.hpx_jobs_in_flight.len(),
+            CacheBackend3D::DirectHpx | CacheBackend3D::TieredMg => self.hpx_jobs_in_flight.len(),
             CacheBackend3D::Legacy40pc => self.legacy_batches_in_flight.len(),
         }
     }
@@ -3344,7 +3369,7 @@ impl Gaia3DState {
     /// Total cubes/chunks covered by all in-flight jobs of the selected backend.
     pub fn in_flight_leaf_cells(&self) -> usize {
         match self.cache_backend {
-            CacheBackend3D::TieredMg => self.hpx_jobs_in_flight.len(),
+            CacheBackend3D::DirectHpx | CacheBackend3D::TieredMg => self.hpx_jobs_in_flight.len(),
             CacheBackend3D::Legacy40pc => self
                 .legacy_batches_in_flight
                 .iter()
@@ -3494,12 +3519,20 @@ impl Gaia3DState {
         if !self.initialized {
             self.hpx_queue.clear();
             self.unloaded_visible_cells.clear();
+            self.direct_hpx_unloaded_visible.clear();
             self.legacy_cell_queue.clear();
             self.legacy_unloaded_visible.clear();
             return;
         }
         match self.cache_backend {
+            CacheBackend3D::DirectHpx => {
+                self.unloaded_visible_cells.clear();
+                self.legacy_cell_queue.clear();
+                self.legacy_unloaded_visible.clear();
+                self.update_direct_hpx_streaming(rect, now);
+            }
             CacheBackend3D::TieredMg => {
+                self.direct_hpx_unloaded_visible.clear();
                 self.legacy_cell_queue.clear();
                 self.legacy_unloaded_visible.clear();
                 self.update_tiered_cell_streaming(rect, now);
@@ -3507,7 +3540,267 @@ impl Gaia3DState {
             CacheBackend3D::Legacy40pc => {
                 self.hpx_queue.clear();
                 self.unloaded_visible_cells.clear();
+                self.direct_hpx_unloaded_visible.clear();
                 self.update_legacy_cell_streaming(rect, now);
+            }
+        }
+    }
+
+    /// Top-down hierarchical HEALPix frustum traversal (`order = 0` -> `target_order` + `.split` subdivisions)
+    /// returning all visible, magnitude-relevant curved bricks `(priority_score, HpxTieredKey)` not yet in RAM.
+    fn collect_visible_direct_hpx_leaves(
+        &self,
+        view: &View3D,
+        vis_lim: f64,
+        pivot: Vec3,
+    ) -> Vec<(f64, HpxTieredKey)> {
+        let eye = view.eye;
+        let r_eye = eye.norm();
+        let r_piv = pivot.norm();
+        let (min_d, max_d) = if self.settings.use_dist_cutoff {
+            (
+                self.settings.min_dist_pc as f64,
+                self.settings.max_dist_pc as f64,
+            )
+        } else {
+            (0.0, CELL_MAX_CENTER_DIST_PC + 3_000.0)
+        };
+        let use_focus = self.settings.use_focus_cutoff;
+        let focus_r = self.settings.focus_radius_pc as f64;
+
+        let mut ranked: Vec<(f64, HpxTieredKey)> = Vec::new();
+
+        for tier in 0..NUM_TIERS {
+            let spec = tier_spec(tier);
+            let phys_r = match spec.mg_lo {
+                Some(m_lo) => 10.0_f64.powf((vis_lim - m_lo + 5.0) / 5.0),
+                None => CELL_MAX_CENTER_DIST_PC + 2_500.0,
+            };
+            if phys_r < 0.05 {
+                continue;
+            }
+
+            for shell in 0..NUM_SHELLS {
+                let Some((d_near, d_far)) = effective_radial_bounds(tier, shell) else {
+                    continue;
+                };
+                if d_far < min_d || d_near > max_d {
+                    continue;
+                }
+                let radial_gap = (r_eye - r_eye.clamp(d_near, d_far)).abs();
+                if radial_gap > phys_r {
+                    continue;
+                }
+                if use_focus && (r_piv - r_piv.clamp(d_near, d_far)).abs() > focus_r {
+                    continue;
+                }
+                // Shell-level exact G >= 8.2 brightness bound (instantly skips every shell at Earth 0.0 EV!)
+                let d_shell_min = radial_gap.max(0.05);
+                let max_d_sun_shell = d_far.min(d_shell_min + r_eye).max(d_shell_min);
+                let shell_m_g82 =
+                    (TIERED_MIN_G as f64) + 5.0 * (d_shell_min / max_d_sun_shell).log10();
+                if shell_m_g82 >= vis_lim {
+                    continue;
+                }
+
+                let target_order = default_order_for_tier_shell(tier, shell);
+
+                // Iterative DFS stack starting from the 12 base order=0 HEALPix diamonds
+                let mut stack: Vec<HpxTieredKey> = Vec::with_capacity(32);
+                for ipix in 0..12u64 {
+                    stack.push(HpxTieredKey {
+                        tier,
+                        shell,
+                        order: 0,
+                        ipix,
+                    });
+                }
+
+                while let Some(node_key) = stack.pop() {
+                    let Some(frustum) = HpxFrustum3D::from_key(node_key) else {
+                        continue;
+                    };
+                    if !view.aabb_in_frustum(frustum.aabb) {
+                        continue;
+                    }
+                    if use_focus && frustum.min_dist_to_point(pivot) > focus_r {
+                        continue;
+                    }
+                    let d_cam_near = frustum.min_dist_to_point(eye);
+                    if d_cam_near > phys_r {
+                        continue;
+                    }
+                    let m_brightest = frustum.brightest_possible_app_mag_from(eye);
+                    if m_brightest >= vis_lim {
+                        continue;
+                    }
+
+                    let must_subdivide = node_key.order < target_order
+                        || (self.known_hpx_splits.contains(&node_key)
+                            && node_key.order < MAX_HPX_ORDER);
+                    if must_subdivide {
+                        for child in node_key.children() {
+                            stack.push(child);
+                        }
+                        continue;
+                    }
+
+                    // Leaf curved brick!
+                    if self.direct_hpx_cached_empty.contains(&node_key)
+                        || self.datasets.contains_key(&node_key.dataset_key())
+                    {
+                        continue;
+                    }
+                    let center = frustum.center_pc();
+                    let rel = center.sub(eye);
+                    let d_eye = rel.norm();
+                    let fwd_cos = if d_eye > 1e-3 {
+                        rel.dot(view.forward) / d_eye
+                    } else {
+                        1.0
+                    };
+                    let behind_penalty = if fwd_cos < 0.0 { 4.0 } else { 0.0 };
+                    let center_penalty = (1.0 - fwd_cos.clamp(0.0, 1.0)) * 2.5 + behind_penalty;
+                    let score = m_brightest + center_penalty;
+                    ranked.push((score, node_key));
+                }
+            }
+        }
+
+        ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        ranked
+    }
+
+    /// Phase 3: Direct Straight-to-HEALPix streaming — culls, prioritizes, loads, and fetches
+    /// curved 3D HEALPix bricks directly from `data/gaia3d/hpx_tiered/` with ZERO Cartesian
+    /// `.bin` materialization and ZERO neighbor over-fetching!
+    fn update_direct_hpx_streaming(&mut self, rect: egui::Rect, now: f64) {
+        let cam_sig = (
+            self.camera.target.x,
+            self.camera.target.y,
+            self.camera.target.z,
+            self.camera.distance,
+            self.camera.yaw,
+            self.camera.pitch,
+        );
+        let moved = self.last_cam_sig.0.is_nan()
+            || (cam_sig.0 - self.last_cam_sig.0).abs() > 0.25
+            || (cam_sig.1 - self.last_cam_sig.1).abs() > 0.25
+            || (cam_sig.2 - self.last_cam_sig.2).abs() > 0.25
+            || (cam_sig.3 - self.last_cam_sig.3).abs() > 0.25
+            || (cam_sig.4 - self.last_cam_sig.4).abs() > 0.005
+            || (cam_sig.5 - self.last_cam_sig.5).abs() > 0.005;
+        if moved || self.animation.is_some() {
+            self.last_cam_sig = cam_sig;
+            self.last_cam_move_time = now;
+            if !self.offline_mode && self.settings.stream_visible_cells {
+                if let Some(ctx) = &self.egui_ctx {
+                    ctx.request_repaint_after(Duration::from_millis(400));
+                }
+            }
+        }
+
+        let idle_s = now - self.last_cam_move_time;
+        let view = self.camera.build_view(rect);
+        let pivot = self.camera.target;
+        let vis_lim: f64 = if self.settings.realistic_photometry {
+            self.settings.limiting_mag() as f64 + 0.50
+        } else {
+            self.settings.viz_mag_limit as f64 + 0.70
+        };
+
+        let ranked = self.collect_visible_direct_hpx_leaves(&view, vis_lim, pivot);
+
+        // 1) Immediately load cached curved HEALPix chunks from RAM/disk into `self.datasets["hpx_*"]`
+        //    (works even OFFLINE, zero Cartesian materialization!).
+        let mut disk_loaded = 0usize;
+        let mut hpx_needed: Vec<HpxBandJob> = Vec::new();
+        let mut hpx_needed_set: HashSet<HpxBandJob> = HashSet::new();
+        let mut unloaded_vis: Vec<(HpxTieredKey, bool)> = Vec::new();
+
+        for &(_, hk) in &ranked {
+            if self.known_hpx_chunks.contains(&hk) {
+                if disk_loaded < 48 {
+                    let loaded = if let Some(ram_stars) = self.hpx_chunk_ram.get(&hk) {
+                        Ok(ram_stars.clone())
+                    } else {
+                        load_stars_cache(&hk.bin_path(&self.cache_dir))
+                    };
+                    match loaded {
+                        Ok(stars) => {
+                            self.direct_hpx_loaded_count += 1;
+                            self.direct_hpx_loaded_per_tier[hk.tier as usize] += 1;
+                            if stars.is_empty() {
+                                self.direct_hpx_cached_empty.insert(hk);
+                            } else {
+                                self.datasets.insert(hk.dataset_key(), stars);
+                            }
+                            disk_loaded += 1;
+                            continue;
+                        }
+                        Err(_) => {
+                            self.known_hpx_chunks.remove(&hk);
+                        }
+                    }
+                } else {
+                    unloaded_vis.push((hk, true));
+                    continue;
+                }
+            }
+
+            let bjob = HpxBandJob::for_chunk(hk);
+            let in_flight = self.hpx_jobs_in_flight.contains(&bjob);
+            unloaded_vis.push((hk, in_flight));
+            if !in_flight && hpx_needed_set.insert(bjob) {
+                hpx_needed.push(bjob);
+            }
+        }
+
+        if disk_loaded > 0 {
+            self.rebuild_flat_stars();
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+
+        self.direct_hpx_unloaded_visible = unloaded_vis;
+
+        if self.offline_mode || !self.settings.stream_visible_cells || moved || self.animation.is_some()
+        {
+            self.hpx_queue.clear();
+            return;
+        }
+
+        self.hpx_queue = hpx_needed;
+
+        // 2) Unconditional ESA TAP/async single-pass multi-tier band fetch:
+        //    5 concurrent jobs when signed in to an ESA Gaia account (4 when anonymous)!
+        let max_concurrent_jobs: usize = if esa_signed_in_user().is_some() { 5 } else { 4 };
+        if !self.hpx_queue.is_empty() && self.hpx_jobs_in_flight.len() < max_concurrent_jobs {
+            if idle_s >= 0.35 && (now - self.last_cell_launch_time) >= 0.30 {
+                let chosen = self.hpx_queue.iter().copied().find(|&bjob| {
+                    !self.hpx_jobs_in_flight.contains(&bjob)
+                        && !self.hpx_failed_until.get(&bjob).is_some_and(|&u| now < u)
+                });
+                if let Some(bjob) = chosen {
+                    self.last_cell_launch_time = now;
+                    self.launch_hpx_band_job(bjob);
+                    self.hpx_queue.retain(|&q| q != bjob);
+                    for (hk, inf) in &mut self.direct_hpx_unloaded_visible {
+                        if !*inf && HpxBandJob::for_chunk(*hk) == bjob {
+                            *inf = true;
+                        }
+                    }
+                    if !self.hpx_queue.is_empty()
+                        && self.hpx_jobs_in_flight.len() < max_concurrent_jobs
+                    {
+                        if let Some(ctx) = &self.egui_ctx {
+                            ctx.request_repaint_after(Duration::from_millis(320));
+                        }
+                    }
+                }
+            } else if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint_after(Duration::from_millis(200));
             }
         }
     }
@@ -4141,8 +4434,9 @@ impl Gaia3DState {
             }
         }
 
-        // 2. Lazily streamed 3D spatial cells for the ACTIVE cache backend (`tcell_*` vs `cell_*`)
+        // 2. Lazily streamed 3D spatial cells for the ACTIVE cache backend (`hpx_*` vs `tcell_*` vs `cell_*`)
         let prefix = match self.cache_backend {
+            CacheBackend3D::DirectHpx => "hpx_",
             CacheBackend3D::TieredMg => "tcell_",
             CacheBackend3D::Legacy40pc => "cell_",
         };
@@ -5266,6 +5560,7 @@ struct UnloadedBox {
 
 fn collect_unloaded_boxes(state: &Gaia3DState, eye: Vec3) -> Vec<UnloadedBox> {
     match state.cache_backend {
+        CacheBackend3D::DirectHpx => Vec::new(),
         CacheBackend3D::TieredMg => state
             .unloaded_visible_cells
             .iter()
@@ -5312,7 +5607,8 @@ fn collect_unloaded_boxes(state: &Gaia3DState, eye: Vec3) -> Vec<UnloadedBox> {
     }
 }
 
-/// Dispatch unloaded-block missing-data visualization according to `settings.missing_viz_mode`.
+/// Dispatch unloaded-block missing-data visualization according to `settings.missing_viz_mode`
+/// and active `cache_backend` (curved spherical frustums for `DirectHpx`, cubes for Cartesian backends).
 fn draw_unloaded_block_placeholders(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -5320,6 +5616,24 @@ fn draw_unloaded_block_placeholders(
     state: &mut Gaia3DState,
     pivot: Vec3,
 ) {
+    if state.cache_backend == CacheBackend3D::DirectHpx {
+        match state.settings.missing_viz_mode {
+            MissingDataVizMode::Off => {}
+            MissingDataVizMode::TranslucentCubes => {
+                draw_missing_curved_hpx_frustums(painter, view, state);
+            }
+            MissingDataVizMode::WholeCubeQuestionMarks => {
+                draw_missing_curved_hpx_question_marks(painter, view, state, pivot, false);
+            }
+            MissingDataVizMode::VisiblePartsQuestionMarks => {
+                draw_missing_curved_hpx_question_marks(painter, view, state, pivot, true);
+            }
+            MissingDataVizMode::FogOfWar => {
+                draw_missing_curved_hpx_fog_of_war(ctx, painter, view, state, pivot);
+            }
+        }
+        return;
+    }
     match state.settings.missing_viz_mode {
         MissingDataVizMode::Off => {}
         MissingDataVizMode::TranslucentCubes => {
@@ -5334,6 +5648,471 @@ fn draw_unloaded_block_placeholders(
         MissingDataVizMode::FogOfWar => {
             draw_missing_fog_of_war(ctx, painter, view, state, pivot);
         }
+    }
+}
+
+#[inline]
+fn hpx_key_seed(key: HpxTieredKey) -> u64 {
+    splitmix64(
+        splitmix64(
+            splitmix64(
+                splitmix64(key.tier as u64)
+                    ^ (key.shell as u64).wrapping_mul(0x517cc1b727220a95),
+            ) ^ (key.order as u64).wrapping_mul(0x9e3779b97f4a7c15),
+        ) ^ key.ipix.wrapping_mul(0xbf58476d1ce4e5b9),
+    )
+}
+
+/// Phase 3 Mode 1 (`DirectHpx`): Translucent curved 3D spherical HEALPix frustums with curved
+/// subdivided diamond caps, 4 radial edges, interior-wall flip, and guaranteed blue in-flight priority.
+fn draw_missing_curved_hpx_frustums(
+    painter: &egui::Painter,
+    view: &View3D,
+    state: &Gaia3DState,
+) {
+    const MAX_FRUSTUMS: usize = 160;
+    let settings = &state.settings;
+    let opacity_mult = settings.missing_viz_opacity.clamp(0.1, 2.5);
+    let eye = view.eye;
+    let realistic = settings.realistic_photometry;
+    let vis_lim = if realistic {
+        settings.limiting_mag() as f64 + 0.35
+    } else {
+        settings.viz_mag_limit as f64 + 0.60
+    };
+
+    // Guarantee every actively downloading (blue) frustum is kept inside MAX_FRUSTUMS!
+    let mut items: Vec<(HpxFrustum3D, bool)> = state
+        .direct_hpx_unloaded_visible
+        .iter()
+        .filter_map(|&(hk, inf)| HpxFrustum3D::from_key(hk).map(|f| (f, inf)))
+        .collect();
+    items.sort_by_key(|(_, inf)| !*inf);
+    let mut ordered: Vec<(f64, HpxFrustum3D, bool)> = items
+        .into_iter()
+        .take(MAX_FRUSTUMS)
+        .map(|(f, inf)| (f.center_pc().sub(eye).norm(), f, inf))
+        .collect();
+    ordered.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    for (_, f, is_in_flight) in ordered {
+        let m_bright = f.brightest_possible_app_mag_from(eye);
+        let mag_fade = ((vis_lim - m_bright) / 2.2).clamp(0.0, 1.0) as f32;
+        let strength = (mag_fade * opacity_mult).clamp(0.0, 1.4);
+        if strength <= 0.015 {
+            continue;
+        }
+        let (r, g, b) = if is_in_flight {
+            (96u8, 212u8, 255u8)
+        } else {
+            (255u8, 194u8, 96u8)
+        };
+
+        let sub: usize = if f.key.order <= 1 { 4 } else { 2 };
+        let stride = sub + 1;
+        let inv_sub = 1.0 / sub as f64;
+        let mut grid_u = Vec::with_capacity(stride * stride);
+        for ix in 0..=sub {
+            let dx = ix as f64 * inv_sub;
+            for iy in 0..=sub {
+                let dy = iy as f64 * inv_sub;
+                grid_u.push(hpx_dxdy_to_galactic(f.key.order, f.key.ipix, dx, dy));
+            }
+        }
+        let at_u = |ix: usize, iy: usize| grid_u[ix * stride + iy];
+
+        let eye_inside = f.contains_point(eye);
+        let fill_a = (strength * 19.0).round().clamp(0.0, 48.0) as u8;
+        let hatch_a = (strength * 34.0).round().clamp(0.0, 76.0) as u8;
+        if fill_a > 0 {
+            let fill_col = egui::Color32::from_rgba_unmultiplied(r, g, b, fill_a);
+            let hatch_stroke = egui::Stroke::new(
+                0.75_f32,
+                egui::Color32::from_rgba_unmultiplied(r, g, b, hatch_a),
+            );
+            let draw_quad = |v0: Vec3, v1: Vec3, v2: Vec3, v3: Vec3, n_out: Vec3| {
+                let fc = v0.add(v1).add(v2).add(v3).scale(0.25);
+                let dot = fc.sub(eye).dot(n_out);
+                if (!eye_inside && dot >= 0.0) || (eye_inside && dot <= 0.0) {
+                    return;
+                }
+                if let (Some((p0, _)), Some((p1, _)), Some((p2, _)), Some((p3, _))) = (
+                    view.project(v0),
+                    view.project(v1),
+                    view.project(v2),
+                    view.project(v3),
+                ) {
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![p0, p1, p2, p3],
+                        fill_col,
+                        egui::Stroke::NONE,
+                    ));
+                    if hatch_a >= 8 && (p0 - p2).length_sq() > 260.0 {
+                        painter.line_segment([p1, p3], hatch_stroke);
+                    }
+                }
+            };
+
+            // Inner & outer curved spherical diamond caps
+            for ix in 0..sub {
+                for iy in 0..sub {
+                    let u00 = at_u(ix, iy);
+                    let u10 = at_u(ix + 1, iy);
+                    let u11 = at_u(ix + 1, iy + 1);
+                    let u01 = at_u(ix, iy + 1);
+                    let u_mid = u00.add(u10).add(u11).add(u01).normalize();
+                    draw_quad(
+                        u00.scale(f.d_near),
+                        u10.scale(f.d_near),
+                        u11.scale(f.d_near),
+                        u01.scale(f.d_near),
+                        u_mid.scale(-1.0),
+                    );
+                    draw_quad(
+                        u00.scale(f.d_far),
+                        u10.scale(f.d_far),
+                        u11.scale(f.d_far),
+                        u01.scale(f.d_far),
+                        u_mid,
+                    );
+                }
+            }
+
+            // 4 ruled side walls subdivided along the curved diamond edges
+            let draw_wall_strip = |u0: Vec3, u1: Vec3| {
+                let mut n = u0.cross(u1);
+                let u_mid = u0.add(u1).scale(0.5);
+                if n.dot(u_mid.sub(f.u_center)) < 0.0 {
+                    n = n.scale(-1.0);
+                }
+                draw_quad(
+                    u0.scale(f.d_near),
+                    u1.scale(f.d_near),
+                    u1.scale(f.d_far),
+                    u0.scale(f.d_far),
+                    n,
+                );
+            };
+            for i in 0..sub {
+                draw_wall_strip(at_u(i, 0), at_u(i + 1, 0));
+                draw_wall_strip(at_u(sub, i), at_u(sub, i + 1));
+                draw_wall_strip(at_u(sub - i, sub), at_u(sub - i - 1, sub));
+                draw_wall_strip(at_u(0, sub - i), at_u(0, sub - i - 1));
+            }
+        }
+
+        // Crisp 3D curved wireframe edges (near-plane clipped!)
+        let edge_a = (strength * 78.0).round().clamp(0.0, 155.0) as u8;
+        if edge_a > 0 {
+            let edge_stroke = egui::Stroke::new(
+                0.85_f32,
+                egui::Color32::from_rgba_unmultiplied(r, g, b, edge_a),
+            );
+            // 4 radial edges (d_near -> d_far)
+            for &cu in &f.corners_u {
+                if let Some((pa, pb)) =
+                    view.project_segment(cu.scale(f.d_near), cu.scale(f.d_far))
+                {
+                    painter.line_segment([pa, pb], edge_stroke);
+                }
+            }
+            // Subdivided curved perimeter arcs on both inner & outer spherical caps
+            for &rad in &[f.d_near, f.d_far] {
+                for i in 0..sub {
+                    let segs = [
+                        (at_u(i, 0), at_u(i + 1, 0)),
+                        (at_u(sub, i), at_u(sub, i + 1)),
+                        (at_u(sub - i, sub), at_u(sub - i - 1, sub)),
+                        (at_u(0, sub - i), at_u(0, sub - i - 1)),
+                    ];
+                    for (u0, u1) in segs {
+                        if let Some((pa, pb)) =
+                            view.project_segment(u0.scale(rad), u1.scale(rad))
+                        {
+                            painter.line_segment([pa, pb], edge_stroke);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Phase 3 Modes 2 & 3 (`DirectHpx`): Volume-uniform deterministic `?` glyphs sampled inside each
+/// curved HEALPix brick `(dx, dy) ∈ [0, 1)²`, `d = (d_near³ + u_r (d_far³ - d_near³))^(1/3)`.
+fn draw_missing_curved_hpx_question_marks(
+    painter: &egui::Painter,
+    view: &View3D,
+    state: &Gaia3DState,
+    pivot: Vec3,
+    only_visible_parts: bool,
+) {
+    const MAX_GLYPHS: usize = 1800;
+
+    let settings = &state.settings;
+    let realistic = settings.realistic_photometry;
+    let m_lim = settings.limiting_mag();
+    let brightness = settings.brightness;
+    let size_mult = settings.star_size;
+    let opacity_mult = settings.missing_viz_opacity.clamp(0.1, 2.5);
+    let min_d = settings.min_dist_pc;
+    let max_d = settings.max_dist_pc;
+    let use_focus = settings.use_focus_cutoff;
+    let focus_r2 = settings.focus_radius_pc * settings.focus_radius_pc;
+    let rect = view.rect.expand(12.0);
+
+    let mut drawn = 0usize;
+    for &(hk, is_in_flight) in &state.direct_hpx_unloaded_visible {
+        if drawn >= MAX_GLYPHS {
+            break;
+        }
+        let Some((d_near, d_far)) = effective_radial_bounds(hk.tier, hk.shell) else {
+            continue;
+        };
+        let d_near3 = d_near * d_near * d_near;
+        let d_span3 = d_far * d_far * d_far - d_near3;
+        let seed_base = hpx_key_seed(hk);
+        let spec = tier_spec(hk.tier);
+        let sample_count = match (only_visible_parts, hk.order) {
+            (true, 0) => 24usize,
+            (true, 1) => 18usize,
+            (true, _) => 14usize,
+            (false, 0) => 10usize,
+            (false, 1) => 8usize,
+            (false, _) => 6usize,
+        };
+
+        for k in 0..sample_count {
+            if drawn >= MAX_GLYPHS {
+                break;
+            }
+            let s = splitmix64(seed_base ^ (k as u64).wrapping_mul(0x517cc1b727220a95));
+            let dx = hash_unit_f64(s.wrapping_add(0x9e3779b97f4a7c15));
+            let dy = hash_unit_f64(s.wrapping_add(0xbf58476d1ce4e5b9));
+            let ur = hash_unit_f64(s.wrapping_add(0x94d049bb133111eb));
+
+            let d_sun64 = (d_near3 + ur * d_span3).cbrt();
+            let d_sun = d_sun64 as f32;
+            if settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d) {
+                continue;
+            }
+            let u = hpx_dxdy_to_galactic(hk.order, hk.ipix, dx, dy);
+            let px = (u.x * d_sun64) as f32;
+            let py = (u.y * d_sun64) as f32;
+            let pz = (u.z * d_sun64) as f32;
+
+            if use_focus {
+                let fx = px - pivot.x as f32;
+                let fy = py - pivot.y as f32;
+                let fz = pz - pivot.z as f32;
+                if fx * fx + fy * fy + fz * fz > focus_r2 {
+                    continue;
+                }
+            }
+
+            let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
+                continue;
+            };
+            let pos = egui::pos2(sx, sy);
+            if !rect.contains(pos) {
+                continue;
+            }
+
+            let u_m = hash_unit_f64(s.wrapping_add(0x2545f4914f6cdd1d)) as f32;
+            let dm_sun = 5.0 * d_sun.max(0.1).log10() - 5.0;
+            let m_lo_from_g82 = TIERED_MIN_G - dm_sun;
+            let m_hi_from_g152 = TIERED_MAX_G - dm_sun;
+            let m_lo_eff = spec
+                .mg_lo
+                .map_or(m_lo_from_g82.max(-5.5), |lo| (lo as f32).max(m_lo_from_g82));
+            let m_hi_eff = (spec.mg_hi as f32).min(m_hi_from_g152);
+            if m_hi_eff <= m_lo_eff + 0.01 {
+                continue;
+            }
+            let sample_mg = m_lo_eff + (m_hi_eff - m_lo_eff) * u_m * u_m;
+            let app_mag = sample_mg + 5.0 * cz.max(0.05).log10() - 5.0;
+
+            let (font_px, alpha_u8) = if only_visible_parts {
+                let cutoff = if realistic { m_lim } else { settings.viz_mag_limit };
+                let excess = cutoff - app_mag;
+                if excess <= 0.0 {
+                    continue;
+                }
+                let vis_ramp = (excess / 1.8).clamp(0.0, 1.0);
+                let a = ((1.0 - (-0.55 * excess).exp()) * vis_ramp * opacity_mult * 195.0)
+                    .round()
+                    .clamp(0.0, 225.0) as u8;
+                let px_sz = (6.8 + 1.15 * excess * size_mult.sqrt()).clamp(6.8, 15.0);
+                (px_sz, a)
+            } else if realistic {
+                let excess = (m_lim + 0.35) - app_mag;
+                if excess <= 0.0 {
+                    continue;
+                }
+                let a = ((1.0 - (-0.42 * excess).exp()) * opacity_mult * 215.0)
+                    .round()
+                    .clamp(0.0, 225.0) as u8;
+                let px_sz = (7.5 + 1.35 * excess).clamp(7.5, 16.0);
+                (px_sz, a)
+            } else {
+                let viz_lim = settings.viz_mag_limit;
+                let vis_fade = ((viz_lim + 0.6 - app_mag) / 2.2).clamp(0.0, 1.0);
+                if vis_fade <= 0.004 {
+                    continue;
+                }
+                let lum = ((viz_lim + 0.5) - app_mag).clamp(0.2, 13.5);
+                let a = (((0.18 + 0.085 * lum) * brightness).clamp(0.08, 0.85)
+                    * vis_fade
+                    * opacity_mult
+                    * 255.0)
+                    .round()
+                    .clamp(0.0, 225.0) as u8;
+                let px_sz = (7.2 + 0.72 * lum * size_mult).clamp(7.2, 15.5);
+                (px_sz, a)
+            };
+            if alpha_u8 == 0 {
+                continue;
+            }
+
+            let col = if is_in_flight {
+                egui::Color32::from_rgba_unmultiplied(110, 215, 255, alpha_u8)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(255, 198, 108, alpha_u8)
+            };
+            painter.text(
+                pos,
+                egui::Align2::CENTER_CENTER,
+                "?",
+                egui::FontId::monospace(font_px),
+                col,
+            );
+            drawn += 1;
+        }
+    }
+}
+
+/// Phase 3 Mode 4 (`DirectHpx`): Soft volumetric "Fog of War" mist puffs sampled volume-uniformly
+/// inside each curved HEALPix brick, with puff radius scaled to the brick's local linear width.
+fn draw_missing_curved_hpx_fog_of_war(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    view: &View3D,
+    state: &mut Gaia3DState,
+    pivot: Vec3,
+) {
+    const MAX_BRICKS: usize = 220;
+
+    let sprite_id = state.ensure_star_sprite(ctx);
+    let settings = &state.settings;
+    let realistic = settings.realistic_photometry;
+    let cutoff = if realistic {
+        settings.limiting_mag() as f64 + 0.35
+    } else {
+        settings.viz_mag_limit as f64 + 0.60
+    };
+    let opacity_mult = settings.missing_viz_opacity.clamp(0.1, 2.5);
+    let min_d = settings.min_dist_pc;
+    let max_d = settings.max_dist_pc;
+    let use_focus = settings.use_focus_cutoff;
+    let focus_r2 = settings.focus_radius_pc * settings.focus_radius_pc;
+    let eye = view.eye;
+    let focal = view.focal_px as f32;
+    let rect = view.rect.expand(160.0);
+
+    let mut mesh = egui::Mesh::with_texture(sprite_id);
+    for &(hk, is_in_flight) in state.direct_hpx_unloaded_visible.iter().take(MAX_BRICKS) {
+        let Some(f) = HpxFrustum3D::from_key(hk) else {
+            continue;
+        };
+        let mag_fade = ((cutoff - f.brightest_possible_app_mag_from(eye)) / 2.4)
+            .clamp(0.0, 1.0) as f32;
+        if mag_fade <= 0.01 {
+            continue;
+        }
+        let d_near3 = f.d_near * f.d_near * f.d_near;
+        let d_span3 = f.d_far * f.d_far * f.d_far - d_near3;
+        let ang_w = f.angular_width_rad();
+        let radial_w = f.d_far - f.d_near;
+        let seed_base = hpx_key_seed(hk);
+        let puffs = match hk.order {
+            0 => 6usize,
+            1 => 5usize,
+            _ => 4usize,
+        };
+
+        for k in 0..puffs {
+            let s = splitmix64(seed_base ^ (k as u64).wrapping_mul(0x94d049bb133111eb));
+            let dx = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0x9e3779b97f4a7c15));
+            let dy = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0xbf58476d1ce4e5b9));
+            let ur = 0.10 + 0.80 * hash_unit_f64(s.wrapping_add(0x94d049bb133111eb));
+
+            let d_sun64 = (d_near3 + ur * d_span3).cbrt();
+            let d_sun = d_sun64 as f32;
+            if settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d) {
+                continue;
+            }
+            let u = hpx_dxdy_to_galactic(hk.order, hk.ipix, dx, dy);
+            let px = (u.x * d_sun64) as f32;
+            let py = (u.y * d_sun64) as f32;
+            let pz = (u.z * d_sun64) as f32;
+
+            if use_focus {
+                let fx = px - pivot.x as f32;
+                let fy = py - pivot.y as f32;
+                let fz = pz - pivot.z as f32;
+                if fx * fx + fy * fy + fz * fz > focus_r2 {
+                    continue;
+                }
+            }
+
+            let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
+                continue;
+            };
+            if !rect.contains(egui::pos2(sx, sy)) {
+                continue;
+            }
+
+            let local_w = radial_w.min(d_sun64 * ang_w);
+            let rad = ((0.55 * local_w as f32) * focal / cz.max(5.0)).clamp(10.0, 150.0);
+            let alpha = (mag_fade * opacity_mult * 34.0)
+                .round()
+                .clamp(0.0, 88.0) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let col = if is_in_flight {
+                egui::Color32::from_rgba_unmultiplied(88, 205, 255, alpha)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(255, 178, 82, alpha)
+            };
+
+            let base = mesh.vertices.len() as u32;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(sx - rad, sy - rad),
+                uv: egui::pos2(0.0, 0.0),
+                color: col,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(sx + rad, sy - rad),
+                uv: egui::pos2(1.0, 0.0),
+                color: col,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(sx + rad, sy + rad),
+                uv: egui::pos2(1.0, 1.0),
+                color: col,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(sx - rad, sy + rad),
+                uv: egui::pos2(0.0, 1.0),
+                color: col,
+            });
+            mesh.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 
@@ -6692,5 +7471,245 @@ mod tests {
             !st.unloaded_visible_cells.iter().any(|(c, _)| c.tier == 5),
             "Wide 3,000 pc view must NOT request Tier 5 (20 pc) faint dwarf cubes!"
         );
+    }
+
+    #[test]
+    fn test_direct_hpx_offline_and_split_traversal() {
+        assert_eq!(
+            CacheBackend3D::from_cli_name("hpx"),
+            Some(CacheBackend3D::DirectHpx)
+        );
+        assert_eq!(CacheBackend3D::DirectHpx.cli_name(), "hpx");
+
+        let mut st = Gaia3DState::new(Path::new("__nonexistent_direct_hpx_test__"), None);
+        st.initialized = true;
+        st.set_cache_backend(CacheBackend3D::DirectHpx);
+        st.set_offline_mode(true);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+
+        // 1. Flying near M7 (~280 pc) while offline: flags curved bricks across dwarf & giant tiers, 0 net jobs
+        st.camera.target = Vec3::new(278.4, -20.2, -21.9);
+        st.camera.distance = 65.0;
+        st.update_visible_cell_streaming(rect, 1.0);
+        assert!(
+            !st.direct_hpx_unloaded_visible.is_empty(),
+            "DirectHpx near M7 must flag unloaded curved HEALPix bricks"
+        );
+        assert!(st.hpx_jobs_in_flight.is_empty());
+        assert!(st.direct_hpx_unloaded_visible.iter().any(|(hk, _)| hk.tier >= 4));
+        assert!(st.direct_hpx_unloaded_visible.iter().any(|(hk, _)| hk.tier <= 2));
+
+        // 1b. `.split` subdivision: marking a visible brick as split causes traversal to emit its order+1 children!
+        let split_target = st.direct_hpx_unloaded_visible[0].0;
+        st.known_hpx_splits.insert(split_target);
+        st.update_visible_cell_streaming(rect, 1.5);
+        assert!(
+            !st.direct_hpx_unloaded_visible.iter().any(|(hk, _)| *hk == split_target),
+            "Split parent {:?} must not be emitted as a leaf",
+            split_target
+        );
+        let kids = split_target.children();
+        assert!(
+            st.direct_hpx_unloaded_visible
+                .iter()
+                .any(|(hk, _)| kids.contains(hk)),
+            "At least one child of split parent {:?} must appear in visible leaves",
+            split_target
+        );
+
+        // 2. View from Earth at 0.0 EV (naked eye): ZERO unloaded bricks!
+        st.apply_preset_view_from_earth(2.0);
+        st.animation = None;
+        st.camera.target = Vec3::new(0.0, 0.0, 0.0);
+        st.camera.distance = 0.02;
+        st.update_visible_cell_streaming(rect, 3.0);
+        assert!(
+            st.direct_hpx_unloaded_visible.is_empty(),
+            "DirectHpx from Earth at 0.0 EV needs zero bricks (allsky G<8.2 covers m_lim=6.5)"
+        );
+
+        // 3. Zoomed out 3,000 pc above the Galactic plane at m_lim=11.0:
+        //    must surface T0 supergiant bricks and ZERO T5 dwarf bricks!
+        st.settings.realistic_photometry = false;
+        st.settings.viz_mag_limit = 11.0;
+        st.camera.target = Vec3::new(0.0, 0.0, 0.0);
+        st.camera.distance = 3000.0;
+        st.camera.pitch = 1.2;
+        st.update_visible_cell_streaming(rect, 4.0);
+        assert!(
+            st.direct_hpx_unloaded_visible.iter().any(|(hk, _)| hk.tier == 0),
+            "Wide 3,000 pc DirectHpx view must surface Tier 0 bricks"
+        );
+        assert!(
+            !st.direct_hpx_unloaded_visible.iter().any(|(hk, _)| hk.tier == 5),
+            "Wide 3,000 pc DirectHpx view must NOT request Tier 5 bricks"
+        );
+    }
+
+    #[test]
+    fn test_direct_hpx_vs_tiered_cartesian_star_equivalence() {
+        use crate::gaia_hpx::{shell_plx_bounds, source_id_to_hpx_ipix};
+        use crate::gaia_hpx_tiered::classify_star_tier;
+
+        // Build a synthetic catalog of 600 stars spanning all 6 tiers (T0..T5) around M7, M6, Lagoon & Solar neighborhood
+        let mut pool: Vec<Star3D> = Vec::new();
+        let anchors = [
+            (278.4, -20.2, -21.9, 60.0),   // M7
+            (480.0, -35.0, -10.0, 120.0),  // M6
+            (1240.0, 120.0, -25.0, 260.0), // Lagoon
+            (120.0, 40.0, 15.0, 90.0),     // Local shell
+        ];
+        let mut seq = 1u64;
+        for &(ax, ay, az, spread) in &anchors {
+            for k in 0..150u64 {
+                let s = splitmix64(seq.wrapping_mul(0x9e3779b97f4a7c15) ^ k);
+                let dx = (hash_unit_f64(s) - 0.5) * 2.0 * spread;
+                let dy = (hash_unit_f64(s.wrapping_add(1)) - 0.5) * 2.0 * spread;
+                let dz = (hash_unit_f64(s.wrapping_add(2)) - 0.5) * 2.0 * spread;
+                let p = Vec3::new(ax + dx, ay + dy, az + dz);
+                let d = p.norm();
+                let plx = 1000.0 / d.max(1.0);
+                if !(0.085..14.95).contains(&plx) {
+                    seq += 1;
+                    continue;
+                }
+                let (ra_deg, dec_deg) = vec_to_radec_deg(galactic_to_icrs(p.normalize()));
+                // Exact Gaia DR3 source_id encoding: order-12 NESTED ipix in bits [35..59]
+                let ipix12 = cdshealpix::nested::get(12).hash(
+                    ra_deg.rem_euclid(360.0).to_radians(),
+                    dec_deg.to_radians(),
+                );
+                let source_id = (ipix12 << 35) | (seq & ((1u64 << 35) - 1));
+                let g_mag = (8.25 + 6.90 * hash_unit_f64(s.wrapping_add(3))) as f32;
+                let star = Star3D::from_icrs(source_id, ra_deg, dec_deg, d, 0.02, g_mag, 0.65, LAYER_CELL);
+                if classify_star_tier(&star).is_some() {
+                    pool.push(star);
+                }
+                seq += 1;
+            }
+        }
+        assert!(pool.len() > 250, "Expected rich synthetic star pool, got {}", pool.len());
+
+        // Partition the exact same star pool into curved HPX bricks AND Cartesian TieredCellKey cubes
+        let mut hpx_map: HashMap<HpxTieredKey, Vec<Star3D>> = HashMap::new();
+        let mut cart_map: HashMap<TieredCellKey, Vec<Star3D>> = HashMap::new();
+        for &s in &pool {
+            let tier = classify_star_tier(&s).unwrap();
+            let plx = 1000.0 / (s.dist_pc as f64);
+            let shell = (0..NUM_SHELLS)
+                .find(|&sh| {
+                    let (lo, hi) = shell_plx_bounds(sh);
+                    plx >= lo && plx < hi
+                })
+                .unwrap();
+            let order = default_order_for_tier_shell(tier, shell);
+            let ipix = source_id_to_hpx_ipix(s.catalog_id, order);
+            hpx_map
+                .entry(HpxTieredKey { tier, shell, order, ipix })
+                .or_default()
+                .push(s);
+            cart_map
+                .entry(TieredCellKey::from_pos(tier, s.pos()))
+                .or_default()
+                .push(s);
+        }
+
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let poses = [
+            ("M7 close-up", Vec3::new(278.4, -20.2, -21.9), 65.0, -0.8, 0.25, 11.0_f32),
+            ("M6 mid-range", Vec3::new(480.0, -35.0, -10.0), 140.0, -0.4, 0.35, 11.5_f32),
+            ("Solar wide", Vec3::new(0.0, 0.0, 0.0), 260.0, -0.2, 0.30, 10.5_f32),
+        ];
+
+        for (label, target, dist, yaw, pitch, m_lim) in poses {
+            let mut st_hpx = Gaia3DState::new(Path::new("__nonexistent_eq_hpx__"), None);
+            st_hpx.datasets.clear();
+            st_hpx.initialized = true;
+            st_hpx.set_offline_mode(true);
+            st_hpx.set_cache_backend(CacheBackend3D::DirectHpx);
+            st_hpx.camera.target = target;
+            st_hpx.camera.distance = dist;
+            st_hpx.camera.yaw = yaw;
+            st_hpx.camera.pitch = pitch;
+            st_hpx.settings.viz_mag_limit = m_lim;
+
+            let mut st_cart = Gaia3DState::new(Path::new("__nonexistent_eq_cart__"), None);
+            st_cart.datasets.clear();
+            st_cart.initialized = true;
+            st_cart.set_offline_mode(true);
+            st_cart.set_cache_backend(CacheBackend3D::TieredMg);
+            st_cart.camera = st_hpx.camera.clone();
+            st_cart.settings.viz_mag_limit = m_lim;
+
+            // Load EVERY visible curved brick into st_hpx and EVERY visible Cartesian cube into st_cart
+            st_hpx.update_visible_cell_streaming(rect, 1.0);
+            let hpx_vis_keys: Vec<HpxTieredKey> =
+                st_hpx.direct_hpx_unloaded_visible.iter().map(|&(k, _)| k).collect();
+            for hk in &hpx_vis_keys {
+                if let Some(v) = hpx_map.get(hk) {
+                    st_hpx.datasets.insert(hk.dataset_key(), v.clone());
+                }
+            }
+            st_hpx.rebuild_flat_stars();
+
+            st_cart.update_visible_cell_streaming(rect, 1.0);
+            let cart_vis_keys: Vec<TieredCellKey> =
+                st_cart.unloaded_visible_cells.iter().map(|&(k, _)| k).collect();
+            for ck in &cart_vis_keys {
+                if let Some(v) = cart_map.get(ck) {
+                    st_cart.datasets.insert(ck.dataset_key(), v.clone());
+                }
+            }
+            st_cart.rebuild_flat_stars();
+
+            // Compare the EXACT set of stars inside the camera frustum with app_mag <= m_lim!
+            let view = st_hpx.camera.build_view(rect);
+            let visible_ids = |st: &Gaia3DState| -> HashSet<u64> {
+                st.stars
+                    .iter()
+                    .filter_map(|s| {
+                        let (sx, sy, cz) = view.project_f32(s.x, s.y, s.z)?;
+                        if !rect.contains(egui::pos2(sx, sy)) {
+                            return None;
+                        }
+                        let app_mag = s.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
+                        (app_mag <= m_lim).then_some(s.catalog_id)
+                    })
+                    .collect()
+            };
+
+            let ids_hpx = visible_ids(&st_hpx);
+            let ids_cart = visible_ids(&st_cart);
+            assert!(
+                !ids_hpx.is_empty(),
+                "Pose '{}' should have visible stars in frustum",
+                label
+            );
+            assert_eq!(
+                ids_hpx, ids_cart,
+                "Pose '{}': DirectHpx ({} stars) vs TieredMg ({} stars) mismatch! only_hpx={:?} only_cart={:?}",
+                label,
+                ids_hpx.len(),
+                ids_cart.len(),
+                ids_hpx.difference(&ids_cart).take(5).collect::<Vec<_>>(),
+                ids_cart.difference(&ids_hpx).take(5).collect::<Vec<_>>()
+            );
+
+            // Also verify DirectHpx requests <= HpxBandJobs than TieredMg (zero Cartesian seam over-fetch!)
+            let hpx_jobs: HashSet<HpxBandJob> =
+                hpx_vis_keys.iter().map(|&hk| HpxBandJob::for_chunk(hk)).collect();
+            let cart_jobs: HashSet<HpxBandJob> = cart_vis_keys
+                .iter()
+                .flat_map(|&ck| covering_hpx_tiered_chunks_for_cell(ck))
+                .map(HpxBandJob::for_chunk)
+                .collect();
+            assert!(
+                hpx_jobs.len() <= cart_jobs.len(),
+                "Pose '{}': DirectHpx requested {} band jobs vs TieredMg {} band jobs (expected <=)",
+                label,
+                hpx_jobs.len(),
+                cart_jobs.len()
+            );
+        }
     }
 }

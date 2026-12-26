@@ -15,6 +15,7 @@
 //! - **Automatic lossless subdivision** (`order -> order + 1` via `.split` marker) if an ultra-dense
 //!   Galactic Bulge chunk ever reaches `HPX_TIERED_MAXREC`.
 
+use crate::catalog::SurveyFrame;
 use crate::gaia3d::{
     load_stars_cache, parse_gaia_csv, run_esa_tap_async_with_label, run_esa_tap_resilient,
     save_stars_cache, Star3D, LAYER_CELL,
@@ -27,6 +28,8 @@ use crate::gaia_tiered::{
     format_tier_mg_sql, format_tiered_cell_tap_sql, tier_spec, TieredCellKey, NUM_TIERS,
     TIERED_MAX_G, TIERED_MIN_G,
 };
+use crate::hips::healpix_cell_dxdy_to_icrs;
+use crate::wcs::{galactic_to_icrs, icrs_to_galactic, vec_to_radec_rad, Vec3};
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
@@ -174,6 +177,14 @@ impl HpxTieredKey {
     }
 
     #[inline]
+    pub fn dataset_key(self) -> String {
+        format!(
+            "hpx_{}_{}_{}_{}",
+            self.tier, self.shell, self.order, self.ipix
+        )
+    }
+
+    #[inline]
     pub fn children(self) -> [HpxTieredKey; 4] {
         let o = self.order + 1;
         let base = self.ipix << 2;
@@ -203,6 +214,231 @@ impl HpxTieredKey {
                 ipix: base + 3,
             },
         ]
+    }
+}
+
+/// Effective radial bounds `(d_near_pc, d_far_pc)` for `(tier, shell)`, intersecting the parallax
+/// shell `[1000/p_hi, 1000/p_lo]` with the tier's valid Sun-distance ring `[min_sun_dist_pc, max_sun_dist_pc]`.
+/// Returns `None` if this `(tier, shell)` is mathematically guaranteed to contain 0 stars.
+#[inline]
+pub fn effective_radial_bounds(tier: u8, shell: u8) -> Option<(f64, f64)> {
+    let (p_lo, p_hi) = shell_plx_bounds(shell);
+    let spec = tier_spec(tier);
+    let d_near = (1000.0 / p_hi).max(spec.min_sun_dist_pc);
+    let d_far = (1000.0 / p_lo).min(spec.max_sun_dist_pc);
+    if d_far <= d_near + 0.1 {
+        None
+    } else {
+        Some((d_near, d_far))
+    }
+}
+
+/// Map continuous HEALPix NESTED diamond coordinates `(dx, dy) ∈ [0, 1]²` in ICRS (Equatorial)
+/// to a unit vector in heliocentric Galactic Cartesian coordinates.
+#[inline]
+pub fn hpx_dxdy_to_galactic(order: u8, ipix: u64, dx: f64, dy: f64) -> Vec3 {
+    icrs_to_galactic(healpix_cell_dxdy_to_icrs(
+        order,
+        ipix,
+        dx,
+        dy,
+        SurveyFrame::Equatorial,
+    ))
+    .normalize()
+}
+
+/// Phase 3: Exact 3D curved spherical-frustum geometry & conservative physics bounds for one
+/// curved-coordinate `HpxTieredKey { tier, shell, order, ipix }` brick.
+#[derive(Debug, Clone, Copy)]
+pub struct HpxFrustum3D {
+    pub key: HpxTieredKey,
+    pub d_near: f64,
+    pub d_far: f64,
+    /// Unit Galactic direction of the HEALPix diamond center `(dx=0.5, dy=0.5)`.
+    pub u_center: Vec3,
+    /// Conservative spherical-cap half-angle (radians) around `u_center` enclosing the entire diamond.
+    pub theta_max: f64,
+    /// Galactic unit vectors of the 4 diamond corners `(0,0), (1,0), (1,1), (0,1)`.
+    pub corners_u: [Vec3; 4],
+    /// Conservative Galactic Cartesian AABB enclosing every point in the curved spherical frustum.
+    pub aabb: ((f64, f64), (f64, f64), (f64, f64)),
+}
+
+impl HpxFrustum3D {
+    pub fn from_key(key: HpxTieredKey) -> Option<Self> {
+        let (d_near, d_far) = effective_radial_bounds(key.tier, key.shell)?;
+        let order = key.order;
+        let ipix = key.ipix;
+
+        let u_center = hpx_dxdy_to_galactic(order, ipix, 0.5, 0.5);
+        let corners_u = [
+            hpx_dxdy_to_galactic(order, ipix, 0.0, 0.0),
+            hpx_dxdy_to_galactic(order, ipix, 1.0, 0.0),
+            hpx_dxdy_to_galactic(order, ipix, 1.0, 1.0),
+            hpx_dxdy_to_galactic(order, ipix, 0.0, 1.0),
+        ];
+
+        // Subdivide the 4 diamond edges + center to compute a tight, strictly conservative AABB
+        // and spherical-cap radius `theta_max` (including polar-cap curvature and spherical sagitta).
+        let edge_steps: usize = if order == 0 { 4 } else { 2 };
+        let inv_steps = 1.0 / edge_steps as f64;
+
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut min_z = f64::INFINITY;
+        let mut max_z = f64::NEG_INFINITY;
+        let mut min_dot_center = 1.0_f64;
+
+        let mut include_dir = |u: Vec3| {
+            let dot = u.dot(u_center).clamp(-1.0, 1.0);
+            if dot < min_dot_center {
+                min_dot_center = dot;
+            }
+            for &r in &[d_near, d_far] {
+                let x = u.x * r;
+                let y = u.y * r;
+                let z = u.z * r;
+                if x < min_x { min_x = x; }
+                if x > max_x { max_x = x; }
+                if y < min_y { min_y = y; }
+                if y > max_y { max_y = y; }
+                if z < min_z { min_z = z; }
+                if z > max_z { max_z = z; }
+            }
+        };
+
+        include_dir(u_center);
+        for i in 0..edge_steps {
+            let t = i as f64 * inv_steps;
+            include_dir(hpx_dxdy_to_galactic(order, ipix, t, 0.0));
+            include_dir(hpx_dxdy_to_galactic(order, ipix, 1.0, t));
+            include_dir(hpx_dxdy_to_galactic(order, ipix, 1.0 - t, 1.0));
+            include_dir(hpx_dxdy_to_galactic(order, ipix, 0.0, 1.0 - t));
+        }
+
+        // Interior coordinate extrema on the unit sphere can only occur at the 6 Galactic cardinal axes!
+        let layer = cdshealpix::nested::get(order);
+        const CARDINALS: [Vec3; 6] = [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        ];
+        for c in CARDINALS {
+            let (ra, dec) = vec_to_radec_rad(galactic_to_icrs(c));
+            if layer.hash(ra, dec) == ipix {
+                include_dir(c);
+            }
+        }
+
+        // Small sagitta margin for curved HEALPix boundary arcs between edge sample points
+        let sagitta_frac = match order {
+            0 => 0.030,
+            1 => 0.015,
+            _ => 0.006,
+        };
+        let pad = d_far * sagitta_frac;
+        let aabb = (
+            (min_x - pad, max_x + pad),
+            (min_y - pad, max_y + pad),
+            (min_z - pad, max_z + pad),
+        );
+
+        let ang_pad = match order {
+            0 => 0.025,
+            1 => 0.012,
+            _ => 0.005,
+        };
+        let theta_max = (min_dot_center.acos() + ang_pad).min(PI);
+
+        Some(Self {
+            key,
+            d_near,
+            d_far,
+            u_center,
+            theta_max,
+            corners_u,
+            aabb,
+        })
+    }
+
+    #[inline]
+    pub fn center_pc(&self) -> Vec3 {
+        self.u_center.scale(0.5 * (self.d_near + self.d_far))
+    }
+
+    /// Approximate angular width of this HEALPix cell in radians (`~pi/3` at order 0, halving per order).
+    #[inline]
+    pub fn angular_width_rad(&self) -> f64 {
+        (PI / 3.0) / (1u64 << self.key.order) as f64
+    }
+
+    /// True iff Galactic unit direction `u` hashes into this HEALPix NESTED `(order, ipix)` diamond.
+    #[inline]
+    pub fn contains_galactic_dir(&self, u: Vec3) -> bool {
+        let (ra, dec) = vec_to_radec_rad(galactic_to_icrs(u));
+        cdshealpix::nested::get(self.key.order).hash(ra, dec) == self.key.ipix
+    }
+
+    /// True iff 3D Galactic point `p` lies strictly inside this curved spherical frustum.
+    #[inline]
+    pub fn contains_point(&self, p: Vec3) -> bool {
+        let r = p.norm();
+        if r <= self.d_near || r >= self.d_far {
+            return false;
+        }
+        self.contains_galactic_dir(p.scale(1.0 / r))
+    }
+
+    /// Strict conservative lower bound on the shortest Euclidean distance from `p` to ANY point
+    /// inside this curved spherical frustum (`0.0` if `p` is inside).
+    #[inline]
+    pub fn min_dist_to_point(&self, p: Vec3) -> f64 {
+        let r_p = p.norm();
+        if r_p < 1e-9 {
+            return self.d_near;
+        }
+        let u_p = p.scale(1.0 / r_p);
+        let d_min = if self.contains_galactic_dir(u_p) {
+            let r_clamped = r_p.clamp(self.d_near, self.d_far);
+            (r_p - r_clamped).abs()
+        } else {
+            let theta_p = u_p.dot(self.u_center).clamp(-1.0, 1.0).acos();
+            let delta_theta = (theta_p - self.theta_max).max(0.0);
+            let cos_dt = delta_theta.cos();
+            let r_proj = (r_p * cos_dt).clamp(self.d_near, self.d_far);
+            (r_p * r_p + r_proj * r_proj - 2.0 * r_p * r_proj * cos_dt)
+                .max(0.0)
+                .sqrt()
+        };
+        d_min.max(self.d_near - r_p).max(0.0)
+    }
+
+    /// Exact conservative lower bound on the **brightest possible apparent magnitude**
+    /// (as seen from `eye`) of ANY valid Gaia DR3 star inside this curved HEALPix brick.
+    ///
+    /// Combines the exact same two independent physical constraints as `TieredCellKey`:
+    /// 1. `M_G >= mg_lo(tier)` -> `m_cam >= mg_lo + 5*log10(d_cam_near) - 5`
+    /// 2. `G >= 8.2`           -> `m_cam >= 8.2 + 5*log10(d_cam_near / min(d_far, d_cam_near + |eye|))`
+    #[inline]
+    pub fn brightest_possible_app_mag_from(&self, eye: Vec3) -> f64 {
+        let spec = tier_spec(self.key.tier);
+        let r_eye = eye.norm();
+        let d_cam_near = self.min_dist_to_point(eye).max(0.05);
+
+        let m_from_tier = match spec.mg_lo {
+            Some(m_lo) => m_lo + 5.0 * d_cam_near.log10() - 5.0,
+            None => f64::NEG_INFINITY,
+        };
+
+        let max_d_sun = self.d_far.min(d_cam_near + r_eye).max(d_cam_near);
+        let m_from_g82 = (TIERED_MIN_G as f64) + 5.0 * (d_cam_near / max_d_sun).log10();
+
+        m_from_tier.max(m_from_g82)
     }
 }
 
@@ -1151,7 +1387,7 @@ pub fn run_large_scale_tiered_verification(data_root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wcs::{galactic_to_icrs, vec_to_radec_deg, Vec3};
+    use crate::wcs::vec_to_radec_deg;
 
     #[test]
     fn test_covering_hpx_tiered_chunks_enclose_every_point_across_all_6_tiers() {
@@ -1250,6 +1486,143 @@ mod tests {
                 assert_eq!(ch.ipix, 7 * 4 + i as u64);
                 assert_eq!(ch.tier, tier);
                 assert_eq!(ch.shell, 4);
+            }
+        }
+    }
+
+    #[test]
+    fn test_hpx_frustum_aabb_and_cone_enclose_all_interior_points() {
+        // Exhaustively check ALL 12 order=0 base cells + representative order=1,2,3 cells
+        let mut keys = Vec::new();
+        for ipix in 0..12u64 {
+            keys.push(HpxTieredKey { tier: 0, shell: 7, order: 0, ipix });
+        }
+        for ipix in [0u64, 5, 19, 31, 47] {
+            keys.push(HpxTieredKey { tier: 1, shell: 10, order: 1, ipix });
+        }
+        for ipix in [0u64, 42, 113, 191] {
+            keys.push(HpxTieredKey { tier: 2, shell: 5, order: 2, ipix });
+        }
+        for ipix in [0u64, 101, 512, 767] {
+            keys.push(HpxTieredKey { tier: 3, shell: 8, order: 3, ipix });
+        }
+
+        for key in keys {
+            let f = HpxFrustum3D::from_key(key).expect("valid frustum");
+            let ((x0, x1), (y0, y1), (z0, z1)) = f.aabb;
+            for ix in 0..=8 {
+                for iy in 0..=8 {
+                    let dx = ix as f64 / 8.0;
+                    let dy = iy as f64 / 8.0;
+                    let u = hpx_dxdy_to_galactic(key.order, key.ipix, dx, dy);
+                    let ang = u.dot(f.u_center).clamp(-1.0, 1.0).acos();
+                    assert!(
+                        ang <= f.theta_max + 1e-9,
+                        "Point ({},{}) in {:?} exceeded theta_max: {:.5} > {:.5}",
+                        dx, dy, key, ang, f.theta_max
+                    );
+                    for ir in 0..=4 {
+                        let r = f.d_near + (f.d_far - f.d_near) * (ir as f64 * 0.25);
+                        let p = u.scale(r);
+                        assert!(
+                            p.x >= x0 - 1e-6 && p.x <= x1 + 1e-6
+                                && p.y >= y0 - 1e-6 && p.y <= y1 + 1e-6
+                                && p.z >= z0 - 1e-6 && p.z <= z1 + 1e-6,
+                            "Point {:?} in {:?} fell outside AABB {:?}",
+                            p, key, f.aabb
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_hpx_frustum_brightest_possible_app_mag_exact_at_earth_and_conservative_everywhere() {
+        let earth = Vec3::new(0.0, 0.0, 0.0);
+
+        // 1. From Earth, EVERY valid (tier, shell, default_order, sample ipix) must have bound >= 8.2!
+        for tier in 0..NUM_TIERS {
+            for shell in 0..NUM_SHELLS {
+                if effective_radial_bounds(tier, shell).is_none() {
+                    continue;
+                }
+                let order = default_order_for_tier_shell(tier, shell);
+                let npix = 12u64 << (2 * order as u32);
+                let step = (npix / 12).max(1);
+                let mut ipix = 0;
+                while ipix < npix {
+                    let k = HpxTieredKey { tier, shell, order, ipix };
+                    let f = HpxFrustum3D::from_key(k).unwrap();
+                    let m_earth = f.brightest_possible_app_mag_from(earth);
+                    assert!(
+                        m_earth >= 8.1999,
+                        "From Earth, {:?} must have brightest_possible >= 8.2, got {:.4}",
+                        k,
+                        m_earth
+                    );
+                    ipix += step;
+                }
+            }
+        }
+
+        // 2. Across all 6 tiers & orders 0..=3, sample a 5x5x5 interior grid from multiple camera
+        //    positions (including inside the frustum!) and verify bound <= true_app_mag + 1e-6!
+        let cameras = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(278.4, -20.2, -21.9), // M7
+            Vec3::new(600.0, 150.0, -80.0),
+            Vec3::new(-400.0, 300.0, 1200.0),
+        ];
+        let test_keys = [
+            HpxTieredKey { tier: 0, shell: 7, order: 0, ipix: 3 },
+            HpxTieredKey { tier: 0, shell: 10, order: 1, ipix: 22 },
+            HpxTieredKey { tier: 1, shell: 5, order: 2, ipix: 87 },
+            HpxTieredKey { tier: 2, shell: 4, order: 2, ipix: 141 },
+            HpxTieredKey { tier: 2, shell: 8, order: 3, ipix: 412 },
+            HpxTieredKey { tier: 3, shell: 2, order: 1, ipix: 11 },
+            HpxTieredKey { tier: 4, shell: 1, order: 0, ipix: 8 },
+            HpxTieredKey { tier: 5, shell: 0, order: 0, ipix: 5 },
+            HpxTieredKey { tier: 5, shell: 5, order: 2, ipix: 164 },
+        ];
+
+        for key in test_keys {
+            let f = HpxFrustum3D::from_key(key).expect("valid frustum");
+            let spec = tier_spec(key.tier);
+            let mut cam_list = cameras.to_vec();
+            // Also test camera sitting RIGHT INSIDE this curved frustum!
+            cam_list.push(f.center_pc());
+            for eye in cam_list {
+                let bound = f.brightest_possible_app_mag_from(eye);
+                let d_bound = f.min_dist_to_point(eye);
+                for ix in 0..=4 {
+                    for iy in 0..=4 {
+                        let dx = ix as f64 * 0.25;
+                        let dy = iy as f64 * 0.25;
+                        let u = hpx_dxdy_to_galactic(key.order, key.ipix, dx, dy);
+                        for ir in 0..=4 {
+                            let r = f.d_near + (f.d_far - f.d_near) * (ir as f64 * 0.25);
+                            let pt = u.scale(r);
+                            let d_cam = pt.sub(eye).norm();
+                            assert!(
+                                d_bound <= d_cam + 1e-6,
+                                "min_dist_to_point {:.4} > true dist {:.4} for {:?} eye={:?} pt={:?}",
+                                d_bound, d_cam, key, eye, pt
+                            );
+                            let d_cam_clamped = d_cam.max(0.05);
+                            let m_g_min_from_g82 = 8.2 - 5.0 * r.log10() + 5.0;
+                            let m_g_star = spec
+                                .mg_lo
+                                .map_or(m_g_min_from_g82, |lo| lo.max(m_g_min_from_g82));
+                            let true_app = m_g_star + 5.0 * d_cam_clamped.log10() - 5.0;
+                            assert!(
+                                bound <= true_app + 1e-6,
+                                "Lower bound {:.4} exceeded true app_mag {:.4} for {:?} eye={:?} pt={:?}",
+                                bound, true_app, key, eye, pt
+                            );
+                        }
+                    }
+                }
             }
         }
     }
