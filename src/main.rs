@@ -19,6 +19,7 @@ mod star_gpu;
 mod star_render;
 mod star_verify;
 mod star_vram;
+mod tap_probe;
 mod wcs;
 
 use anyhow::Result;
@@ -94,6 +95,11 @@ fn main() -> Result<()> {
     }
     if args.iter().any(|a| a == "--verify-hpx-tiered-local") {
         return gaia_hpx_tiered::run_local_dual_pipeline_verification(&data_root);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--probe-esa") {
+        let file = args.get(pos + 1).ok_or_else(|| anyhow::anyhow!("--probe-esa needs a file"))?;
+        return tap_probe::run(std::path::Path::new(file));
     }
 
     if args.iter().any(|a| a == "--verify-gpu-stars") {

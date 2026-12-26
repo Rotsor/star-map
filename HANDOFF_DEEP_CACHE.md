@@ -60,6 +60,55 @@ An old box is complete if even its faintest stars pass `G < 15.2` at its far edg
 
 Use these as they are. All other old boxes are placeholders: draw them until the new box for that place is loaded, and never draw a star twice.
 
+## Measured (step 1, 2026-12-26)
+
+Live ESA archive, anonymous, 3 queries at a time, `roman-star-map --probe-esa <file>`. Seconds are the total for one query, with the time ESA spent executing it in brackets. ESA's speed varies: the same kind of query can take twice as long a minute later.
+
+**A distance slice** (1,500–2,500 pc, absolute magnitude 4 and fainter):
+
+| Order (patch width) | Towards the centre | In the plane, away from it | Pole |
+|---|---|---|---|
+| 2 (15°) | aborted by ESA after 62 s | 15.6 s (7.3), 272,862 stars, 17,500/s | 7.7 s (2.6), 14,661 stars, 1,900/s |
+| 3 (7°) | 15.7 s (11.7), 220,671 stars, 14,100/s | 4.2 s (2.0), 68,871 stars, 16,200/s | 4.4 s (1.4), 3,413 stars, 800/s |
+| 4 (3.7°) | 6.1 s (3.9), 33,161 stars, 5,400/s | 4.4 s (2.0), 20,858 stars, 4,800/s | 4.0 s (2.0), 812 stars, 200/s |
+| 5 (1.8°) | 4.1 s (1.9), 13,829 stars, 3,400/s | 3.7 s (1.9), 5,009 stars, 1,300/s | 4.2 s (2.6), 192 stars, 50/s |
+| 6 (0.9°) | 4.7 s (1.6), 4,122 stars, 900/s | 4.6 s (1.4), 1,362 stars, 300/s | 5.6 s (2.6), 46 stars, 10/s |
+
+**Everything in the patch** (67–12,500 pc, all magnitudes):
+
+| Order | Towards the centre | In the plane, away from it | Pole |
+|---|---|---|---|
+| 2 | 49.6 s (20.7), 2,033,486 stars, 41,000/s | 25.8 s (10.8), 1,072,251 stars, 41,600/s | 17.1 s (12.4), 171,173 stars, 10,000/s |
+| 3 | 23.3 s (12.4), 723,174 stars, 31,000/s | 15.1 s (5.9), 303,682 stars, 20,100/s | 5.7 s (2.5), 42,560 stars, 7,500/s |
+| 4 | 9.9 s (3.2), 185,280 stars, 18,800/s | 8.2 s (3.8), 78,883 stars, 9,700/s | 9.3 s (6.3), 11,041 stars, 1,200/s |
+| 5 | 9.8 s (6.7), 39,823 stars, 4,100/s | 7.0 s (2.9), 15,750 stars, 2,200/s | 15.1 s (3.2, slow download), 2,815 stars, 200/s |
+
+At order 2, 300–588 pc and magnitude 5.5 and fainter: 21.3 s with 598,244 stars towards the centre, 5.8 s with 102,928 in the plane.
+
+What follows from this:
+
+- No query finishes in much less than 4 s, so patches smaller than order 3 waste most of their time. Only towards the centre is order 3 slow.
+- Downloads bring 40,000–80,000 stars per second. Asking for whole shells instead of parts of them costs about a second, so queries are never limited to part of a shell.
+- Asking for all distances at once costs three times as much as the shells around the camera.
+
+**How far faint stars can reach.** The smallest parallax error among 28 million stars in 8 patches is 0.008 mas down to `G` 13.5, then 0.011 at 14, 0.016 at 15, 0.027 at 16, 0.040 at 17 and 0.063 at 18.5. With `parallax_over_error > 5`, that limits the distance of each tier. The faintest star found has `G` 21.3.
+
+**Beyond 12.5 kpc** there are 16,226 more stars with `parallax_over_error > 5`, the farthest at 23.3 kpc. The old cache ends at 12.5 kpc.
+
+**Within 67 pc** there are 133,290 stars with `G ≥ 8.2`. The old file has 21,582 of them.
+
+## Built design, and where it differs from the proposal
+
+- **Shells that are complete in the old cache keep using it**, in the same directory and with the same queries. Their boxes already have a suitable size.
+- **Query size** depends on the shell: order 1 up to 220 pc, where the camera sees nearby dwarfs all around it, order 2 up to 588 pc, order 3 beyond. The new tiers up to 220 pc are fetched together with the old columns, which scan the same patch anyway.
+- **Boxes adapt to the number of stars.** The proposal fixed the box size per tier. Instead, a query's result is halved in all three directions only while a box has more than 4,000 stars and is larger than the size to aim for. Sparse and empty regions stay one file, dense ones get small boxes, and no separate list of empty regions is needed.
+- **`?` marks and requests** use the size to aim for, wherever nothing is downloaded.
+- **The key is `(tier, shell, order, ipix, part)`.** The subdivision level follows from the order: `2^(order − 1)` parts per shell, which keeps boxes about as deep as they are wide.
+- **Tiers end where Gaia cannot have good distances**, from the errors above with a safety factor of 2. Beyond that there are no queries, files or `?`.
+- **One more shell**, 12.5 to 25 kpc.
+- **Old boxes are placeholders piece by piece.** Each missing new box shows exactly the old stars within its own bounds, so nothing is drawn twice or lost when only some of the new boxes have arrived. If no star with `G ≥ 15.2` could be bright enough from the camera, the old stars are all there is to see, and nothing is requested.
+- **Stars within 67 pc** are one new file, `local_67pc.bin`: 5.5 MB is not worth splitting.
+
 ## Steps
 
 1. **Measure before designing.** Time live ESA queries for patches of order 2 to 6 with limited distance and tiers, once towards the Galactic centre, once in the plane away from it, once at a pole. Record seconds, rows and rows per second. ESA runs 4 queries at a time for anonymous users, 5 when signed in. From this, choose the query size so that a new view fills in reasonable time, and write the numbers into this file.
