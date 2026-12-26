@@ -1094,6 +1094,15 @@ impl StarMapApp {
                 });
             } else {
                 ui.add(
+                    egui::Slider::new(&mut self.gaia3d.settings.viz_mag_limit, 6.5..=13.5)
+                        .text("Mag Limit")
+                        .suffix(" mag")
+                        .fixed_decimals(1),
+                )
+                .on_hover_text(
+                    "Apparent magnitude cutoff from the 3D camera in Data Viz mode — controls faint-star visibility, which unloaded blocks show '?', and which 40 pc Gaia cells stream",
+                );
+                ui.add(
                     egui::Slider::new(&mut self.gaia3d.settings.brightness, 0.3..=2.4)
                         .text("Opacity Boost")
                         .fixed_decimals(2),

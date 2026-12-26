@@ -2174,6 +2174,8 @@ pub struct Gaia3DSettings {
     pub cie_glare_strength: f32,
     pub brightness: f32,
     pub star_size: f32,
+    /// Apparent magnitude visibility cutoff from the 3D camera in Data Viz mode (drives both rendering & 3D cell streaming).
+    pub viz_mag_limit: f32,
     pub show_landmarks: bool,
     /// When true, only Solar System + M7 (and any explicitly selected landmark) are labeled (zero clutter).
     pub minimal_landmarks: bool,
@@ -2211,6 +2213,7 @@ impl Default for Gaia3DSettings {
             cie_glare_strength: 1.0,
             brightness: 1.05,
             star_size: 1.0,
+            viz_mag_limit: 11.0,
             show_landmarks: true,
             minimal_landmarks: false,
             show_constellations: false,
@@ -2589,7 +2592,7 @@ impl Gaia3DState {
         let vis_lim: f64 = if self.settings.realistic_photometry {
             self.settings.limiting_mag() as f64 + 0.6
         } else {
-            10.6
+            self.settings.viz_mag_limit as f64
         };
 
         // Gather compact candidate grid boxes around both `eye` and `pivot`
@@ -3621,12 +3624,15 @@ pub fn render_gaia_3d_viewport(
 
             // Physical apparent magnitude as seen from the 3D camera's current eye position!
             let app_mag = star.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
-            // Smoothly fade faint streamed cell/cone stars when zoomed far away so loaded 40 pc voxels
-            // never show sharp cube edges in Data Viz mode (Realistic HDR handles this physically).
+            let viz_lim = state.settings.viz_mag_limit;
+            // Smoothly fade faint stars past `viz_mag_limit` (streamed voxels & un-isolated cones fade earlier
+            // so loaded 40 pc cubes never show hard borders; Realistic HDR handles this physically).
             let vis_fade = if star.layer == LAYER_CELL
                 || (star.layer == LAYER_CONE && !state.settings.use_focus_cutoff)
             {
-                ((11.6 - app_mag) / 2.2).clamp(0.0, 1.0)
+                ((viz_lim + 0.6 - app_mag) / 2.2).clamp(0.0, 1.0)
+            } else if app_mag > viz_lim + 0.2 {
+                (viz_lim + 1.2 - app_mag).clamp(0.0, 1.0)
             } else {
                 1.0
             };
@@ -3634,7 +3640,7 @@ pub fn render_gaia_3d_viewport(
                 continue;
             }
             let [r0, g0, b0] = star.color_rgb;
-            let lum = (11.5 - app_mag).clamp(0.2, 13.5);
+            let lum = ((viz_lim + 0.5) - app_mag).clamp(0.2, 13.5);
             let radius = ((0.65 + 0.125 * lum * lum) * size_mult).clamp(1.2, 15.0);
             let alpha_f = ((0.18 + 0.085 * lum) * brightness).clamp(0.08, 1.0) * vis_fade;
             let alpha = (alpha_f * 255.0).round() as u8;
@@ -4095,11 +4101,12 @@ fn draw_unloaded_block_placeholders(
                 let px_sz = (7.5 + 1.35 * excess).clamp(7.5, 16.0);
                 (px_sz, a)
             } else {
-                let vis_fade = ((11.6 - app_mag) / 2.2).clamp(0.0, 1.0);
+                let viz_lim = settings.viz_mag_limit;
+                let vis_fade = ((viz_lim + 0.6 - app_mag) / 2.2).clamp(0.0, 1.0);
                 if vis_fade <= 0.03 {
                     continue;
                 }
-                let lum = (11.5 - app_mag).clamp(0.2, 13.5);
+                let lum = ((viz_lim + 0.5) - app_mag).clamp(0.2, 13.5);
                 let a = (((0.18 + 0.085 * lum) * brightness).clamp(0.08, 0.85) * vis_fade * 255.0)
                     .round()
                     .clamp(12.0, 220.0) as u8;
