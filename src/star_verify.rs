@@ -3,28 +3,51 @@
 //!
 //! This needs a real window, because the two paths share nothing below the OpenGL driver's level.
 
-use crate::gaia3d::{render_gaia_3d_viewport, ErrorBarMode, Gaia3DSettings, Gaia3DState};
+use crate::gaia3d::{
+    render_gaia_3d_viewport, ErrorBarMode, Gaia3DSettings, Gaia3DState, Star3D,
+    NIGHT_MAG_LIMITS,
+};
+use crate::night_sky::StarGlow;
 use crate::wcs::Vec3;
 use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Channel difference (of 255) that rounding and blending order can explain.
-const TOLERANCE: u8 = 8;
-/// Share of pixels allowed beyond that, for sprite edges falling on the other side of a pixel center.
+/// Channel difference (of 255) that rounding and blending order can explain for sprites.
+const SPRITE_TOLERANCE: u8 = 8;
+/// The same for the night sky, where order does not matter.
+const NIGHT_TOLERANCE: u8 = 2;
+/// Share of pixels allowed beyond that, for stars falling on the other side of a pixel border.
 const MAX_BAD_PIXELS: f64 = 1e-4;
+
+#[derive(Clone, Copy)]
+enum Place {
+    At(Vec3),
+    /// The most distant star in memory.
+    FarthestStar,
+    /// The Sun, with the night sky's brightest star just above the view.
+    BelowBrightestStar,
+}
 
 struct Case {
     label: &'static str,
-    /// `None` for the most distant star in memory.
-    target: Option<Vec3>,
+    target: Place,
     distance: f64,
     adjust: fn(&mut Gaia3DSettings),
 }
 
+/// Realistic Night-Sky mode at this exposure.
+fn night(s: &mut Gaia3DSettings, exposure_ev: f32, limit: Option<f32>, glow: StarGlow) {
+    s.realistic_photometry = true;
+    (s.exposure_ev, s.night_mag_limit, s.night_glow) = (exposure_ev, limit, glow);
+}
+
 fn cases() -> Vec<Case> {
-    let sun = Some(Vec3::new(0.0, 0.0, 0.0));
-    let m7 = Some(Vec3::new(278.4, -20.2, -21.9));
+    use StarGlow::{Eye, Hubble, Webb};
+    let sun = Place::At(Vec3::new(0.0, 0.0, 0.0));
+    let m7 = Place::At(Vec3::new(278.4, -20.2, -21.9));
+    let far = Place::FarthestStar;
+    let below = Place::BelowBrightestStar;
     let case = |label, target, distance, adjust| Case { label, target, distance, adjust };
     vec![
         case("default view", sun, 240.0, |_| {}),
@@ -38,7 +61,33 @@ fn cases() -> Vec<Case> {
         case("parallax error limit", sun, 240.0, |s| s.max_plx_rel_err_pct = 1.0),
         case("large bright sprites", sun, 240.0, |s| (s.star_size, s.brightness) = (2.2, 2.4)),
         case("error bars", m7, 65.0, |s| s.error_bar_mode = ErrorBarMode::AllVisible),
-        case("next to a distant star", None, 0.08, |_| {}),
+        case("next to a distant star", far, 0.08, |_| {}),
+        case("night 0 EV", sun, 0.02, |s| night(s, 0.0, None, Eye)),
+        case("night +3 EV, Hubble", sun, 0.02, |s| night(s, 3.0, None, Hubble)),
+        case("night +6 EV, Webb", sun, 0.02, |s| night(s, 6.0, None, Webb)),
+        case("night +6 EV to mag 13", sun, 0.02, |s| night(s, 6.0, Some(13.0), Eye)),
+        case("night faintest limit", sun, 0.02, |s| {
+            night(s, 6.0, Some(NIGHT_MAG_LIMITS.1), Eye);
+        }),
+        case("night next to a star", far, 0.08, |s| night(s, 6.0, None, Webb)),
+        case("night at 50%", sun, 0.02, |s| {
+            night(s, 6.0, None, Webb);
+            s.night_resolution = 0.5;
+        }),
+        case("night at 75%", sun, 0.02, |s| {
+            night(s, 3.0, None, Eye);
+            s.night_resolution = 0.75;
+        }),
+        case("night below Sirius", below, 0.02, |s| {
+            night(s, 3.0, None, Webb);
+            s.night_glow_strength = 2.2;
+        }),
+        case("night distance slice", sun, 0.02, |s| {
+            night(s, 6.0, None, Hubble);
+            (s.use_dist_cutoff, s.min_dist_pc, s.max_dist_pc) = (true, 200.0, 400.0);
+        }),
+        case("night far from the Sun", far, 1500.0, |s| night(s, 6.0, Some(13.0), Webb)),
+        case("sprites after night sky", sun, 240.0, |_| {}),
     ]
 }
 
@@ -72,15 +121,31 @@ impl Verify {
         if self.phase == Phase::Load && self.frames_in_phase == 0 {
             state.settings = Gaia3DSettings::default();
             (case.adjust)(&mut state.settings);
-            let farthest = state
-                .bricks
-                .bricks(state.cache_backend)
-                .flat_map(|b| b.stars.iter())
-                .max_by(|a, b| a.dist_pc.total_cmp(&b.dist_pc))
-                .map(|s| Vec3::new(s.x as f64, s.y as f64, s.z as f64));
-            state.camera.target = case.target.or(farthest).unwrap_or_default();
-            state.camera.distance = case.distance;
             (state.camera.yaw, state.camera.pitch) = (-0.78, 0.42);
+            let position = |s: &Star3D| Vec3::new(s.x as f64, s.y as f64, s.z as f64);
+            state.camera.target = match case.target {
+                Place::At(target) => target,
+                Place::FarthestStar => state
+                    .bricks
+                    .bricks(state.cache_backend)
+                    .flat_map(|b| b.stars.iter())
+                    .max_by(|a, b| a.dist_pc.total_cmp(&b.dist_pc))
+                    .map(position)
+                    .unwrap_or_default(),
+                Place::BelowBrightestStar => {
+                    let app_mag = |s: &Star3D| s.abs_mag + 5.0 * s.dist_pc.log10() - 5.0;
+                    // Without the Sun itself.
+                    let stars = state.stars.stars.iter().filter(|s| s.dist_pc > 0.1);
+                    if let Some(star) = stars.min_by(|a, b| app_mag(a).total_cmp(&app_mag(b))) {
+                        let to = position(star).normalize();
+                        let outside = (state.camera.fov_deg * 0.5 + 1.5).to_radians();
+                        state.camera.yaw = to.y.atan2(to.x);
+                        state.camera.pitch = outside - to.z.asin();
+                    }
+                    Vec3::default()
+                }
+            };
+            state.camera.distance = case.distance;
         }
         state.settings.project_stars_on_gpu = self.phase != Phase::Cpu;
     }
@@ -91,11 +156,13 @@ impl Verify {
         let Some((gpu, gpu_count)) = self.gpu.take() else {
             return;
         };
+        let night_sky = self.state.settings.realistic_photometry;
+        let tolerance = if night_sky { NIGHT_TOLERANCE } else { SPRITE_TOLERANCE };
         let (mut sum, mut bad, mut worst) = (0_u64, 0_usize, 0_u8);
         for (a, b) in gpu.pixels.iter().zip(&cpu.pixels) {
             let diff = (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
             sum += diff as u64;
-            bad += (diff > TOLERANCE) as usize;
+            bad += (diff > tolerance) as usize;
             worst = worst.max(diff);
         }
         let pixels = cpu.pixels.len().max(1) as f64;
@@ -110,7 +177,7 @@ impl Verify {
             cpu_count,
             sum as f64 / pixels,
             bad,
-            TOLERANCE,
+            tolerance,
             worst,
             if ok { "ok" } else { "FAILED" }
         );

@@ -1298,36 +1298,36 @@ impl StarMapApp {
                         .fixed_decimals(2),
                 )
                 .on_hover_text("Scales scatter-plot star dot radius in screen pixels");
-                let on_gpu = self.gaia3d.settings.project_stars_on_gpu;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("Star projection:")
-                            .size(10.0)
-                            .color(egui::Color32::from_rgb(155, 175, 200)),
-                    );
-                    let choices = [
-                        (true, "GPU", "Keep Data Viz stars in video memory and project them in a shader (fastest, up to about 300 MB of video memory)"),
-                        (false, "CPU", "Project Data Viz stars on the CPU every frame. Slower with many stars — use it if stars look wrong or the graphics driver has trouble. Start with --cpu-stars to never use the GPU projection"),
-                    ];
-                    for (gpu, label, tip) in choices {
-                        if ui
-                            .selectable_label(on_gpu == gpu, egui::RichText::new(label).size(10.0))
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
-                            self.gaia3d.set_project_stars_on_gpu(gpu);
-                        }
-                    }
-                    // Only when the CPU is used although the GPU is selected.
-                    if let Some(reason) = self.gaia3d.cpu_projection_reason().filter(|_| on_gpu) {
-                        ui.label(
-                            egui::RichText::new(format!("using the CPU: {}", reason))
-                                .size(10.0)
-                                .color(egui::Color32::from_rgb(255, 198, 108)),
-                        );
-                    }
-                });
             }
+            let on_gpu = self.gaia3d.settings.project_stars_on_gpu;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Star projection:")
+                        .size(10.0)
+                        .color(egui::Color32::from_rgb(155, 175, 200)),
+                );
+                let choices = [
+                    (true, "GPU", "Keep stars in video memory and project them in a shader (fastest). Takes about 300 MB of video memory for 12 million stars, and Night-Sky up to about 60 MB more"),
+                    (false, "CPU", "Project stars on the CPU every frame. Slower with many stars — use it if stars look wrong or the graphics driver has trouble. Start with --cpu-stars to never use the GPU projection"),
+                ];
+                for (gpu, label, tip) in choices {
+                    if ui
+                        .selectable_label(on_gpu == gpu, egui::RichText::new(label).size(10.0))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        self.gaia3d.set_project_stars_on_gpu(gpu);
+                    }
+                }
+                // Only when the CPU is used although the GPU is selected.
+                if let Some(reason) = self.gaia3d.cpu_projection_reason().filter(|_| on_gpu) {
+                    ui.label(
+                        egui::RichText::new(format!("using the CPU: {}", reason))
+                            .size(10.0)
+                            .color(egui::Color32::from_rgb(255, 198, 108)),
+                    );
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 ui.toggle_value(&mut self.gaia3d.settings.show_landmarks, "Landmarks [L]");
                 ui.toggle_value(&mut self.gaia3d.settings.show_constellations, "Constellations [K]");

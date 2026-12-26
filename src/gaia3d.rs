@@ -2725,7 +2725,7 @@ pub struct Gaia3DSettings {
     pub night_resolution: f32,
     pub brightness: f32,
     pub star_size: f32,
-    /// Keep the Data Viz stars in video memory and project them in a shader. `false` is the slower but
+    /// Keep the stars in video memory and project them in a shader. `false` is the slower but
     /// more conservative CPU path, in case a graphics driver has trouble with it.
     pub project_stars_on_gpu: bool,
     /// Apparent magnitude visibility cutoff from the 3D camera in Data Viz mode (drives both rendering & 3D cell streaming).
@@ -3136,7 +3136,7 @@ impl Gaia3DState {
         }
     }
 
-    /// Why Data Viz stars are projected on the CPU, or `None` if the GPU does it.
+    /// Why stars are projected on the CPU in the current mode, or `None` if the GPU does it.
     pub fn cpu_projection_reason(&self) -> Option<String> {
         if !self.settings.project_stars_on_gpu {
             return Some("turned off".to_string());
@@ -3147,10 +3147,10 @@ impl Gaia3DState {
         if self.settings.transverse_jitter_experiment {
             return Some("the jitter experiment needs it".to_string());
         }
-        vram.failure()
+        vram.failure(self.settings.realistic_photometry)
     }
 
-    /// Choose where Data Viz stars are projected. Choosing the GPU again retries after a failure.
+    /// Choose where stars are projected. Choosing the GPU again retries after a failure.
     pub fn set_project_stars_on_gpu(&mut self, on_gpu: bool) {
         self.settings.project_stars_on_gpu = on_gpu;
         if let Some(vram) = self.star_vram.as_ref().filter(|_| on_gpu) {

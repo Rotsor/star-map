@@ -10,6 +10,7 @@ mod gaia_hpx_tiered;
 mod gaia_tiered;
 mod hips;
 mod landmarks;
+mod night_gpu;
 mod night_sky;
 mod renderer;
 mod roman_tiles;

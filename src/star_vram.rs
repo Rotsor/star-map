@@ -1,4 +1,4 @@
-//! Data Viz stars kept in video memory and projected by the vertex shader.
+//! Stars kept in video memory and projected by the vertex shader.
 //!
 //! [`crate::star_gpu`] draws sprites that the CPU computes anew every frame. That means reading every
 //! candidate star from RAM, 48 bytes each, and for millions of stars the memory bandwidth alone takes
@@ -6,12 +6,17 @@
 //! which bricks to draw. The shader does the rest: the user's cutoffs, projection, size and color, all
 //! matching the CPU path (`--verify-gpu-stars` compares the two).
 //!
+//! Data Viz and Realistic Night-Sky mode share the uploaded stars and [`STAR_GLSL`]. What only the latter
+//! needs is in [`crate::night_gpu`].
+//!
 //! If anything fails, [`StarVram::failure`] says why and the caller goes back to the CPU path.
 
 use crate::gaia3d::{Star3D, LAYER_CELL};
+use crate::night_gpu::{NightGpu, NightImage, MAX_DOT_PX};
+use crate::night_sky::{GlowQuad, Optics, DOT_REACH};
 use crate::star_bricks::StarBrick;
 use crate::star_gpu::FRAGMENT_SHADER;
-use crate::star_render::{StarScene, BRIGHT_LUM, SPRITE_PAD};
+use crate::star_render::{StarScene, VisibleBrick, BRIGHT_LUM, SPRITE_PAD};
 use anyhow::{anyhow, Result};
 use eframe::egui_glow::CallbackFn;
 use eframe::glow::{self, HasContext as _};
@@ -33,10 +38,13 @@ const MAX_SPRITE_POINTS: f32 = 30.0;
 /// Must be enabled in OpenGL compatibility contexts, and does not exist in core ones.
 const POINT_SPRITE: u32 = 0x8861;
 
-const VERTEX_SHADER: &str = r#"
+/// Star attributes, the uniforms that [`set_star_uniforms`] sets, and the user's cutoffs.
+pub const STAR_GLSL: &str = r#"
 layout(location = 0) in vec4 a_pos_mag;
 layout(location = 1) in float a_plx_rel_err;
 layout(location = 2) in vec4 a_rgb_streamed;
+// The viewport is larger than the image by this margin on each side.
+uniform float u_margin_px;
 uniform vec2 u_viewport_px;
 uniform vec2 u_center_px;
 uniform float u_focal_px;
@@ -50,6 +58,28 @@ uniform vec3 u_forward;
 uniform vec2 u_dist_range;
 uniform vec4 u_focus;
 uniform float u_max_plx_rel_err_pct;
+
+vec3 linear_from_srgb(vec3 c) {
+    return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, vec3(lessThanEqual(c, vec3(0.04045))));
+}
+
+// Position relative to the camera, depth and apparent magnitude of a star that passes all cutoffs and
+// is in front of the camera. False for all others.
+bool star_in_front(out vec3 rel, out float depth, out float app_mag) {
+    vec3 pos = a_pos_mag.xyz;
+    rel = (pos - u_eye_hi) - u_eye_lo;
+    depth = dot(rel, u_forward);
+    app_mag = a_pos_mag.w + 5.0 * 0.30102999566 * log2(max(length(rel), 0.05)) - 5.0;
+    float dist = length(pos);
+    vec3 from_pivot = pos - u_focus.xyz;
+    return depth > 0.05
+        && dist >= u_dist_range.x && dist <= u_dist_range.y
+        && a_plx_rel_err * 100.0 <= u_max_plx_rel_err_pct
+        && dot(from_pivot, from_pivot) <= u_focus.w;
+}
+"#;
+
+const SPRITE_VERTEX_SHADER: &str = r#"
 uniform float u_mag_limit;
 uniform float u_brightness;
 uniform float u_star_size;
@@ -57,9 +87,6 @@ uniform float u_bright_lum;
 uniform int u_bright_pass;
 out vec4 v_color;
 
-vec3 linear_from_srgb(vec3 c) {
-    return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, vec3(lessThanEqual(c, vec3(0.04045))));
-}
 vec3 srgb_from_linear(vec3 c) {
     return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, vec3(lessThan(c, vec3(0.0031308))));
 }
@@ -70,17 +97,10 @@ void main() {
     gl_PointSize = 1.0;
     v_color = vec4(0.0);
 
-    vec3 pos = a_pos_mag.xyz;
-    float dist = length(pos);
-    if (dist < u_dist_range.x || dist > u_dist_range.y) return;
-    if (a_plx_rel_err * 100.0 > u_max_plx_rel_err_pct) return;
-    vec3 from_pivot = pos - u_focus.xyz;
-    if (dot(from_pivot, from_pivot) > u_focus.w) return;
-
-    vec3 rel = (pos - u_eye_hi) - u_eye_lo;
-    float depth = dot(rel, u_forward);
-    if (depth <= 0.05) return;
-    float app_mag = a_pos_mag.w + 5.0 * 0.30102999566 * log2(max(length(rel), 0.05)) - 5.0;
+    vec3 rel;
+    float depth;
+    float app_mag;
+    if (!star_in_front(rel, depth, app_mag)) return;
 
     // From here on as in sprite_look() and render_sprites_from_cpu().
     float fade = 1.0;
@@ -99,7 +119,7 @@ void main() {
     v_color = vec4(srgb_from_linear(linear_from_srgb(rgb) * alpha), alpha);
 
     vec2 px = u_center_px + vec2(dot(rel, u_right), dot(rel, u_up)) * (u_focal_px / depth);
-    gl_Position = vec4(2.0 * px / u_viewport_px - 1.0, 0.0, 1.0);
+    gl_Position = vec4(2.0 * (px + u_margin_px) / u_viewport_px - 1.0, 0.0, 1.0);
     gl_PointSize = 2.0 * radius * u_px_per_point;
 }
 "#;
@@ -158,7 +178,8 @@ struct Resident {
 
 #[derive(Default)]
 struct Memory {
-    program: Option<glow::Program>,
+    sprite_program: Option<glow::Program>,
+    night: Option<NightGpu>,
     /// Largest point the driver can draw, in pixels.
     max_point_px: f32,
     /// Whether [`POINT_SPRITE`] has to be enabled.
@@ -167,7 +188,17 @@ struct Memory {
     /// By [`StarBrick::id`].
     resident: HashMap<u64, Resident>,
     uploads_pending: bool,
-    failure: Option<String>,
+    /// Data Viz and Night-Sky mode need different things, so one can fail without the other.
+    sprite_failure: Option<String>,
+    night_failure: Option<String>,
+}
+
+/// What Realistic Night-Sky mode draws in addition to the stars of a [`StarScene`].
+pub struct NightFrame {
+    pub image: NightImage,
+    pub optics: Optics,
+    /// Halos and spikes, including those of stars outside the view.
+    pub glows: Vec<GlowQuad>,
 }
 
 /// Handle to the stars in video memory. OpenGL is only touched while egui paints.
@@ -186,14 +217,17 @@ impl StarVram {
         self.memory.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Why this way of drawing does not work here, once it has been tried and failed.
-    pub fn failure(&self) -> Option<String> {
-        self.lock().failure.clone()
+    /// Why this way of drawing does not work here for one of the two modes, once it has been tried and
+    /// failed.
+    pub fn failure(&self, night_sky: bool) -> Option<String> {
+        let memory = self.lock();
+        if night_sky { memory.night_failure.clone() } else { memory.sprite_failure.clone() }
     }
 
     /// Give it another try after a failure.
     pub fn retry(&self) {
-        self.lock().failure = None;
+        let mut memory = self.lock();
+        (memory.sprite_failure, memory.night_failure) = (None, None);
     }
 
     /// Whether some visible bricks were not uploaded yet when the last frame was drawn.
@@ -205,20 +239,47 @@ impl StarVram {
         !self.lock().pages.is_empty()
     }
 
-    /// Shape that draws `scene` when egui paints it.
-    pub fn shape(&self, ctx: &egui::Context, scene: Arc<StarScene>) -> egui::Shape {
+    /// Shape that draws `scene` as Data Viz sprites when egui paints it.
+    pub fn sprite_shape(&self, ctx: &egui::Context, scene: Arc<StarScene>) -> egui::Shape {
+        let sprite = self.sprite;
+        self.shape(ctx, scene.view.rect, move |memory, gl, info| {
+            memory.draw_sprites(gl, info, sprite, &scene)
+        }, |memory| &mut memory.sprite_failure)
+    }
+
+    /// Shape that draws `scene` as a realistic night sky when egui paints it.
+    pub fn night_shape(
+        &self,
+        ctx: &egui::Context,
+        scene: Arc<StarScene>,
+        frame: NightFrame,
+    ) -> egui::Shape {
+        self.shape(ctx, scene.view.rect, move |memory, gl, info| {
+            memory.draw_night_sky(gl, info, &scene, &frame)
+        }, |memory| &mut memory.night_failure)
+    }
+
+    fn shape(
+        &self,
+        ctx: &egui::Context,
+        rect: egui::Rect,
+        draw: impl Fn(&mut Memory, &glow::Context, &egui::PaintCallbackInfo) -> Result<()>
+            + Send
+            + Sync
+            + 'static,
+        failure: fn(&mut Memory) -> &mut Option<String>,
+    ) -> egui::Shape {
         let (this, ctx) = (self.clone(), ctx.clone());
-        let rect = scene.view.rect;
         let callback = CallbackFn::new(move |info, painter| {
             let gl = painter.gl();
             let mut memory = this.lock();
-            if memory.failure.is_some() {
+            if failure(&mut memory).is_some() {
                 return;
             }
-            if let Err(e) = memory.draw(gl, &info, this.sprite, &scene) {
+            if let Err(e) = draw(&mut memory, gl, &info) {
                 eprintln!("Projecting stars on the CPU, because the GPU failed: {}", e);
                 memory.release(gl);
-                memory.failure = Some(e.to_string());
+                *failure(&mut memory) = Some(e.to_string());
                 ctx.request_repaint();
             } else if memory.uploads_pending {
                 ctx.request_repaint();
@@ -244,32 +305,44 @@ impl Memory {
                 gl.delete_buffer(page.vbo);
             }
         }
+        if let Some(night) = self.night.take() {
+            night.release(gl);
+        }
         self.resident.clear();
         self.uploads_pending = false;
     }
 
-    fn program(&mut self, gl: &glow::Context) -> Result<glow::Program> {
-        if let Some(program) = self.program {
+    /// Find out how this context draws points, and whether they can be large enough.
+    fn check_points(&mut self, gl: &glow::Context, needed_px: f32) -> Result<()> {
+        if self.max_point_px == 0.0 {
+            // SAFETY: plain queries of the current context. `size_range` holds the two values asked for.
+            unsafe {
+                let mut size_range = [0.0_f32; 2];
+                gl.get_parameter_f32_slice(glow::ALIASED_POINT_SIZE_RANGE, &mut size_range);
+                self.max_point_px = size_range[1];
+                self.compatibility_profile = !gl.version().is_embedded
+                    && gl.get_parameter_i32(glow::CONTEXT_PROFILE_MASK) as u32
+                        & glow::CONTEXT_COMPATIBILITY_PROFILE_BIT
+                        != 0;
+            }
+        }
+        if self.max_point_px < needed_px {
+            return Err(anyhow!("points are limited to {} pixels", self.max_point_px));
+        }
+        Ok(())
+    }
+
+    fn sprite_program(&mut self, gl: &glow::Context) -> Result<glow::Program> {
+        if let Some(program) = self.sprite_program {
             return Ok(program);
         }
-        // SAFETY: plain OpenGL calls on the current context. `size_range` holds the two values asked for.
-        unsafe {
-            let embedded = gl.version().is_embedded;
-            let mut size_range = [0.0_f32; 2];
-            gl.get_parameter_f32_slice(glow::ALIASED_POINT_SIZE_RANGE, &mut size_range);
-            self.max_point_px = size_range[1];
-            self.compatibility_profile = !embedded
-                && gl.get_parameter_i32(glow::CONTEXT_PROFILE_MASK) as u32
-                    & glow::CONTEXT_COMPATIBILITY_PROFILE_BIT
-                    != 0;
-            let program = crate::star_gpu::link_program(
-                gl,
-                VERTEX_SHADER,
-                &format!("#define SPRITE_UV gl_PointCoord\n{}", FRAGMENT_SHADER),
-            )?;
-            self.program = Some(program);
-            Ok(program)
-        }
+        let program = crate::star_gpu::link_program(
+            gl,
+            &[STAR_GLSL, SPRITE_VERTEX_SHADER].concat(),
+            &format!("#define SPRITE_UV gl_PointCoord\n{}", FRAGMENT_SHADER),
+        )?;
+        self.sprite_program = Some(program);
+        Ok(program)
     }
 
     fn add_page(&mut self, gl: &glow::Context, capacity: usize) -> Result<()> {
@@ -352,90 +425,16 @@ impl Memory {
         check_errors(gl, "uploading stars")
     }
 
-    fn draw(
-        &mut self,
+    /// Draw the leading `count` stars of each brick as points with the current program.
+    fn draw_points(
+        &self,
         gl: &glow::Context,
-        info: &egui::PaintCallbackInfo,
-        sprite: glow::Texture,
         scene: &StarScene,
-    ) -> Result<()> {
-        let ppp = info.pixels_per_point;
-        // Errors from before are not ours.
-        let _ = check_errors(gl, "");
-        let program = self.program(gl)?;
-        if self.max_point_px < MAX_SPRITE_POINTS * ppp {
-            return Err(anyhow!("points are limited to {} pixels", self.max_point_px));
-        }
-        self.upload_missing(gl, scene)?;
-
-        // A point is dropped when its center is outside the viewport, so extend it past the window.
-        // egui's clip rectangle still applies.
-        let margin = (SPRITE_PAD * ppp).ceil();
-        let [width, height] = info.screen_size_px.map(|v| v as f32);
-        let viewport = [width + 2.0 * margin, height + 2.0 * margin];
-        let (view, settings) = (&scene.view, &scene.settings);
-        let single = |v: crate::wcs::Vec3| [v.x as f32, v.y as f32, v.z as f32];
-        let eye_hi = single(view.eye);
-        let eye_lo = [
-            (view.eye.x - eye_hi[0] as f64) as f32,
-            (view.eye.y - eye_hi[1] as f64) as f32,
-            (view.eye.z - eye_hi[2] as f64) as f32,
-        ];
-        let dist_range = if settings.use_dist_cutoff {
-            [settings.min_dist_pc, settings.max_dist_pc]
-        } else {
-            [-1.0, f32::MAX]
-        };
-        let focus_r2 = if settings.use_focus_cutoff {
-            settings.focus_radius_pc * settings.focus_radius_pc
-        } else {
-            f32::MAX
-        };
-
-        // SAFETY: plain OpenGL calls on the current context. Only stars uploaded before are drawn. egui
-        // restores its own state after the callback, except for the two capabilities disabled again here.
+        count: impl Fn(&VisibleBrick) -> usize,
+    ) {
+        // SAFETY: plain OpenGL calls on the current context. Only stars uploaded before are drawn. The
+        // capabilities enabled here are disabled again.
         unsafe {
-            gl.viewport(-margin as i32, -margin as i32, viewport[0] as i32, viewport[1] as i32);
-            gl.use_program(Some(program));
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(sprite));
-            let float = |name: &str, v: f32| {
-                gl.uniform_1_f32(gl.get_uniform_location(program, name).as_ref(), v);
-            };
-            let vec2 = |name: &str, [x, y]: [f32; 2]| {
-                gl.uniform_2_f32(gl.get_uniform_location(program, name).as_ref(), x, y);
-            };
-            let vec3 = |name: &str, [x, y, z]: [f32; 3]| {
-                gl.uniform_3_f32(gl.get_uniform_location(program, name).as_ref(), x, y, z);
-            };
-            vec2("u_viewport_px", viewport);
-            vec2(
-                "u_center_px",
-                [view.center.x * ppp + margin, height - view.center.y * ppp + margin],
-            );
-            float("u_focal_px", view.focal_px as f32 * ppp);
-            float("u_px_per_point", ppp);
-            vec3("u_eye_hi", eye_hi);
-            vec3("u_eye_lo", eye_lo);
-            vec3("u_right", single(view.right));
-            vec3("u_up", single(view.up));
-            vec3("u_forward", single(view.forward));
-            vec2("u_dist_range", dist_range);
-            let [px, py, pz] = single(scene.pivot);
-            gl.uniform_4_f32(
-                gl.get_uniform_location(program, "u_focus").as_ref(),
-                px,
-                py,
-                pz,
-                focus_r2,
-            );
-            let max_plx_rel_err_pct = settings.plx_err_limit_pct().unwrap_or(f32::MAX);
-            float("u_max_plx_rel_err_pct", max_plx_rel_err_pct);
-            float("u_mag_limit", settings.viz_mag_limit);
-            float("u_brightness", settings.brightness);
-            float("u_star_size", settings.star_size);
-            float("u_bright_lum", BRIGHT_LUM);
-
             let embedded = gl.version().is_embedded;
             if !embedded {
                 gl.enable(glow::PROGRAM_POINT_SIZE);
@@ -443,21 +442,17 @@ impl Memory {
             if self.compatibility_profile {
                 gl.enable(POINT_SPRITE);
             }
-            let bright_pass = gl.get_uniform_location(program, "u_bright_pass");
-            for bright in [false, true] {
-                gl.uniform_1_i32(bright_pass.as_ref(), bright as i32);
-                let mut bound = None;
-                for visible in &scene.bricks {
-                    let len = if bright { visible.bright_len } else { visible.len };
-                    let Some(at) = self.resident.get(&visible.brick.id).filter(|_| len > 0) else {
-                        continue;
-                    };
-                    if bound != Some(at.page) {
-                        gl.bind_vertex_array(Some(self.pages[at.page].vao));
-                        bound = Some(at.page);
-                    }
-                    gl.draw_arrays(glow::POINTS, at.start as i32, len.min(at.len) as i32);
+            let mut bound = None;
+            for visible in &scene.bricks {
+                let len = count(visible);
+                let Some(at) = self.resident.get(&visible.brick.id).filter(|_| len > 0) else {
+                    continue;
+                };
+                if bound != Some(at.page) {
+                    gl.bind_vertex_array(Some(self.pages[at.page].vao));
+                    bound = Some(at.page);
                 }
+                gl.draw_arrays(glow::POINTS, at.start as i32, len.min(at.len) as i32);
             }
             gl.bind_vertex_array(None);
             if self.compatibility_profile {
@@ -467,12 +462,186 @@ impl Memory {
                 gl.disable(glow::PROGRAM_POINT_SIZE);
             }
         }
+    }
+
+    fn draw_sprites(
+        &mut self,
+        gl: &glow::Context,
+        info: &egui::PaintCallbackInfo,
+        sprite: glow::Texture,
+        scene: &StarScene,
+    ) -> Result<()> {
+        let ppp = info.pixels_per_point;
+        // Errors from before are not ours.
+        let _ = check_errors(gl, "");
+        self.check_points(gl, MAX_SPRITE_POINTS * ppp)?;
+        let program = self.sprite_program(gl)?;
+        if let Some(night) = &mut self.night {
+            night.release_image(gl);
+        }
+        self.upload_missing(gl, scene)?;
+
+        let [width, height] = info.screen_size_px.map(|v| v as f32);
+        let (center, settings) = (scene.view.center, &scene.settings);
+        // SAFETY: plain OpenGL calls on the current context. egui restores its own state after the
+        // callback.
+        unsafe {
+            gl.use_program(Some(program));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(sprite));
+            // egui's clip rectangle still applies.
+            set_star_uniforms(gl, program, scene, &PointTarget {
+                size_px: [width, height],
+                center_px: [center.x * ppp, height - center.y * ppp],
+                px_per_point: ppp,
+                margin_px: (SPRITE_PAD * ppp).ceil(),
+            });
+            for (name, value) in [
+                ("u_mag_limit", settings.viz_mag_limit),
+                ("u_brightness", settings.brightness),
+                ("u_star_size", settings.star_size),
+                ("u_bright_lum", BRIGHT_LUM),
+            ] {
+                gl.uniform_1_f32(gl.get_uniform_location(program, name).as_ref(), value);
+            }
+            let bright_pass = gl.get_uniform_location(program, "u_bright_pass");
+            gl.uniform_1_i32(bright_pass.as_ref(), 0);
+            self.draw_points(gl, scene, |visible| visible.len);
+            gl.uniform_1_i32(bright_pass.as_ref(), 1);
+            self.draw_points(gl, scene, |visible| visible.bright_len);
+        }
         Ok(())
+    }
+
+    fn draw_night_sky(
+        &mut self,
+        gl: &glow::Context,
+        info: &egui::PaintCallbackInfo,
+        scene: &StarScene,
+        frame: &NightFrame,
+    ) -> Result<()> {
+        // Errors from before are not ours.
+        let _ = check_errors(gl, "");
+        self.check_points(gl, MAX_DOT_PX)?;
+        self.upload_missing(gl, scene)?;
+        let mut night = match self.night.take() {
+            Some(night) => night,
+            None => NightGpu::new(gl, &frame.optics)?,
+        };
+
+        // SAFETY: plain OpenGL calls on the current context. What egui does not restore by itself after
+        // the callback is restored here, whether adding up the light worked or not.
+        unsafe {
+            let screen = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+            let added = self.add_up_light(gl, &mut night, scene, frame);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
+            let [width, height] = info.screen_size_px;
+            gl.viewport(0, 0, width as i32, height as i32);
+            gl.enable(glow::SCISSOR_TEST);
+            if added.is_ok() {
+                night.show(gl, &frame.image, info.pixels_per_point, height);
+            }
+            // Kept in any case, so that `release` finds it.
+            self.night = Some(night);
+            added
+        }
+    }
+
+    /// Draw dots and glows into the float image of `night`.
+    fn add_up_light(
+        &self,
+        gl: &glow::Context,
+        night: &mut NightGpu,
+        scene: &StarScene,
+        NightFrame { image, optics, glows }: &NightFrame,
+    ) -> Result<()> {
+        night.start_image(gl, image.size)?;
+        let program = night.start_dots(gl, optics, &scene.settings);
+        let center = (scene.view.center - image.origin) * image.px_per_point;
+        set_star_uniforms(gl, program, scene, &PointTarget {
+            size_px: image.size.map(|v| v as f32),
+            center_px: [center.x, center.y],
+            px_per_point: image.px_per_point,
+            // Stars whose dot reaches into the image.
+            margin_px: (DOT_REACH + 1) as f32,
+        });
+        self.draw_points(gl, scene, |visible| visible.len);
+        night.add_glows(gl, optics, glows);
+        // Some drivers only report now that they cannot blend floats.
+        check_errors(gl, "drawing the night sky")
+    }
+}
+
+/// The image that stars are projected onto.
+struct PointTarget {
+    size_px: [f32; 2],
+    /// Center of the view.
+    center_px: [f32; 2],
+    px_per_point: f32,
+    /// A point is dropped when its center is outside the viewport, so the viewport extends this many
+    /// whole pixels past the image.
+    margin_px: f32,
+}
+
+/// Set the viewport and the uniforms of [`STAR_GLSL`] for the current program.
+fn set_star_uniforms(
+    gl: &glow::Context,
+    program: glow::Program,
+    scene: &StarScene,
+    target: &PointTarget,
+) {
+    let (view, settings) = (&scene.view, &scene.settings);
+    let margin = target.margin_px;
+    let viewport = target.size_px.map(|v| v + 2.0 * margin);
+    let single = |v: crate::wcs::Vec3| [v.x as f32, v.y as f32, v.z as f32];
+    let eye_hi = single(view.eye);
+    let eye_lo = [
+        (view.eye.x - eye_hi[0] as f64) as f32,
+        (view.eye.y - eye_hi[1] as f64) as f32,
+        (view.eye.z - eye_hi[2] as f64) as f32,
+    ];
+    let dist_range = if settings.use_dist_cutoff {
+        [settings.min_dist_pc, settings.max_dist_pc]
+    } else {
+        [-1.0, f32::MAX]
+    };
+    let focus_r2 = if settings.use_focus_cutoff {
+        settings.focus_radius_pc * settings.focus_radius_pc
+    } else {
+        f32::MAX
+    };
+    // SAFETY: plain OpenGL calls on the current context, where the caller made `program` current.
+    unsafe {
+        gl.viewport(-margin as i32, -margin as i32, viewport[0] as i32, viewport[1] as i32);
+        let float = |name: &str, v: f32| {
+            gl.uniform_1_f32(gl.get_uniform_location(program, name).as_ref(), v);
+        };
+        let vec2 = |name: &str, [x, y]: [f32; 2]| {
+            gl.uniform_2_f32(gl.get_uniform_location(program, name).as_ref(), x, y);
+        };
+        let vec3 = |name: &str, [x, y, z]: [f32; 3]| {
+            gl.uniform_3_f32(gl.get_uniform_location(program, name).as_ref(), x, y, z);
+        };
+        float("u_margin_px", margin);
+        vec2("u_viewport_px", viewport);
+        vec2("u_center_px", target.center_px);
+        float("u_focal_px", view.focal_px as f32 * target.px_per_point);
+        float("u_px_per_point", target.px_per_point);
+        vec3("u_eye_hi", eye_hi);
+        vec3("u_eye_lo", eye_lo);
+        vec3("u_right", single(view.right));
+        vec3("u_up", single(view.up));
+        vec3("u_forward", single(view.forward));
+        vec2("u_dist_range", dist_range);
+        let [px, py, pz] = single(scene.pivot);
+        let focus = gl.get_uniform_location(program, "u_focus");
+        gl.uniform_4_f32(focus.as_ref(), px, py, pz, focus_r2);
+        float("u_max_plx_rel_err_pct", settings.plx_err_limit_pct().unwrap_or(f32::MAX));
     }
 }
 
 /// Fail with the first pending OpenGL error, clearing all of them.
-fn check_errors(gl: &glow::Context, doing: &str) -> Result<()> {
+pub fn check_errors(gl: &glow::Context, doing: &str) -> Result<()> {
     let mut first = glow::NO_ERROR;
     // A lost context can report errors forever.
     for _ in 0..16 {

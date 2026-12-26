@@ -26,6 +26,7 @@ struct Stage {
     dist: f64,
     /// `Some(ev)` renders in Realistic Night-Sky mode at that exposure, `None` in Data Viz mode.
     exposure_ev: Option<f32>,
+    night_mag_limit: Option<f32>,
     mag_limit: f32,
     yaw_step: f64,
     /// Load everything the stage shows before it starts, to measure drawing alone.
@@ -42,9 +43,16 @@ fn stages() -> Vec<Stage> {
         target,
         dist,
         exposure_ev: None,
+        night_mag_limit: None,
         mag_limit,
         yaw_step,
         preload: false,
+    };
+    let night = |label, exposure_ev, night_mag_limit| Stage {
+        exposure_ev: Some(exposure_ev),
+        night_mag_limit,
+        preload: true,
+        ..viz(label, sun, 0.02, 11.0, 0.05)
     };
     vec![
         viz("solar neighborhood", sun, 240.0, 11.0, 0.05),
@@ -56,15 +64,9 @@ fn stages() -> Vec<Stage> {
         Stage { preload: true, ..viz("faintest limit", sun, 240.0, 13.5, 0.05) },
         viz("back at the Sun", sun, 240.0, 11.0, 0.05),
         viz("Sun, camera still", sun, 240.0, 11.0, 0.0),
-        Stage {
-            label: "night sky +3 EV",
-            target: sun,
-            dist: 0.02,
-            exposure_ev: Some(3.0),
-            mag_limit: 11.0,
-            yaw_step: 0.05,
-            preload: false,
-        },
+        Stage { preload: false, ..night("night sky +3 EV", 3.0, None) },
+        night("night sky +6 EV", 6.0, None),
+        night("+6 EV to mag 13", 6.0, Some(13.0)),
     ]
 }
 
@@ -124,6 +126,7 @@ impl Tour {
         state.camera.yaw = -0.78;
         state.settings.realistic_photometry = st.exposure_ev.is_some();
         state.settings.exposure_ev = st.exposure_ev.unwrap_or(0.0);
+        state.settings.night_mag_limit = st.night_mag_limit;
         state.settings.viz_mag_limit = st.mag_limit;
         if st.preload {
             let yaw = state.camera.yaw;

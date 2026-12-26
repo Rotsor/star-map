@@ -41,7 +41,7 @@ Launch directly into **3D Gaia** mode:
 cargo run --release -- --3d
 ```
 
-If 3D stars look wrong or the graphics driver has trouble, set **Star projection** to **CPU** in the 3D Display & Photometry panel, or start with `--cpu-stars`. It looks the same but is slower with many stars. The app switches by itself when the GPU reports an error, and while the jitter experiment is on.
+If 3D stars look wrong or the graphics driver has trouble, set **Star projection** to **CPU** in the 3D Display & Photometry panel, or start with `--cpu-stars`. This applies to both Data Viz and Realistic Night-Sky. It looks the same but is slower with many stars. The app switches by itself when the GPU reports an error, and while the jitter experiment is on.
 
 ### Pre-Download Local Assets via CLI (Optional — Everything Also Downloads On Demand in the UI)
 ```bash
@@ -69,7 +69,7 @@ cargo test
 cargo run --release -- --bench-3d hpx
 # The same tour in a real window, including the GPU. Add --cpu-stars to compare with projection on the CPU
 cargo run --release -- --bench-3d-window hpx
-# Check that stars look the same projected on the GPU and on the CPU
+# Check that Data Viz and Night-Sky look the same drawn on the GPU and on the CPU
 cargo run --release -- --verify-gpu-stars
 
 # Time to fill an empty temporary cache from the live ESA archive for two views (up to 3 minutes)

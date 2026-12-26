@@ -5,15 +5,17 @@
 //! from its nearest corner. The rest is processed on all cores in fixed-size batches whose results
 //! are combined in batch order, so the image does not depend on thread timing.
 //!
-//! Data Viz sprites normally skip that second step: [`crate::star_vram`] projects them on the GPU.
+//! Normally the GPU does that second step for both: see [`crate::star_vram`] and [`crate::night_gpu`].
 
 use crate::gaia3d::{
     transverse_jitter_offset, ErrorBarMode, Gaia3DFrameStats, Gaia3DSettings, Gaia3DState, Star3D,
     View3D, LAYER_CELL,
 };
-use crate::night_sky::{self, exposed_flux, unit_luminance_color, Optics, PointLight};
+use crate::night_gpu::NightImage;
+use crate::night_sky::{self, exposed_flux, unit_luminance_color, GlowQuad, Optics, PointLight};
 use crate::star_bricks::{Aabb, StarBrick};
 use crate::star_gpu::{sprite_color, star_sprite, StarSprite};
+use crate::star_vram::{NightFrame, StarVram};
 use crate::wcs::Vec3;
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use rayon::prelude::*;
@@ -173,9 +175,11 @@ fn sprite_look(star: &Star3D, app_mag: f32, settings: &Gaia3DSettings) -> Option
     })
 }
 
-/// One Data Viz frame: the camera, the settings and the stars that may be visible.
+/// One frame drawn by the GPU: the camera, the settings and the stars that may be visible.
 pub struct StarScene {
     pub view: View3D,
+    /// Where on screen the centers of drawn stars are.
+    bounds: egui::Rect,
     pub settings: Gaia3DSettings,
     pub pivot: Vec3,
     /// The base catalogs, then the visible bricks, in drawing order.
@@ -186,12 +190,17 @@ pub struct VisibleBrick {
     pub brick: Arc<StarBrick>,
     /// Number of leading stars that can be visible.
     pub len: usize,
-    /// Number of leading stars that can reach [`BRIGHT_LUM`].
+    /// Number of leading stars that can reach [`BRIGHT_LUM`] in Data Viz mode.
     pub bright_len: usize,
 }
 
 impl StarScene {
-    fn new(state: &Gaia3DState, view: &View3D, bricks: &[(Arc<StarBrick>, usize)]) -> Self {
+    fn new(
+        state: &Gaia3DState,
+        view: &View3D,
+        bounds: egui::Rect,
+        bricks: &[(Arc<StarBrick>, usize)],
+    ) -> Self {
         let bright_limit = state.settings.viz_mag_limit + 0.5 - BRIGHT_LUM;
         let base = (state.stars.clone(), state.stars.stars.len());
         let bricks = std::iter::once(&base)
@@ -203,7 +212,7 @@ impl StarScene {
             })
             .collect();
         let settings = state.settings.clone();
-        Self { view: *view, settings, pivot: state.camera.target, bricks }
+        Self { view: *view, bounds, settings, pivot: state.camera.target, bricks }
     }
 
     /// Whether both scenes draw the same stars.
@@ -212,21 +221,29 @@ impl StarScene {
             scene.bricks.iter().map(|b| (b.brick.id, b.len)).collect()
         };
         self.view == other.view
+            && self.bounds == other.bounds
             && self.pivot == other.pivot
             && self.settings == other.settings
             && stars(self) == stars(other)
     }
 
+    fn is_drawn(&self, star: &Star3D, app_mag: f32) -> bool {
+        if self.settings.realistic_photometry {
+            app_mag < self.settings.faintest_night_mag()
+        } else {
+            sprite_look(star, app_mag, &self.settings).is_some()
+        }
+    }
+
     /// Number of stars drawn, on the calling thread only.
     fn count_drawn(&self) -> usize {
-        let bounds = self.view.rect.expand(SPRITE_PAD);
         self.bricks
             .iter()
             .flat_map(|b| {
                 let stars = &b.brick.stars[..b.len];
-                projected(stars, &self.settings, &self.view, self.pivot, bounds)
+                projected(stars, &self.settings, &self.view, self.pivot, self.bounds)
             })
-            .filter(|(star, .., app_mag)| sprite_look(star, *app_mag, &self.settings).is_some())
+            .filter(|(star, .., app_mag)| self.is_drawn(star, *app_mag))
             .count()
     }
 }
@@ -384,21 +401,31 @@ pub fn render_star_sprites(
         }));
     }
 
-    match state.star_vram.clone().filter(|_| state.cpu_projection_reason().is_none()) {
+    match vram_or_release(painter, view, state) {
         Some(vram) => {
-            let scene = Arc::new(StarScene::new(state, view, &bricks));
+            let scene = Arc::new(StarScene::new(state, view, bounds, &bricks));
             stats.stars_drawn += state.star_counter.update(ctx, &scene);
-            painter.add(vram.shape(ctx, scene));
+            painter.add(vram.sprite_shape(ctx, scene));
         }
-        None => {
-            state.star_counter = StarCounter::default();
-            if let Some(vram) = state.star_vram.as_ref().filter(|v| v.is_allocated()) {
-                painter.add(vram.release_shape(view.rect));
-            }
-            render_sprites_from_cpu(ctx, painter, view, state, &bricks, stats);
-        }
+        None => render_sprites_from_cpu(ctx, painter, view, state, &bricks, stats),
     }
     hover_pos.and_then(|pointer| pick_sprite(state, view, pointer))
+}
+
+/// The stars in video memory if this frame is to be drawn from there. Otherwise frees that memory.
+fn vram_or_release(
+    painter: &egui::Painter,
+    view: &View3D,
+    state: &mut Gaia3DState,
+) -> Option<StarVram> {
+    if state.cpu_projection_reason().is_none() {
+        return state.star_vram.clone();
+    }
+    state.star_counter = StarCounter::default();
+    if let Some(vram) = state.star_vram.as_ref().filter(|v| v.is_allocated()) {
+        painter.add(vram.release_shape(view.rect));
+    }
+    None
 }
 
 /// Project the stars of all visible bricks and pass the finished sprites to the GPU.
@@ -459,7 +486,24 @@ fn pick_sprite(state: &mut Gaia3DState, view: &View3D, pointer: egui::Pos2) -> O
     const TOLERANCE: f32 = 5.0;
     // The largest sprite has a radius of 15 points.
     let near = egui::Rect::from_center_size(pointer, egui::Vec2::splat(2.0 * (15.0 + TOLERANCE)));
-    let bricks = visible_bricks(state, view, near, state.settings.viz_mag_limit + 0.6);
+    let mag_limit = state.settings.viz_mag_limit + 0.6;
+    pick_star(state, view, pointer, near, mag_limit, |settings, star, app_mag| {
+        let look = sprite_look(star, app_mag, settings)?;
+        Some(((look.radius + TOLERANCE).max(8.0), look.lum * 2.0))
+    })
+}
+
+/// The star within `near` with the lowest squared distance to the pointer minus bonus. `look` returns how
+/// far from the pointer a star may be and its bonus, or `None` if it is not drawn.
+fn pick_star(
+    state: &mut Gaia3DState,
+    view: &View3D,
+    pointer: egui::Pos2,
+    near: egui::Rect,
+    mag_limit: f32,
+    look: impl Fn(&Gaia3DSettings, &Star3D, f32) -> Option<(f32, f32)> + Sync,
+) -> Option<StarHit> {
+    let bricks = visible_bricks(state, view, near, mag_limit);
     let settings = &state.settings;
     let pivot = state.camera.target;
     let hits: Vec<Option<StarHit>> = batches(&state.stars.stars, &bricks)
@@ -467,10 +511,9 @@ fn pick_sprite(state: &mut Gaia3DState, view: &View3D, pointer: egui::Pos2) -> O
         .map(|stars| {
             projected(stars, settings, view, pivot, near)
                 .filter_map(|(star, offset, sx, sy, app_mag)| {
-                    let look = sprite_look(star, app_mag, settings)?;
+                    let (reach, bonus) = look(settings, star, app_mag)?;
                     let d2 = pointer.distance_sq(egui::pos2(sx, sy));
-                    let reach = (look.radius + TOLERANCE).max(8.0);
-                    let hit = StarHit { score: d2 - look.lum * 2.0, star: *star, offset };
+                    let hit = StarHit { score: d2 - bonus, star: *star, offset };
                     (d2 <= reach * reach).then_some(hit)
                 })
                 .fold(None, |best, hit| StarHit::better(best, Some(hit)))
@@ -503,6 +546,58 @@ pub fn draw_realistic_error_bars(painter: &egui::Painter, view: &View3D, state: 
     }));
 }
 
+impl NightImage {
+    /// One image pixel per screen pixel, lined up with them, unless the user wants less.
+    fn new(ctx: &egui::Context, rect: egui::Rect, settings: &Gaia3DSettings) -> Self {
+        let screen_ppp = ctx.pixels_per_point();
+        let origin = ((rect.min.to_vec2() * screen_ppp).floor() / screen_ppp).to_pos2();
+        let extent = rect.max - origin;
+        let max_side = ctx.input(|i| i.max_texture_side) as f32;
+        let resolution = settings.night_resolution.clamp(0.1, 1.0);
+        let ppp = (screen_ppp * resolution).min((max_side - 1.0) / extent.max_elem().max(1.0));
+        Self {
+            origin,
+            size: [extent.x, extent.y].map(|v| ((v * ppp).ceil() as usize).max(1)),
+            px_per_point: ppp,
+            is_full_resolution: ppp == screen_ppp,
+        }
+    }
+}
+
+/// Stars within `bounds` on screen and brighter than `mag_limit`, as `make` turns them into light. It also
+/// gets the position on screen.
+fn collect_lights<T: Send>(
+    state: &Gaia3DState,
+    view: &View3D,
+    image: &NightImage,
+    bounds: egui::Rect,
+    bricks: &[(Arc<StarBrick>, usize)],
+    mag_limit: f32,
+    make: impl Fn(&mut Vec<T>, PointLight, egui::Pos2) + Sync,
+) -> Vec<T> {
+    let settings = &state.settings;
+    let pivot = state.camera.target;
+    let done: Vec<Vec<T>> = batches(&state.stars.stars, bricks)
+        .par_iter()
+        .map(|stars| {
+            let mut out = Vec::new();
+            for (star, _, sx, sy, app_mag) in projected(stars, settings, view, pivot, bounds) {
+                if app_mag < mag_limit {
+                    let light = PointLight {
+                        x: (sx - image.origin.x) * image.px_per_point,
+                        y: (sy - image.origin.y) * image.px_per_point,
+                        flux: exposed_flux(app_mag, settings),
+                        rgb: unit_luminance_color(star.color_rgb),
+                    };
+                    make(&mut out, light, egui::pos2(sx, sy));
+                }
+            }
+            out
+        })
+        .collect();
+    done.into_iter().flatten().collect()
+}
+
 /// Draw the stars as [`crate::night_sky`] sees them, and pick the star under the pointer.
 pub fn render_night_sky(
     ctx: &egui::Context,
@@ -512,101 +607,92 @@ pub fn render_night_sky(
     hover_pos: Option<egui::Pos2>,
     stats: &mut Gaia3DFrameStats,
 ) -> Option<StarHit> {
-    state.star_counter = StarCounter::default();
-    // One image pixel per screen pixel, lined up with them, unless the user wants less.
-    let screen_ppp = ctx.pixels_per_point();
-    let origin = (view.rect.min.to_vec2() * screen_ppp).floor() / screen_ppp;
-    let extent = view.rect.max - origin.to_pos2();
-    let max_side = ctx.input(|i| i.max_texture_side) as f32;
-    let resolution = state.settings.night_resolution.clamp(0.1, 1.0);
-    let ppp = (screen_ppp * resolution).min((max_side - 1.0) / extent.max_elem().max(1.0));
-    let [width, height] = [extent.x, extent.y].map(|v| ((v * ppp).ceil() as usize).max(1));
-
+    let image = NightImage::new(ctx, view.rect, &state.settings);
+    let ppp = image.px_per_point;
     let optics = Optics::new(state.settings.night_glow, state.settings.night_glow_strength, ppp);
+    let faintest_mag = state.settings.faintest_night_mag();
     let near = view.rect.expand(5.0 / ppp);
-    let near_bricks = visible_bricks(state, view, near, state.settings.faintest_night_mag());
+    let near_bricks = visible_bricks(state, view, near, faintest_mag);
     // Stars further out only matter if their glow reaches into the view.
     let far = view.rect.expand(optics.max_glow_points());
-    let glow_mag = optics.glow_mag(&state.settings).min(state.settings.faintest_night_mag());
+    let glow_mag = optics.glow_mag(&state.settings).min(faintest_mag);
     let far_bricks = visible_bricks(state, view, far, glow_mag);
 
-    let settings = &state.settings;
-    let pivot = state.camera.target;
-    let light = |star: &Star3D, sx: f32, sy: f32, app_mag: f32| PointLight {
-        x: (sx - origin.x) * ppp,
-        y: (sy - origin.y) * ppp,
-        flux: exposed_flux(app_mag, settings),
-        rgb: unit_luminance_color(star.color_rgb),
-    };
-    let near_batch = |stars: &&[Star3D]| -> (Vec<PointLight>, Option<StarHit>) {
-        let mut lights = Vec::new();
-        let mut hit = None;
-        for (star, offset, sx, sy, app_mag) in projected(stars, settings, view, pivot, near) {
-            if app_mag >= settings.faintest_night_mag() {
-                continue;
-            }
-            let light = light(star, sx, sy, app_mag);
-            if let Some(pointer) = hover_pos {
-                let d2 = pointer.distance_sq(egui::pos2(sx, sy));
-                let reach = (optics.glow_radius_px(light.flux) / ppp).clamp(7.0, 16.0);
-                if d2 <= reach * reach {
-                    let score = d2 - (10.0 - app_mag).max(0.0) * 2.0;
-                    hit = StarHit::better(hit, Some(StarHit { score, star: *star, offset }));
-                }
-            }
-            lights.push(light);
-        }
-        (lights, hit)
-    };
-    let far_batch = |stars: &&[Star3D]| -> Vec<PointLight> {
-        projected(stars, settings, view, pivot, far)
-            .filter(|&(_, _, sx, sy, app_mag)| {
-                app_mag < glow_mag && !near.contains(egui::pos2(sx, sy))
-            })
-            .map(|(star, _, sx, sy, app_mag)| light(star, sx, sy, app_mag))
-            .collect()
-    };
-    let base = &state.stars.stars;
-    let done: Vec<(Vec<PointLight>, Option<StarHit>)> =
-        batches(base, &near_bricks).par_iter().map(near_batch).collect();
-    let far_lights: Vec<Vec<PointLight>> =
-        batches(base, &far_bricks).par_iter().map(far_batch).collect();
-    let mut best_hover = None;
-    let mut lights = Vec::with_capacity(done.iter().map(|(l, _)| l.len()).sum());
-    for (batch, hit) in done {
-        lights.extend(batch);
-        best_hover = StarHit::better(best_hover, hit);
-    }
-    stats.stars_drawn += lights.len();
-    lights.extend(far_lights.into_iter().flatten());
+    let hit = hover_pos.and_then(|pointer| {
+        const MAX_REACH: f32 = 16.0;
+        let around = egui::Rect::from_center_size(pointer, egui::Vec2::splat(2.0 * MAX_REACH));
+        let around = around.intersect(near);
+        pick_star(state, view, pointer, around, faintest_mag, |settings, _, app_mag| {
+            let glow = optics.glow_radius_px(exposed_flux(app_mag, settings)) / ppp;
+            let bonus = (10.0 - app_mag).max(0.0) * 2.0;
+            (app_mag < faintest_mag).then_some((glow.clamp(7.0, MAX_REACH), bonus))
+        })
+    });
 
-    let pixels = night_sky::render(&lights, [width, height], &optics);
-    let image = egui::ColorImage { size: [width, height], pixels };
-    // At full resolution any filtering could only blur.
-    let filter = if ppp == screen_ppp {
+    match vram_or_release(painter, view, state) {
+        Some(vram) => {
+            state.night_texture = None;
+            let add_glows = |out: &mut Vec<GlowQuad>, light: PointLight, _| {
+                out.extend(optics.glow_quads(&light));
+            };
+            let glows = collect_lights(state, view, &image, far, &far_bricks, glow_mag, add_glows);
+            let scene = Arc::new(StarScene::new(state, view, near, &near_bricks));
+            stats.stars_drawn += state.star_counter.update(ctx, &scene);
+            painter.add(vram.night_shape(ctx, scene, NightFrame { image, optics, glows }));
+        }
+        None => {
+            let add = |out: &mut Vec<PointLight>, light, _| out.push(light);
+            let mut lights =
+                collect_lights(state, view, &image, near, &near_bricks, faintest_mag, add);
+            stats.stars_drawn += lights.len();
+            let add_outside = |out: &mut Vec<PointLight>, light, pos| {
+                if !near.contains(pos) {
+                    out.push(light);
+                }
+            };
+            lights.extend(collect_lights(
+                state, view, &image, far, &far_bricks, glow_mag, add_outside,
+            ));
+            show_night_sky_from_cpu(ctx, painter, state, &image, &optics, &lights);
+        }
+    }
+    hit
+}
+
+/// Draw the image on the CPU and show it as a texture.
+fn show_night_sky_from_cpu(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    state: &mut Gaia3DState,
+    image: &NightImage,
+    optics: &Optics,
+    lights: &[PointLight],
+) {
+    let pixels = night_sky::render(lights, image.size, optics);
+    let color_image = egui::ColorImage { size: image.size, pixels };
+    let filter = if image.is_full_resolution {
         egui::TextureOptions::NEAREST
     } else {
         egui::TextureOptions::LINEAR
     };
     let texture = match &mut state.night_texture {
         Some(handle) => {
-            handle.set(image, filter);
+            handle.set(color_image, filter);
             handle.id()
         }
         None => {
-            let handle = ctx.load_texture("night_sky", image, filter);
+            let handle = ctx.load_texture("night_sky", color_image, filter);
             state.night_texture.insert(handle).id()
         }
     };
-    let size = egui::vec2(width as f32, height as f32) / ppp;
+    let [width, height] = image.size.map(|v| v as f32);
     let mut mesh = egui::Mesh::with_texture(texture);
     mesh.add_rect_with_uv(
-        egui::Rect::from_min_size(origin.to_pos2(), size),
+        egui::Rect::from_min_size(image.origin, egui::vec2(width, height) / image.px_per_point),
         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
         egui::Color32::WHITE,
     );
     painter.add(mesh);
-    best_hover
 }
 
 #[cfg(test)]

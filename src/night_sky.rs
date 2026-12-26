@@ -9,6 +9,9 @@
 //!    the dot that only very bright stars show it. It starts wide enough not to look like blur.
 //! 4. All light adds up linearly, and only the sum is compressed to what a screen can show.
 //!
+//! [`render`] does this on the CPU. [`crate::night_gpu`] does the same on the GPU, and every change here
+//! has to be made there too.
+//!
 //! Light is measured per square *point*, so a star looks equally bright at every render resolution.
 
 use crate::gaia3d::Gaia3DSettings;
@@ -16,20 +19,29 @@ use rayon::prelude::*;
 use std::f32::consts::PI;
 
 /// Apparent magnitude of a star with flux 1 at 0 EV.
-const FLUX_ONE_MAG: f32 = 2.5;
+pub const FLUX_ONE_MAG: f32 = 2.5;
 /// Pixel value that is too dark to matter: about 1/255 in sRGB.
-const INVISIBLE: f32 = 0.0004;
+pub const INVISIBLE: f32 = 0.0004;
 
 /// Dot size, as the standard deviation in pixels of the image. The light is integrated over each
 /// pixel, so dots neither flicker nor change brightness as they move across the pixel grid.
 const DOT_SIGMA_PX: f32 = 0.5;
 /// The dot is drawn up to this many pixels from the one it is centered in.
-const DOT_REACH: usize = 4;
-const SUBPIXELS: usize = 64;
+pub const DOT_REACH: usize = 4;
+/// Pixels across that square.
+pub const DOT_KERNEL: usize = 2 * DOT_REACH + 1;
+pub const SUBPIXELS: usize = 64;
 
 const MAX_HALO_POINTS: f32 = 200.0;
 const MAX_SPIKE_POINTS: f32 = 600.0;
-const SPIKE_SIGMA_PX: f32 = 0.6;
+pub const SPIKE_SIGMA_PX: f32 = 0.6;
+/// Spikes are drawn up to this far from their line.
+pub const SPIKE_HALF_WIDTH_PX: f32 = 3.0 * SPIKE_SIGMA_PX;
+
+/// Faint natural glow of the night sky.
+pub const SKY: [f32; 3] = [0.00055, 0.00085, 0.00210];
+/// Luminance from which on colors are seen in full.
+pub const FULL_COLOR_LUM: f32 = 0.045;
 
 /// What very bright stars show around them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +126,11 @@ pub struct PointLight {
     pub rgb: [f32; 3],
 }
 
+/// A halo or one line of spikes, for drawing on the GPU: center `x, y` in pixels, then the direction of
+/// the line as `cos, sin` or zeros for a halo, the radius in pixels, the falloff at that radius, and the
+/// linear color at the center.
+pub type GlowQuad = [f32; 9];
+
 struct SpikeLine {
     cos: f32,
     sin: f32,
@@ -125,19 +142,19 @@ struct SpikeLine {
 pub struct Optics {
     px_per_point: f32,
     /// Share of the light in the pixels around the central one, by subpixel position.
-    dot: Vec<[f32; 2 * DOT_REACH + 1]>,
+    pub dot: Vec<[f32; DOT_KERNEL]>,
     /// Largest entry of `dot` at each distance from the central pixel.
-    dot_max: [f32; DOT_REACH + 1],
+    pub dot_max: [f32; DOT_REACH + 1],
     /// Pixel value at the center of the halo for a flux of 1.
     halo_peak: f32,
-    halo_scale_px: f32,
+    pub halo_scale_px: f32,
     spike_lines: Vec<SpikeLine>,
-    spike_scale_px: f32,
+    pub spike_scale_px: f32,
 }
 
 impl Optics {
     pub fn new(glow: StarGlow, strength: f32, px_per_point: f32) -> Self {
-        let dot: Vec<[f32; 2 * DOT_REACH + 1]> = (0..SUBPIXELS)
+        let dot: Vec<[f32; DOT_KERNEL]> = (0..SUBPIXELS)
             .map(|sub| {
                 let center = (sub as f64 + 0.5) / SUBPIXELS as f64;
                 let below = |edge: f64| normal_cdf((edge - center) / DOT_SIGMA_PX as f64);
@@ -212,6 +229,23 @@ impl Optics {
     pub fn glow_radius_px(&self, flux: f32) -> f32 {
         let spikes = self.spike_lines.iter().map(|l| self.spike_radius_px(l, flux));
         spikes.fold(self.halo_radius_px(flux), f32::max)
+    }
+
+    /// Everything that [`render`] draws of a star apart from its dot.
+    pub fn glow_quads<'a>(&'a self, star: &'a PointLight) -> impl Iterator<Item = GlowQuad> + 'a {
+        let quad = |cos, sin, radius: f32, edge, peak: f32| -> Option<GlowQuad> {
+            let [r, g, b] = star.rgb.map(|c| c * star.flux * peak);
+            (radius > 0.0).then_some([star.x, star.y, cos, sin, radius, edge, r, g, b])
+        };
+        let radius = self.halo_radius_px(star.flux);
+        let edge = (1.0 + (radius / self.halo_scale_px).powi(2)).powf(-1.5);
+        let halo = quad(0.0, 0.0, radius, edge, self.halo_peak);
+        let spikes = self.spike_lines.iter().filter_map(move |line| {
+            let radius = self.spike_radius_px(line, star.flux);
+            let edge = (1.0 + radius / self.spike_scale_px).powi(-2);
+            quad(line.cos, line.sin, radius, edge, line.peak)
+        });
+        halo.into_iter().chain(spikes)
     }
 
     /// Pixels to draw on each side of the central one.
@@ -314,7 +348,6 @@ impl Band<'_> {
     }
 
     fn add_spikes(&mut self, optics: &Optics, star: &PointLight) {
-        const HALF_WIDTH: f32 = 3.0 * SPIKE_SIGMA_PX;
         let across = -0.5 / (SPIKE_SIGMA_PX * SPIKE_SIGMA_PX);
         for line in &optics.spike_lines {
             let radius = optics.spike_radius_px(line, star.flux);
@@ -324,16 +357,16 @@ impl Band<'_> {
             let peak = star.flux * line.peak;
             let falloff = |r: f32| peak * (1.0 + r / optics.spike_scale_px).powi(-2);
             let edge = falloff(radius);
-            let tall = radius * line.sin.abs() + HALF_WIDTH;
-            let wide = radius * line.cos.abs() + HALF_WIDTH;
+            let tall = radius * line.sin.abs() + SPIKE_HALF_WIDTH_PX;
+            let wide = radius * line.cos.abs() + SPIKE_HALF_WIDTH_PX;
             let (from, to) = ((star.y - tall).floor() as isize, (star.y + tall).floor() as isize);
             for y in self.clip_rows(from, to) {
                 let dy = y as f32 + 0.5 - star.y;
-                // Where this row comes within `HALF_WIDTH` of the line. Image rows go down.
+                // Where this row comes within `SPIKE_HALF_WIDTH_PX` of the line. Image rows go down.
                 let (mut x0, mut x1) = (star.x - wide, star.x + wide);
                 if line.sin.abs() > 1e-3 {
                     let middle = star.x - dy * line.cos / line.sin;
-                    let half = HALF_WIDTH / line.sin.abs();
+                    let half = SPIKE_HALF_WIDTH_PX / line.sin.abs();
                     (x0, x1) = (x0.max(middle - half), x1.min(middle + half));
                 }
                 self.add(y, (x0, x1), star.rgb, |x| {
@@ -412,8 +445,6 @@ struct ToneMap {
 }
 
 impl ToneMap {
-    /// Faint natural glow of the night sky.
-    const SKY: [f32; 3] = [0.00055, 0.00085, 0.00210];
     const STEPS: usize = 4096;
 
     fn new() -> Self {
@@ -421,7 +452,7 @@ impl ToneMap {
             .map(|i| linear_to_srgb((i as f32 / Self::STEPS as f32).powi(2)))
             .collect();
         let mut tone = Self { srgb, empty: egui::Color32::BLACK };
-        tone.empty = tone.compress(Self::SKY);
+        tone.empty = tone.compress(SKY);
         tone
     }
 
@@ -442,8 +473,12 @@ impl ToneMap {
             return self.empty;
         }
         // Dim light is seen by the color-blind rods of the eye (Ferwerda 1996).
-        let color = if lum < 0.045 { (lum / 0.045).powf(0.65) * 0.75 + 0.25 } else { 1.0 };
-        let [sky_r, sky_g, sky_b] = Self::SKY;
+        let color = if lum < FULL_COLOR_LUM {
+            (lum / FULL_COLOR_LUM).powf(0.65) * 0.75 + 0.25
+        } else {
+            1.0
+        };
+        let [sky_r, sky_g, sky_b] = SKY;
         self.compress([
             (lum + (r - lum) * color).max(0.0) + sky_r,
             (lum + (g - lum) * color).max(0.0) + sky_g,
