@@ -62,6 +62,7 @@ pub struct CellTapQuery {
 }
 
 impl CellKey {
+    #[allow(dead_code)]
     #[inline]
     pub fn from_pos(p: Vec3) -> Self {
         Self {
@@ -1957,7 +1958,7 @@ pub struct Gaia3DSettings {
     /// Clip cluster cones (`cone_m7`, `cone_m6`, etc.) to a 3D sphere around each landmark so they
     /// don't draw long radial flashlight beams across the Galactic plane.
     pub clip_cones_to_sphere: bool,
-    /// Lazily stream & permanently cache 40 pc Gaia DR3 3D voxels visible around the camera (polite 1-at-a-time TAP).
+    /// Lazily stream & permanently cache 40 pc Gaia DR3 3D voxels visible around the camera (up to 4 concurrent TAP workers).
     pub stream_visible_cells: bool,
 }
 
@@ -2079,12 +2080,12 @@ pub struct Gaia3DState {
     pub initialized: bool,
     bright_patch_requested: bool,
 
-    // Lazy in-app 3D spatial cell streamer (polite 1-at-a-time TAP + permanent disk cache)
+    // Lazy in-app 3D spatial cell streamer (up to 4 concurrent TAP workers + permanent disk cache)
     last_cam_sig: (f64, f64, f64, f64, f64, f64),
     last_cam_move_time: f64,
     pub cell_queue: Vec<CellKey>,
-    pub cell_in_flight: Option<CellKey>,
-    last_cell_finish_time: f64,
+    pub cells_in_flight: HashSet<CellKey>,
+    last_cell_launch_time: f64,
     cell_failed_until: HashMap<CellKey, f64>,
     cached_empty_cells: HashSet<CellKey>,
     pub cells_loaded_count: usize,
@@ -2131,8 +2132,8 @@ impl Gaia3DState {
             last_cam_sig: (f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0),
             last_cam_move_time: -10.0,
             cell_queue: Vec::new(),
-            cell_in_flight: None,
-            last_cell_finish_time: -10.0,
+            cells_in_flight: HashSet::new(),
+            last_cell_launch_time: -10.0,
             cell_failed_until: HashMap::new(),
             cached_empty_cells: HashSet::new(),
             cells_loaded_count: 0,
@@ -2307,7 +2308,7 @@ impl Gaia3DState {
 
         let mut ranked: Vec<(f64, CellKey)> = Vec::new();
         for cell in candidates {
-            if self.cached_empty_cells.contains(&cell) || self.cell_in_flight == Some(cell) {
+            if self.cached_empty_cells.contains(&cell) || self.cells_in_flight.contains(&cell) {
                 continue;
             }
             let key = cell.dataset_key();
@@ -2385,7 +2386,7 @@ impl Gaia3DState {
                         }
                     }
                 }
-            } else if net_needed.len() < 12 {
+            } else if net_needed.len() < 16 {
                 net_needed.push(cell);
             }
         }
@@ -2395,15 +2396,24 @@ impl Gaia3DState {
 
         self.cell_queue = net_needed;
 
-        // 2) Polite rate-limited TAP fetch: wait >= 0.55s idle, 1 in-flight cell max, >= 1.0s between queries
-        if !self.cell_queue.is_empty() && self.cell_in_flight.is_none() {
-            if idle_s >= 0.55 && (now - self.last_cell_finish_time) >= 1.0 {
+        // 2) Polite concurrent TAP fetch: wait >= 0.35s idle, up to 4 in-flight cells, 0.25s launch stagger
+        const MAX_CONCURRENT_CELLS: usize = 4;
+        if !self.cell_queue.is_empty() && self.cells_in_flight.len() < MAX_CONCURRENT_CELLS {
+            if idle_s >= 0.35 && (now - self.last_cell_launch_time) >= 0.25 {
                 let next_cell = self.cell_queue.remove(0);
-                self.cell_in_flight = Some(next_cell);
+                self.cells_in_flight.insert(next_cell);
+                self.last_cell_launch_time = now;
                 let key = next_cell.dataset_key();
                 self.request_job(&key, CatalogJobKind::SpatialCell(next_cell));
+                // Wake up shortly to fill remaining concurrent slots cleanly
+                if !self.cell_queue.is_empty() && self.cells_in_flight.len() < MAX_CONCURRENT_CELLS
+                {
+                    if let Some(ctx) = &self.egui_ctx {
+                        ctx.request_repaint_after(Duration::from_millis(260));
+                    }
+                }
             } else if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint_after(Duration::from_millis(250));
+                ctx.request_repaint_after(Duration::from_millis(200));
             }
         }
     }
@@ -2451,10 +2461,7 @@ impl Gaia3DState {
             self.loading_keys.remove(&msg.key);
             let cell_opt = CellKey::from_dataset_key(&msg.key);
             if let Some(cell) = cell_opt {
-                if self.cell_in_flight == Some(cell) {
-                    self.cell_in_flight = None;
-                }
-                self.last_cell_finish_time = now;
+                self.cells_in_flight.remove(&cell);
             }
             match msg.result {
                 Ok(stars) => {

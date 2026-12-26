@@ -1104,7 +1104,7 @@ impl StarMapApp {
                     self.gaia3d.rebuild_flat_stars();
                 }
                 ui.toggle_value(&mut self.gaia3d.settings.stream_visible_cells, "Live 3D Stream")
-                    .on_hover_text("Lazily stream & permanently cache 40 pc Gaia DR3 3D voxels visible around the camera (polite 1-at-a-time TAP)");
+                    .on_hover_text("Lazily stream & permanently cache 40 pc Gaia DR3 3D voxels visible around the camera (up to 4 concurrent TAP workers)");
             });
         });
 
@@ -1237,12 +1237,11 @@ impl StarMapApp {
                 .size(10.0)
                 .color(egui::Color32::from_rgb(155, 175, 200)),
             );
-            let cell_status = if let Some(c) = self.gaia3d.cell_in_flight {
+            let active_cells = self.gaia3d.cells_in_flight.len();
+            let cell_status = if active_cells > 0 {
                 format!(
-                    "⏳ Streaming 40 pc cell ({},{},{}) • {} queued • {} loaded ({} disk / {} net)",
-                    c.ix,
-                    c.iy,
-                    c.iz,
+                    "⏳ Streaming {}/4 cells • {} queued • {} loaded ({} disk / {} net)",
+                    active_cells,
                     self.gaia3d.cell_queue.len(),
                     self.gaia3d.cells_loaded_count,
                     self.gaia3d.cells_disk_hits,
@@ -1268,7 +1267,7 @@ impl StarMapApp {
                 egui::RichText::new(cell_status)
                     .monospace()
                     .size(9.5)
-                    .color(if self.gaia3d.cell_in_flight.is_some() {
+                    .color(if active_cells > 0 {
                         egui::Color32::from_rgb(120, 225, 255)
                     } else {
                         egui::Color32::from_rgb(135, 195, 165)
@@ -2582,15 +2581,17 @@ impl eframe::App for StarMapApp {
                             .size(11.0)
                             .color(egui::Color32::from_rgb(255, 212, 118)),
                         );
-                        if self.gaia3d.cell_in_flight.is_some()
+                        let active_cells = self.gaia3d.cells_in_flight.len();
+                        if active_cells > 0
                             || !self.gaia3d.cell_queue.is_empty()
                             || self.gaia3d.cells_loaded_count > 0
                         {
                             ui.separator();
-                            let (txt, col) = if self.gaia3d.cell_in_flight.is_some() {
+                            let (txt, col) = if active_cells > 0 {
                                 (
                                     format!(
-                                        "⏳ 3D Stream: 1 act / {} q ({} cached)",
+                                        "⏳ 3D Stream: {}/4 act / {} q ({} cached)",
+                                        active_cells,
                                         self.gaia3d.cell_queue.len(),
                                         self.gaia3d.cells_loaded_count
                                     ),
