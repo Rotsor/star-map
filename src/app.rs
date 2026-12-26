@@ -1504,25 +1504,15 @@ impl StarMapApp {
             );
             if self.gaia3d.cache_backend == crate::gaia3d::CacheBackend3D::TieredMg {
                 let t = self.gaia3d.tiered_loaded_per_tier;
-                let waste_str = if self.gaia3d.tiered_raw_rows_downloaded > 0 {
-                    let pct = 100.0
-                        * (self
-                            .gaia3d
-                            .tiered_raw_rows_downloaded
-                            .saturating_sub(self.gaia3d.tiered_kept_rows)) as f64
-                        / self.gaia3d.tiered_raw_rows_downloaded as f64;
-                    format!(" • cone waste {:.0}%", pct)
-                } else {
-                    String::new()
-                };
+                let hpx_n = self.gaia3d.hpx_disk_cached_chunks_count();
                 ui.label(
                     egui::RichText::new(format!(
-                        "RAM T0:{} T1:{} T2:{} T3:{} T4:{} T5:{}{}",
-                        t[0], t[1], t[2], t[3], t[4], t[5], waste_str
+                        "HPX L1: {} chunks (0% waste) • RAM T0:{} T1:{} T2:{} T3:{} T4:{} T5:{}",
+                        hpx_n, t[0], t[1], t[2], t[3], t[4], t[5]
                     ))
                     .monospace()
                     .size(9.0)
-                    .color(egui::Color32::from_rgb(132, 154, 180)),
+                    .color(egui::Color32::from_rgb(132, 194, 170)),
                 );
             }
             for msg in self.gaia3d.failed_messages.values() {

@@ -1,7 +1,10 @@
 use crate::constellations::{all_constellations, Constellation};
+use crate::gaia_hpx_tiered::{
+    covering_hpx_tiered_chunks_for_cell, fetch_hpx_tiered_chunk_for_app,
+    filter_stars_for_tiered_cell, load_hpx_tiered_chunk_from_disk, HpxTieredFetchMsg, HpxTieredKey,
+};
 use crate::gaia_tiered::{
-    fetch_tiered_cartesian_job, tier_spec, TieredCellKey, TieredFetchJob, TieredFetchMsg,
-    NUM_TIERS, TIERED_MAX_G, TIERED_MIN_G,
+    tier_spec, TieredCellKey, NUM_TIERS, TIERED_MAX_G, TIERED_MIN_G,
 };
 use crate::wcs::{galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, vec_to_radec_deg, Vec3};
 use anyhow::{anyhow, Result};
@@ -19,6 +22,7 @@ const STAR_RECORD_BYTES: usize = 41;
 
 const IRSA_TAP_URL: &str = "https://irsa.ipac.caltech.edu/TAP/sync";
 pub(crate) const ESA_TAP_URL: &str = "https://gea.esac.esa.int/tap-server/tap/sync";
+pub(crate) const ESA_TAP_ASYNC_URL: &str = "https://gea.esac.esa.int/tap-server/tap/async";
 const GAVO_TAP_URL: &str = "https://dc.g-vo.org/tap/sync";
 
 /// Precomputed bright Hipparcos star missing from Gaia DR3, ready for 2D Gaia sky-map patching.
@@ -1684,6 +1688,128 @@ pub(crate) fn run_tap_query_maxrec(
     Ok(body)
 }
 
+/// Execute an ESA Gaia DR3 query via IVOA UWS `TAP/async` (completely bypasses ESA's 150-job
+/// `TAP/sync` 503 queue bottleneck and 60s sync `408 Request Timeout`!).
+pub(crate) fn run_esa_tap_async_maxrec(
+    adql: &str,
+    maxrec: usize,
+    max_wait_secs: u64,
+) -> Result<String> {
+    let no_redir = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(45))
+        .user_agent("RomanStarMapExplorer/0.2")
+        .build()?;
+    let dl_client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .user_agent("RomanStarMapExplorer/0.2")
+        .build()?;
+
+    let maxrec_s = maxrec.to_string();
+    let resp = no_redir
+        .post(ESA_TAP_ASYNC_URL)
+        .form(&[
+            ("REQUEST", "doQuery"),
+            ("LANG", "ADQL"),
+            ("FORMAT", "csv"),
+            ("PHASE", "RUN"),
+            ("MAXREC", maxrec_s.as_str()),
+            ("QUERY", adql),
+        ])
+        .send()?;
+
+    let status = resp.status();
+    if status != reqwest::StatusCode::SEE_OTHER && !status.is_success() {
+        return Err(anyhow!("ESA TAP/async submit returned HTTP {}", status));
+    }
+    let job_url = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow!("ESA TAP/async missing Location header (HTTP {})", status))?;
+
+    let phase_url = format!("{}/phase", job_url.trim_end_matches('/'));
+    let result_url = format!("{}/results/result", job_url.trim_end_matches('/'));
+    let deadline = std::time::Instant::now() + Duration::from_secs(max_wait_secs);
+
+    let mut poll_ms = 900u64;
+    loop {
+        std::thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms + 300).min(2_500);
+        if std::time::Instant::now() > deadline {
+            let _ = dl_client.delete(&job_url).send();
+            return Err(anyhow!("ESA TAP/async timed out after {}s", max_wait_secs));
+        }
+        let phase_resp = match dl_client.get(&phase_url).send() {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !phase_resp.status().is_success() {
+            continue;
+        }
+        let phase = phase_resp.text().unwrap_or_default();
+        match phase.trim() {
+            "COMPLETED" => break,
+            "ERROR" | "ABORTED" => {
+                let err_detail = dl_client
+                    .get(format!("{}/error", job_url.trim_end_matches('/')))
+                    .send()
+                    .and_then(|r| r.text())
+                    .unwrap_or_default();
+                let _ = dl_client.delete(&job_url).send();
+                let snippet: String = err_detail.chars().take(180).collect();
+                return Err(anyhow!("ESA TAP/async {}: {}", phase.trim(), snippet));
+            }
+            _ => {}
+        }
+    }
+
+    let res = dl_client.get(&result_url).send()?;
+    let dl_status = res.status();
+    let body = if dl_status.is_success() {
+        res.text()?
+    } else {
+        let _ = dl_client.delete(&job_url).send();
+        return Err(anyhow!("ESA TAP/async result returned HTTP {}", dl_status));
+    };
+    let _ = dl_client.delete(&job_url).send();
+
+    let head = body.lines().next().unwrap_or("").to_ascii_lowercase();
+    if !head.contains("ra") || !head.contains("dec") {
+        let snippet: String = body.chars().take(160).collect();
+        return Err(anyhow!("Unexpected ESA TAP/async CSV: {}", snippet));
+    }
+    Ok(body)
+}
+
+/// Resilient ESA Gaia DR3 query runner: tries fast 1-RTT `TAP/sync` first, and on HTTP `503` / `408`
+/// or transient error immediately falls back to `TAP/async` (which has its own non-503 job queue!).
+pub(crate) fn run_esa_tap_resilient(
+    client: &reqwest::blocking::Client,
+    adql: &str,
+    maxrec: usize,
+) -> Result<String> {
+    if let Ok(csv) = run_tap_query_maxrec(client, ESA_TAP_URL, adql, maxrec) {
+        return Ok(csv);
+    }
+    // Immediate TAP/async fallback (up to 3 attempts with polite backoff)
+    let mut last_err = match run_esa_tap_async_maxrec(adql, maxrec, 240) {
+        Ok(csv) => return Ok(csv),
+        Err(e) => e,
+    };
+    for &wait_ms in &[3_000u64, 8_000] {
+        std::thread::sleep(Duration::from_millis(wait_ms));
+        match run_esa_tap_async_maxrec(adql, maxrec, 240) {
+            Ok(csv) => return Ok(csv),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 /// Map an MK spectral type string (e.g. `"B8Ia"`, `"A0Vvar"`, `"G2V"`, `"K2IIIp"`, `"M1-2Ia-ab"`)
 /// to an approximate Gaia `BP - RP` color index for Hipparcos bright-star rendering.
 pub fn sptype_to_bp_rp(sptype: &str) -> f32 {
@@ -2561,26 +2687,30 @@ pub struct Gaia3DState {
     pub initialized: bool,
     bright_patch_requested: bool,
 
-    // Scale-invariant M_G Tiered Cartesian Octree streamer (T0..T5: 640..20 pc cubes, 1.5 mag steps)
+    // Phase-2 Curved HEALPix L1 -> Bit-Exact M_G Tiered Cartesian Octree streamer (T0..T5: 640..20 pc cubes)
     pub offline_mode: bool,
     last_cam_sig: (f64, f64, f64, f64, f64, f64),
     last_cam_move_time: f64,
-    pub cell_queue: Vec<TieredCellKey>,
+    /// Queued curved HEALPix L1 chunks waiting to fetch (0% cone waste, primary-key source_id index!).
+    pub hpx_queue: Vec<HpxTieredKey>,
     /// Unloaded visible tiered cubes in the current viewport (`(cell, is_currently_fetching)`), updated every frame!
     pub unloaded_visible_cells: Vec<(TieredCellKey, bool)>,
-    pub tiered_jobs_in_flight: HashSet<TieredFetchJob>,
+    pub hpx_jobs_in_flight: HashSet<HpxTieredKey>,
     last_cell_launch_time: f64,
-    tiered_failed_until: HashMap<TieredFetchJob, f64>,
+    hpx_failed_until: HashMap<HpxTieredKey, f64>,
     cached_empty_cells: HashSet<TieredCellKey>,
-    /// In-memory index of `data/gaia3d/tiered_cells/t{tier}_{ix}_{iy}_{iz}.bin` files on disk (O(1) lookup).
+    /// In-memory index of materialized `data/gaia3d/tiered_cells/t{tier}_{ix}_{iy}_{iz}.bin` files on disk.
     known_disk_cells: HashSet<TieredCellKey>,
+    /// In-memory index of curved L1 `data/gaia3d/hpx_tiered/*.bin` and `*.split` files on disk.
+    known_hpx_chunks: HashSet<HpxTieredKey>,
+    known_hpx_splits: HashSet<HpxTieredKey>,
+    /// Warm RAM cache of recently loaded curved HEALPix L1 chunks so materializing 50 neighboring cubes is instant.
+    hpx_chunk_ram: HashMap<HpxTieredKey, Vec<Star3D>>,
     pub tiered_loaded_per_tier: [usize; NUM_TIERS as usize],
     pub cells_loaded_count: usize,
-    pub cells_net_fetched: usize,
-    pub cells_disk_hits: usize,
-    pub batches_net_fetched: usize,
-    pub tiered_raw_rows_downloaded: usize,
-    pub tiered_kept_rows: usize,
+    pub cells_materialized_from_hpx: usize,
+    pub hpx_chunks_net_fetched: usize,
+    pub hpx_rows_downloaded: usize,
 
     // Legacy 40 pc Cartesian cache backend (kept warm alongside TieredMg for 1-click A/B comparison!)
     pub legacy_cell_queue: Vec<CellKey>,
@@ -2602,8 +2732,8 @@ pub struct Gaia3DState {
     hdr_tex: Option<egui::TextureHandle>,
     tx: Sender<FetchResult>,
     rx: Receiver<FetchResult>,
-    tiered_tx: Sender<TieredFetchMsg>,
-    tiered_rx: Receiver<TieredFetchMsg>,
+    hpx_tx: Sender<HpxTieredFetchMsg>,
+    hpx_rx: Receiver<HpxTieredFetchMsg>,
     batch_tx: Sender<BatchFetchMsg>,
     batch_rx: Receiver<BatchFetchMsg>,
     egui_ctx: Option<egui::Context>,
@@ -2612,7 +2742,7 @@ pub struct Gaia3DState {
 impl Gaia3DState {
     pub fn new(data_root: &Path, egui_ctx: Option<egui::Context>) -> Self {
         let (tx, rx) = unbounded();
-        let (tiered_tx, tiered_rx) = unbounded();
+        let (hpx_tx, hpx_rx) = unbounded();
         let (batch_tx, batch_rx) = unbounded();
         let landmarks = all_3d_landmarks();
         let constellations = all_constellations();
@@ -2627,6 +2757,21 @@ impl Gaia3DState {
                 if let Some(name) = entry.file_name().to_str() {
                     if let Some(ck) = TieredCellKey::from_cache_filename(name) {
                         known_disk_cells.insert(ck);
+                    }
+                }
+            }
+        }
+        let mut known_hpx_chunks = HashSet::new();
+        let mut known_hpx_splits = HashSet::new();
+        if let Ok(entries) = fs::read_dir(cache_dir.join("hpx_tiered")) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some((hk, is_split)) = HpxTieredKey::from_filename(name) {
+                        if is_split {
+                            known_hpx_splits.insert(hk);
+                        } else {
+                            known_hpx_chunks.insert(hk);
+                        }
                     }
                 }
             }
@@ -2665,20 +2810,21 @@ impl Gaia3DState {
             offline_mode: false,
             last_cam_sig: (f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0),
             last_cam_move_time: -10.0,
-            cell_queue: Vec::new(),
+            hpx_queue: Vec::new(),
             unloaded_visible_cells: Vec::new(),
-            tiered_jobs_in_flight: HashSet::new(),
+            hpx_jobs_in_flight: HashSet::new(),
             last_cell_launch_time: -10.0,
-            tiered_failed_until: HashMap::new(),
+            hpx_failed_until: HashMap::new(),
             cached_empty_cells: HashSet::new(),
             known_disk_cells,
+            known_hpx_chunks,
+            known_hpx_splits,
+            hpx_chunk_ram: HashMap::new(),
             tiered_loaded_per_tier: [0; NUM_TIERS as usize],
             cells_loaded_count: 0,
-            cells_net_fetched: 0,
-            cells_disk_hits: 0,
-            batches_net_fetched: 0,
-            tiered_raw_rows_downloaded: 0,
-            tiered_kept_rows: 0,
+            cells_materialized_from_hpx: 0,
+            hpx_chunks_net_fetched: 0,
+            hpx_rows_downloaded: 0,
             legacy_cell_queue: Vec::new(),
             legacy_unloaded_visible: Vec::new(),
             legacy_batches_in_flight: HashSet::new(),
@@ -2696,8 +2842,8 @@ impl Gaia3DState {
             hdr_tex: None,
             tx,
             rx,
-            tiered_tx,
-            tiered_rx,
+            hpx_tx,
+            hpx_rx,
             batch_tx,
             batch_rx,
             egui_ctx,
@@ -2731,10 +2877,40 @@ impl Gaia3DState {
 
     pub fn retry_failed(&mut self) {
         self.failed_messages.clear();
-        self.tiered_failed_until.clear();
+        self.hpx_failed_until.clear();
         self.legacy_failed_until.clear();
         self.initialized = false;
         self.ensure_default_loaded();
+    }
+
+    pub fn hpx_disk_cached_chunks_count(&self) -> usize {
+        self.known_hpx_chunks.len()
+    }
+
+    fn is_hpx_chunk_ready(&self, key: HpxTieredKey) -> bool {
+        if self.known_hpx_chunks.contains(&key) {
+            return true;
+        }
+        if self.known_hpx_splits.contains(&key) {
+            return key.children().into_iter().all(|c| self.is_hpx_chunk_ready(c));
+        }
+        false
+    }
+
+    fn load_hpx_chunk_cached(&mut self, key: HpxTieredKey) -> Option<Vec<Star3D>> {
+        if let Some(v) = self.hpx_chunk_ram.get(&key) {
+            return Some(v.clone());
+        }
+        if let Ok(stars) = load_hpx_tiered_chunk_from_disk(&self.cache_dir, key) {
+            if self.hpx_chunk_ram.len() >= 64 {
+                if let Some(evict) = self.hpx_chunk_ram.keys().next().copied() {
+                    self.hpx_chunk_ram.remove(&evict);
+                }
+            }
+            self.hpx_chunk_ram.insert(key, stars.clone());
+            return Some(stars);
+        }
+        None
     }
 
     /// Instantly switch between the new Tiered M_G octree (`tiered_cells/`) and Legacy 40 pc cache (`cells/`).
@@ -2789,7 +2965,7 @@ impl Gaia3DState {
 
     pub fn active_queue_len(&self) -> usize {
         match self.cache_backend {
-            CacheBackend3D::TieredMg => self.cell_queue.len(),
+            CacheBackend3D::TieredMg => self.hpx_queue.len(),
             CacheBackend3D::Legacy40pc => self.legacy_cell_queue.len(),
         }
     }
@@ -2797,22 +2973,15 @@ impl Gaia3DState {
     /// Active network fetch jobs currently running for the selected backend.
     pub fn active_tiered_jobs_count(&self) -> usize {
         match self.cache_backend {
-            CacheBackend3D::TieredMg => self.tiered_jobs_in_flight.len(),
+            CacheBackend3D::TieredMg => self.hpx_jobs_in_flight.len(),
             CacheBackend3D::Legacy40pc => self.legacy_batches_in_flight.len(),
         }
     }
 
-    /// Total cubes covered by all in-flight jobs of the selected backend.
+    /// Total cubes/chunks covered by all in-flight jobs of the selected backend.
     pub fn in_flight_leaf_cells(&self) -> usize {
         match self.cache_backend {
-            CacheBackend3D::TieredMg => self
-                .tiered_jobs_in_flight
-                .iter()
-                .map(|j| match j {
-                    TieredFetchJob::SingleCell(_) => 1,
-                    TieredFetchJob::OriginOctant(_) => 8,
-                })
-                .sum(),
+            CacheBackend3D::TieredMg => self.hpx_jobs_in_flight.len(),
             CacheBackend3D::Legacy40pc => self
                 .legacy_batches_in_flight
                 .iter()
@@ -2824,7 +2993,7 @@ impl Gaia3DState {
     pub fn set_offline_mode(&mut self, offline: bool) {
         self.offline_mode = offline;
         if offline {
-            self.cell_queue.clear();
+            self.hpx_queue.clear();
             self.legacy_cell_queue.clear();
         }
     }
@@ -2939,18 +3108,18 @@ impl Gaia3DState {
         });
     }
 
-    fn launch_tiered_job(&mut self, job: TieredFetchJob) {
+    fn launch_hpx_tiered_job(&mut self, key: HpxTieredKey) {
         if self.offline_mode {
             return;
         }
-        self.tiered_jobs_in_flight.insert(job);
-        self.failed_messages.remove(&job.display_label());
+        self.hpx_jobs_in_flight.insert(key);
+        self.failed_messages.remove(&key.display_label());
         let cache_dir = self.cache_dir.clone();
-        let tx = self.tiered_tx.clone();
+        let tx = self.hpx_tx.clone();
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let res = fetch_tiered_cartesian_job(&cache_dir, job).map_err(|e| e.to_string());
-            let _ = tx.send(TieredFetchMsg { job, result: res });
+            let res = fetch_hpx_tiered_chunk_for_app(&cache_dir, key).map_err(|e| e.to_string());
+            let _ = tx.send(HpxTieredFetchMsg { key, result: res });
             if let Some(c) = ctx {
                 c.request_repaint();
             }
@@ -2960,7 +3129,7 @@ impl Gaia3DState {
     /// Dispatch per-frame streaming & unloaded-cube tracking to the selected 3D cache backend.
     pub fn update_visible_cell_streaming(&mut self, rect: egui::Rect, now: f64) {
         if !self.initialized {
-            self.cell_queue.clear();
+            self.hpx_queue.clear();
             self.unloaded_visible_cells.clear();
             self.legacy_cell_queue.clear();
             self.legacy_unloaded_visible.clear();
@@ -2973,7 +3142,7 @@ impl Gaia3DState {
                 self.update_tiered_cell_streaming(rect, now);
             }
             CacheBackend3D::Legacy40pc => {
-                self.cell_queue.clear();
+                self.hpx_queue.clear();
                 self.unloaded_visible_cells.clear();
                 self.update_legacy_cell_streaming(rect, now);
             }
@@ -3311,10 +3480,6 @@ impl Gaia3DState {
                             continue;
                         }
 
-                        let in_flight = self
-                            .tiered_jobs_in_flight
-                            .iter()
-                            .any(|&j| j.contains_cell(cell));
                         let rel = center.sub(eye);
                         let d_eye = rel.norm();
                         let fwd_cos = if d_eye > 1e-3 {
@@ -3327,7 +3492,7 @@ impl Gaia3DState {
                         let behind_penalty = if fwd_cos < 0.0 { 4.0 } else { 0.0 };
                         let center_penalty = (1.0 - fwd_cos.clamp(0.0, 1.0)) * 2.5 + behind_penalty;
                         let score = m_brightest + center_penalty;
-                        ranked.push((score, cell, in_flight));
+                        ranked.push((score, cell, false));
                     }
                 }
             }
@@ -3335,17 +3500,20 @@ impl Gaia3DState {
 
         ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-        // 1) Immediately load any disk-cached visible cubes (works offline too! zero syscalls via known_disk_cells)
+        // 1) Immediately load disk-cached Cartesian cubes OR materialize straight from already-cached
+        //    curved HEALPix L1 chunks (works even OFFLINE, 0 network calls!).
         let mut disk_loaded = 0usize;
-        let mut net_needed: Vec<TieredCellKey> = Vec::new();
+        let mut materialized = 0usize;
+        let mut hpx_needed: Vec<HpxTieredKey> = Vec::new();
+        let mut hpx_needed_set: HashSet<HpxTieredKey> = HashSet::new();
         let mut unloaded_vis: Vec<(TieredCellKey, bool)> = Vec::new();
-        for &(_, cell, in_flight) in &ranked {
+
+        for &(_, cell, _) in &ranked {
             if self.known_disk_cells.contains(&cell) {
                 if disk_loaded < 32 {
                     let cache_path = self.cache_dir.join(cell.cache_rel_path());
                     match load_stars_cache(&cache_path) {
                         Ok(stars) => {
-                            self.cells_disk_hits += 1;
                             self.cells_loaded_count += 1;
                             self.tiered_loaded_per_tier[cell.tier as usize] += 1;
                             if stars.is_empty() {
@@ -3354,26 +3522,67 @@ impl Gaia3DState {
                                 self.datasets.insert(cell.dataset_key(), stars);
                             }
                             disk_loaded += 1;
+                            continue;
                         }
                         Err(_) => {
                             self.known_disk_cells.remove(&cell);
-                            unloaded_vis.push((cell, in_flight));
-                            if !in_flight {
-                                net_needed.push(cell);
-                            }
                         }
                     }
                 } else {
                     unloaded_vis.push((cell, true));
+                    continue;
                 }
-            } else {
-                unloaded_vis.push((cell, in_flight));
-                if !in_flight {
-                    net_needed.push(cell);
+            }
+
+            let cover = covering_hpx_tiered_chunks_for_cell(cell);
+            let all_ready = !cover.is_empty() && cover.iter().all(|&hk| self.is_hpx_chunk_ready(hk));
+            if all_ready {
+                if materialized < 48 {
+                    let mut pool = Vec::new();
+                    let mut ok = true;
+                    for &hk in &cover {
+                        if let Some(chunk_stars) = self.load_hpx_chunk_cached(hk) {
+                            pool.extend(chunk_stars);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        let stars = filter_stars_for_tiered_cell(cell, pool);
+                        let p = self.cache_dir.join(cell.cache_rel_path());
+                        let _ = save_stars_cache(&p, &stars);
+                        self.known_disk_cells.insert(cell);
+                        self.cells_loaded_count += 1;
+                        self.cells_materialized_from_hpx += 1;
+                        self.tiered_loaded_per_tier[cell.tier as usize] += 1;
+                        if stars.is_empty() {
+                            self.cached_empty_cells.insert(cell);
+                        } else {
+                            self.datasets.insert(cell.dataset_key(), stars);
+                        }
+                        materialized += 1;
+                        continue;
+                    }
+                } else {
+                    unloaded_vis.push((cell, true));
+                    continue;
+                }
+            }
+
+            let in_flight = cover.iter().any(|hk| self.hpx_jobs_in_flight.contains(hk));
+            unloaded_vis.push((cell, in_flight));
+            for hk in cover {
+                if !self.is_hpx_chunk_ready(hk)
+                    && !self.hpx_jobs_in_flight.contains(&hk)
+                    && hpx_needed_set.insert(hk)
+                {
+                    hpx_needed.push(hk);
                 }
             }
         }
-        if disk_loaded > 0 {
+
+        if disk_loaded > 0 || materialized > 0 {
             self.rebuild_flat_stars();
             if let Some(ctx) = &self.egui_ctx {
                 ctx.request_repaint();
@@ -3384,37 +3593,32 @@ impl Gaia3DState {
 
         if self.offline_mode || !self.settings.stream_visible_cells || moved || self.animation.is_some()
         {
-            self.cell_queue.clear();
+            self.hpx_queue.clear();
             return;
         }
 
-        self.cell_queue = net_needed;
+        self.hpx_queue = hpx_needed;
 
-        // 2) Polite concurrent ESA TAP fetch: wait >= 0.35s idle, up to 4 in-flight jobs, 0.30s stagger
+        // 2) Polite concurrent curved HEALPix L1 fetch (ESA primary-key source_id index + TAP/async fallback,
+        //    0% cone waste! One fetched HEALPix chunk populates dozens of T0..T5 Cartesian cubes at once!)
         const MAX_CONCURRENT_JOBS: usize = 4;
-        if !self.cell_queue.is_empty() && self.tiered_jobs_in_flight.len() < MAX_CONCURRENT_JOBS {
+        if !self.hpx_queue.is_empty() && self.hpx_jobs_in_flight.len() < MAX_CONCURRENT_JOBS {
             if idle_s >= 0.35 && (now - self.last_cell_launch_time) >= 0.30 {
-                let chosen = self.cell_queue.iter().find_map(|&cell| {
-                    let job = TieredFetchJob::for_cell(cell);
-                    if self.tiered_jobs_in_flight.contains(&job) {
-                        return None;
-                    }
-                    if self.tiered_failed_until.get(&job).is_some_and(|&u| now < u) {
-                        return None;
-                    }
-                    Some(job)
+                let chosen = self.hpx_queue.iter().copied().find(|&hk| {
+                    !self.hpx_jobs_in_flight.contains(&hk)
+                        && !self.hpx_failed_until.get(&hk).is_some_and(|&u| now < u)
                 });
-                if let Some(job) = chosen {
+                if let Some(hk) = chosen {
                     self.last_cell_launch_time = now;
-                    self.launch_tiered_job(job);
-                    self.cell_queue.retain(|&c| !job.contains_cell(c));
+                    self.launch_hpx_tiered_job(hk);
+                    self.hpx_queue.retain(|&q| q != hk);
                     for (c, inf) in &mut self.unloaded_visible_cells {
-                        if job.contains_cell(*c) {
+                        if !*inf && covering_hpx_tiered_chunks_for_cell(*c).contains(&hk) {
                             *inf = true;
                         }
                     }
-                    if !self.cell_queue.is_empty()
-                        && self.tiered_jobs_in_flight.len() < MAX_CONCURRENT_JOBS
+                    if !self.hpx_queue.is_empty()
+                        && self.hpx_jobs_in_flight.len() < MAX_CONCURRENT_JOBS
                     {
                         if let Some(ctx) = &self.egui_ctx {
                             ctx.request_repaint_after(Duration::from_millis(320));
@@ -3483,26 +3687,27 @@ impl Gaia3DState {
                 }
             }
         }
-        while let Ok(msg) = self.tiered_rx.try_recv() {
-            self.tiered_jobs_in_flight.remove(&msg.job);
-            let lbl = msg.job.display_label();
+        while let Ok(msg) = self.hpx_rx.try_recv() {
+            self.hpx_jobs_in_flight.remove(&msg.key);
+            let lbl = msg.key.display_label();
             match msg.result {
-                Ok((cells, raw_rows, kept)) => {
+                Ok((stars, raw_rows)) => {
                     self.failed_messages.remove(&lbl);
-                    self.batches_net_fetched += 1;
-                    self.tiered_raw_rows_downloaded += raw_rows;
-                    self.tiered_kept_rows += kept;
-                    for cell in cells {
-                        if self.known_disk_cells.insert(cell) {
-                            self.cells_net_fetched += 1;
+                    self.hpx_chunks_net_fetched += 1;
+                    self.hpx_rows_downloaded += raw_rows;
+                    self.known_hpx_chunks.insert(msg.key);
+                    if self.hpx_chunk_ram.len() >= 64 {
+                        if let Some(evict) = self.hpx_chunk_ram.keys().next().copied() {
+                            self.hpx_chunk_ram.remove(&evict);
                         }
                     }
+                    self.hpx_chunk_ram.insert(msg.key, stars);
                     if let Some(ctx) = &self.egui_ctx {
                         ctx.request_repaint();
                     }
                 }
                 Err(e) => {
-                    self.tiered_failed_until.insert(msg.job, now + 45.0);
+                    self.hpx_failed_until.insert(msg.key, now + 45.0);
                     self.failed_messages.insert(lbl.clone(), format!("{}: {}", lbl, e));
                 }
             }
@@ -6079,7 +6284,7 @@ mod tests {
             "Unloaded tiered M_G cubes around M7 must be flagged while offline"
         );
         assert!(
-            st.tiered_jobs_in_flight.is_empty(),
+            st.hpx_jobs_in_flight.is_empty(),
             "Offline mode must never launch network TAP jobs"
         );
         // Should include nearby fine dwarf tiers (T4/T5) AND coarser giant tiers (T1/T2)

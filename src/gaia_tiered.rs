@@ -23,8 +23,8 @@
 //! predicate across both direct Cartesian fetches and Phase-2 curved HEALPix reconstruction!)
 
 use crate::gaia3d::{
-    parse_gaia_csv, run_tap_query_maxrec, save_stars_cache, Star3D, CELL_MAX_CENTER_DIST_PC,
-    ESA_TAP_URL, LAYER_CELL,
+    parse_gaia_csv, run_esa_tap_resilient, save_stars_cache, Star3D, CELL_MAX_CENTER_DIST_PC,
+    LAYER_CELL,
 };
 use crate::wcs::{galactic_to_icrs, vec_to_radec_deg, Vec3};
 use anyhow::{anyhow, Result};
@@ -454,6 +454,7 @@ impl TieredFetchJob {
         }
     }
 
+    #[allow(dead_code)]
     pub fn contains_cell(self, cell: TieredCellKey) -> bool {
         match self {
             Self::SingleCell(c) => c == cell,
@@ -487,29 +488,10 @@ impl TieredFetchJob {
     }
 }
 
+#[allow(dead_code)]
 pub struct TieredFetchMsg {
     pub job: TieredFetchJob,
     pub result: Result<(Vec<TieredCellKey>, usize, usize), String>,
-}
-
-fn run_esa_tap_with_retries(
-    client: &reqwest::blocking::Client,
-    adql: &str,
-    maxrec: usize,
-) -> Result<String> {
-    const BACKOFF_MS: &[u64] = &[2_000, 4_000, 8_000];
-    let mut last_err = match run_tap_query_maxrec(client, ESA_TAP_URL, adql, maxrec) {
-        Ok(csv) => return Ok(csv),
-        Err(e) => e,
-    };
-    for &wait_ms in BACKOFF_MS {
-        std::thread::sleep(Duration::from_millis(wait_ms));
-        match run_tap_query_maxrec(client, ESA_TAP_URL, adql, maxrec) {
-            Ok(csv) => return Ok(csv),
-            Err(e) => last_err = e,
-        }
-    }
-    Err(last_err)
 }
 
 /// Fetch one `TieredFetchJob` directly from ESA Gaia DR3 TAP, partition strictly into exact
@@ -536,7 +518,7 @@ pub fn fetch_tiered_cartesian_job(
         .build()?;
 
     let sql = format_tiered_cell_tap_sql(&q, TIERED_MAXREC);
-    let csv = run_esa_tap_with_retries(&client, &sql, TIERED_MAXREC)?;
+    let csv = run_esa_tap_resilient(&client, &sql, TIERED_MAXREC)?;
     let raw_rows = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
     if raw_rows >= TIERED_MAXREC {
         return Err(anyhow!(

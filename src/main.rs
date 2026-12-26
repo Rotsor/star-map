@@ -3,6 +3,7 @@ mod catalog;
 mod constellations;
 mod gaia3d;
 mod gaia_hpx;
+mod gaia_hpx_tiered;
 mod gaia_tiered;
 mod hips;
 mod landmarks;
@@ -74,6 +75,14 @@ fn main() -> Result<()> {
         return gaia_tiered::run_tiered_cartesian_live_probe(&data_root);
     }
 
+    if args.iter().any(|a| a == "--verify-hpx-tiered") {
+        return gaia_hpx_tiered::run_large_scale_tiered_verification(&data_root);
+    }
+
+    if args.iter().any(|a| a == "--verify-hpx-tiered-local") {
+        return gaia_hpx_tiered::run_local_dual_pipeline_verification(&data_root);
+    }
+
     if args.iter().any(|a| a == "--verify-alignment") {
         let target_id = args
             .iter()
@@ -124,6 +133,8 @@ USAGE:
     roman-star-map --download-gaia3d              Pre-download real Gaia DR3 3D catalogs (All-Sky, Local, M7)
     roman-star-map --verify-hpx-cartesian         Verify Step 1+2 HEALPix L1 cache vs legacy Cartesian bit-exactness
     roman-star-map --probe-tiered-cartesian       Live ESA probe of Option-A tiered M_G Cartesian octree (T0..T5)
+    roman-star-map --verify-hpx-tiered            Large-scale live ESA Phase-2 bit-exact verification (HEALPix -> T0..T5)
+    roman-star-map --verify-hpx-tiered-local      Fast 1M+ star local dual-pipeline bit-exact proof (zero network)
     roman-star-map --download [all|pillars|hubble|<id>] [--tier preview|highres|ultrares]
                                                   Download official STScI/ESA JPEGs & build local tile pyramids
     roman-star-map --verify-alignment [<id>]      Render an offscreen WCS alignment verification composite PNG
