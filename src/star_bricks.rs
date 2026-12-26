@@ -17,6 +17,7 @@ use crate::wcs::Vec3;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub type Aabb = ((f64, f64), (f64, f64), (f64, f64));
@@ -60,12 +61,15 @@ impl BrickKey {
 
 /// Stars of one spatial chunk, brightest (intrinsically) first, with their exact bounding box.
 pub struct StarBrick {
+    /// Never used by another brick, even after this one is gone.
+    pub id: u64,
     pub stars: Vec<Star3D>,
     pub aabb: Aabb,
 }
 
 impl StarBrick {
     pub fn new(mut stars: Vec<Star3D>) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         sort_brightest_first(&mut stars);
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
@@ -75,7 +79,8 @@ impl StarBrick {
                 hi[axis] = hi[axis].max(v as f64);
             }
         }
-        Self { stars, aabb: ((lo[0], hi[0]), (lo[1], hi[1]), (lo[2], hi[2])) }
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Self { id, stars, aabb: ((lo[0], hi[0]), (lo[1], hi[1]), (lo[2], hi[2])) }
     }
 
     /// False if the user's distance or focus cutoff excludes every star of this brick.

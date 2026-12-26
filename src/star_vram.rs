@@ -1,0 +1,520 @@
+//! Data Viz stars kept in video memory and projected by the vertex shader.
+//!
+//! [`crate::star_gpu`] draws sprites that the CPU computes anew every frame. That means reading every
+//! candidate star from RAM, 48 bytes each, and for millions of stars the memory bandwidth alone takes
+//! most of the frame. Here each brick is uploaded once, and a frame only says which leading part of
+//! which bricks to draw. The shader does the rest: the user's cutoffs, projection, size and color, all
+//! matching the CPU path (`--verify-gpu-stars` compares the two).
+//!
+//! If anything fails, [`StarVram::failure`] says why and the caller goes back to the CPU path.
+
+use crate::gaia3d::{Star3D, LAYER_CELL};
+use crate::star_bricks::StarBrick;
+use crate::star_gpu::FRAGMENT_SHADER;
+use crate::star_render::{StarScene, BRIGHT_LUM, SPRITE_PAD};
+use anyhow::{anyhow, Result};
+use eframe::egui_glow::CallbackFn;
+use eframe::glow::{self, HasContext as _};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+/// Position (pc), absolute magnitude, relative parallax error, then the color's 3 bytes and a byte that
+/// is non-zero for streamed stars, which fade out differently from the base catalogs.
+type PackedStar = [f32; 6];
+const STAR_BYTES: usize = std::mem::size_of::<PackedStar>();
+
+/// Video memory is allocated in pages of this many stars (24 MB).
+const PAGE_STARS: usize = 1 << 20;
+/// Upload limit per frame, so that a burst of new bricks does not cause a visible hitch.
+const UPLOAD_STARS_PER_FRAME: usize = 1 << 20;
+/// Diameter in points of the largest sprite.
+const MAX_SPRITE_POINTS: f32 = 30.0;
+/// Must be enabled in OpenGL compatibility contexts, and does not exist in core ones.
+const POINT_SPRITE: u32 = 0x8861;
+
+const VERTEX_SHADER: &str = r#"
+layout(location = 0) in vec4 a_pos_mag;
+layout(location = 1) in float a_plx_rel_err;
+layout(location = 2) in vec4 a_rgb_streamed;
+uniform vec2 u_viewport_px;
+uniform vec2 u_center_px;
+uniform float u_focal_px;
+uniform float u_px_per_point;
+// The camera position as the sum of two floats, because one is too coarse far from the Sun.
+uniform vec3 u_eye_hi;
+uniform vec3 u_eye_lo;
+uniform vec3 u_right;
+uniform vec3 u_up;
+uniform vec3 u_forward;
+uniform vec2 u_dist_range;
+uniform vec4 u_focus;
+uniform float u_max_plx_rel_err_pct;
+uniform float u_mag_limit;
+uniform float u_brightness;
+uniform float u_star_size;
+uniform float u_bright_lum;
+uniform int u_bright_pass;
+out vec4 v_color;
+
+vec3 linear_from_srgb(vec3 c) {
+    return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, vec3(lessThanEqual(c, vec3(0.04045))));
+}
+vec3 srgb_from_linear(vec3 c) {
+    return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, vec3(lessThan(c, vec3(0.0031308))));
+}
+
+void main() {
+    // Outside the clip volume, for every star that is not drawn.
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 1.0;
+    v_color = vec4(0.0);
+
+    vec3 pos = a_pos_mag.xyz;
+    float dist = length(pos);
+    if (dist < u_dist_range.x || dist > u_dist_range.y) return;
+    if (a_plx_rel_err * 100.0 > u_max_plx_rel_err_pct) return;
+    vec3 from_pivot = pos - u_focus.xyz;
+    if (dot(from_pivot, from_pivot) > u_focus.w) return;
+
+    vec3 rel = (pos - u_eye_hi) - u_eye_lo;
+    float depth = dot(rel, u_forward);
+    if (depth <= 0.05) return;
+    float app_mag = a_pos_mag.w + 5.0 * 0.30102999566 * log2(max(length(rel), 0.05)) - 5.0;
+
+    // From here on as in sprite_look() and render_sprites_from_cpu().
+    float fade = 1.0;
+    if (a_rgb_streamed.a > 0.5) {
+        fade = clamp((u_mag_limit + 0.6 - app_mag) / 2.2, 0.0, 1.0);
+    } else if (app_mag > u_mag_limit + 0.2) {
+        fade = clamp(u_mag_limit + 1.2 - app_mag, 0.0, 1.0);
+    }
+    if (fade <= 0.015) return;
+    float lum = clamp(u_mag_limit + 0.5 - app_mag, 0.2, 13.5);
+    if ((lum >= u_bright_lum) != (u_bright_pass == 1)) return;
+    float radius = clamp((0.65 + 0.125 * lum * lum) * u_star_size, 1.2, 15.0);
+    float alpha = clamp((0.18 + 0.085 * lum) * u_brightness, 0.08, 1.0) * fade;
+    alpha = floor(alpha * 255.0 + 0.5) / 255.0;
+    vec3 rgb = mix(a_rgb_streamed.rgb, vec3(1.0), clamp((lum - 6.0) / 8.0, 0.0, 0.55));
+    v_color = vec4(srgb_from_linear(linear_from_srgb(rgb) * alpha), alpha);
+
+    vec2 px = u_center_px + vec2(dot(rel, u_right), dot(rel, u_up)) * (u_focal_px / depth);
+    gl_Position = vec4(2.0 * px / u_viewport_px - 1.0, 0.0, 1.0);
+    gl_PointSize = 2.0 * radius * u_px_per_point;
+}
+"#;
+
+fn pack(star: &Star3D) -> PackedStar {
+    let [r, g, b] = star.color_rgb;
+    let streamed = if star.layer == LAYER_CELL { 255 } else { 0 };
+    let color = f32::from_bits(u32::from_ne_bytes([r, g, b, streamed]));
+    [star.x, star.y, star.z, star.abs_mag, star.parallax_rel_err(), color]
+}
+
+/// Free parts of a page as `start -> length`. Neighboring parts are always merged.
+struct FreeSpans(BTreeMap<usize, usize>);
+
+impl FreeSpans {
+    fn new(capacity: usize) -> Self {
+        Self(BTreeMap::from([(0, capacity)]))
+    }
+
+    fn take(&mut self, len: usize) -> Option<usize> {
+        let (&start, &available) = self.0.iter().find(|(_, &available)| available >= len)?;
+        self.0.remove(&start);
+        if available > len {
+            self.0.insert(start + len, available - len);
+        }
+        Some(start)
+    }
+
+    fn give_back(&mut self, mut start: usize, mut len: usize) {
+        if let Some(next_len) = self.0.remove(&(start + len)) {
+            len += next_len;
+        }
+        if let Some((&prev, &prev_len)) = self.0.range(..start).next_back() {
+            if prev + prev_len == start {
+                start = prev;
+                len += prev_len;
+            }
+        }
+        self.0.insert(start, len);
+    }
+}
+
+struct Page {
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    free: FreeSpans,
+}
+
+/// Where a brick is in video memory.
+struct Resident {
+    page: usize,
+    start: usize,
+    len: usize,
+    brick: Weak<StarBrick>,
+}
+
+#[derive(Default)]
+struct Memory {
+    program: Option<glow::Program>,
+    /// Largest point the driver can draw, in pixels.
+    max_point_px: f32,
+    /// Whether [`POINT_SPRITE`] has to be enabled.
+    compatibility_profile: bool,
+    pages: Vec<Page>,
+    /// By [`StarBrick::id`].
+    resident: HashMap<u64, Resident>,
+    uploads_pending: bool,
+    failure: Option<String>,
+}
+
+/// Handle to the stars in video memory. OpenGL is only touched while egui paints.
+#[derive(Clone)]
+pub struct StarVram {
+    sprite: glow::Texture,
+    memory: Arc<Mutex<Memory>>,
+}
+
+impl StarVram {
+    pub fn new(sprite: glow::Texture) -> Self {
+        Self { sprite, memory: Arc::default() }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Memory> {
+        self.memory.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Why this way of drawing does not work here, once it has been tried and failed.
+    pub fn failure(&self) -> Option<String> {
+        self.lock().failure.clone()
+    }
+
+    /// Give it another try after a failure.
+    pub fn retry(&self) {
+        self.lock().failure = None;
+    }
+
+    /// Whether some visible bricks were not uploaded yet when the last frame was drawn.
+    pub fn uploads_pending(&self) -> bool {
+        self.lock().uploads_pending
+    }
+
+    pub fn is_allocated(&self) -> bool {
+        !self.lock().pages.is_empty()
+    }
+
+    /// Shape that draws `scene` when egui paints it.
+    pub fn shape(&self, ctx: &egui::Context, scene: Arc<StarScene>) -> egui::Shape {
+        let (this, ctx) = (self.clone(), ctx.clone());
+        let rect = scene.view.rect;
+        let callback = CallbackFn::new(move |info, painter| {
+            let gl = painter.gl();
+            let mut memory = this.lock();
+            if memory.failure.is_some() {
+                return;
+            }
+            if let Err(e) = memory.draw(gl, &info, this.sprite, &scene) {
+                eprintln!("Projecting stars on the CPU, because the GPU failed: {}", e);
+                memory.release(gl);
+                memory.failure = Some(e.to_string());
+                ctx.request_repaint();
+            } else if memory.uploads_pending {
+                ctx.request_repaint();
+            }
+        });
+        egui::Shape::Callback(egui::PaintCallback { rect, callback: Arc::new(callback) })
+    }
+
+    /// Shape that frees the video memory when egui paints it.
+    pub fn release_shape(&self, rect: egui::Rect) -> egui::Shape {
+        let this = self.clone();
+        let callback = CallbackFn::new(move |_, painter| this.lock().release(painter.gl()));
+        egui::Shape::Callback(egui::PaintCallback { rect, callback: Arc::new(callback) })
+    }
+}
+
+impl Memory {
+    fn release(&mut self, gl: &glow::Context) {
+        // SAFETY: the objects were created on this context and are forgotten here.
+        unsafe {
+            for page in self.pages.drain(..) {
+                gl.delete_vertex_array(page.vao);
+                gl.delete_buffer(page.vbo);
+            }
+        }
+        self.resident.clear();
+        self.uploads_pending = false;
+    }
+
+    fn program(&mut self, gl: &glow::Context) -> Result<glow::Program> {
+        if let Some(program) = self.program {
+            return Ok(program);
+        }
+        // SAFETY: plain OpenGL calls on the current context. `size_range` holds the two values asked for.
+        unsafe {
+            let embedded = gl.version().is_embedded;
+            let mut size_range = [0.0_f32; 2];
+            gl.get_parameter_f32_slice(glow::ALIASED_POINT_SIZE_RANGE, &mut size_range);
+            self.max_point_px = size_range[1];
+            self.compatibility_profile = !embedded
+                && gl.get_parameter_i32(glow::CONTEXT_PROFILE_MASK) as u32
+                    & glow::CONTEXT_COMPATIBILITY_PROFILE_BIT
+                    != 0;
+            let program = crate::star_gpu::link_program(
+                gl,
+                VERTEX_SHADER,
+                &format!("#define SPRITE_UV gl_PointCoord\n{}", FRAGMENT_SHADER),
+            )?;
+            self.program = Some(program);
+            Ok(program)
+        }
+    }
+
+    fn add_page(&mut self, gl: &glow::Context, capacity: usize) -> Result<()> {
+        let bytes = i32::try_from(capacity * STAR_BYTES)?;
+        // SAFETY: plain OpenGL calls on the current context. The attributes match `PackedStar`.
+        unsafe {
+            let vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
+            let vbo = gl.create_buffer().map_err(|e| anyhow!(e))?;
+            self.pages.push(Page { vao, vbo, free: FreeSpans::new(capacity) });
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_size(glow::ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
+            let stride = STAR_BYTES as i32;
+            gl.vertex_attrib_pointer_f32(0, 4, glow::FLOAT, false, stride, 0);
+            gl.vertex_attrib_pointer_f32(1, 1, glow::FLOAT, false, stride, 16);
+            gl.vertex_attrib_pointer_f32(2, 4, glow::UNSIGNED_BYTE, true, stride, 20);
+            for attribute in 0..3 {
+                gl.enable_vertex_attrib_array(attribute);
+            }
+            gl.bind_vertex_array(None);
+        }
+        check_errors(gl, "allocating video memory")
+    }
+
+    /// Upload visible bricks that are not in video memory yet, up to the limit per frame.
+    fn upload_missing(&mut self, gl: &glow::Context, scene: &StarScene) -> Result<()> {
+        self.uploads_pending = false;
+        let mut stars = 0;
+        let mut missing = Vec::new();
+        for visible in &scene.bricks {
+            let brick = &visible.brick;
+            if brick.stars.is_empty() || self.resident.contains_key(&brick.id) {
+                continue;
+            }
+            if stars > 0 && stars + brick.stars.len() > UPLOAD_STARS_PER_FRAME {
+                self.uploads_pending = true;
+                break;
+            }
+            stars += brick.stars.len();
+            missing.push(brick);
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // Reuse the space of bricks that have been dropped from RAM.
+        let pages = &mut self.pages;
+        self.resident.retain(|_, r| {
+            let alive = r.brick.strong_count() > 0;
+            if !alive {
+                pages[r.page].free.give_back(r.start, r.len);
+            }
+            alive
+        });
+
+        let packed: Vec<Vec<PackedStar>> =
+            missing.par_iter().map(|brick| brick.stars.iter().map(pack).collect()).collect();
+        for (brick, data) in missing.into_iter().zip(packed) {
+            let len = data.len();
+            let mut place = || {
+                self.pages.iter_mut().enumerate().find_map(|(i, p)| Some((i, p.free.take(len)?)))
+            };
+            let (page, start) = match place() {
+                Some(found) => found,
+                None => {
+                    self.add_page(gl, len.max(PAGE_STARS))?;
+                    let page = self.pages.len() - 1;
+                    let start = self.pages[page].free.take(len);
+                    (page, start.ok_or_else(|| anyhow!("no room in a new page"))?)
+                }
+            };
+            // SAFETY: `start + len` lies within the page, and pages fit an `i32` byte count.
+            unsafe {
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.pages[page].vbo));
+                let offset = (start * STAR_BYTES) as i32;
+                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, offset, bytemuck::cast_slice(&data));
+            }
+            let brick_ref = Arc::downgrade(brick);
+            self.resident.insert(brick.id, Resident { page, start, len, brick: brick_ref });
+        }
+        check_errors(gl, "uploading stars")
+    }
+
+    fn draw(
+        &mut self,
+        gl: &glow::Context,
+        info: &egui::PaintCallbackInfo,
+        sprite: glow::Texture,
+        scene: &StarScene,
+    ) -> Result<()> {
+        let ppp = info.pixels_per_point;
+        // Errors from before are not ours.
+        let _ = check_errors(gl, "");
+        let program = self.program(gl)?;
+        if self.max_point_px < MAX_SPRITE_POINTS * ppp {
+            return Err(anyhow!("points are limited to {} pixels", self.max_point_px));
+        }
+        self.upload_missing(gl, scene)?;
+
+        // A point is dropped when its center is outside the viewport, so extend it past the window.
+        // egui's clip rectangle still applies.
+        let margin = (SPRITE_PAD * ppp).ceil();
+        let [width, height] = info.screen_size_px.map(|v| v as f32);
+        let viewport = [width + 2.0 * margin, height + 2.0 * margin];
+        let (view, settings) = (&scene.view, &scene.settings);
+        let single = |v: crate::wcs::Vec3| [v.x as f32, v.y as f32, v.z as f32];
+        let eye_hi = single(view.eye);
+        let eye_lo = [
+            (view.eye.x - eye_hi[0] as f64) as f32,
+            (view.eye.y - eye_hi[1] as f64) as f32,
+            (view.eye.z - eye_hi[2] as f64) as f32,
+        ];
+        let dist_range = if settings.use_dist_cutoff {
+            [settings.min_dist_pc, settings.max_dist_pc]
+        } else {
+            [-1.0, f32::MAX]
+        };
+        let focus_r2 = if settings.use_focus_cutoff {
+            settings.focus_radius_pc * settings.focus_radius_pc
+        } else {
+            f32::MAX
+        };
+
+        // SAFETY: plain OpenGL calls on the current context. Only stars uploaded before are drawn. egui
+        // restores its own state after the callback, except for the two capabilities disabled again here.
+        unsafe {
+            gl.viewport(-margin as i32, -margin as i32, viewport[0] as i32, viewport[1] as i32);
+            gl.use_program(Some(program));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(sprite));
+            let float = |name: &str, v: f32| {
+                gl.uniform_1_f32(gl.get_uniform_location(program, name).as_ref(), v);
+            };
+            let vec2 = |name: &str, [x, y]: [f32; 2]| {
+                gl.uniform_2_f32(gl.get_uniform_location(program, name).as_ref(), x, y);
+            };
+            let vec3 = |name: &str, [x, y, z]: [f32; 3]| {
+                gl.uniform_3_f32(gl.get_uniform_location(program, name).as_ref(), x, y, z);
+            };
+            vec2("u_viewport_px", viewport);
+            vec2(
+                "u_center_px",
+                [view.center.x * ppp + margin, height - view.center.y * ppp + margin],
+            );
+            float("u_focal_px", view.focal_px as f32 * ppp);
+            float("u_px_per_point", ppp);
+            vec3("u_eye_hi", eye_hi);
+            vec3("u_eye_lo", eye_lo);
+            vec3("u_right", single(view.right));
+            vec3("u_up", single(view.up));
+            vec3("u_forward", single(view.forward));
+            vec2("u_dist_range", dist_range);
+            let [px, py, pz] = single(scene.pivot);
+            gl.uniform_4_f32(
+                gl.get_uniform_location(program, "u_focus").as_ref(),
+                px,
+                py,
+                pz,
+                focus_r2,
+            );
+            let max_plx_rel_err_pct = settings.plx_err_limit_pct().unwrap_or(f32::MAX);
+            float("u_max_plx_rel_err_pct", max_plx_rel_err_pct);
+            float("u_mag_limit", settings.viz_mag_limit);
+            float("u_brightness", settings.brightness);
+            float("u_star_size", settings.star_size);
+            float("u_bright_lum", BRIGHT_LUM);
+
+            let embedded = gl.version().is_embedded;
+            if !embedded {
+                gl.enable(glow::PROGRAM_POINT_SIZE);
+            }
+            if self.compatibility_profile {
+                gl.enable(POINT_SPRITE);
+            }
+            let bright_pass = gl.get_uniform_location(program, "u_bright_pass");
+            for bright in [false, true] {
+                gl.uniform_1_i32(bright_pass.as_ref(), bright as i32);
+                let mut bound = None;
+                for visible in &scene.bricks {
+                    let len = if bright { visible.bright_len } else { visible.len };
+                    let Some(at) = self.resident.get(&visible.brick.id).filter(|_| len > 0) else {
+                        continue;
+                    };
+                    if bound != Some(at.page) {
+                        gl.bind_vertex_array(Some(self.pages[at.page].vao));
+                        bound = Some(at.page);
+                    }
+                    gl.draw_arrays(glow::POINTS, at.start as i32, len.min(at.len) as i32);
+                }
+            }
+            gl.bind_vertex_array(None);
+            if self.compatibility_profile {
+                gl.disable(POINT_SPRITE);
+            }
+            if !embedded {
+                gl.disable(glow::PROGRAM_POINT_SIZE);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fail with the first pending OpenGL error, clearing all of them.
+fn check_errors(gl: &glow::Context, doing: &str) -> Result<()> {
+    let mut first = glow::NO_ERROR;
+    // A lost context can report errors forever.
+    for _ in 0..16 {
+        // SAFETY: a plain query of the current context.
+        let error = unsafe { gl.get_error() };
+        if error == glow::NO_ERROR {
+            break;
+        }
+        if first == glow::NO_ERROR {
+            first = error;
+        }
+    }
+    match first {
+        glow::NO_ERROR => Ok(()),
+        glow::OUT_OF_MEMORY => Err(anyhow!("out of video memory while {}", doing)),
+        code => Err(anyhow!("OpenGL error 0x{:04X} while {}", code, doing)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_free_spans_reuse_and_merge() {
+        let mut free = FreeSpans::new(100);
+        assert_eq!(free.take(30), Some(0));
+        assert_eq!(free.take(30), Some(30));
+        assert_eq!(free.take(40), Some(60));
+        assert_eq!(free.take(1), None);
+
+        // Freed out of order, with a gap in between.
+        free.give_back(0, 30);
+        free.give_back(60, 40);
+        assert_eq!(free.take(41), None);
+        assert_eq!(free.take(35), Some(60));
+        free.give_back(60, 35);
+        assert_eq!(free.0, BTreeMap::from([(0, 30), (60, 40)]));
+
+        // Filling the gap makes the whole page available again.
+        free.give_back(30, 30);
+        assert_eq!(free.0, BTreeMap::from([(0, 100)]));
+        assert_eq!(free.take(100), Some(0));
+    }
+}

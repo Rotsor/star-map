@@ -24,7 +24,7 @@ A vastly zoomable (`450,000×+` continuous zoom) native GPU Rust desktop **2D Sk
 
 ### 3D Gaia DR3 Star Map (`[V]` or `--3d`)
 - **Real Gaia DR3 + Hipparcos 3D Coordinates & Colors**: Streams and caches (`data/gaia3d/`, compact `G3D3` binary cache) real Gaia DR3 all-sky bright stars (`G < 8.2`), the Solar Neighborhood (`< 67 pc`), a deduplicated **Hipparcos bright-star supplement (`V < 5.0`)** filling every Gaia-saturated bright star, and deep cluster cones (starting with **M7 — Ptolemy's Cluster / NGC 6475** and on-demand streaming for Pleiades, Hyades, M6, Orion, Beehive) in heliocentric Galactic Cartesian coordinates.
-- **Deep All-Sky Streaming (`G < 15.2`, 67 pc – 12.5 kpc)**: Stars around your viewpoint stream from the ESA Gaia Archive as *sky columns*: one query per 29° HEALPix pixel fetches every distance shell the view needs, so the whole sky takes about 50 queries. A background loader keeps up to 12 million stars in RAM and drops the ones you have not looked at for longest. Stars are drawn as GPU instances. Signing in to a free ESA account (`🔑 ESA Login`) allows 5 queries at a time instead of 4.
+- **Deep All-Sky Streaming (`G < 15.2`, 67 pc – 12.5 kpc)**: Stars around your viewpoint stream from the ESA Gaia Archive as *sky columns*: one query per 29° HEALPix pixel fetches every distance shell the view needs, so the whole sky takes about 50 queries. A background loader keeps up to 12 million stars in RAM and drops the ones you have not looked at for longest. The GPU keeps these stars in video memory and projects them itself, so a view with 1.3 million visible stars takes about 3 ms per frame on an RTX 4070 Ti SUPER. Signing in to a free ESA account (`🔑 ESA Login`) allows 5 queries at a time instead of 4.
 - **Distance Cutoff Controls**: Heliocentric `Min` / `Max` distance shell sliders (`pc` or `ly`) + optional **Focus Sphere Cutoff** around your orbit pivot to strip away foreground and Milky Way bulge stars and isolate clusters like **M7** (`245–315 pc`) in 3D space.
 - **Parallax Uncertainty & Error Bars (`[P]`)**: Displays exact asymmetric radial distance bounds ($d = 1000 / (\varpi \pm k\sigma_\varpi)$) along the Solar System → Star sightline on hover or across all visible stars (`1σ / 2σ / 3σ / 5σ`), plus a live **`Max σ_ϖ/ϖ (%)`** precision filter.
 - **Transverse $\sigma_r$ Jitter Experiment (`[J]`)**: Optional toggle that adds independent deterministic Gaussian offsets perpendicular to the Sun–star line matching each star's own 1σ radial parallax uncertainty, letting you visually test how much of a cluster's radial "Finger of God" elongation is caused by parallax error.
@@ -40,6 +40,8 @@ Launch directly into **3D Gaia** mode:
 ```bash
 cargo run --release -- --3d
 ```
+
+If 3D stars look wrong or the graphics driver has trouble, set **Star projection** to **CPU** in the 3D Display & Photometry panel, or start with `--cpu-stars`. It looks the same but is slower with many stars. The app switches by itself when the GPU reports an error, and while the jitter experiment is on.
 
 ### Pre-Download Local Assets via CLI (Optional — Everything Also Downloads On Demand in the UI)
 ```bash
@@ -65,8 +67,10 @@ cargo test
 ```bash
 # Frame times along a fixed camera tour over the local cache (no network). Backends: hpx, tiered, legacy
 cargo run --release -- --bench-3d hpx
-# The same tour in a real window, including the GPU
+# The same tour in a real window, including the GPU. Add --cpu-stars to compare with projection on the CPU
 cargo run --release -- --bench-3d-window hpx
+# Check that stars look the same projected on the GPU and on the CPU
+cargo run --release -- --verify-gpu-stars
 
 # Time to fill an empty temporary cache from the live ESA archive for two views (up to 3 minutes)
 cargo run --release -- --bench-populate hpx
@@ -99,7 +103,7 @@ cargo run --release -- --verify-hpx-tiered-local
 | **Scroll Wheel / Pinch** | Zoom closer / farther from pivot |
 | **`W A S D` + `Q E`** | Free-fly pivot through 3D space |
 | **`M`** | Fly to **M7 (Ptolemy's Cluster)** and isolate its distance shell |
-| **`N`** | Toggle **Realistic Night-Sky** linear HDR mode (`Exposure EV` + `CIE Eye Glare`) |
+| **`N`** | Toggle **Realistic Night-Sky** linear HDR mode (`Exposure EV`, `Faintest Star` for the haze of the Milky Way, halo or Hubble/Webb-style spikes on bright stars, `Resolution`) |
 | **`C`** / **Click Star** | Copy hovered/pinned star name & Gaia DR3 / HIP ID to clipboard / Pin star |
 | **`P`** | Cycle radial parallax error bars (`Hover` / `All Visible` / `Off`) |
 | **`J`** | Toggle **Transverse $\sigma_r$ Jitter Experiment** |

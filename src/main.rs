@@ -10,11 +10,14 @@ mod gaia_hpx_tiered;
 mod gaia_tiered;
 mod hips;
 mod landmarks;
+mod night_sky;
 mod renderer;
 mod roman_tiles;
 mod star_bricks;
 mod star_gpu;
 mod star_render;
+mod star_verify;
+mod star_vram;
 mod wcs;
 
 use anyhow::Result;
@@ -92,6 +95,10 @@ fn main() -> Result<()> {
         return gaia_hpx_tiered::run_local_dual_pipeline_verification(&data_root);
     }
 
+    if args.iter().any(|a| a == "--verify-gpu-stars") {
+        return star_verify::run(&data_root);
+    }
+
     if args.iter().any(|a| a == "--verify-alignment") {
         let target_id = args
             .iter()
@@ -113,6 +120,7 @@ fn main() -> Result<()> {
         }
     }
 
+    let cpu_stars = cpu_stars_requested();
     let start_3d = args.iter().any(|a| a == "--3d");
     let initial_view = args
         .iter()
@@ -134,6 +142,9 @@ fn main() -> Result<()> {
         native_options,
         Box::new(move |cc| {
             let mut app = app::StarMapApp::new(cc, data_root, initial_view);
+            if cpu_stars {
+                app.project_stars_on_cpu();
+            }
             if start_3d {
                 app.enter_3d_mode();
             }
@@ -143,6 +154,11 @@ fn main() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("eframe error: {}", e))
 }
 
+/// `--cpu-stars`: never touch the GPU star projection, in case it crashes the graphics driver.
+pub fn cpu_stars_requested() -> bool {
+    std::env::args().any(|a| a == "--cpu-stars")
+}
+
 fn print_help() {
     println!(
         r#"Roman Star Map Explorer — Nancy Grace Roman Space Telescope
@@ -150,6 +166,7 @@ fn print_help() {
 USAGE:
     roman-star-map                                Launch interactive GPU Star Map Explorer
     roman-star-map --3d                           Launch directly into 3D Gaia Star Map mode
+    roman-star-map --cpu-stars                    Project 3D stars on the CPU: slower, for graphics driver trouble
     roman-star-map --download-gaia3d              Pre-download real Gaia DR3 3D catalogs (All-Sky, Local, M7)
     roman-star-map --verify-hpx-cartesian         Verify Step 1+2 HEALPix L1 cache vs legacy Cartesian bit-exactness
     roman-star-map --probe-tiered-cartesian       Live ESA probe of Option-A tiered M_G Cartesian octree (T0..T5)
@@ -158,6 +175,7 @@ USAGE:
     roman-star-map --verify-hpx-tiered-local      Fast 1M+ star local dual-pipeline bit-exact proof (zero network)
     roman-star-map --bench-3d [hpx|tiered|legacy] Headless 3D frame-time benchmark over the local cache (zero network)
     roman-star-map --bench-3d-window [hpx|...]    The same benchmark in a real window, including the GPU
+    roman-star-map --verify-gpu-stars             Check that stars look the same projected on the GPU and on the CPU
     roman-star-map --bench-populate [hpx|tiered]  Time to fill an empty cache from the live ESA archive for two views
     roman-star-map --download [all|pillars|hubble|<id>] [--tier preview|highres|ultrares]
                                                   Download official STScI/ESA JPEGs & build local tile pyramids

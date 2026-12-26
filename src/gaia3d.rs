@@ -11,13 +11,16 @@ use crate::gaia_hpx_tiered::{
 use crate::gaia_tiered::{
     tier_spec, TieredCellKey, NUM_TIERS, TIERED_MAX_G, TIERED_MIN_G,
 };
+use crate::night_sky::StarGlow;
 use crate::star_bricks::{
-    BaseStars, BrickKey, BrickLoader, BrickSource, BrickStore, LoadRequest, MAX_STARS_IN_RAM,
+    BaseStars, BrickKey, BrickLoader, BrickSource, BrickStore, LoadRequest, StarBrick,
+    MAX_STARS_IN_RAM,
 };
 use crate::star_gpu::GpuStars;
 use crate::star_render::{
-    draw_realistic_error_bars, render_realistic_hdr_stars, render_star_sprites, StarHit,
+    draw_realistic_error_bars, render_night_sky, render_star_sprites, StarCounter, StarHit,
 };
+use crate::star_vram::StarVram;
 use crate::wcs::{galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, vec_to_radec_deg, Vec3};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -2304,7 +2307,7 @@ impl Camera3D {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct View3D {
     pub eye: Vec3,
     pub right: Vec3,
@@ -2350,14 +2353,36 @@ impl View3D {
         Some((sx, sy, cz as f32))
     }
 
+    /// Apparent magnitude from the camera of a star at this position. It takes the true distance: the
+    /// depth that [`Self::project_f32`] returns is smaller away from the center of the view.
+    #[inline]
+    pub fn app_mag(&self, abs_mag: f32, x: f32, y: f32, z: f32) -> f32 {
+        let rx = x as f64 - self.eye.x;
+        let ry = y as f64 - self.eye.y;
+        let rz = z as f64 - self.eye.z;
+        let dist = (rx * rx + ry * ry + rz * rz).sqrt() as f32;
+        abs_mag + 5.0 * dist.max(0.05).log10() - 5.0
+    }
+
     /// Exact 5-plane frustum-vs-AABB intersection test (near, left, right, top, bottom).
     /// Eliminates false positives on large 320–640 pc cubes whose circumsphere extended in front
     /// of the camera even when the entire cube sat behind the camera!
     #[inline]
     pub fn aabb_in_frustum(&self, bounds: ((f64, f64), (f64, f64), (f64, f64))) -> bool {
+        self.aabb_in_rect(bounds, self.rect)
+    }
+
+    /// Like [`Self::aabb_in_frustum`], for the part of the view that `area` on screen shows.
+    #[inline]
+    pub fn aabb_in_rect(
+        &self,
+        bounds: ((f64, f64), (f64, f64), (f64, f64)),
+        area: egui::Rect,
+    ) -> bool {
         let ((x0, x1), (y0, y1), (z0, z1)) = bounds;
-        let tan_x = (self.rect.width() as f64 * 0.5) / self.focal_px;
-        let tan_y = (self.rect.height() as f64 * 0.5) / self.focal_px;
+        let slope = |px: f32| px as f64 / self.focal_px;
+        let (left, right) = (slope(area.left() - self.center.x), slope(area.right() - self.center.x));
+        let (bottom, top) = (slope(self.center.y - area.bottom()), slope(self.center.y - area.top()));
         let f = self.forward;
         let r = self.right;
         let u = self.up;
@@ -2366,24 +2391,24 @@ impl View3D {
         let planes: [(Vec3, f64); 5] = [
             // Near plane: (p - e) · f >= 0.05
             (f, f.dot(e) + 0.05),
-            // Right plane: (p - e) · (f * tan_x - r) >= 0
+            // Right plane: (p - e) · (f * right - r) >= 0
             (
-                Vec3::new(f.x * tan_x - r.x, f.y * tan_x - r.y, f.z * tan_x - r.z),
+                Vec3::new(f.x * right - r.x, f.y * right - r.y, f.z * right - r.z),
                 0.0,
             ),
-            // Left plane: (p - e) · (f * tan_x + r) >= 0
+            // Left plane: (p - e) · (r - f * left) >= 0
             (
-                Vec3::new(f.x * tan_x + r.x, f.y * tan_x + r.y, f.z * tan_x + r.z),
+                Vec3::new(r.x - f.x * left, r.y - f.y * left, r.z - f.z * left),
                 0.0,
             ),
-            // Top plane: (p - e) · (f * tan_y - u) >= 0
+            // Top plane: (p - e) · (f * top - u) >= 0
             (
-                Vec3::new(f.x * tan_y - u.x, f.y * tan_y - u.y, f.z * tan_y - u.z),
+                Vec3::new(f.x * top - u.x, f.y * top - u.y, f.z * top - u.z),
                 0.0,
             ),
-            // Bottom plane: (p - e) · (f * tan_y + u) >= 0
+            // Bottom plane: (p - e) · (u - f * bottom) >= 0
             (
-                Vec3::new(f.x * tan_y + u.x, f.y * tan_y + u.y, f.z * tan_y + u.z),
+                Vec3::new(u.x - f.x * bottom, u.y - f.y * bottom, u.z - f.z * bottom),
                 0.0,
             ),
         ];
@@ -2654,7 +2679,11 @@ impl MissingDataVizMode {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Range of [`Gaia3DSettings::night_mag_limit`]. At the upper end, stars fade out where the loaded part
+/// of the catalog ends.
+pub const NIGHT_MAG_LIMITS: (f32, f32) = (4.0, TIERED_MAX_G - 0.5);
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Gaia3DSettings {
     /// Optional heliocentric Sun distance slice (`false` = continuous Full Milky Way with no hard outer wall).
     pub use_dist_cutoff: bool,
@@ -2681,14 +2710,24 @@ pub struct Gaia3DSettings {
     /// Show distances in light-years as primary unit instead of parsecs.
     pub use_light_years: bool,
     /// When true, uses physically grounded exponential flux (`10^-0.4m`) with a true limiting magnitude
-    /// cutoff (`m_lim = 6.5 + 0.753 * exposure_ev`) and NO artificial floor lifting dim stars.
+    /// cutoff ([`Self::limiting_mag`]) and NO artificial floor lifting dim stars.
     pub realistic_photometry: bool,
     /// True photographic exposure in EV stops for Realistic Night-Sky mode (`0.0 EV` ≈ dark-sky naked eye `m_lim = 6.5`).
     pub exposure_ev: f32,
-    /// CIE ocular veiling glare scatter multiplier (`1.0` = ~18% dark-adapted eye scatter; `0.0` = no glare veil).
-    pub cie_glare_strength: f32,
+    /// Limiting magnitude of Realistic Night-Sky mode, or `None` to follow the exposure. Stars well
+    /// beyond the latter are too faint to be seen one by one, but add up to the haze of the Milky Way.
+    pub night_mag_limit: Option<f32>,
+    /// What very bright stars show around them in Realistic Night-Sky mode.
+    pub night_glow: StarGlow,
+    /// Multiplier for the light in that glow (`0.0` = bare dots).
+    pub night_glow_strength: f32,
+    /// Night-Sky image pixels per screen pixel in each direction. Below 1 is faster but blurred.
+    pub night_resolution: f32,
     pub brightness: f32,
     pub star_size: f32,
+    /// Keep the Data Viz stars in video memory and project them in a shader. `false` is the slower but
+    /// more conservative CPU path, in case a graphics driver has trouble with it.
+    pub project_stars_on_gpu: bool,
     /// Apparent magnitude visibility cutoff from the 3D camera in Data Viz mode (drives both rendering & 3D cell streaming).
     pub viz_mag_limit: f32,
     pub show_landmarks: bool,
@@ -2724,9 +2763,13 @@ impl Default for Gaia3DSettings {
             use_light_years: false,
             realistic_photometry: false,
             exposure_ev: 0.0,
-            cie_glare_strength: 1.0,
+            night_mag_limit: None,
+            night_glow: StarGlow::Eye,
+            night_glow_strength: 1.0,
+            night_resolution: 1.0,
             brightness: 1.05,
             star_size: 1.0,
+            project_stars_on_gpu: true,
             viz_mag_limit: 11.0,
             show_landmarks: true,
             minimal_landmarks: false,
@@ -2743,13 +2786,19 @@ impl Default for Gaia3DSettings {
 }
 
 impl Gaia3DSettings {
+    /// Limit on the relative parallax error. The top end of the slider means no limit.
+    #[inline]
+    pub fn plx_err_limit_pct(&self) -> Option<f32> {
+        (self.max_plx_rel_err_pct < 19.95).then_some(self.max_plx_rel_err_pct)
+    }
+
     #[inline]
     pub fn star_passes_cutoff(&self, star: &Star3D, pivot: Vec3) -> bool {
         if self.use_dist_cutoff && (star.dist_pc < self.min_dist_pc || star.dist_pc > self.max_dist_pc) {
             return false;
         }
-        if self.max_plx_rel_err_pct < 19.95 && star.plx_err_mas > 0.0 {
-            if star.parallax_rel_err() * 100.0 > self.max_plx_rel_err_pct {
+        if let Some(limit) = self.plx_err_limit_pct() {
+            if star.parallax_rel_err() * 100.0 > limit {
                 return false;
             }
         }
@@ -2765,17 +2814,24 @@ impl Gaia3DSettings {
         true
     }
 
-    /// True naked-eye / camera limiting magnitude in Realistic Night-Sky mode (`+1 EV` = `+0.753 mag`).
+    /// Limiting magnitude in Realistic Night-Sky mode. By default that of the naked eye or camera at
+    /// the current exposure (`+1 EV` = `+0.753 mag`).
     #[inline]
     pub fn limiting_mag(&self) -> f32 {
-        6.5 + self.exposure_ev * 0.752575
+        self.night_mag_limit.unwrap_or(6.5 + self.exposure_ev * 0.752575)
+    }
+
+    /// Where stars have faded out completely in Realistic Night-Sky mode.
+    #[inline]
+    pub fn faintest_night_mag(&self) -> f32 {
+        self.limiting_mag() + 0.5
     }
 
     /// Faintest apparent magnitude streamed for the current mode. Deliberately more generous than the
     /// fade-out of stars and `?` glyphs, so both reach zero opacity before leaving the visible set.
     fn streaming_mag_limit(&self) -> f64 {
         if self.realistic_photometry {
-            self.limiting_mag() as f64 + 0.50
+            self.faintest_night_mag() as f64
         } else {
             self.viz_mag_limit as f64 + 0.70
         }
@@ -2895,7 +2951,7 @@ pub struct Gaia3DState {
     /// Base catalogs keyed by dataset ID (`"curated"`, `"hipparcos"`, `"allsky"`, `"local"`).
     pub datasets: HashMap<String, Vec<Star3D>>,
     /// Deduplicated base catalog stars, drawn in every view. Spatial chunks live in `bricks`.
-    pub stars: Vec<Star3D>,
+    pub stars: Arc<StarBrick>,
     /// Bright Hipparcos stars (V < 5.0) verified missing from Gaia DR3, ready for 2D Gaia sky-map patching.
     pub missing_bright_2d: Vec<BrightStar2D>,
     /// Count of deduplicated Hipparcos bright stars actively patching Gaia DR3 saturation holes.
@@ -2952,8 +3008,10 @@ pub struct Gaia3DState {
     star_sprite: Option<egui::TextureHandle>,
     /// Fast star drawing, when the window's OpenGL context supports it.
     pub gpu_stars: Option<GpuStars>,
-    pub(crate) hdr_buf: Vec<f32>,
-    pub(crate) hdr_tex: Option<egui::TextureHandle>,
+    /// Even faster: stars that stay in video memory. `None` whenever `gpu_stars` is.
+    pub star_vram: Option<StarVram>,
+    pub star_counter: StarCounter,
+    pub(crate) night_texture: Option<egui::TextureHandle>,
     tx: Sender<FetchResult>,
     rx: Receiver<FetchResult>,
     hpx_tx: Sender<HpxColumnMsg>,
@@ -3012,7 +3070,7 @@ impl Gaia3DState {
             selected_landmark: sun_idx,
             selected_star: None,
             datasets,
-            stars: Vec::new(),
+            stars: Arc::new(StarBrick::new(Vec::new())),
             missing_bright_2d: Vec::new(),
             hipparcos_patched_count: 0,
             loading_keys: HashSet::new(),
@@ -3049,8 +3107,9 @@ impl Gaia3DState {
             last_stats: Gaia3DFrameStats::default(),
             star_sprite: None,
             gpu_stars: None,
-            hdr_buf: Vec::new(),
-            hdr_tex: None,
+            star_vram: None,
+            star_counter: StarCounter::default(),
+            night_texture: None,
             tx,
             rx,
             hpx_tx,
@@ -3069,8 +3128,33 @@ impl Gaia3DState {
             return;
         };
         match GpuStars::new(gl, &star_sprite_image()) {
-            Ok(gpu) => self.gpu_stars = Some(gpu),
+            Ok(gpu) => {
+                self.gpu_stars = Some(gpu);
+                self.star_vram = Some(StarVram::new(gpu.sprite_texture()));
+            }
             Err(e) => eprintln!("Drawing stars without the fast GPU path: {}", e),
+        }
+    }
+
+    /// Why Data Viz stars are projected on the CPU, or `None` if the GPU does it.
+    pub fn cpu_projection_reason(&self) -> Option<String> {
+        if !self.settings.project_stars_on_gpu {
+            return Some("turned off".to_string());
+        }
+        let Some(vram) = &self.star_vram else {
+            return Some("this OpenGL version is too old".to_string());
+        };
+        if self.settings.transverse_jitter_experiment {
+            return Some("the jitter experiment needs it".to_string());
+        }
+        vram.failure()
+    }
+
+    /// Choose where Data Viz stars are projected. Choosing the GPU again retries after a failure.
+    pub fn set_project_stars_on_gpu(&mut self, on_gpu: bool) {
+        self.settings.project_stars_on_gpu = on_gpu;
+        if let Some(vram) = self.star_vram.as_ref().filter(|_| on_gpu) {
+            vram.retry();
         }
     }
 
@@ -3142,12 +3226,13 @@ impl Gaia3DState {
     #[cfg(test)]
     pub fn loaded_stars(&self) -> impl Iterator<Item = &Star3D> {
         self.stars
+            .stars
             .iter()
             .chain(self.bricks.bricks(self.cache_backend).flat_map(|b| b.stars.iter()))
     }
 
     pub fn loaded_star_count(&self) -> usize {
-        self.stars.len() + self.bricks.star_count(self.cache_backend)
+        self.stars.stars.len() + self.bricks.star_count(self.cache_backend)
     }
 
     /// Loaded stars that pass the user's cutoff settings, recounted only when either changes.
@@ -3170,7 +3255,7 @@ impl Gaia3DState {
         }
         let unrestricted = sig.dist_cutoff.is_none()
             && sig.focus.is_none()
-            && settings.max_plx_rel_err_pct >= 19.95;
+            && settings.plx_err_limit_pct().is_none();
         let count = if unrestricted {
             self.loaded_star_count()
         } else {
@@ -3183,7 +3268,7 @@ impl Gaia3DState {
                 .bricks(self.cache_backend)
                 .filter(|b| b.may_pass_cutoff(settings, pivot))
                 .collect();
-            count_in(&self.stars) + bricks.par_iter().map(|b| count_in(&b.stars)).sum::<usize>()
+            count_in(&self.stars.stars) + bricks.par_iter().map(|b| count_in(&b.stars)).sum::<usize>()
         };
         self.cutoff_count = Some((sig, count));
         count
@@ -4119,7 +4204,7 @@ impl Gaia3DState {
         });
         self.missing_bright_2d = missing_2d;
         self.hipparcos_patched_count = patched_count;
-        self.stars = flat;
+        self.stars = Arc::new(StarBrick::new(flat));
     }
 
     pub fn fly_to_landmark(&mut self, idx: usize, now: f64) {
@@ -4221,7 +4306,7 @@ impl Gaia3DState {
         ));
         self.settings.realistic_photometry = true;
         self.settings.exposure_ev = 0.0;
-        self.settings.cie_glare_strength = 1.0;
+        self.settings.night_glow_strength = 1.0;
         self.settings.show_constellations = false;
         self.settings.show_galactic_grid = false;
         self.settings.show_cutoff_rings = false;
@@ -4378,7 +4463,7 @@ pub fn render_gaia_3d_viewport(
     // In Realistic Night-Sky mode, render the exact linear f32 HDR starfield FIRST as the base sky,
     // then layer crisp HiDPI vectors (grid, constellations, error bars, landmarks, HUD) cleanly on top!
     let mut best_hover: Option<StarHit> = if realistic {
-        render_realistic_hdr_stars(ctx, &cp, &view, state, hover_pos, &mut stats)
+        render_night_sky(ctx, &cp, &view, state, hover_pos, &mut stats)
     } else {
         painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(5, 7, 13));
         None
@@ -5031,7 +5116,7 @@ fn draw_missing_curved_hpx_question_marks(
                 }
             }
 
-            let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
+            let Some((sx, sy, _)) = view.project_f32(px, py, pz) else {
                 continue;
             };
             let pos = egui::pos2(sx, sy);
@@ -5051,7 +5136,7 @@ fn draw_missing_curved_hpx_question_marks(
                 continue;
             }
             let sample_mg = m_lo_eff + (m_hi_eff - m_lo_eff) * u_m * u_m;
-            let app_mag = sample_mg + 5.0 * cz.max(0.05).log10() - 5.0;
+            let app_mag = view.app_mag(sample_mg, px, py, pz);
 
             let (font_px, alpha_u8) = if only_visible_parts {
                 let cutoff = if realistic { m_lim } else { settings.viz_mag_limit };
@@ -5474,7 +5559,7 @@ fn draw_missing_question_marks(
                 continue;
             }
 
-            let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
+            let Some((sx, sy, _)) = view.project_f32(px, py, pz) else {
                 continue;
             };
             let pos = egui::pos2(sx, sy);
@@ -5496,9 +5581,10 @@ fn draw_missing_question_marks(
                     continue;
                 }
                 let sample_mg = m_lo_eff + (m_hi_eff - m_lo_eff) * u * u;
-                sample_mg + 5.0 * cz.max(0.05).log10() - 5.0
+                view.app_mag(sample_mg, px, py, pz)
             } else {
-                (8.2 + 2.2 * u * u) + 5.0 * (cz.max(0.05) / d_sun).log10()
+                let sample_mg = 8.2 + 2.2 * u * u - 5.0 * d_sun.log10() + 5.0;
+                view.app_mag(sample_mg, px, py, pz)
             };
 
             let (font_px, alpha_u8) = if only_visible_parts {
@@ -6015,9 +6101,10 @@ fn draw_3d_hud(
     if state.settings.realistic_photometry {
         lines.push((
             format!(
-                "LINEAR HDR NIGHT-SKY: {:+.1} EV  •  CIE Glare {:.1}×  •  m_lim ≈ {:.1} [N]",
+                "LINEAR HDR NIGHT-SKY: {:+.1} EV  •  {} Glow {:.1}×  •  m_lim ≈ {:.1} [N]",
                 state.settings.exposure_ev,
-                state.settings.cie_glare_strength,
+                state.settings.night_glow.label(),
+                state.settings.night_glow_strength,
                 state.settings.limiting_mag(),
             ),
             egui::Color32::from_rgb(155, 232, 190),
@@ -6828,11 +6915,13 @@ mod tests {
             let visible_ids = |stars: &mut dyn Iterator<Item = &Star3D>| -> Vec<u64> {
                 let mut ids: Vec<u64> = stars
                     .filter_map(|s| {
-                        let (sx, sy, cz) = view.project_f32(s.x, s.y, s.z)?;
+                        let (sx, sy, _) = view.project_f32(s.x, s.y, s.z)?;
                         if !rect.contains(egui::pos2(sx, sy)) {
                             return None;
                         }
-                        let app_mag = s.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
+                        let pos = Vec3::new(s.x as f64, s.y as f64, s.z as f64);
+                        let dist = pos.sub(view.eye).norm() as f32;
+                        let app_mag = s.abs_mag + 5.0 * dist.max(0.05).log10() - 5.0;
                         (app_mag <= m_lim).then_some(s.catalog_id)
                     })
                     .collect();

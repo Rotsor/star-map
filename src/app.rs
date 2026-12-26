@@ -8,10 +8,11 @@ use crate::catalog::{
 use crate::constellations::{all_constellations, Constellation};
 use crate::gaia3d::{
     render_gaia_3d_viewport, Camera3D, Camera3DAnimation, ErrorBarMode, Gaia3DState,
-    Landmark3DKind, MissingDataVizMode,
+    Landmark3DKind, MissingDataVizMode, NIGHT_MAG_LIMITS,
 };
 use crate::hips::{HdrColormap, HdrToneSettings, HipsManager};
 use crate::landmarks::{all_landmarks, Landmark};
+use crate::night_sky::StarGlow;
 use crate::renderer::{render_sky_viewport, ExtraHipsOverlays, FrameStats, RenderSettings};
 use crate::roman_tiles::{DownloadStage, RomanTileManager};
 use crate::wcs::{
@@ -220,6 +221,11 @@ impl StarMapApp {
         app
     }
 
+    /// Start with the more conservative way of drawing 3D stars (`--cpu-stars`).
+    pub fn project_stars_on_cpu(&mut self) {
+        self.gaia3d.set_project_stars_on_gpu(false);
+    }
+
     pub fn enter_3d_mode(&mut self) {
         self.view_mode = ViewMode::Gaia3D;
         self.gaia3d.ensure_default_loaded();
@@ -246,7 +252,7 @@ impl StarMapApp {
             let c = &self.gaia3d.camera;
             let s = &self.gaia3d.settings;
             return format!(
-                "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} glare={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} cache={} offline={} size={}x{} dpi={:.2}",
+                "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} res={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} cache={} offline={} size={}x{} dpi={:.2}",
                 c.target.x,
                 c.target.y,
                 c.target.z,
@@ -256,7 +262,10 @@ impl StarMapApp {
                 c.fov_deg,
                 if s.realistic_photometry { "hdr" } else { "dataviz" },
                 s.exposure_ev,
-                s.cie_glare_strength,
+                s.night_mag_limit.map_or("auto".to_string(), |m| format!("{m:.1}")),
+                s.night_glow.config_key(),
+                s.night_glow_strength,
+                s.night_resolution,
                 s.viz_mag_limit,
                 if s.use_dist_cutoff { 1 } else { 0 },
                 s.min_dist_pc,
@@ -319,7 +328,17 @@ impl StarMapApp {
                         "fov" => if let Ok(val) = v.parse::<f64>() { self.gaia3d.camera.fov_deg = val.clamp(15.0, 110.0); applied_any = true; },
                         "viz" => self.gaia3d.settings.realistic_photometry = v.eq_ignore_ascii_case("hdr"),
                         "ev" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.exposure_ev = val; },
-                        "glare" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.cie_glare_strength = val; },
+                        "nlim" => {
+                            self.gaia3d.settings.night_mag_limit =
+                                v.parse::<f32>().ok().map(|m| m.clamp(NIGHT_MAG_LIMITS.0, NIGHT_MAG_LIMITS.1));
+                        }
+                        "glow" => {
+                            if let Some(glow) = StarGlow::from_config_key(v) {
+                                self.gaia3d.settings.night_glow = glow;
+                            }
+                        }
+                        "glare" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.night_glow_strength = val; },
+                        "res" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.night_resolution = val.clamp(0.25, 1.0); },
                         "mlim" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.viz_mag_limit = val; },
                         "slice" => self.gaia3d.settings.use_dist_cutoff = b,
                         "dmin" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.min_dist_pc = val; },
@@ -675,6 +694,12 @@ impl StarMapApp {
             .min_width(285.0)
             .max_width(460.0)
             .show(ctx, |ui| {
+                // Only the user may resize the sidebar. egui would widen it for content that is too wide,
+                // which even its own rounding can cause, and then again in every frame.
+                let area = ui.max_rect();
+                ui.expand_to_include_rect(area);
+                let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(area));
+
                 // --- PINNED TOP HEADER (never scrolls away!) ---
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
@@ -1189,23 +1214,58 @@ impl StarMapApp {
                     "True linear photographic exposure (2^EV flux): +1 EV = 2× photons = +0.75 mag deeper. 0.0 EV ≈ dark-sky naked eye",
                 );
                 ui.add(
-                    egui::Slider::new(&mut self.gaia3d.settings.cie_glare_strength, 0.0..=2.2)
-                        .text("CIE Eye Glare")
+                    egui::Slider::new(&mut self.gaia3d.settings.night_glow_strength, 0.0..=2.2)
+                        .text("Bright-Star Glow")
                         .fixed_decimals(2),
                 )
                 .on_hover_text(
-                    "CIE 146 / Spencer 1995 r^-2.5 ocular veiling glare veil: 1.0 = healthy dark-adapted eye (~18% scatter), 0.0 = diffraction core only, 1.5–2.0 = enhanced perceptual brightness on SDR monitors",
+                    "Light around very bright stars. Every star has the same glow in proportion to its brightness, but only bright ones have enough for it to show. 0.0 = bare dots",
                 );
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Limiting mag: m ≤ {:.1}",
-                            self.gaia3d.settings.limiting_mag()
-                        ))
-                        .monospace()
+                let small_label = |text: &str| {
+                    egui::RichText::new(text)
                         .size(10.0)
-                        .color(egui::Color32::from_rgb(155, 232, 190)),
+                        .color(egui::Color32::from_rgb(155, 175, 200))
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(small_label("Glow shape:"));
+                    for glow in StarGlow::ALL {
+                        let tip = match glow {
+                            StarGlow::Eye => "Soft round halo, like light scattered in the eye",
+                            StarGlow::Hubble => "Four diffraction spikes, like in Hubble images",
+                            StarGlow::Webb => "Six long and two short diffraction spikes, like in Webb images",
+                        };
+                        let text = egui::RichText::new(glow.label()).size(10.0);
+                        ui.selectable_value(&mut self.gaia3d.settings.night_glow, glow, text)
+                            .on_hover_text(tip);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(small_label("Resolution:"));
+                    for (scale, label) in [(1.0, "Full"), (0.75, "75%"), (0.5, "50%")] {
+                        let text = egui::RichText::new(label).size(10.0);
+                        ui.selectable_value(&mut self.gaia3d.settings.night_resolution, scale, text)
+                            .on_hover_text(
+                                "Night-Sky image pixels per screen pixel. Full is sharpest; lower is faster but blurs the stars",
+                            );
+                    }
+                });
+                // Without a change by the user, sliders still round.
+                let auto_or_set = self.gaia3d.settings.limiting_mag();
+                let mut limit = auto_or_set;
+                let slider = egui::Slider::new(&mut limit, NIGHT_MAG_LIMITS.0..=NIGHT_MAG_LIMITS.1)
+                    .text("Faintest Star (mag)")
+                    .fixed_decimals(1);
+                ui.add(slider)
+                    .on_hover_text(
+                        "Stars fainter than this are neither loaded nor drawn. Far beyond Auto they are too dim to see one by one, but add up to the haze of the Milky Way. Every magnitude more loads two to three times as many stars",
                     );
+                if (limit - auto_or_set).abs() > 0.06 {
+                    self.gaia3d.settings.night_mag_limit = Some(limit);
+                }
+                ui.horizontal(|ui| {
+                    let text = egui::RichText::new("Auto limit (follows exposure)").size(10.0);
+                    ui.selectable_value(&mut self.gaia3d.settings.night_mag_limit, None, text)
+                        .on_hover_text("Stop where single stars become too dim to see: magnitude 6.5 at 0 EV, 0.75 more per EV");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .small_button("👁 From Earth")
@@ -1238,6 +1298,35 @@ impl StarMapApp {
                         .fixed_decimals(2),
                 )
                 .on_hover_text("Scales scatter-plot star dot radius in screen pixels");
+                let on_gpu = self.gaia3d.settings.project_stars_on_gpu;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Star projection:")
+                            .size(10.0)
+                            .color(egui::Color32::from_rgb(155, 175, 200)),
+                    );
+                    let choices = [
+                        (true, "GPU", "Keep Data Viz stars in video memory and project them in a shader (fastest, up to about 300 MB of video memory)"),
+                        (false, "CPU", "Project Data Viz stars on the CPU every frame. Slower with many stars — use it if stars look wrong or the graphics driver has trouble. Start with --cpu-stars to never use the GPU projection"),
+                    ];
+                    for (gpu, label, tip) in choices {
+                        if ui
+                            .selectable_label(on_gpu == gpu, egui::RichText::new(label).size(10.0))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            self.gaia3d.set_project_stars_on_gpu(gpu);
+                        }
+                    }
+                    // Only when the CPU is used although the GPU is selected.
+                    if let Some(reason) = self.gaia3d.cpu_projection_reason().filter(|_| on_gpu) {
+                        ui.label(
+                            egui::RichText::new(format!("using the CPU: {}", reason))
+                                .size(10.0)
+                                .color(egui::Color32::from_rgb(255, 198, 108)),
+                        );
+                    }
+                });
             }
             ui.horizontal_wrapped(|ui| {
                 ui.toggle_value(&mut self.gaia3d.settings.show_landmarks, "Landmarks [L]");
@@ -1657,13 +1746,14 @@ impl StarMapApp {
                 );
             }
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            Self::row_from_right(ui, |ui| {
+                let apply = ui.small_button("Apply").clicked();
                 ui.add(
                     egui::TextEdit::singleline(&mut self.paste_view_str)
                         .hint_text("Paste 3D/2D view config...")
-                        .desired_width(ui.available_width() - 52.0),
+                        .desired_width(f32::INFINITY),
                 );
-                if ui.small_button("Apply").clicked() {
+                if apply {
                     let s = self.paste_view_str.clone();
                     if self.apply_viewport_config(&s) {
                         self.toast_msg = Some(("Applied pasted viewport config!".to_string(), now + 2.5));
@@ -1678,6 +1768,14 @@ impl StarMapApp {
             self.view_mode = ViewMode::Sky2D;
             self.animation = Some(CameraAnimation::new(&self.camera, ra, dec, fov, now, 0.9));
         }
+    }
+
+    /// A row from right to left, for buttons followed by something that takes the rest of the width.
+    /// Content even slightly wider than the sidebar would make the sidebar grow with every frame.
+    fn row_from_right(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_contents);
+        });
     }
 
     fn layer_card(
@@ -2251,51 +2349,50 @@ impl StarMapApp {
                 .inner_margin(7.0);
 
             frame.show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut self.settings.target_visible[idx], "").changed()
-                        && self.settings.target_visible[idx]
-                    {
-                        self.settings.show_hubble = true;
-                    }
-                    let badge = if target.observatory == "JWST" { "JWST" } else { "HST" };
-                    let title = format!("[{}] {}", badge, target.name);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(title).size(11.2).strong().color(accent),
-                            )
-                            .frame(false),
-                        )
-                        .on_hover_text(format!("{}\nFilters: {}", target.description, target.filters))
-                        .clicked()
-                    {
-                        fly_req = Some(idx);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if is_pillar {
-                            if ui
-                                .small_button("Only")
-                                .on_hover_text("Show ONLY this Pillars view & fly to it")
-                                .clicked()
-                            {
-                                only_pillars_req = Some(idx);
-                            }
-                        } else if ui.small_button("Fly").clicked() {
-                            fly_req = Some(idx);
-                        }
-                        if is_top {
-                            ui.label(
-                                egui::RichText::new("TOP")
-                                    .size(9.5)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(120, 240, 175)),
-                            );
-                        } else if ui
-                            .small_button("⬆")
-                            .on_hover_text("Bring this picture to the top of overlapping layers")
+                Self::row_from_right(ui, |ui| {
+                    if is_pillar {
+                        if ui
+                            .small_button("Only")
+                            .on_hover_text("Show ONLY this Pillars view & fly to it")
                             .clicked()
                         {
-                            bring_top_req = Some(idx);
+                            only_pillars_req = Some(idx);
+                        }
+                    } else if ui.small_button("Fly").clicked() {
+                        fly_req = Some(idx);
+                    }
+                    if is_top {
+                        ui.label(
+                            egui::RichText::new("TOP")
+                                .size(9.5)
+                                .strong()
+                                .color(egui::Color32::from_rgb(120, 240, 175)),
+                        );
+                    } else if ui
+                        .small_button("⬆")
+                        .on_hover_text("Bring this picture to the top of overlapping layers")
+                        .clicked()
+                    {
+                        bring_top_req = Some(idx);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if ui.checkbox(&mut self.settings.target_visible[idx], "").changed()
+                            && self.settings.target_visible[idx]
+                        {
+                            self.settings.show_hubble = true;
+                        }
+                        let badge = if target.observatory == "JWST" { "JWST" } else { "HST" };
+                        let title = format!("[{}] {}", badge, target.name);
+                        let text = egui::RichText::new(&title).size(11.2).strong().color(accent);
+                        if ui
+                            .add(egui::Button::new(text).frame(false).truncate())
+                            .on_hover_text(format!(
+                                "{}\n{}\nFilters: {}",
+                                title, target.description, target.filters
+                            ))
+                            .clicked()
+                        {
+                            fly_req = Some(idx);
                         }
                     });
                 });
@@ -2365,18 +2462,14 @@ impl StarMapApp {
                 ),
                 DownloadStage::BuildingPyramid => "Building mip pyramid…".to_string(),
             };
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::ProgressBar::new(frac)
-                        .desired_width(ui.available_width() - 28.0)
-                        .text(label),
-                );
+            Self::row_from_right(ui, |ui| {
                 if ui.small_button("✕").on_hover_text("Cancel download").clicked() {
                     *cancel_dl_req = Some(target.id.to_string());
                 }
+                ui.add(egui::ProgressBar::new(frac).text(label));
             });
         } else if let Some(meta) = roman.local_pyramids.get(target.id) {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(format!(
                         "✓ {}×{} ({})",
@@ -2402,7 +2495,7 @@ impl StarMapApp {
                 }
             });
         } else {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let def_idx = if target.jpeg_tiers.len() > 1 { 1 } else { 0 };
                 let hr = &target.jpeg_tiers[def_idx];
                 if ui
@@ -2470,13 +2563,14 @@ impl StarMapApp {
         }
 
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        Self::row_from_right(ui, |ui| {
+            let apply = ui.button("Apply").clicked();
             ui.add(
                 egui::TextEdit::singleline(&mut self.paste_view_str)
                     .hint_text("Paste viewport string (ra=... fov=...)")
-                    .desired_width(ui.available_width() - 56.0),
+                    .desired_width(f32::INFINITY),
             );
-            if ui.button("Apply").clicked() {
+            if apply {
                 let s = self.paste_view_str.clone();
                 if self.apply_viewport_config(&s) {
                     self.goto_error = None;

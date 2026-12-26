@@ -1,5 +1,7 @@
 //! Instanced OpenGL drawing of the Data Viz star sprites.
 //!
+//! This is the CPU path: [`crate::star_vram`] is faster, but can be turned off or fail.
+//!
 //! egui draws textured quads from meshes, which costs 104 bytes per star and a copy of all of them on
 //! the UI thread every frame. Here a star is one 16-byte instance that goes straight to the GPU. The
 //! shader does the same color math as egui's own, so the result looks the same.
@@ -36,10 +38,10 @@ void main() {
 }
 "#;
 
-const FRAGMENT_SHADER: &str = r#"
+/// Needs `SPRITE_UV` defined as the position within the sprite.
+pub const FRAGMENT_SHADER: &str = r#"
 uniform sampler2D u_sprite;
 in vec4 v_color;
-in vec2 v_uv;
 out vec4 f_color;
 vec3 srgb_gamma_from_linear(vec3 rgb) {
     vec3 lower = rgb * 12.92;
@@ -47,10 +49,39 @@ vec3 srgb_gamma_from_linear(vec3 rgb) {
     return mix(higher, lower, vec3(lessThan(rgb, vec3(0.0031308))));
 }
 void main() {
-    vec4 t = texture(u_sprite, v_uv);
+    vec4 t = texture(u_sprite, SPRITE_UV);
     f_color = v_color * vec4(srgb_gamma_from_linear(t.rgb), t.a);
 }
 "#;
+
+/// Compile and link a program. Fails on contexts older than OpenGL 3.3 / ES 3.0.
+pub fn link_program(gl: &glow::Context, vertex: &str, fragment: &str) -> Result<glow::Program> {
+    let version = gl.version();
+    let header = match (version.is_embedded, version.major, version.minor) {
+        (false, major, minor) if (major, minor) >= (3, 3) => "#version 330 core\n",
+        (true, major, _) if major >= 3 => "#version 300 es\nprecision highp float;\n",
+        _ => return Err(anyhow!("OpenGL {}.{} is too old", version.major, version.minor)),
+    };
+    // SAFETY: plain OpenGL calls on the current context.
+    unsafe {
+        let program = gl.create_program().map_err(|e| anyhow!(e))?;
+        for (kind, source) in [(glow::VERTEX_SHADER, vertex), (glow::FRAGMENT_SHADER, fragment)] {
+            let shader = gl.create_shader(kind).map_err(|e| anyhow!(e))?;
+            gl.shader_source(shader, &format!("{}{}", header, source));
+            gl.compile_shader(shader);
+            if !gl.get_shader_compile_status(shader) {
+                return Err(anyhow!("Star shader: {}", gl.get_shader_info_log(shader)));
+            }
+            gl.attach_shader(program, shader);
+            gl.delete_shader(shader);
+        }
+        gl.link_program(program);
+        if !gl.get_program_link_status(program) {
+            return Err(anyhow!("Star shader: {}", gl.get_program_info_log(program)));
+        }
+        Ok(program)
+    }
+}
 
 /// GPU objects living as long as the app's OpenGL context.
 #[derive(Clone, Copy)]
@@ -65,31 +96,10 @@ pub struct GpuStars {
 impl GpuStars {
     /// Fails on contexts older than OpenGL 3.3 / ES 3.0, where stars are drawn as egui meshes.
     pub fn new(gl: &glow::Context, sprite: &egui::ColorImage) -> Result<Self> {
-        let version = gl.version();
-        let header = match (version.is_embedded, version.major, version.minor) {
-            (false, major, minor) if (major, minor) >= (3, 3) => "#version 330 core\n",
-            (true, major, _) if major >= 3 => "#version 300 es\nprecision highp float;\n",
-            _ => return Err(anyhow!("OpenGL {}.{} is too old", version.major, version.minor)),
-        };
+        let fragment = format!("in vec2 v_uv;\n#define SPRITE_UV v_uv\n{}", FRAGMENT_SHADER);
+        let program = link_program(gl, VERTEX_SHADER, &fragment)?;
         // SAFETY: plain OpenGL calls on the current context. All sizes match the slices passed.
         unsafe {
-            let program = gl.create_program().map_err(|e| anyhow!(e))?;
-            for (kind, source) in
-                [(glow::VERTEX_SHADER, VERTEX_SHADER), (glow::FRAGMENT_SHADER, FRAGMENT_SHADER)]
-            {
-                let shader = gl.create_shader(kind).map_err(|e| anyhow!(e))?;
-                gl.shader_source(shader, &format!("{}{}", header, source));
-                gl.compile_shader(shader);
-                if !gl.get_shader_compile_status(shader) {
-                    return Err(anyhow!("Star shader: {}", gl.get_shader_info_log(shader)));
-                }
-                gl.attach_shader(program, shader);
-                gl.delete_shader(shader);
-            }
-            gl.link_program(program);
-            if !gl.get_program_link_status(program) {
-                return Err(anyhow!("Star shader: {}", gl.get_program_info_log(program)));
-            }
             let screen_size = gl
                 .get_uniform_location(program, "u_screen_size")
                 .ok_or_else(|| anyhow!("Star shader has no u_screen_size"))?;
@@ -134,6 +144,11 @@ impl GpuStars {
             gl.bind_texture(glow::TEXTURE_2D, None);
             Ok(Self { program, screen_size, vao, vbo, texture })
         }
+    }
+
+    /// The star sprite, for other programs using [`FRAGMENT_SHADER`].
+    pub fn sprite_texture(&self) -> glow::Texture {
+        self.texture
     }
 
     /// Shape that draws `batches` in order when egui paints it.

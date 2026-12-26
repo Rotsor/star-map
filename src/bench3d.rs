@@ -7,7 +7,7 @@
 //!
 //! The headless variant reports CPU time including egui tessellation, with stars drawn as meshes. The
 //! window variant opens a real window without vsync and reports the time from frame to frame, so it
-//! includes the GPU.
+//! includes the GPU. Add `--cpu-stars` to measure it with stars projected on the CPU.
 //!
 //! `--bench-populate` measures the other half: how long the live archive takes to fill an empty cache
 //! for two views.
@@ -28,6 +28,8 @@ struct Stage {
     exposure_ev: Option<f32>,
     mag_limit: f32,
     yaw_step: f64,
+    /// Load everything the stage shows before it starts, to measure drawing alone.
+    preload: bool,
 }
 
 fn stages() -> Vec<Stage> {
@@ -42,6 +44,7 @@ fn stages() -> Vec<Stage> {
         exposure_ev: None,
         mag_limit,
         yaw_step,
+        preload: false,
     };
     vec![
         viz("solar neighborhood", sun, 240.0, 11.0, 0.05),
@@ -50,6 +53,7 @@ fn stages() -> Vec<Stage> {
         viz("Lagoon", lagoon, 300.0, 11.5, 0.05),
         viz("3000 pc overview", sun, 3000.0, 11.0, 0.05),
         viz("deep neighborhood", sun, 240.0, 13.0, 0.05),
+        Stage { preload: true, ..viz("faintest limit", sun, 240.0, 13.5, 0.05) },
         viz("back at the Sun", sun, 240.0, 11.0, 0.05),
         viz("Sun, camera still", sun, 240.0, 11.0, 0.0),
         Stage {
@@ -59,6 +63,7 @@ fn stages() -> Vec<Stage> {
             exposure_ev: Some(3.0),
             mag_limit: 11.0,
             yaw_step: 0.05,
+            preload: false,
         },
     ]
 }
@@ -75,6 +80,7 @@ struct Tour {
     state: Gaia3DState,
     stages: Vec<Stage>,
     frame: usize,
+    viewport: egui::Rect,
     upd_ms: Vec<f64>,
     draw_ms: Vec<f64>,
     all_ms: Vec<f64>,
@@ -98,6 +104,7 @@ impl Tour {
             state,
             stages: stages(),
             frame: 0,
+            viewport: egui::Rect::NOTHING,
             upd_ms: Vec::new(),
             draw_ms: Vec::new(),
             all_ms: Vec::new(),
@@ -108,19 +115,39 @@ impl Tour {
         self.frame >= self.stages.len() * FRAMES_PER_STAGE
     }
 
+    fn start_stage(&mut self) {
+        let st = &self.stages[self.frame / FRAMES_PER_STAGE];
+        let state = &mut self.state;
+        state.camera.target = st.target;
+        state.camera.distance = st.dist;
+        state.camera.pitch = 0.42;
+        state.camera.yaw = -0.78;
+        state.settings.realistic_photometry = st.exposure_ev.is_some();
+        state.settings.exposure_ev = st.exposure_ev.unwrap_or(0.0);
+        state.settings.viz_mag_limit = st.mag_limit;
+        if st.preload {
+            let yaw = state.camera.yaw;
+            for _ in 0..FRAMES_PER_STAGE {
+                state.camera.yaw += st.yaw_step;
+                state.update_visible_cell_streaming(self.viewport, 1.0);
+                while state.disk_loads_pending > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    state.poll_background(1.0);
+                    state.update_visible_cell_streaming(self.viewport, 1.0);
+                }
+            }
+            state.camera.yaw = yaw;
+        }
+    }
+
     fn draw_frame(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: egui::Rect) {
+        self.viewport = rect;
+        if self.frame == 0 {
+            self.start_stage();
+        }
         let now = 1.0 + self.frame as f64 / 60.0;
         let st = &self.stages[self.frame / FRAMES_PER_STAGE];
         let state = &mut self.state;
-        if self.frame % FRAMES_PER_STAGE == 0 {
-            state.camera.target = st.target;
-            state.camera.distance = st.dist;
-            state.camera.pitch = 0.42;
-            state.camera.yaw = -0.78;
-            state.settings.realistic_photometry = st.exposure_ev.is_some();
-            state.settings.exposure_ev = st.exposure_ev.unwrap_or(0.0);
-            state.settings.viz_mag_limit = st.mag_limit;
-        }
         state.camera.yaw += st.yaw_step;
         let start = Instant::now();
         state.poll_background(now);
@@ -143,7 +170,7 @@ impl Tour {
             "{:<20} {:>9} {:>8} | {:>8.2} {:>8.2} | {:>8.2} {:>8.2} | {:>8.2} {:>8.2} {:>8.2}",
             label,
             self.state.last_stats.stars_total,
-            self.state.last_stats.stars_drawn,
+            self.state.star_counter.count_now().unwrap_or(self.state.last_stats.stars_drawn),
             quantile(&mut self.upd_ms, 0.5),
             quantile(&mut self.upd_ms, 1.0),
             quantile(&mut self.draw_ms, 0.5),
@@ -154,6 +181,9 @@ impl Tour {
         );
         for v in [&mut self.upd_ms, &mut self.draw_ms, &mut self.all_ms] {
             v.clear();
+        }
+        if !self.done() {
+            self.start_stage();
         }
     }
 }
@@ -184,6 +214,8 @@ impl eframe::App for WindowBench {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(last) = self.last_frame.replace(Instant::now()).filter(|_| !self.tour.done()) {
             self.tour.end_frame(last.elapsed().as_secs_f64() * 1e3);
+            // Leave out the time to report one stage and prepare the next.
+            self.last_frame = Some(Instant::now());
         }
         if self.tour.done() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -208,7 +240,11 @@ pub fn run_in_window(data_root: &Path, backend: &str) -> Result<()> {
         Box::new(move |cc| {
             let mut tour = Tour::new(&data_root, &backend, Some(cc.egui_ctx.clone()))?;
             tour.state.enable_gpu_stars(cc);
-            println!("GPU star drawing: {}", tour.state.gpu_stars.is_some());
+            tour.state.settings.project_stars_on_gpu = !crate::cpu_stars_requested();
+            match tour.state.cpu_projection_reason() {
+                None => println!("Stars projected on the GPU"),
+                Some(reason) => println!("Stars projected on the CPU: {}", reason),
+            }
             Ok(Box::new(WindowBench { tour, last_frame: None }))
         }),
     )
