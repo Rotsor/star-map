@@ -2881,6 +2881,22 @@ impl Gaia3DState {
         });
     }
 
+    /// Shared continuous spherical streaming/placeholder bubble parameters: `(r_eye, r_pivot, pivot_weight)`.
+    /// Both `update_visible_cell_streaming` and `draw_unloaded_block_placeholders` use this exact envelope
+    /// so every individual `?` fades smoothly to 0 alpha BEFORE its cube can ever exit the candidate set!
+    pub fn streaming_bubble_radii(&self) -> (f64, f64, f64) {
+        let r_eye = 115.0_f64;
+        // Smooth C1 ramp from 1.0 (dist <= 260 pc) down to 0.0 (dist >= 360 pc): no cliff at 320 pc!
+        let t_piv = ((360.0 - self.camera.distance) / (360.0 - 260.0)).clamp(0.0, 1.0);
+        let pivot_weight = t_piv * t_piv * (3.0 - 2.0 * t_piv);
+        let r_pivot = if self.settings.use_focus_cutoff {
+            (self.settings.focus_radius_pc as f64 + CELL_HALF_PC).min(125.0)
+        } else {
+            (self.camera.distance * 0.65).clamp(55.0, 125.0)
+        };
+        (r_eye, r_pivot, pivot_weight)
+    }
+
     /// Track unloaded visible 40 pc voxels every frame (for honest `?` placeholders), load
     /// disk-cached voxels immediately, and politely stream uncached octree batches when online.
     pub fn update_visible_cell_streaming(&mut self, rect: egui::Rect, now: f64) {
@@ -2920,14 +2936,17 @@ impl Gaia3DState {
         let eye = view.eye;
         let pivot = self.camera.target;
 
-        // Visibility threshold: blocks where allsky (G < 8.2) isn't already deep enough from our eye
+        // Candidate magnitude gate is strictly MORE generous than per-glyph fade-to-zero (`+0.35` / `+0.60`),
+        // guaranteeing every `?` has already faded strictly to alpha=0 before its cube leaves the candidate set!
         let vis_lim: f64 = if self.settings.realistic_photometry {
-            self.settings.limiting_mag() as f64 + 0.6
+            self.settings.limiting_mag() as f64 + 0.50
         } else {
-            self.settings.viz_mag_limit as f64
+            self.settings.viz_mag_limit as f64 + 0.70
         };
 
-        // Gather compact candidate grid boxes around both `eye` and `pivot`
+        let (r_eye, r_pivot, pivot_weight) = self.streaming_bubble_radii();
+
+        // Gather integer grid boxes strictly enclosing the smooth spherical bubbles (+ CELL_CIRCUMRADIUS_PC margin)
         let mut candidates: HashSet<CellKey> = HashSet::new();
         let mut add_box = |center: Vec3, radius_pc: f64| {
             let ix0 = ((center.x - radius_pc) / CELL_SIZE_PC).floor() as i32;
@@ -2945,14 +2964,9 @@ impl Gaia3DState {
             }
         };
 
-        add_box(eye, 85.0);
-        if self.camera.distance <= 320.0 {
-            let r_pivot = if self.settings.use_focus_cutoff {
-                (self.settings.focus_radius_pc as f64 + CELL_HALF_PC).min(95.0)
-            } else {
-                (self.camera.distance * 0.60).clamp(45.0, 95.0)
-            };
-            add_box(pivot, r_pivot);
+        add_box(eye, r_eye + CELL_CIRCUMRADIUS_PC);
+        if pivot_weight > 0.001 {
+            add_box(pivot, r_pivot + CELL_CIRCUMRADIUS_PC);
         }
 
         let (min_d, max_d) = if self.settings.use_dist_cutoff {
@@ -2986,12 +3000,19 @@ impl Gaia3DState {
             {
                 continue;
             }
+            let d_eye = center.sub(eye).norm();
+            let d_pivot = center.sub(pivot).norm();
+            // Exact spherical enclosure check (no axis-aligned box pop!)
+            let in_eye_sphere = d_eye <= r_eye + CELL_CIRCUMRADIUS_PC;
+            let in_pivot_sphere = pivot_weight > 0.001 && d_pivot <= r_pivot + CELL_CIRCUMRADIUS_PC;
+            if !in_eye_sphere && !in_pivot_sphere {
+                continue;
+            }
             if !view.sphere_in_frustum(center, CELL_CIRCUMRADIUS_PC) {
                 continue;
             }
 
             let d_sun = center.norm().max(1.0);
-            let d_eye = center.sub(eye).norm();
             let d_cam_min = (d_eye - CELL_CIRCUMRADIUS_PC).max(1.0);
             let m_allsky_from_cam = 8.2 + 5.0 * (d_cam_min / d_sun).log10();
             if m_allsky_from_cam >= vis_lim {
@@ -2999,7 +3020,6 @@ impl Gaia3DState {
             }
 
             let in_flight = self.batches_in_flight.iter().any(|&b| b.contains_cell(cell));
-            let d_pivot = center.sub(pivot).norm();
             let rel = center.sub(eye);
             let fwd_cos = if d_eye > 1e-3 {
                 rel.dot(view.forward) / d_eye
@@ -4369,8 +4389,15 @@ fn hash_unit_f64(seed: u64) -> f64 {
     ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
+#[inline]
+fn smoothstep_desc(outer: f64, inner: f64, x: f64) -> f64 {
+    let t = ((outer - x) / (outer - inner).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Fill unloaded visible 40 pc voxels with deterministic 3D `?` glyphs whose size and brightness
-/// match the apparent magnitude of the missing faint stars (`G >= 8.2`) from the current camera eye.
+/// match the apparent magnitude of the missing faint stars (`G >= 8.2`) from the current camera eye,
+/// modulated by a smooth C1 spherical bubble fade so NO cube ever pops in or out as a block!
 fn draw_unloaded_block_placeholders(
     painter: &egui::Painter,
     view: &View3D,
@@ -4379,7 +4406,7 @@ fn draw_unloaded_block_placeholders(
 ) {
     const SAMPLES_PER_CELL: usize = 6;
     const DM_LEVELS: [f32; SAMPLES_PER_CELL] = [0.15, 0.55, 0.95, 1.35, 1.80, 2.25];
-    const MAX_GLYPHS: usize = 900;
+    const MAX_GLYPHS: usize = 1800;
 
     let settings = &state.settings;
     let realistic = settings.realistic_photometry;
@@ -4390,6 +4417,8 @@ fn draw_unloaded_block_placeholders(
     let max_d = settings.max_dist_pc;
     let use_focus = settings.use_focus_cutoff;
     let focus_r2 = settings.focus_radius_pc * settings.focus_radius_pc;
+    let (r_eye, r_pivot, pivot_weight) = state.streaming_bubble_radii();
+    let eye = view.eye;
     let rect = view.rect.expand(12.0);
 
     let mut drawn = 0usize;
@@ -4410,9 +4439,12 @@ fn draw_unloaded_block_placeholders(
             let ux = 0.10 + 0.80 * hash_unit_f64(s ^ 1);
             let uy = 0.10 + 0.80 * hash_unit_f64(s ^ 2);
             let uz = 0.10 + 0.80 * hash_unit_f64(s ^ 3);
-            let px = (x0 + ux * CELL_SIZE_PC) as f32;
-            let py = (y0 + uy * CELL_SIZE_PC) as f32;
-            let pz = (z0 + uz * CELL_SIZE_PC) as f32;
+            let px64 = x0 + ux * CELL_SIZE_PC;
+            let py64 = y0 + uy * CELL_SIZE_PC;
+            let pz64 = z0 + uz * CELL_SIZE_PC;
+            let px = px64 as f32;
+            let py = py64 as f32;
+            let pz = pz64 as f32;
 
             let d_sun = (px * px + py * py + pz * pz).sqrt();
             if d_sun < 66.7 || (settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d)) {
@@ -4425,6 +4457,20 @@ fn draw_unloaded_block_placeholders(
                 if dx * dx + dy * dy + dz * dz > focus_r2 {
                     continue;
                 }
+            }
+
+            // Smooth C1 spherical envelope around eye & pivot so individual `?` dissolve smoothly to 0
+            // well before their cube leaves the candidate set — zero whole-cube popping!
+            let p_vec = Vec3::new(px64, py64, pz64);
+            let w_eye = smoothstep_desc(r_eye, r_eye * 0.62, p_vec.sub(eye).norm());
+            let w_pivot = if pivot_weight > 0.001 {
+                pivot_weight * smoothstep_desc(r_pivot, r_pivot * 0.62, p_vec.sub(pivot).norm())
+            } else {
+                0.0
+            };
+            let bubble_fade = w_eye.max(w_pivot) as f32;
+            if bubble_fade <= 0.004 {
+                continue;
             }
 
             let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
@@ -4443,22 +4489,30 @@ fn draw_unloaded_block_placeholders(
                 if excess <= 0.0 {
                     continue;
                 }
-                let a = ((1.0 - (-0.42 * excess).exp()) * 215.0).round().clamp(14.0, 215.0) as u8;
+                let a = ((1.0 - (-0.42 * excess).exp()) * bubble_fade * 215.0)
+                    .round()
+                    .clamp(0.0, 215.0) as u8;
                 let px_sz = (7.5 + 1.35 * excess).clamp(7.5, 16.0);
                 (px_sz, a)
             } else {
                 let viz_lim = settings.viz_mag_limit;
                 let vis_fade = ((viz_lim + 0.6 - app_mag) / 2.2).clamp(0.0, 1.0);
-                if vis_fade <= 0.03 {
+                if vis_fade <= 0.004 {
                     continue;
                 }
                 let lum = ((viz_lim + 0.5) - app_mag).clamp(0.2, 13.5);
-                let a = (((0.18 + 0.085 * lum) * brightness).clamp(0.08, 0.85) * vis_fade * 255.0)
+                let a = (((0.18 + 0.085 * lum) * brightness).clamp(0.08, 0.85)
+                    * vis_fade
+                    * bubble_fade
+                    * 255.0)
                     .round()
-                    .clamp(12.0, 220.0) as u8;
+                    .clamp(0.0, 220.0) as u8;
                 let px_sz = (7.2 + 0.72 * lum * size_mult).clamp(7.2, 15.5);
                 (px_sz, a)
             };
+            if alpha_u8 == 0 {
+                continue;
+            }
 
             let col = if is_in_flight {
                 // Actively streaming right now: cool cyan `?`
