@@ -4650,31 +4650,29 @@ fn draw_missing_question_marks(
             break;
         }
         let ((x0, _), (y0, _), (z0, _)) = cell.bounds_pc();
-        let base_seed = ((cell.ix as i64 as u64).wrapping_mul(73856093))
-            ^ ((cell.iy as i64 as u64).wrapping_mul(19349663))
-            ^ ((cell.iz as i64 as u64).wrapping_mul(83492791));
+        let base_seed = splitmix64(
+            splitmix64(
+                splitmix64(cell.ix as i64 as u64)
+                    ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
+            ) ^ (cell.iz as i64 as u64).wrapping_mul(0xbf58476d1ce4e5b9),
+        );
 
-        let sample_count = if only_visible_parts { 27usize } else { WHOLE_DM_LEVELS.len() };
+        // Pure uniform [0, 1)^3 Poisson points (no 3x3x3 lattice and no cube-edge dead-zone corridors!)
+        let sample_count = if only_visible_parts { 18usize } else { WHOLE_DM_LEVELS.len() };
         for k in 0..sample_count {
             if drawn >= MAX_GLYPHS {
                 break;
             }
-            let s = base_seed.wrapping_add((k as u64).wrapping_mul(0x517cc1b727220a95));
-            let (ux, uy, uz, dm) = if only_visible_parts {
-                let gx = (k % 3) as f64;
-                let gy = ((k / 3) % 3) as f64;
-                let gz = (k / 9) as f64;
-                let jx = (gx + 0.18 + 0.64 * hash_unit_f64(s ^ 1)) / 3.0;
-                let jy = (gy + 0.18 + 0.64 * hash_unit_f64(s ^ 2)) / 3.0;
-                let jz = (gz + 0.18 + 0.64 * hash_unit_f64(s ^ 3)) / 3.0;
-                (jx, jy, jz, 0.0_f32)
+            let s = splitmix64(base_seed ^ (k as u64).wrapping_mul(0x517cc1b727220a95));
+            let ux = hash_unit_f64(s.wrapping_add(0x9e3779b97f4a7c15));
+            let uy = hash_unit_f64(s.wrapping_add(0xbf58476d1ce4e5b9));
+            let uz = hash_unit_f64(s.wrapping_add(0x94d049bb133111eb));
+            let dm = if only_visible_parts {
+                // Sample missing-star offset past G=8.2 (skewed gently fainter like real star counts)
+                let u = hash_unit_f64(s.wrapping_add(0x2545f4914f6cdd1d)) as f32;
+                2.2 * u * u
             } else {
-                (
-                    0.10 + 0.80 * hash_unit_f64(s ^ 1),
-                    0.10 + 0.80 * hash_unit_f64(s ^ 2),
-                    0.10 + 0.80 * hash_unit_f64(s ^ 3),
-                    WHOLE_DM_LEVELS[k],
-                )
+                WHOLE_DM_LEVELS[k]
             };
             let px64 = x0 + ux * CELL_SIZE_PC;
             let py64 = y0 + uy * CELL_SIZE_PC;
@@ -4810,15 +4808,18 @@ fn draw_missing_fog_of_war(
     let mut mesh = egui::Mesh::with_texture(sprite_id);
     for &(cell, is_in_flight) in state.unloaded_visible_cells.iter().take(MAX_CELLS) {
         let ((x0, _), (y0, _), (z0, _)) = cell.bounds_pc();
-        let base_seed = ((cell.ix as i64 as u64).wrapping_mul(73856093))
-            ^ ((cell.iy as i64 as u64).wrapping_mul(19349663))
-            ^ ((cell.iz as i64 as u64).wrapping_mul(83492791));
+        let base_seed = splitmix64(
+            splitmix64(
+                splitmix64(cell.ix as i64 as u64)
+                    ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
+            ) ^ (cell.iz as i64 as u64).wrapping_mul(0xbf58476d1ce4e5b9),
+        );
 
         for k in 0..PUFFS_PER_CELL {
-            let s = base_seed.wrapping_add((k as u64).wrapping_mul(0x94d049bb133111eb));
-            let ux = 0.22 + 0.56 * hash_unit_f64(s ^ 11);
-            let uy = 0.22 + 0.56 * hash_unit_f64(s ^ 22);
-            let uz = 0.22 + 0.56 * hash_unit_f64(s ^ 33);
+            let s = splitmix64(base_seed ^ (k as u64).wrapping_mul(0x94d049bb133111eb));
+            let ux = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0x9e3779b97f4a7c15));
+            let uy = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0xbf58476d1ce4e5b9));
+            let uz = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0x94d049bb133111eb));
             let px64 = x0 + ux * CELL_SIZE_PC;
             let py64 = y0 + uy * CELL_SIZE_PC;
             let pz64 = z0 + uz * CELL_SIZE_PC;
