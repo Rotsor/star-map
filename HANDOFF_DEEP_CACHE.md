@@ -27,7 +27,8 @@ In total the map can load 38 of 193 million stars. All of them would take about 
 - **Drop the `G < 15.2` limit entirely.** Do not replace it with a fainter one. A box is defined by its place and its absolute magnitude range.
 - **Keep `G ≥ 8.2`** (brighter stars come from the base catalog) **and `parallax_over_error > 5`**, which becomes the only real edge of the data.
 - **Add tiers for dwarfs**: 7 to 8.5, 8.5 to 10, and 10 and fainter without a lower end.
-- **Keep the stars that are already cached visible** until the complete box for their place has arrived.
+- **One box layout for all tiers and shells**, filled from scratch in a new directory (changed on 2026-12-26). Reusing the old cache is not a goal: an empty cache at first start is fine. Do not delete the old folder, though. Deleting it is the user's decision.
+- **Ordinary boxes within 67 pc too** (changed on 2026-12-26), instead of a separate file: the same tiers, selection and `?` marks everywhere. Stars brighter than `G` 8.2 stay in `allsky_g82.bin`, and the Hipparcos stars missing from Gaia stay as they are.
 
 ## Proposed design
 
@@ -49,16 +50,6 @@ Everything in this section is a starting point. Change it if step 1 shows someth
 **Remember large empty regions as one entry.** Without the limit, every tier formally reaches 12,500 pc, where there is nothing for faint tiers. These places must not cost thousands of queries, files or `?`.
 
 **Use a new directory**, such as `hpx_deep/`. Older versions of the app must keep working with the same `data` folder.
-
-### What stays valid
-
-An old box is complete if even its faintest stars pass `G < 15.2` at its far edge. That holds for these shells:
-
-| Tier | 0 | 1 | 2 | 3 | 4 | 5 |
-|---|---|---|---|---|---|---|
-| Complete shells | all | 0–11 | 0–10 | 0–8 | 0–6 | 0–4 |
-
-Use these as they are. All other old boxes are placeholders: draw them until the new box for that place is loaded, and never draw a star twice.
 
 ## Measured (step 1, 2026-12-26)
 
@@ -97,25 +88,30 @@ What follows from this:
 
 **Within 67 pc** there are 133,290 stars with `G ≥ 8.2`. The old file has 21,582 of them.
 
-## Built design, and where it differs from the proposal
+## Design after measuring
 
-- **Shells that are complete in the old cache keep using it**, in the same directory and with the same queries. Their boxes already have a suitable size.
-- **Query size** depends on the shell: order 1 up to 220 pc, where the camera sees nearby dwarfs all around it, order 2 up to 588 pc, order 3 beyond. The new tiers up to 220 pc are fetched together with the old columns, which scan the same patch anyway.
+**Not built yet.** The code in commit `5401525` still follows the first plan: it reuses old boxes, shows them as placeholders, and has a separate file for stars within 67 pc. All of that is to be removed.
+
+- **Shells**: a ball around the Sun out to 20 pc, which is one box per tier, then 20 to 35 pc and 35 to 67 pc. From there on the edges are those of the old cache, because their boxes are about as deep as they are wide. One more shell reaches from 12.5 to 25 kpc.
+- **The key is `(tier, shell, order, ipix, part)`.** The subdivision level follows from the order: `2^(order − 1)` parts per shell.
 - **Boxes adapt to the number of stars.** The proposal fixed the box size per tier. Instead, a query's result is halved in all three directions only while a box has more than 4,000 stars and is larger than the size to aim for. Sparse and empty regions stay one file, dense ones get small boxes, and no separate list of empty regions is needed.
-- **`?` marks and requests** use the size to aim for, wherever nothing is downloaded.
-- **The key is `(tier, shell, order, ipix, part)`.** The subdivision level follows from the order: `2^(order − 1)` parts per shell, which keeps boxes about as deep as they are wide.
+- **Size to aim for**, in pc for tiers 0 to 8: 2,800, 1,400, 690, 350, 175, 90, 80, 50, 50. `?` marks and requests use it wherever nothing is downloaded.
+- **Query size depends on tier and shell**, since a box cannot be larger than its download patch:
+  - Up to 67 pc: one query for the whole sky and all tiers.
+  - Patches of 29° (order 1): tiers 0 to 2 at all distances, tier 3 up to 1,667 pc, tier 4 up to 833 pc, tier 5 up to 588 pc, and the dwarf tiers up to 220 pc.
+  - Patches of 15° (order 2): dwarf tiers from 220 to 588 pc.
+  - Patches of 7° (order 3): everything else.
+- **What this means for tiers 0 to 3**: they reach the size to aim for far from the Sun. Near the Sun their boxes stay smaller, because shells and patches narrow towards it. Tier 3 beyond 1,667 pc gets boxes of about 265 pc instead of 350 pc.
 - **Tiers end where Gaia cannot have good distances**, from the errors above with a safety factor of 2. Beyond that there are no queries, files or `?`.
-- **One more shell**, 12.5 to 25 kpc.
-- **Old boxes are placeholders piece by piece.** Each missing new box shows exactly the old stars within its own bounds, so nothing is drawn twice or lost when only some of the new boxes have arrived. If no star with `G ≥ 15.2` could be bright enough from the camera, the old stars are all there is to see, and nothing is requested.
-- **Stars within 67 pc** are one new file, `local_67pc.bin`: 5.5 MB is not worth splitting.
+- **`local_65pc.bin`** is not loaded for the new boxes. The older Cartesian backends have no stars of their own within 67 pc, so they should keep loading it.
 
 ## Steps
 
 1. **Measure before designing.** Time live ESA queries for patches of order 2 to 6 with limited distance and tiers, once towards the Galactic centre, once in the plane away from it, once at a pole. Record seconds, rows and rows per second. ESA runs 4 queries at a time for anonymous users, 5 when signed in. From this, choose the query size so that a new view fills in reasonable time, and write the numbers into this file.
 2. **Keys, geometry and index** for the new boxes: the bounding box, nearest distance and brightest possible magnitude must stay strict bounds. Port the existing property tests (`test_hpx_frustum_*`).
 3. **Download**: planning, cutting, saving, and the row limit. A truncated result must never be saved as complete.
-4. **Loading and drawing**: visible set, placeholders, `?` marks. The `?` marks sample `TIERED_MAX_G` in two places in `src/gaia3d.rs`; remove that there.
-5. **Stars within 67 pc.** `local_65pc.bin` has an Earth-based limit too, `G < 12.5`, so nearby dwarfs are missing. Drop that limit. This is probably around 100,000 stars: count them first, then decide between one file and boxes.
+4. **Loading and drawing**: visible set, `?` marks. The `?` marks sample `TIERED_MAX_G` in two places in `src/gaia3d.rs`; remove that there.
+5. **Stars within 67 pc.** Cut them into ordinary boxes from one query for the whole sky (133,290 stars). The bounds of the round box must be strict too, also with the camera inside it. No star may be drawn both from a box and from a base catalog.
 6. **`Faintest Star` slider**: `NIGHT_MAG_LIMITS` is derived from `TIERED_MAX_G`. Give it a maximum of its own. Keep 14.7 unless measurements show that more is affordable.
 7. **Say where the data ends.** Beyond about 3,000 pc, Gaia has few Sun-like stars with good distances. Propose to the user how to show that; do not build it without asking.
 8. **Docs**: update `CACHE_3D.md` and the README.
@@ -123,8 +119,8 @@ What follows from this:
 ## Checks
 
 - **Complete:** for several boxes, compare with one direct query for the same place and magnitude range, star by star.
-- **Nothing twice:** no `source_id` drawn twice in any view, also while placeholders are being replaced.
-- **Nothing lost:** every star shown before is still shown, in the views of `--verify-gpu-stars`.
+- **Nothing twice:** no `source_id` drawn twice in any view.
+- **Nothing lost:** once downloaded, a view shows at least every star the old version showed there, in the views of `--verify-gpu-stars`.
 - **Honest `?`:** at a place 2,000 pc from the Sun with an empty cache, `?` appears, and disappears once loaded.
 - **Speed:** compare `--bench-3d-window` before and after on the same machine load, alternating both programs. Add a stage about 2,000 pc from the Sun. Measure startup with 100,000 box files, because the index reads the directory.
 - **Fill time:** extend `--bench-populate` with that distant view.
