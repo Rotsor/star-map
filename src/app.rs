@@ -1104,7 +1104,7 @@ impl StarMapApp {
                     self.gaia3d.rebuild_flat_stars();
                 }
                 ui.toggle_value(&mut self.gaia3d.settings.stream_visible_cells, "Live 3D Stream")
-                    .on_hover_text("Lazily stream & permanently cache 40 pc Gaia DR3 3D voxels visible around the camera (up to 4 concurrent TAP workers)");
+                    .on_hover_text("Lazily stream & permanently cache 40 pc Gaia DR3 voxels in adaptive octree batches (1×1×1, 2×2×2 = 8 cells, or 4×4×4 = 64 cells per ESA TAP query)");
             });
         });
 
@@ -1219,8 +1219,18 @@ impl StarMapApp {
                     {
                         self.gaia3d.retry_failed();
                     }
-                    if !self.gaia3d.cell_queue.is_empty() && ui.small_button("Pause Q").clicked() {
-                        self.gaia3d.clear_cell_queue();
+                    let pause_lbl = if self.gaia3d.settings.stream_visible_cells {
+                        "⏸ Pause"
+                    } else {
+                        "▶ Resume"
+                    };
+                    if ui
+                        .small_button(pause_lbl)
+                        .on_hover_text("Pause or resume automatic 3D Gaia voxel streaming")
+                        .clicked()
+                    {
+                        self.gaia3d.settings.stream_visible_cells =
+                            !self.gaia3d.settings.stream_visible_cells;
                     }
                 });
             });
@@ -1237,37 +1247,42 @@ impl StarMapApp {
                 .size(10.0)
                 .color(egui::Color32::from_rgb(155, 175, 200)),
             );
-            let active_cells = self.gaia3d.cells_in_flight.len();
-            let cell_status = if active_cells > 0 {
+            let active_batches = self.gaia3d.batches_in_flight.len();
+            let active_leaves = self.gaia3d.in_flight_leaf_cells();
+            let cell_status = if active_batches > 0 {
                 format!(
-                    "⏳ Streaming {}/4 cells • {} queued • {} loaded ({} disk / {} net)",
-                    active_cells,
+                    "⏳ {}/4 batches ({} cells) • {} rem • {} loaded ({} disk / {} net in {} req)",
+                    active_batches,
+                    active_leaves,
                     self.gaia3d.cell_queue.len(),
                     self.gaia3d.cells_loaded_count,
                     self.gaia3d.cells_disk_hits,
                     self.gaia3d.cells_net_fetched,
+                    self.gaia3d.batches_net_fetched,
                 )
             } else if !self.gaia3d.cell_queue.is_empty() {
                 format!(
-                    "⏳ {} visible 3D cells queued • {} loaded ({} disk / {} net)",
+                    "⏳ {} visible cells rem • {} loaded ({} disk / {} net in {} req)",
                     self.gaia3d.cell_queue.len(),
                     self.gaia3d.cells_loaded_count,
                     self.gaia3d.cells_disk_hits,
                     self.gaia3d.cells_net_fetched,
+                    self.gaia3d.batches_net_fetched,
                 )
             } else {
                 format!(
-                    "3D Voxel Cache (40 pc): {} loaded ({} disk / {} net)",
+                    "3D Octree Cache (40 pc): {} loaded ({} disk / {} net in {} req)",
                     self.gaia3d.cells_loaded_count,
                     self.gaia3d.cells_disk_hits,
                     self.gaia3d.cells_net_fetched,
+                    self.gaia3d.batches_net_fetched,
                 )
             };
             ui.label(
                 egui::RichText::new(cell_status)
                     .monospace()
                     .size(9.5)
-                    .color(if active_cells > 0 {
+                    .color(if active_batches > 0 {
                         egui::Color32::from_rgb(120, 225, 255)
                     } else {
                         egui::Color32::from_rgb(135, 195, 165)
@@ -2581,17 +2596,19 @@ impl eframe::App for StarMapApp {
                             .size(11.0)
                             .color(egui::Color32::from_rgb(255, 212, 118)),
                         );
-                        let active_cells = self.gaia3d.cells_in_flight.len();
-                        if active_cells > 0
+                        let active_batches = self.gaia3d.batches_in_flight.len();
+                        let active_leaves = self.gaia3d.in_flight_leaf_cells();
+                        if active_batches > 0
                             || !self.gaia3d.cell_queue.is_empty()
                             || self.gaia3d.cells_loaded_count > 0
                         {
                             ui.separator();
-                            let (txt, col) = if active_cells > 0 {
+                            let (txt, col) = if active_batches > 0 {
                                 (
                                     format!(
-                                        "⏳ 3D Stream: {}/4 act / {} q ({} cached)",
-                                        active_cells,
+                                        "⏳ 3D Octree: {}/4 req ({} cells) / {} rem • {} cached",
+                                        active_batches,
+                                        active_leaves,
                                         self.gaia3d.cell_queue.len(),
                                         self.gaia3d.cells_loaded_count
                                     ),
@@ -2600,7 +2617,7 @@ impl eframe::App for StarMapApp {
                             } else if !self.gaia3d.cell_queue.is_empty() {
                                 (
                                     format!(
-                                        "⏳ 3D Stream: {} q ({} cached)",
+                                        "⏳ 3D Octree: {} rem • {} cached",
                                         self.gaia3d.cell_queue.len(),
                                         self.gaia3d.cells_loaded_count
                                     ),

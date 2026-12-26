@@ -62,7 +62,6 @@ pub struct CellTapQuery {
 }
 
 impl CellKey {
-    #[allow(dead_code)]
     #[inline]
     pub fn from_pos(p: Vec3) -> Self {
         Self {
@@ -89,6 +88,7 @@ impl CellKey {
         )
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn contains_star(self, s: &Star3D) -> bool {
         let ((x0, x1), (y0, y1), (z0, z1)) = self.bounds_pc();
@@ -181,11 +181,257 @@ impl CellKey {
             max_plx,
             min_g: 8.2,
             max_g,
-            max_rows: 12000,
+            max_rows: 15000,
             d_near_pc: d_near,
             d_far_pc: d_far,
         })
     }
+}
+
+/// Power-of-two octree-aligned super-block of `span × span × span` leaf `CellKey` voxels
+/// (`span = 1` → 40 pc / 1 cell, `span = 2` → 80 pc / 8 cells, `span = 4` → 160 pc / 64 cells).
+/// Fetches an entire subtree in a single ESA Gaia Q3C TAP query and splits into leaf disk caches!
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BatchKey {
+    pub bx: i32,
+    pub by: i32,
+    pub bz: i32,
+    pub span: i32,
+}
+
+impl BatchKey {
+    #[inline]
+    pub fn enclosing(cell: CellKey, span: i32) -> Self {
+        debug_assert!(span == 1 || span == 2 || span == 4);
+        Self {
+            bx: cell.ix.div_euclid(span) * span,
+            by: cell.iy.div_euclid(span) * span,
+            bz: cell.iz.div_euclid(span) * span,
+            span,
+        }
+    }
+
+    #[inline]
+    pub fn contains_cell(self, cell: CellKey) -> bool {
+        cell.ix >= self.bx
+            && cell.ix < self.bx + self.span
+            && cell.iy >= self.by
+            && cell.iy < self.by + self.span
+            && cell.iz >= self.bz
+            && cell.iz < self.bz + self.span
+    }
+
+    #[inline]
+    pub fn overlaps(self, other: BatchKey) -> bool {
+        self.bx < other.bx + other.span
+            && other.bx < self.bx + self.span
+            && self.by < other.by + other.span
+            && other.by < self.by + self.span
+            && self.bz < other.bz + other.span
+            && other.bz < self.bz + self.span
+    }
+
+    #[inline]
+    pub fn bounds_pc(self) -> ((f64, f64), (f64, f64), (f64, f64)) {
+        let s = self.span as f64 * CELL_SIZE_PC;
+        let x0 = self.bx as f64 * CELL_SIZE_PC;
+        let y0 = self.by as f64 * CELL_SIZE_PC;
+        let z0 = self.bz as f64 * CELL_SIZE_PC;
+        ((x0, x0 + s), (y0, y0 + s), (z0, z0 + s))
+    }
+
+    #[inline]
+    pub fn center_pc(self) -> Vec3 {
+        let half = 0.5 * self.span as f64;
+        Vec3::new(
+            (self.bx as f64 + half) * CELL_SIZE_PC,
+            (self.by as f64 + half) * CELL_SIZE_PC,
+            (self.bz as f64 + half) * CELL_SIZE_PC,
+        )
+    }
+
+    pub fn child_cells(self) -> Vec<CellKey> {
+        let mut out = Vec::with_capacity((self.span * self.span * self.span) as usize);
+        for dx in 0..self.span {
+            for dy in 0..self.span {
+                for dz in 0..self.span {
+                    out.push(CellKey {
+                        ix: self.bx + dx,
+                        iy: self.by + dy,
+                        iz: self.bz + dz,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn display_label(self) -> String {
+        format!(
+            "{}×{}×{} batch ({},{},{})",
+            self.span, self.span, self.span, self.bx, self.by, self.bz
+        )
+    }
+
+    /// Exact bounding ICRS sky cone + parallax shell + adaptive G-mag ceiling enclosing
+    /// all `span³` child 40 pc voxels, with geometric guardrails near the Solar System.
+    pub fn tap_bounding_query(self) -> Option<CellTapQuery> {
+        if self.span == 1 {
+            return CellKey {
+                ix: self.bx,
+                iy: self.by,
+                iz: self.bz,
+            }
+            .tap_bounding_query();
+        }
+        let c = self.center_pc();
+        let d_center = c.norm();
+        if d_center > CELL_MAX_CENTER_DIST_PC {
+            return None;
+        }
+        let ((x0, x1), (y0, y1), (z0, z1)) = self.bounds_pc();
+        let cx_near = 0.0_f64.clamp(x0, x1);
+        let cy_near = 0.0_f64.clamp(y0, y1);
+        let cz_near = 0.0_f64.clamp(z0, z1);
+        let d_near_raw = (cx_near * cx_near + cy_near * cy_near + cz_near * cz_near).sqrt();
+
+        // Keep multi-cell super-blocks safely away from the Solar System origin so cones stay tight
+        let (min_d_near, max_rad_deg, max_rows) = match self.span {
+            2 => (72.0, 28.0, 60_000),
+            4 => (180.0, 24.0, 180_000),
+            _ => return None,
+        };
+        if d_near_raw < min_d_near {
+            return None;
+        }
+
+        let u_c = c.normalize();
+        let mut min_dot = 1.0_f64;
+        let mut d_far = 0.0_f64;
+        for &x in &[x0, x1] {
+            for &y in &[y0, y1] {
+                for &z in &[z0, z1] {
+                    let p = Vec3::new(x, y, z);
+                    let dn = p.norm();
+                    if dn > d_far {
+                        d_far = dn;
+                    }
+                    if dn > 1e-6 {
+                        let dot = p.scale(1.0 / dn).dot(u_c);
+                        if dot < min_dot {
+                            min_dot = dot;
+                        }
+                    }
+                }
+            }
+        }
+
+        let radius_deg = min_dot.clamp(-1.0, 1.0).acos().to_degrees() + 0.15;
+        if radius_deg > max_rad_deg {
+            return None;
+        }
+        let d_near = d_near_raw.max(66.67);
+        let (ra_deg, dec_deg) = vec_to_radec_deg(galactic_to_icrs(u_c));
+        let min_plx = (1000.0 / (d_far + 0.5)).max(0.4);
+        let max_plx = (1000.0 / (d_near - 0.5).max(1.0)).min(15.0);
+        if max_plx <= min_plx {
+            return None;
+        }
+        let max_g = (6.5 + 5.0 * d_far.log10() - 5.0).clamp(10.5, 15.2) as f32;
+        Some(CellTapQuery {
+            ra_deg,
+            dec_deg,
+            radius_deg,
+            min_plx,
+            max_plx,
+            min_g: 8.2,
+            max_g,
+            max_rows,
+            d_near_pc: d_near,
+            d_far_pc: d_far,
+        })
+    }
+
+    /// Partition raw stars into exact non-overlapping child `CellKey` buckets (discarding outside-box cone stars).
+    pub fn partition_stars(self, stars: Vec<Star3D>) -> Vec<(CellKey, Vec<Star3D>)> {
+        let children = self.child_cells();
+        let mut buckets: HashMap<CellKey, Vec<Star3D>> =
+            children.iter().map(|&c| (c, Vec::new())).collect();
+        for s in stars {
+            let ck = CellKey::from_pos(s.pos());
+            if let Some(v) = buckets.get_mut(&ck) {
+                v.push(s);
+            }
+        }
+        children
+            .into_iter()
+            .map(|c| {
+                let v = buckets.remove(&c).unwrap_or_default();
+                (c, v)
+            })
+            .collect()
+    }
+}
+
+enum BatchOutcome {
+    /// Successfully fetched and partitioned into all `span³` leaf `CellKey` buckets (and cached to disk).
+    Populated(Vec<(CellKey, Vec<Star3D>)>),
+    /// Query hit the `TOP N` row ceiling on a multi-cell batch; split to `span / 2` without caching partial data.
+    TruncatedNeedsSplit,
+}
+
+struct BatchFetchMsg {
+    batch: BatchKey,
+    result: Result<BatchOutcome, String>,
+}
+
+/// Fetch an octree super-block (`1×1×1`, `2×2×2`, or `4×4×4` of 40 pc voxels) in a SINGLE ESA Gaia TAP query,
+/// detect `TOP N` truncation losslessly, partition into exact 40 pc leaf cells, and persist all leaves to disk.
+fn fetch_spatial_batch(cache_dir: &Path, batch: BatchKey) -> Result<BatchOutcome> {
+    let Some(q) = batch.tap_bounding_query() else {
+        return Ok(BatchOutcome::Populated(Vec::new()));
+    };
+
+    let timeout_secs = if batch.span >= 4 { 65 } else { 45 };
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent("RomanStarMapExplorer/0.2")
+        .build()?;
+
+    let q_esa = format!(
+        "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3})) AND parallax >= {:.4} AND parallax < {:.4} AND parallax_over_error > 5 AND phot_g_mean_mag >= {:.2} AND phot_g_mean_mag < {:.2}",
+        q.max_rows, q.ra_deg, q.dec_deg, q.radius_deg, q.min_plx, q.max_plx, q.min_g, q.max_g
+    );
+
+    // ESA Q3C spatial index ONLY (IRSA times out on spatial CONTAINS cones, stalling worker slots for 75s!).
+    // Retry twice with polite backoff on transient ESA 503s.
+    let csv = run_tap_query(&client, ESA_TAP_URL, &q_esa)
+        .or_else(|_| {
+            std::thread::sleep(Duration::from_millis(1500));
+            run_tap_query(&client, ESA_TAP_URL, &q_esa)
+        })
+        .or_else(|_| {
+            std::thread::sleep(Duration::from_millis(3000));
+            run_tap_query(&client, ESA_TAP_URL, &q_esa)
+        })?;
+
+    let raw_rows = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
+    if batch.span > 1 && raw_rows >= q.max_rows {
+        return Ok(BatchOutcome::TruncatedNeedsSplit);
+    }
+
+    let stars = parse_gaia_csv(&csv, LAYER_CELL);
+    let partitioned = batch.partition_stars(stars);
+
+    // Persist every valid leaf cell to `data/gaia3d/cells/c40_{ix}_{iy}_{iz}.bin` (without clobbering existing files)
+    for (cell, leaf_stars) in &partitioned {
+        let p = cache_dir.join(cell.cache_rel_path());
+        if !p.exists() {
+            let _ = save_stars_cache(&p, leaf_stars);
+        }
+    }
+    Ok(BatchOutcome::Populated(partitioned))
 }
 
 /// Single 3D star in heliocentric Galactic Cartesian coordinates (parsecs).
@@ -1409,7 +1655,6 @@ pub enum CatalogJobKind {
         dec_deg: f64,
         spec: DeepConeSpec,
     },
-    SpatialCell(CellKey),
 }
 
 impl CatalogJobKind {
@@ -1419,7 +1664,6 @@ impl CatalogJobKind {
             CatalogJobKind::SolarNeighborhood => "local_65pc.bin".to_string(),
             CatalogJobKind::HipparcosBright => "hipparcos_bright.bin".to_string(),
             CatalogJobKind::ClusterCone { id, .. } => format!("cone_{}.bin", id),
-            CatalogJobKind::SpatialCell(cell) => cell.cache_rel_path(),
         }
     }
 
@@ -1429,7 +1673,6 @@ impl CatalogJobKind {
             CatalogJobKind::SolarNeighborhood => "Solar Neighborhood (< 67 pc)".to_string(),
             CatalogJobKind::HipparcosBright => "Hipparcos Bright Stars (V < 5.0)".to_string(),
             CatalogJobKind::ClusterCone { label, .. } => format!("Deep Cone: {}", label),
-            CatalogJobKind::SpatialCell(c) => format!("3D Cell ({}, {}, {})", c.ix, c.iy, c.iz),
         }
     }
 
@@ -1439,7 +1682,6 @@ impl CatalogJobKind {
             CatalogJobKind::SolarNeighborhood => LAYER_LOCAL,
             CatalogJobKind::HipparcosBright => LAYER_CURATED,
             CatalogJobKind::ClusterCone { .. } => LAYER_CONE,
-            CatalogJobKind::SpatialCell(_) => LAYER_CELL,
         }
     }
 }
@@ -1447,10 +1689,9 @@ impl CatalogJobKind {
 /// Fetch a Gaia DR3 or Hipparcos dataset synchronously (with binary cache + TAP fallback).
 pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Result<Vec<Star3D>> {
     let cache_path = cache_dir.join(job.cache_filename());
-    let allow_empty_cache = matches!(job, CatalogJobKind::SpatialCell(_));
     if cache_path.exists() {
         if let Ok(stars) = load_stars_cache(&cache_path) {
-            if allow_empty_cache || !stars.is_empty() {
+            if !stars.is_empty() {
                 return Ok(stars);
             }
         }
@@ -1517,39 +1758,9 @@ pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Resul
                 })
                 .or_else(|_| run_tap_query(&client, IRSA_TAP_URL, &q_irsa))?
         }
-        CatalogJobKind::SpatialCell(cell) => {
-            let Some(q) = cell.tap_bounding_query() else {
-                let _ = save_stars_cache(&cache_path, &[]);
-                return Ok(Vec::new());
-            };
-            let q_esa = format!(
-                "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3})) AND parallax >= {:.4} AND parallax < {:.4} AND parallax_over_error > 5 AND phot_g_mean_mag >= {:.2} AND phot_g_mean_mag < {:.2}",
-                q.max_rows, q.ra_deg, q.dec_deg, q.radius_deg, q.min_plx, q.max_plx, q.min_g, q.max_g
-            );
-            let q_irsa = format!(
-                "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3}))=1 AND parallax >= {:.4} AND parallax < {:.4} AND parallax_over_error > 5 AND phot_g_mean_mag >= {:.2} AND phot_g_mean_mag < {:.2}",
-                q.max_rows, q.ra_deg, q.dec_deg, q.radius_deg, q.min_plx, q.max_plx, q.min_g, q.max_g
-            );
-            run_tap_query(&client, ESA_TAP_URL, &q_esa)
-                .or_else(|_| {
-                    std::thread::sleep(Duration::from_millis(1500));
-                    run_tap_query(&client, ESA_TAP_URL, &q_esa)
-                })
-                .or_else(|_| {
-                    std::thread::sleep(Duration::from_millis(3000));
-                    run_tap_query(&client, ESA_TAP_URL, &q_esa)
-                })
-                .or_else(|_| run_tap_query(&client, IRSA_TAP_URL, &q_irsa))?
-        }
     };
 
-    let mut stars = parse_gaia_csv(&csv, job.layer_tag());
-    if let CatalogJobKind::SpatialCell(cell) = job {
-        // Strictly clip bounding-cone stars to the exact 40 pc Galactic Cartesian cube (zero neighbor overlap!)
-        stars.retain(|s| cell.contains_star(s));
-        let _ = save_stars_cache(&cache_path, &stars);
-        return Ok(stars);
-    }
+    let stars = parse_gaia_csv(&csv, job.layer_tag());
     if stars.is_empty() {
         return Err(anyhow!("TAP returned 0 valid Gaia DR3 stars for {}", job.display_label()));
     }
@@ -2080,17 +2291,19 @@ pub struct Gaia3DState {
     pub initialized: bool,
     bright_patch_requested: bool,
 
-    // Lazy in-app 3D spatial cell streamer (up to 4 concurrent TAP workers + permanent disk cache)
+    // Lazy in-app 3D octree-subtree batch streamer (up to 4 concurrent ESA TAP workers + permanent leaf cache)
     last_cam_sig: (f64, f64, f64, f64, f64, f64),
     last_cam_move_time: f64,
     pub cell_queue: Vec<CellKey>,
-    pub cells_in_flight: HashSet<CellKey>,
+    pub batches_in_flight: HashSet<BatchKey>,
     last_cell_launch_time: f64,
-    cell_failed_until: HashMap<CellKey, f64>,
+    batch_failed_until: HashMap<BatchKey, f64>,
+    truncated_batches: HashSet<BatchKey>,
     cached_empty_cells: HashSet<CellKey>,
     pub cells_loaded_count: usize,
     pub cells_net_fetched: usize,
     pub cells_disk_hits: usize,
+    pub batches_net_fetched: usize,
 
     pub last_stats: Gaia3DFrameStats,
 
@@ -2100,12 +2313,15 @@ pub struct Gaia3DState {
     hdr_tex: Option<egui::TextureHandle>,
     tx: Sender<FetchResult>,
     rx: Receiver<FetchResult>,
+    batch_tx: Sender<BatchFetchMsg>,
+    batch_rx: Receiver<BatchFetchMsg>,
     egui_ctx: Option<egui::Context>,
 }
 
 impl Gaia3DState {
     pub fn new(data_root: &Path, egui_ctx: Option<egui::Context>) -> Self {
         let (tx, rx) = unbounded();
+        let (batch_tx, batch_rx) = unbounded();
         let landmarks = all_3d_landmarks();
         let constellations = all_constellations();
         let sun_idx = landmarks.iter().position(|l| l.id == "solar_system");
@@ -2132,13 +2348,15 @@ impl Gaia3DState {
             last_cam_sig: (f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0),
             last_cam_move_time: -10.0,
             cell_queue: Vec::new(),
-            cells_in_flight: HashSet::new(),
+            batches_in_flight: HashSet::new(),
             last_cell_launch_time: -10.0,
-            cell_failed_until: HashMap::new(),
+            batch_failed_until: HashMap::new(),
+            truncated_batches: HashSet::new(),
             cached_empty_cells: HashSet::new(),
             cells_loaded_count: 0,
             cells_net_fetched: 0,
             cells_disk_hits: 0,
+            batches_net_fetched: 0,
             last_stats: Gaia3DFrameStats::default(),
             star_sprite: None,
             hdr_buf: Vec::new(),
@@ -2146,6 +2364,8 @@ impl Gaia3DState {
             hdr_tex: None,
             tx,
             rx,
+            batch_tx,
+            batch_rx,
             egui_ctx,
         };
         s.rebuild_flat_stars();
@@ -2209,18 +2429,75 @@ impl Gaia3DState {
 
     pub fn retry_failed(&mut self) {
         self.failed_messages.clear();
-        self.cell_failed_until.clear();
+        self.batch_failed_until.clear();
         self.initialized = false;
         self.ensure_default_loaded();
     }
 
-    /// Clear any pending queued 3D cell downloads (in-flight cell finishes cleanly & caches).
-    pub fn clear_cell_queue(&mut self) {
-        self.cell_queue.clear();
+    /// Total number of 40 pc leaf cells currently being fetched across all in-flight octree batches.
+    pub fn in_flight_leaf_cells(&self) -> usize {
+        self.batches_in_flight
+            .iter()
+            .map(|b| (b.span * b.span * b.span) as usize)
+            .sum()
     }
 
-    /// Lazily load disk-cached 3D voxels immediately and politely stream uncached visible 40 pc
-    /// Gaia DR3 voxels (strictly 1 TAP request at a time with 1.0 s cooldown after camera settles).
+    /// Choose the largest valid octree super-block (`4×4×4` → `2×2×2` → `1×1×1`) enclosing `cell`
+    /// that fits ESA cone guardrails, doesn't overlap in-flight batches, and avoids redundant work.
+    fn choose_batch_for_cell(&self, cell: CellKey, now: f64) -> Option<BatchKey> {
+        for &span in &[4_i32, 2, 1] {
+            let b = BatchKey::enclosing(cell, span);
+            if b.tap_bounding_query().is_none() {
+                continue;
+            }
+            if self.truncated_batches.contains(&b) {
+                continue;
+            }
+            if self.batch_failed_until.get(&b).is_some_and(|&u| now < u) {
+                continue;
+            }
+            if self.batches_in_flight.iter().any(|&inf| inf.overlaps(b)) {
+                continue;
+            }
+            if span > 1 {
+                let mut uncached = 0usize;
+                for child in b.child_cells() {
+                    if self.cached_empty_cells.contains(&child)
+                        || self.datasets.contains_key(&child.dataset_key())
+                    {
+                        continue;
+                    }
+                    if !self.cache_dir.join(child.cache_rel_path()).exists() {
+                        uncached += 1;
+                    }
+                }
+                let min_uncached = if span == 4 { 6 } else { 2 };
+                if uncached < min_uncached {
+                    continue;
+                }
+            }
+            return Some(b);
+        }
+        None
+    }
+
+    fn launch_spatial_batch(&mut self, batch: BatchKey) {
+        self.batches_in_flight.insert(batch);
+        self.failed_messages.remove(&batch.display_label());
+        let cache_dir = self.cache_dir.clone();
+        let tx = self.batch_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let res = fetch_spatial_batch(&cache_dir, batch).map_err(|e| e.to_string());
+            let _ = tx.send(BatchFetchMsg { batch, result: res });
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
+    /// Lazily load disk-cached 40 pc voxels immediately and stream uncached visible regions in
+    /// distance-adaptive octree batches (`1×1×1`, `2×2×2` = 8 cells, or `4×4×4` = 64 cells per ESA TAP query).
     pub fn update_visible_cell_streaming(&mut self, rect: egui::Rect, now: f64) {
         if !self.initialized || !self.settings.stream_visible_cells {
             self.cell_queue.clear();
@@ -2245,10 +2522,9 @@ impl Gaia3DState {
         if moved || self.animation.is_some() {
             self.last_cam_sig = cam_sig;
             self.last_cam_move_time = now;
-            // Drop stale queued cells for old viewpoints (keep any in-flight request to cache cleanly)
             self.cell_queue.clear();
             if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint_after(Duration::from_millis(600));
+                ctx.request_repaint_after(Duration::from_millis(400));
             }
             return;
         }
@@ -2256,7 +2532,7 @@ impl Gaia3DState {
         let idle_s = now - self.last_cam_move_time;
         if idle_s < 0.18 {
             if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint_after(Duration::from_millis(200));
+                ctx.request_repaint_after(Duration::from_millis(180));
             }
             return;
         }
@@ -2272,7 +2548,7 @@ impl Gaia3DState {
             10.6
         };
 
-        // Gather compact candidate grid boxes around both `pivot` (when inspecting a region) and `eye`
+        // Gather compact candidate grid boxes around both `eye` and `pivot`
         let mut candidates: HashSet<CellKey> = HashSet::new();
         let mut add_box = |center: Vec3, radius_pc: f64| {
             let ix0 = ((center.x - radius_pc) / CELL_SIZE_PC).floor() as i32;
@@ -2290,14 +2566,12 @@ impl Gaia3DState {
             }
         };
 
-        // 1. Around camera eye (important for first-person / close-up flying anywhere in the Milky Way)
-        add_box(eye, 95.0);
-        // 2. Around orbit pivot (when orbiting within reasonable inspection range)
+        add_box(eye, 85.0);
         if self.camera.distance <= 320.0 {
             let r_pivot = if self.settings.use_focus_cutoff {
-                (self.settings.focus_radius_pc as f64 + CELL_HALF_PC).min(110.0)
+                (self.settings.focus_radius_pc as f64 + CELL_HALF_PC).min(95.0)
             } else {
-                (self.camera.distance * 0.65).clamp(48.0, 105.0)
+                (self.camera.distance * 0.60).clamp(45.0, 95.0)
             };
             add_box(pivot, r_pivot);
         }
@@ -2308,22 +2582,19 @@ impl Gaia3DState {
 
         let mut ranked: Vec<(f64, CellKey)> = Vec::new();
         for cell in candidates {
-            if self.cached_empty_cells.contains(&cell) || self.cells_in_flight.contains(&cell) {
+            if self.cached_empty_cells.contains(&cell) {
+                continue;
+            }
+            if self.batches_in_flight.iter().any(|&b| b.contains_cell(cell)) {
                 continue;
             }
             let key = cell.dataset_key();
-            if self.datasets.contains_key(&key) || self.loading_keys.contains(&key) {
+            if self.datasets.contains_key(&key) {
                 continue;
-            }
-            if let Some(&until) = self.cell_failed_until.get(&cell) {
-                if now < until {
-                    continue;
-                }
             }
             let Some(q) = cell.tap_bounding_query() else {
                 continue;
             };
-            // Distance cutoff check
             if q.d_far_pc < min_d || q.d_near_pc > max_d {
                 continue;
             }
@@ -2333,7 +2604,6 @@ impl Gaia3DState {
             {
                 continue;
             }
-            // Must actually intersect the camera viewport frustum!
             if !view.sphere_in_frustum(center, CELL_CIRCUMRADIUS_PC) {
                 continue;
             }
@@ -2341,15 +2611,12 @@ impl Gaia3DState {
             let d_sun = center.norm().max(1.0);
             let d_eye = center.sub(eye).norm();
             let d_cam_min = (d_eye - CELL_CIRCUMRADIUS_PC).max(1.0);
-            // Apparent magnitude of the faintest star `allsky_g82` (G=8.2) already covers in this cell:
-            // if allsky is already fainter than `vis_lim` from our camera eye, no extra stars are visible here!
             let m_allsky_from_cam = 8.2 + 5.0 * (d_cam_min / d_sun).log10();
             if m_allsky_from_cam >= vis_lim {
                 continue;
             }
 
             let d_pivot = center.sub(pivot).norm();
-            // Favor cells nearest to our gaze center & orbit pivot
             let rel = center.sub(eye);
             let fwd_cos = if d_eye > 1e-3 {
                 rel.dot(view.forward) / d_eye
@@ -2363,13 +2630,13 @@ impl Gaia3DState {
 
         ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-        // 1) Immediately load any disk-cached visible cells (up to 8/frame for zero UI hitch)
+        // 1) Immediately load any disk-cached visible cells (up to 16/frame for zero UI hitch)
         let mut disk_loaded = 0usize;
         let mut net_needed: Vec<CellKey> = Vec::new();
         for &(_, cell) in &ranked {
             let cache_path = self.cache_dir.join(cell.cache_rel_path());
             if cache_path.exists() {
-                if disk_loaded < 8 {
+                if disk_loaded < 16 {
                     match load_stars_cache(&cache_path) {
                         Ok(stars) => {
                             self.cells_disk_hits += 1;
@@ -2386,30 +2653,40 @@ impl Gaia3DState {
                         }
                     }
                 }
-            } else if net_needed.len() < 16 {
+            } else {
+                // Keep TRUE uncached visible leaf count (no artificial 16-item truncation!)
                 net_needed.push(cell);
             }
         }
         if disk_loaded > 0 {
             self.rebuild_flat_stars();
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
         }
 
         self.cell_queue = net_needed;
 
-        // 2) Polite concurrent TAP fetch: wait >= 0.35s idle, up to 4 in-flight cells, 0.25s launch stagger
-        const MAX_CONCURRENT_CELLS: usize = 4;
-        if !self.cell_queue.is_empty() && self.cells_in_flight.len() < MAX_CONCURRENT_CELLS {
-            if idle_s >= 0.35 && (now - self.last_cell_launch_time) >= 0.25 {
-                let next_cell = self.cell_queue.remove(0);
-                self.cells_in_flight.insert(next_cell);
-                self.last_cell_launch_time = now;
-                let key = next_cell.dataset_key();
-                self.request_job(&key, CatalogJobKind::SpatialCell(next_cell));
-                // Wake up shortly to fill remaining concurrent slots cleanly
-                if !self.cell_queue.is_empty() && self.cells_in_flight.len() < MAX_CONCURRENT_CELLS
-                {
-                    if let Some(ctx) = &self.egui_ctx {
-                        ctx.request_repaint_after(Duration::from_millis(260));
+        // 2) Polite concurrent octree-batch TAP fetch: wait >= 0.35s idle, up to 4 in-flight batches, 0.30s stagger
+        const MAX_CONCURRENT_BATCHES: usize = 4;
+        if !self.cell_queue.is_empty() && self.batches_in_flight.len() < MAX_CONCURRENT_BATCHES {
+            if idle_s >= 0.35 && (now - self.last_cell_launch_time) >= 0.30 {
+                // Pick the highest-priority visible leaf that yields a launchable non-overlapping octree batch
+                let chosen = self
+                    .cell_queue
+                    .iter()
+                    .find_map(|&cell| self.choose_batch_for_cell(cell, now));
+                if let Some(batch) = chosen {
+                    self.last_cell_launch_time = now;
+                    self.launch_spatial_batch(batch);
+                    // Remove covered cells from current queue display immediately
+                    self.cell_queue.retain(|&c| !batch.contains_cell(c));
+                    if !self.cell_queue.is_empty()
+                        && self.batches_in_flight.len() < MAX_CONCURRENT_BATCHES
+                    {
+                        if let Some(ctx) = &self.egui_ctx {
+                            ctx.request_repaint_after(Duration::from_millis(320));
+                        }
                     }
                 }
             } else if let Some(ctx) = &self.egui_ctx {
@@ -2459,33 +2736,53 @@ impl Gaia3DState {
         let mut changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             self.loading_keys.remove(&msg.key);
-            let cell_opt = CellKey::from_dataset_key(&msg.key);
-            if let Some(cell) = cell_opt {
-                self.cells_in_flight.remove(&cell);
-            }
             match msg.result {
                 Ok(stars) => {
                     self.failed_messages.remove(&msg.key);
-                    if let Some(cell) = cell_opt {
+                    self.datasets.insert(msg.key, stars);
+                    changed = true;
+                }
+                Err(e) => {
+                    self.failed_messages
+                        .insert(msg.key, format!("{}: {}", msg.label, e));
+                }
+            }
+        }
+        while let Ok(msg) = self.batch_rx.try_recv() {
+            self.batches_in_flight.remove(&msg.batch);
+            let lbl = msg.batch.display_label();
+            match msg.result {
+                Ok(BatchOutcome::TruncatedNeedsSplit) => {
+                    // Dense region hit TOP N: mark batch so next frame subdivides cleanly to span/2!
+                    self.truncated_batches.insert(msg.batch);
+                    self.failed_messages.remove(&lbl);
+                    if let Some(ctx) = &self.egui_ctx {
+                        ctx.request_repaint();
+                    }
+                }
+                Ok(BatchOutcome::Populated(leaves)) => {
+                    self.failed_messages.remove(&lbl);
+                    self.batches_net_fetched += 1;
+                    for (cell, stars) in leaves {
+                        let key = cell.dataset_key();
+                        if self.datasets.contains_key(&key)
+                            || self.cached_empty_cells.contains(&cell)
+                        {
+                            continue;
+                        }
                         self.cells_net_fetched += 1;
                         self.cells_loaded_count += 1;
                         if stars.is_empty() {
                             self.cached_empty_cells.insert(cell);
                         } else {
-                            self.datasets.insert(msg.key, stars);
+                            self.datasets.insert(key, stars);
                             changed = true;
                         }
-                    } else {
-                        self.datasets.insert(msg.key, stars);
-                        changed = true;
                     }
                 }
                 Err(e) => {
-                    if let Some(cell) = cell_opt {
-                        self.cell_failed_until.insert(cell, now + 60.0);
-                    }
-                    self.failed_messages
-                        .insert(msg.key, format!("{}: {}", msg.label, e));
+                    self.batch_failed_until.insert(msg.batch, now + 45.0);
+                    self.failed_messages.insert(lbl.clone(), format!("{}: {}", lbl, e));
                 }
             }
         }
@@ -4285,5 +4582,93 @@ mod tests {
         st.settings.clip_cones_to_sphere = false;
         st.rebuild_flat_stars();
         assert_eq!(st.stars.iter().filter(|s| s.catalog_id == 900002).count(), 1);
+    }
+
+    #[test]
+    fn test_octree_batch_bounding_cone_partition_and_split() {
+        // 1. Verify 2x2x2 (80 pc) around M7 (~280 pc) and 4x4x4 (160 pc) around M6 (~487 pc)
+        let m7_cell = CellKey::from_pos(Vec3::new(278.4, -20.2, -21.9));
+        let b2 = BatchKey::enclosing(m7_cell, 2);
+        assert!(b2.contains_cell(m7_cell));
+        assert_eq!(b2.child_cells().len(), 8);
+
+        let m6_cell = CellKey::from_pos(Vec3::new(480.0, -35.0, -10.0));
+        let b4 = BatchKey::enclosing(m6_cell, 4);
+        assert!(b4.contains_cell(m6_cell));
+        assert_eq!(b4.child_cells().len(), 64);
+        assert!(b4.overlaps(BatchKey::enclosing(m6_cell, 2)));
+
+        for batch in [b2, b4] {
+            let q = batch
+                .tap_bounding_query()
+                .expect("Outer octree super-block must yield a valid bounding TAP query");
+            let cone_dir = radec_deg_to_vec(q.ra_deg, q.dec_deg);
+            let cos_rad = q.radius_deg.to_radians().cos();
+            let ((x0, x1), (y0, y1), (z0, z1)) = batch.bounds_pc();
+            for ix in 0..=2 {
+                for iy in 0..=2 {
+                    for iz in 0..=2 {
+                        let v = Vec3::new(
+                            x0 + (x1 - x0) * (ix as f64 * 0.5),
+                            y0 + (y1 - y0) * (iy as f64 * 0.5),
+                            z0 + (z1 - z0) * (iz as f64 * 0.5),
+                        );
+                        let d = v.norm();
+                        let icrs_u = galactic_to_icrs(v.normalize()).normalize();
+                        assert!(
+                            icrs_u.dot(cone_dir) >= cos_rad,
+                            "Batch {:?} point {:?} fell outside bounding cone",
+                            batch,
+                            v
+                        );
+                        let plx = 1000.0 / d;
+                        assert!(
+                            plx >= q.min_plx && plx <= q.max_plx,
+                            "Batch {:?} plx={:.4} outside [{:.4}, {:.4}]",
+                            batch,
+                            plx,
+                            q.min_plx,
+                            q.max_plx
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Partitioning puts every interior star in its unique child leaf and drops outside-box stars
+        let mut fake_stars = Vec::new();
+        for (idx, child) in b2.child_cells().into_iter().enumerate() {
+            let c = child.center_pc();
+            let d = c.norm();
+            let (ra, dec) = vec_to_radec_deg(galactic_to_icrs(c.normalize()));
+            fake_stars.push(Star3D::from_icrs(
+                1000 + idx as u64,
+                ra,
+                dec,
+                d,
+                0.02,
+                11.0,
+                0.7,
+                LAYER_CELL,
+            ));
+        }
+        // Add an outside-box star that fell inside the bounding cone
+        let outside = Star3D::from_icrs(9999, 10.0, 20.0, 900.0, 0.05, 12.0, 0.8, LAYER_CELL);
+        fake_stars.push(outside);
+        let partitioned = b2.partition_stars(fake_stars);
+        assert_eq!(partitioned.len(), 8);
+        let kept_total: usize = partitioned.iter().map(|(_, v)| v.len()).sum();
+        assert_eq!(kept_total, 8, "Each of the 8 child leaves should receive its exact 1 star; outside star discarded");
+
+        // 3. Verify truncation fallback automatically steps down 4x4x4 -> 2x2x2 -> 1x1x1
+        let mut st = Gaia3DState::new(Path::new("__nonexistent_test_cache_dir__"), None);
+        let chosen4 = st.choose_batch_for_cell(m6_cell, 10.0).unwrap();
+        assert_eq!(chosen4.span, 4);
+        st.truncated_batches.insert(chosen4);
+        let chosen2 = st.choose_batch_for_cell(m6_cell, 10.0).unwrap();
+        assert_eq!(chosen2.span, 2);
+        st.truncated_batches.insert(chosen2);
+        let chosen1 = st.choose_batch_for_cell(m6_cell, 10.0).unwrap();
+        assert_eq!(chosen1.span, 1);
     }
 }
