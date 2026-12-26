@@ -1,5 +1,5 @@
 use crate::constellations::{all_constellations, Constellation};
-use crate::wcs::{galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, Vec3};
+use crate::wcs::{galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, vec_to_radec_deg, Vec3};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use rayon::prelude::*;
@@ -30,6 +30,162 @@ pub const LAYER_ALLSKY: u8 = 0;
 pub const LAYER_LOCAL: u8 = 1;
 pub const LAYER_CONE: u8 = 2;
 pub const LAYER_CURATED: u8 = 3;
+pub const LAYER_CELL: u8 = 4;
+
+/// 3D spatial voxel grid constants for lazy on-demand Gaia DR3 streaming.
+pub const CELL_SIZE_PC: f64 = 40.0;
+pub const CELL_HALF_PC: f64 = CELL_SIZE_PC * 0.5;
+pub const CELL_CIRCUMRADIUS_PC: f64 = 34.64101615137755; // 20 * sqrt(3)
+pub const CELL_MIN_CENTER_DIST_PC: f64 = 68.0;
+pub const CELL_MAX_CENTER_DIST_PC: f64 = 1500.0;
+
+/// Exact 3D Galactic Cartesian voxel `(ix, iy, iz)` of side `CELL_SIZE_PC` (40 pc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CellKey {
+    pub ix: i32,
+    pub iy: i32,
+    pub iz: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CellTapQuery {
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub radius_deg: f64,
+    pub min_plx: f64,
+    pub max_plx: f64,
+    pub min_g: f32,
+    pub max_g: f32,
+    pub max_rows: usize,
+    pub d_near_pc: f64,
+    pub d_far_pc: f64,
+}
+
+impl CellKey {
+    #[inline]
+    pub fn from_pos(p: Vec3) -> Self {
+        Self {
+            ix: (p.x / CELL_SIZE_PC).floor() as i32,
+            iy: (p.y / CELL_SIZE_PC).floor() as i32,
+            iz: (p.z / CELL_SIZE_PC).floor() as i32,
+        }
+    }
+
+    #[inline]
+    pub fn bounds_pc(self) -> ((f64, f64), (f64, f64), (f64, f64)) {
+        let x0 = self.ix as f64 * CELL_SIZE_PC;
+        let y0 = self.iy as f64 * CELL_SIZE_PC;
+        let z0 = self.iz as f64 * CELL_SIZE_PC;
+        ((x0, x0 + CELL_SIZE_PC), (y0, y0 + CELL_SIZE_PC), (z0, z0 + CELL_SIZE_PC))
+    }
+
+    #[inline]
+    pub fn center_pc(self) -> Vec3 {
+        Vec3::new(
+            (self.ix as f64 + 0.5) * CELL_SIZE_PC,
+            (self.iy as f64 + 0.5) * CELL_SIZE_PC,
+            (self.iz as f64 + 0.5) * CELL_SIZE_PC,
+        )
+    }
+
+    #[inline]
+    pub fn contains_star(self, s: &Star3D) -> bool {
+        let ((x0, x1), (y0, y1), (z0, z1)) = self.bounds_pc();
+        let x = s.x as f64;
+        let y = s.y as f64;
+        let z = s.z as f64;
+        x >= x0 && x < x1 && y >= y0 && y < y1 && z >= z0 && z < z1
+    }
+
+    pub fn dataset_key(self) -> String {
+        format!("cell_{}_{}_{}", self.ix, self.iy, self.iz)
+    }
+
+    pub fn cache_rel_path(self) -> String {
+        format!("cells/c40_{}_{}_{}.bin", self.ix, self.iy, self.iz)
+    }
+
+    pub fn from_dataset_key(key: &str) -> Option<Self> {
+        let rest = key.strip_prefix("cell_")?;
+        let mut parts = rest.split('_');
+        let ix = parts.next()?.parse::<i32>().ok()?;
+        let iy = parts.next()?.parse::<i32>().ok()?;
+        let iz = parts.next()?.parse::<i32>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self { ix, iy, iz })
+    }
+
+    /// Compute the exact bounding ICRS sky cone + parallax slice + adaptive G-mag ceiling
+    /// guaranteed to enclose every point inside this 40 pc Galactic Cartesian cube.
+    pub fn tap_bounding_query(self) -> Option<CellTapQuery> {
+        let c = self.center_pc();
+        let d_center = c.norm();
+        if d_center < CELL_MIN_CENTER_DIST_PC || d_center > CELL_MAX_CENTER_DIST_PC {
+            return None;
+        }
+        let ((x0, x1), (y0, y1), (z0, z1)) = self.bounds_pc();
+        let u_c = c.normalize();
+
+        // Closest point in the axis-aligned cube to the Solar System origin (0,0,0)
+        let cx_near = 0.0_f64.clamp(x0, x1);
+        let cy_near = 0.0_f64.clamp(y0, y1);
+        let cz_near = 0.0_f64.clamp(z0, z1);
+        let d_near_raw = (cx_near * cx_near + cy_near * cy_near + cz_near * cz_near).sqrt();
+
+        // Exact angular radius & far distance across all 8 corners of the cube
+        let mut min_dot = 1.0_f64;
+        let mut d_far = 0.0_f64;
+        for &x in &[x0, x1] {
+            for &y in &[y0, y1] {
+                for &z in &[z0, z1] {
+                    let p = Vec3::new(x, y, z);
+                    let dn = p.norm();
+                    if dn > d_far {
+                        d_far = dn;
+                    }
+                    if dn > 1e-6 {
+                        let dot = p.scale(1.0 / dn).dot(u_c);
+                        if dot < min_dot {
+                            min_dot = dot;
+                        }
+                    }
+                }
+            }
+        }
+        // Keep disjoint from SolarNeighborhood (< 66.67 pc, parallax >= 15.0 mas)
+        let d_near = d_near_raw.max(66.67);
+        if d_far <= d_near + 0.5 {
+            return None;
+        }
+        let radius_deg = min_dot.clamp(-1.0, 1.0).acos().to_degrees() + 0.15;
+        if radius_deg > 35.0 {
+            return None;
+        }
+
+        let (ra_deg, dec_deg) = vec_to_radec_deg(galactic_to_icrs(u_c));
+        let min_plx = (1000.0 / (d_far + 0.5)).max(0.4);
+        let max_plx = (1000.0 / (d_near - 0.5).max(1.0)).min(15.0);
+        if max_plx <= min_plx {
+            return None;
+        }
+        // Complete down to intrinsic M_G = 6.5 (all O/B/A/F/G and early-K stars), capped at G <= 15.2
+        let max_g = (6.5 + 5.0 * d_far.log10() - 5.0).clamp(10.5, 15.2) as f32;
+        Some(CellTapQuery {
+            ra_deg,
+            dec_deg,
+            radius_deg,
+            min_plx,
+            max_plx,
+            min_g: 8.2,
+            max_g,
+            max_rows: 12000,
+            d_near_pc: d_near,
+            d_far_pc: d_far,
+        })
+    }
+}
 
 /// Single 3D star in heliocentric Galactic Cartesian coordinates (parsecs).
 /// `+X` points toward the Galactic Center (l=0°, b=0°),
@@ -1252,6 +1408,7 @@ pub enum CatalogJobKind {
         dec_deg: f64,
         spec: DeepConeSpec,
     },
+    SpatialCell(CellKey),
 }
 
 impl CatalogJobKind {
@@ -1261,6 +1418,7 @@ impl CatalogJobKind {
             CatalogJobKind::SolarNeighborhood => "local_65pc.bin".to_string(),
             CatalogJobKind::HipparcosBright => "hipparcos_bright.bin".to_string(),
             CatalogJobKind::ClusterCone { id, .. } => format!("cone_{}.bin", id),
+            CatalogJobKind::SpatialCell(cell) => cell.cache_rel_path(),
         }
     }
 
@@ -1270,6 +1428,7 @@ impl CatalogJobKind {
             CatalogJobKind::SolarNeighborhood => "Solar Neighborhood (< 67 pc)".to_string(),
             CatalogJobKind::HipparcosBright => "Hipparcos Bright Stars (V < 5.0)".to_string(),
             CatalogJobKind::ClusterCone { label, .. } => format!("Deep Cone: {}", label),
+            CatalogJobKind::SpatialCell(c) => format!("3D Cell ({}, {}, {})", c.ix, c.iy, c.iz),
         }
     }
 
@@ -1279,6 +1438,7 @@ impl CatalogJobKind {
             CatalogJobKind::SolarNeighborhood => LAYER_LOCAL,
             CatalogJobKind::HipparcosBright => LAYER_CURATED,
             CatalogJobKind::ClusterCone { .. } => LAYER_CONE,
+            CatalogJobKind::SpatialCell(_) => LAYER_CELL,
         }
     }
 }
@@ -1286,9 +1446,10 @@ impl CatalogJobKind {
 /// Fetch a Gaia DR3 or Hipparcos dataset synchronously (with binary cache + TAP fallback).
 pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Result<Vec<Star3D>> {
     let cache_path = cache_dir.join(job.cache_filename());
+    let allow_empty_cache = matches!(job, CatalogJobKind::SpatialCell(_));
     if cache_path.exists() {
         if let Ok(stars) = load_stars_cache(&cache_path) {
-            if !stars.is_empty() {
+            if allow_empty_cache || !stars.is_empty() {
                 return Ok(stars);
             }
         }
@@ -1355,9 +1516,39 @@ pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Resul
                 })
                 .or_else(|_| run_tap_query(&client, IRSA_TAP_URL, &q_irsa))?
         }
+        CatalogJobKind::SpatialCell(cell) => {
+            let Some(q) = cell.tap_bounding_query() else {
+                let _ = save_stars_cache(&cache_path, &[]);
+                return Ok(Vec::new());
+            };
+            let q_esa = format!(
+                "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3})) AND parallax >= {:.4} AND parallax < {:.4} AND parallax_over_error > 5 AND phot_g_mean_mag >= {:.2} AND phot_g_mean_mag < {:.2}",
+                q.max_rows, q.ra_deg, q.dec_deg, q.radius_deg, q.min_plx, q.max_plx, q.min_g, q.max_g
+            );
+            let q_irsa = format!(
+                "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3}))=1 AND parallax >= {:.4} AND parallax < {:.4} AND parallax_over_error > 5 AND phot_g_mean_mag >= {:.2} AND phot_g_mean_mag < {:.2}",
+                q.max_rows, q.ra_deg, q.dec_deg, q.radius_deg, q.min_plx, q.max_plx, q.min_g, q.max_g
+            );
+            run_tap_query(&client, ESA_TAP_URL, &q_esa)
+                .or_else(|_| {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    run_tap_query(&client, ESA_TAP_URL, &q_esa)
+                })
+                .or_else(|_| {
+                    std::thread::sleep(Duration::from_millis(3000));
+                    run_tap_query(&client, ESA_TAP_URL, &q_esa)
+                })
+                .or_else(|_| run_tap_query(&client, IRSA_TAP_URL, &q_irsa))?
+        }
     };
 
-    let stars = parse_gaia_csv(&csv, job.layer_tag());
+    let mut stars = parse_gaia_csv(&csv, job.layer_tag());
+    if let CatalogJobKind::SpatialCell(cell) = job {
+        // Strictly clip bounding-cone stars to the exact 40 pc Galactic Cartesian cube (zero neighbor overlap!)
+        stars.retain(|s| cell.contains_star(s));
+        let _ = save_stars_cache(&cache_path, &stars);
+        return Ok(stars);
+    }
     if stars.is_empty() {
         return Err(anyhow!("TAP returned 0 valid Gaia DR3 stars for {}", job.display_label()));
     }
@@ -1514,6 +1705,24 @@ impl View3D {
         let sx = self.center.x + (cx * inv_z) as f32;
         let sy = self.center.y - (cy * inv_z) as f32;
         Some((sx, sy, cz as f32))
+    }
+
+    /// Conservative 3D frustum-vs-sphere intersection test for spatial cell visibility culling.
+    #[inline]
+    pub fn sphere_in_frustum(&self, center: Vec3, radius: f64) -> bool {
+        let rel = center.sub(self.eye);
+        let cz = rel.dot(self.forward);
+        if cz + radius <= 0.05 {
+            return false;
+        }
+        let tan_x = (self.rect.width() as f64 * 0.5) / self.focal_px;
+        let tan_y = (self.rect.height() as f64 * 0.5) / self.focal_px;
+        let sec_x = (1.0 + tan_x * tan_x).sqrt();
+        let sec_y = (1.0 + tan_y * tan_y).sqrt();
+        let cz_pos = cz.max(0.0);
+        let cx = rel.dot(self.right).abs();
+        let cy = rel.dot(self.up).abs();
+        cx <= cz_pos * tan_x + radius * sec_x && cy <= cz_pos * tan_y + radius * sec_y
     }
 
     /// Project a 3D line segment `(a, b)` with exact camera near-plane clipping AND 2D Liang-Barsky
@@ -1745,6 +1954,11 @@ pub struct Gaia3DSettings {
     pub show_cutoff_rings: bool,
     pub show_m7_guide: bool,
     pub include_deep_cones: bool,
+    /// Clip cluster cones (`cone_m7`, `cone_m6`, etc.) to a 3D sphere around each landmark so they
+    /// don't draw long radial flashlight beams across the Galactic plane.
+    pub clip_cones_to_sphere: bool,
+    /// Lazily stream & permanently cache 40 pc Gaia DR3 3D voxels visible around the camera (polite 1-at-a-time TAP).
+    pub stream_visible_cells: bool,
 }
 
 impl Default for Gaia3DSettings {
@@ -1774,6 +1988,8 @@ impl Default for Gaia3DSettings {
             show_cutoff_rings: true,
             show_m7_guide: true,
             include_deep_cones: true,
+            clip_cones_to_sphere: true,
+            stream_visible_cells: true,
         }
     }
 }
@@ -1863,6 +2079,18 @@ pub struct Gaia3DState {
     pub initialized: bool,
     bright_patch_requested: bool,
 
+    // Lazy in-app 3D spatial cell streamer (polite 1-at-a-time TAP + permanent disk cache)
+    last_cam_sig: (f64, f64, f64, f64, f64, f64),
+    last_cam_move_time: f64,
+    pub cell_queue: Vec<CellKey>,
+    pub cell_in_flight: Option<CellKey>,
+    last_cell_finish_time: f64,
+    cell_failed_until: HashMap<CellKey, f64>,
+    cached_empty_cells: HashSet<CellKey>,
+    pub cells_loaded_count: usize,
+    pub cells_net_fetched: usize,
+    pub cells_disk_hits: usize,
+
     pub last_stats: Gaia3DFrameStats,
 
     star_sprite: Option<egui::TextureHandle>,
@@ -1900,6 +2128,16 @@ impl Gaia3DState {
             failed_messages: HashMap::new(),
             initialized: false,
             bright_patch_requested: false,
+            last_cam_sig: (f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0),
+            last_cam_move_time: -10.0,
+            cell_queue: Vec::new(),
+            cell_in_flight: None,
+            last_cell_finish_time: -10.0,
+            cell_failed_until: HashMap::new(),
+            cached_empty_cells: HashSet::new(),
+            cells_loaded_count: 0,
+            cells_net_fetched: 0,
+            cells_disk_hits: 0,
             last_stats: Gaia3DFrameStats::default(),
             star_sprite: None,
             hdr_buf: Vec::new(),
@@ -1970,8 +2208,204 @@ impl Gaia3DState {
 
     pub fn retry_failed(&mut self) {
         self.failed_messages.clear();
+        self.cell_failed_until.clear();
         self.initialized = false;
         self.ensure_default_loaded();
+    }
+
+    /// Clear any pending queued 3D cell downloads (in-flight cell finishes cleanly & caches).
+    pub fn clear_cell_queue(&mut self) {
+        self.cell_queue.clear();
+    }
+
+    /// Lazily load disk-cached 3D voxels immediately and politely stream uncached visible 40 pc
+    /// Gaia DR3 voxels (strictly 1 TAP request at a time with 1.0 s cooldown after camera settles).
+    pub fn update_visible_cell_streaming(&mut self, rect: egui::Rect, now: f64) {
+        if !self.initialized || !self.settings.stream_visible_cells {
+            self.cell_queue.clear();
+            return;
+        }
+
+        let cam_sig = (
+            self.camera.target.x,
+            self.camera.target.y,
+            self.camera.target.z,
+            self.camera.distance,
+            self.camera.yaw,
+            self.camera.pitch,
+        );
+        let moved = self.last_cam_sig.0.is_nan()
+            || (cam_sig.0 - self.last_cam_sig.0).abs() > 0.25
+            || (cam_sig.1 - self.last_cam_sig.1).abs() > 0.25
+            || (cam_sig.2 - self.last_cam_sig.2).abs() > 0.25
+            || (cam_sig.3 - self.last_cam_sig.3).abs() > 0.25
+            || (cam_sig.4 - self.last_cam_sig.4).abs() > 0.005
+            || (cam_sig.5 - self.last_cam_sig.5).abs() > 0.005;
+        if moved || self.animation.is_some() {
+            self.last_cam_sig = cam_sig;
+            self.last_cam_move_time = now;
+            // Drop stale queued cells for old viewpoints (keep any in-flight request to cache cleanly)
+            self.cell_queue.clear();
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint_after(Duration::from_millis(600));
+            }
+            return;
+        }
+
+        let idle_s = now - self.last_cam_move_time;
+        if idle_s < 0.18 {
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+            return;
+        }
+
+        let view = self.camera.build_view(rect);
+        let eye = view.eye;
+        let pivot = self.camera.target;
+
+        // Visibility threshold: stream cells where allsky (G < 8.2) isn't already deep enough from our eye
+        let vis_lim: f64 = if self.settings.realistic_photometry {
+            self.settings.limiting_mag() as f64 + 0.6
+        } else {
+            10.6
+        };
+
+        // Gather compact candidate grid boxes around both `pivot` (when inspecting a region) and `eye`
+        let mut candidates: HashSet<CellKey> = HashSet::new();
+        let mut add_box = |center: Vec3, radius_pc: f64| {
+            let ix0 = ((center.x - radius_pc) / CELL_SIZE_PC).floor() as i32;
+            let ix1 = ((center.x + radius_pc) / CELL_SIZE_PC).floor() as i32;
+            let iy0 = ((center.y - radius_pc) / CELL_SIZE_PC).floor() as i32;
+            let iy1 = ((center.y + radius_pc) / CELL_SIZE_PC).floor() as i32;
+            let iz0 = ((center.z - radius_pc) / CELL_SIZE_PC).floor() as i32;
+            let iz1 = ((center.z + radius_pc) / CELL_SIZE_PC).floor() as i32;
+            for ix in ix0..=ix1 {
+                for iy in iy0..=iy1 {
+                    for iz in iz0..=iz1 {
+                        candidates.insert(CellKey { ix, iy, iz });
+                    }
+                }
+            }
+        };
+
+        // 1. Around camera eye (important for first-person / close-up flying anywhere in the Milky Way)
+        add_box(eye, 95.0);
+        // 2. Around orbit pivot (when orbiting within reasonable inspection range)
+        if self.camera.distance <= 320.0 {
+            let r_pivot = if self.settings.use_focus_cutoff {
+                (self.settings.focus_radius_pc as f64 + CELL_HALF_PC).min(110.0)
+            } else {
+                (self.camera.distance * 0.65).clamp(48.0, 105.0)
+            };
+            add_box(pivot, r_pivot);
+        }
+
+        let min_d = self.settings.min_dist_pc as f64;
+        let max_d = self.settings.max_dist_pc as f64;
+        let focus_r = self.settings.focus_radius_pc as f64;
+
+        let mut ranked: Vec<(f64, CellKey)> = Vec::new();
+        for cell in candidates {
+            if self.cached_empty_cells.contains(&cell) || self.cell_in_flight == Some(cell) {
+                continue;
+            }
+            let key = cell.dataset_key();
+            if self.datasets.contains_key(&key) || self.loading_keys.contains(&key) {
+                continue;
+            }
+            if let Some(&until) = self.cell_failed_until.get(&cell) {
+                if now < until {
+                    continue;
+                }
+            }
+            let Some(q) = cell.tap_bounding_query() else {
+                continue;
+            };
+            // Distance cutoff check
+            if q.d_far_pc < min_d || q.d_near_pc > max_d {
+                continue;
+            }
+            let center = cell.center_pc();
+            if self.settings.use_focus_cutoff
+                && center.sub(pivot).norm() > focus_r + CELL_CIRCUMRADIUS_PC
+            {
+                continue;
+            }
+            // Must actually intersect the camera viewport frustum!
+            if !view.sphere_in_frustum(center, CELL_CIRCUMRADIUS_PC) {
+                continue;
+            }
+
+            let d_sun = center.norm().max(1.0);
+            let d_eye = center.sub(eye).norm();
+            let d_cam_min = (d_eye - CELL_CIRCUMRADIUS_PC).max(1.0);
+            // Apparent magnitude of the faintest star `allsky_g82` (G=8.2) already covers in this cell:
+            // if allsky is already fainter than `vis_lim` from our camera eye, no extra stars are visible here!
+            let m_allsky_from_cam = 8.2 + 5.0 * (d_cam_min / d_sun).log10();
+            if m_allsky_from_cam >= vis_lim {
+                continue;
+            }
+
+            let d_pivot = center.sub(pivot).norm();
+            // Favor cells nearest to our gaze center & orbit pivot
+            let rel = center.sub(eye);
+            let fwd_cos = if d_eye > 1e-3 {
+                rel.dot(view.forward) / d_eye
+            } else {
+                1.0
+            };
+            let center_penalty = (1.0 - fwd_cos.clamp(0.0, 1.0)) * 80.0;
+            let score = d_pivot.min(d_eye) + center_penalty;
+            ranked.push((score, cell));
+        }
+
+        ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        // 1) Immediately load any disk-cached visible cells (up to 8/frame for zero UI hitch)
+        let mut disk_loaded = 0usize;
+        let mut net_needed: Vec<CellKey> = Vec::new();
+        for &(_, cell) in &ranked {
+            let cache_path = self.cache_dir.join(cell.cache_rel_path());
+            if cache_path.exists() {
+                if disk_loaded < 8 {
+                    match load_stars_cache(&cache_path) {
+                        Ok(stars) => {
+                            self.cells_disk_hits += 1;
+                            self.cells_loaded_count += 1;
+                            if stars.is_empty() {
+                                self.cached_empty_cells.insert(cell);
+                            } else {
+                                self.datasets.insert(cell.dataset_key(), stars);
+                            }
+                            disk_loaded += 1;
+                        }
+                        Err(_) => {
+                            net_needed.push(cell);
+                        }
+                    }
+                }
+            } else if net_needed.len() < 12 {
+                net_needed.push(cell);
+            }
+        }
+        if disk_loaded > 0 {
+            self.rebuild_flat_stars();
+        }
+
+        self.cell_queue = net_needed;
+
+        // 2) Polite rate-limited TAP fetch: wait >= 0.55s idle, 1 in-flight cell max, >= 1.0s between queries
+        if !self.cell_queue.is_empty() && self.cell_in_flight.is_none() {
+            if idle_s >= 0.55 && (now - self.last_cell_finish_time) >= 1.0 {
+                let next_cell = self.cell_queue.remove(0);
+                self.cell_in_flight = Some(next_cell);
+                let key = next_cell.dataset_key();
+                self.request_job(&key, CatalogJobKind::SpatialCell(next_cell));
+            } else if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
     }
 
     fn request_job(&mut self, key: &str, job: CatalogJobKind) {
@@ -2011,17 +2445,38 @@ impl Gaia3DState {
         });
     }
 
-    pub fn poll_background(&mut self) -> bool {
+    pub fn poll_background(&mut self, now: f64) -> bool {
         let mut changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             self.loading_keys.remove(&msg.key);
+            let cell_opt = CellKey::from_dataset_key(&msg.key);
+            if let Some(cell) = cell_opt {
+                if self.cell_in_flight == Some(cell) {
+                    self.cell_in_flight = None;
+                }
+                self.last_cell_finish_time = now;
+            }
             match msg.result {
                 Ok(stars) => {
                     self.failed_messages.remove(&msg.key);
-                    self.datasets.insert(msg.key, stars);
-                    changed = true;
+                    if let Some(cell) = cell_opt {
+                        self.cells_net_fetched += 1;
+                        self.cells_loaded_count += 1;
+                        if stars.is_empty() {
+                            self.cached_empty_cells.insert(cell);
+                        } else {
+                            self.datasets.insert(msg.key, stars);
+                            changed = true;
+                        }
+                    } else {
+                        self.datasets.insert(msg.key, stars);
+                        changed = true;
+                    }
                 }
                 Err(e) => {
+                    if let Some(cell) = cell_opt {
+                        self.cell_failed_until.insert(cell, now + 60.0);
+                    }
                     self.failed_messages
                         .insert(msg.key, format!("{}: {}", msg.label, e));
                 }
@@ -2033,23 +2488,78 @@ impl Gaia3DState {
         changed
     }
 
-    fn rebuild_flat_stars(&mut self) {
+    pub fn rebuild_flat_stars(&mut self) {
         let total: usize = self.datasets.values().map(|v| v.len()).sum();
         let has_allsky = self.datasets.contains_key("allsky");
+        let clip_cones = self.settings.clip_cones_to_sphere;
         let mut flat = Vec::with_capacity(total);
-        // Draw fainter / wider layers first, bright Hipparcos supplement last
+        // Track Gaia DR3 64-bit source_ids so overlapping layers (`allsky`, `local`, `cone_*`, `cell_*`)
+        // NEVER double-draw the same star!
+        let mut seen_gaia_ids: HashSet<u64> = HashSet::with_capacity(total.min(200_000));
+
+        // 1. All-Sky & Solar Neighborhood base layers
         for key in ["allsky", "local"] {
             if let Some(v) = self.datasets.get(key) {
-                flat.extend_from_slice(v);
+                for &s in v {
+                    if s.catalog_id == 0 || seen_gaia_ids.insert(s.catalog_id) {
+                        flat.push(s);
+                    }
+                }
             }
         }
-        for (k, v) in &self.datasets {
-            if k.starts_with("cone_") {
-                if has_allsky {
-                    // Avoid double-drawing bright G < 8.2 stars already in AllSkyBright
-                    flat.extend(v.iter().copied().filter(|s| s.g_mag >= 8.2));
-                } else {
-                    flat.extend_from_slice(v);
+
+        // 2. Curated cluster cones (`cone_m7`, `cone_m6`, etc.) — optionally clipped to a 3D sphere
+        // around the landmark to eliminate long radial flashlight beams across the Galactic plane!
+        let mut cone_keys: Vec<&String> = self
+            .datasets
+            .keys()
+            .filter(|k| k.starts_with("cone_"))
+            .collect();
+        cone_keys.sort();
+        for k in cone_keys {
+            let v = &self.datasets[k];
+            let lm_id = k.strip_prefix("cone_").unwrap_or("");
+            let sphere_clip: Option<(Vec3, f64)> = if clip_cones {
+                self.landmarks
+                    .iter()
+                    .find(|l| l.id == lm_id)
+                    .map(|lm| (lm.pos_pc(), (lm.radius_pc * 3.5).max(34.0)))
+            } else {
+                None
+            };
+            for &s in v {
+                if has_allsky && s.g_mag < 8.2 {
+                    continue;
+                }
+                if let Some((c, r)) = sphere_clip {
+                    let dx = s.x as f64 - c.x;
+                    let dy = s.y as f64 - c.y;
+                    let dz = s.z as f64 - c.z;
+                    if dx * dx + dy * dy + dz * dz > r * r {
+                        continue;
+                    }
+                }
+                if s.catalog_id == 0 || seen_gaia_ids.insert(s.catalog_id) {
+                    flat.push(s);
+                }
+            }
+        }
+
+        // 3. Lazily streamed 40 pc 3D spatial cells (`cell_*`), exact-deduplicated by Gaia source_id
+        let mut cell_keys: Vec<&String> = self
+            .datasets
+            .keys()
+            .filter(|k| k.starts_with("cell_"))
+            .collect();
+        cell_keys.sort();
+        for k in cell_keys {
+            let v = &self.datasets[k];
+            for &s in v {
+                if has_allsky && s.g_mag < 8.2 {
+                    continue;
+                }
+                if s.catalog_id == 0 || seen_gaia_ids.insert(s.catalog_id) {
+                    flat.push(s);
                 }
             }
         }
@@ -2739,10 +3249,22 @@ pub fn render_gaia_3d_viewport(
 
             // Physical apparent magnitude as seen from the 3D camera's current eye position!
             let app_mag = star.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
+            // Smoothly fade faint streamed cell/cone stars when zoomed far away so loaded 40 pc voxels
+            // never show sharp cube edges in Data Viz mode (Realistic HDR handles this physically).
+            let vis_fade = if star.layer == LAYER_CELL
+                || (star.layer == LAYER_CONE && !state.settings.use_focus_cutoff)
+            {
+                ((11.6 - app_mag) / 2.2).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if vis_fade <= 0.015 {
+                continue;
+            }
             let [r0, g0, b0] = star.color_rgb;
             let lum = (11.5 - app_mag).clamp(0.2, 13.5);
             let radius = ((0.65 + 0.125 * lum * lum) * size_mult).clamp(1.2, 15.0);
-            let alpha_f = ((0.18 + 0.085 * lum) * brightness).clamp(0.08, 1.0);
+            let alpha_f = ((0.18 + 0.085 * lum) * brightness).clamp(0.08, 1.0) * vis_fade;
             let alpha = (alpha_f * 255.0).round() as u8;
 
             let core_lift = ((lum - 6.0) / 8.0).clamp(0.0, 0.55);
@@ -3667,5 +4189,94 @@ mod tests {
         assert!(rect.expand(4.0).contains(p0));
         assert!(rect.expand(4.0).contains(p1));
         assert!((p0 - p1).length() > 100.0, "Clipped line should span visibly across viewport");
+    }
+
+    #[test]
+    fn test_spatial_cell_bounding_cone_encloses_entire_cube() {
+        // Test cells near 100 pc, M7 (~280 pc), M6 (~487 pc), and 1000 pc
+        let test_positions = [
+            Vec3::new(95.0, 25.0, -15.0),
+            Vec3::new(278.4, -20.2, -21.9), // M7
+            Vec3::new(480.0, -35.0, -10.0), // near M6
+            Vec3::new(0.0, 1000.0, 120.0),
+        ];
+        for p in test_positions {
+            let cell = CellKey::from_pos(p);
+            assert_eq!(CellKey::from_dataset_key(&cell.dataset_key()), Some(cell));
+            let q = cell
+                .tap_bounding_query()
+                .expect("Cell in [68, 1500] pc must yield valid TAP bounding query");
+            let cone_dir = radec_deg_to_vec(q.ra_deg, q.dec_deg);
+            let cos_rad = q.radius_deg.to_radians().cos();
+            let ((x0, x1), (y0, y1), (z0, z1)) = cell.bounds_pc();
+            // Sample 3x3x3 grid across entire cube (all 8 corners, 12 edges, 6 face centers, center)
+            for ix in 0..=2 {
+                for iy in 0..=2 {
+                    for iz in 0..=2 {
+                        let x = x0 + (x1 - x0) * (ix as f64 * 0.5);
+                        let y = y0 + (y1 - y0) * (iy as f64 * 0.5);
+                        let z = z0 + (z1 - z0) * (iz as f64 * 0.5);
+                        let v = Vec3::new(x, y, z);
+                        let d = v.norm();
+                        if d <= 66.7 {
+                            continue;
+                        }
+                        let icrs_u = galactic_to_icrs(v.normalize()).normalize();
+                        let dot = icrs_u.dot(cone_dir);
+                        assert!(
+                            dot >= cos_rad,
+                            "Cube point {:?} outside bounding cone (dot={} < cos={})",
+                            v,
+                            dot,
+                            cos_rad
+                        );
+                        let plx = 1000.0 / d;
+                        assert!(
+                            plx >= q.min_plx && plx <= q.max_plx,
+                            "Cube point {:?} plx={:.4} outside [{:.4}, {:.4}]",
+                            v,
+                            plx,
+                            q.min_plx,
+                            q.max_plx
+                        );
+                    }
+                }
+            }
+        }
+        // Cell right at Solar System origin must be skipped (covered by local_65pc)
+        assert!(CellKey::from_pos(Vec3::new(5.0, 5.0, 5.0))
+            .tap_bounding_query()
+            .is_none());
+    }
+
+    #[test]
+    fn test_empty_cell_cache_and_cone_sphere_clip_and_dedup() {
+        let tmp = std::env::temp_dir().join("roman_star_map_empty_cell_test.bin");
+        save_stars_cache(&tmp, &[]).unwrap();
+        let loaded = load_stars_cache(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert!(loaded.is_empty(), "Empty 0-star G3D3 cache must round-trip cleanly");
+
+        let mut st = Gaia3DState::new(Path::new("data"), None);
+        // M7 is at ~280 pc; add one star right at M7 and one far background star along M7's cone (520 pc)
+        let m7_star = Star3D::from_icrs(900001, 268.463, -34.793, 280.0, 0.03, 10.5, 0.2, LAYER_CONE);
+        let bg_star = Star3D::from_icrs(900002, 268.463, -34.793, 520.0, 0.05, 13.0, 0.8, LAYER_CONE);
+        // Same M7 star also present in a streamed 3D cell -> must be deduplicated by source_id!
+        let dup_cell_star = Star3D::from_icrs(900001, 268.463, -34.793, 280.0, 0.03, 10.5, 0.2, LAYER_CELL);
+        let cell_key = CellKey::from_pos(m7_star.pos()).dataset_key();
+
+        st.datasets.insert("cone_m7".to_string(), vec![m7_star, bg_star]);
+        st.datasets.insert(cell_key, vec![dup_cell_star]);
+        st.settings.clip_cones_to_sphere = true;
+        st.rebuild_flat_stars();
+
+        let count_m7 = st.stars.iter().filter(|s| s.catalog_id == 900001).count();
+        let count_bg = st.stars.iter().filter(|s| s.catalog_id == 900002).count();
+        assert_eq!(count_m7, 1, "Shared Gaia source_id across cone and cell must not double-draw");
+        assert_eq!(count_bg, 0, "Background cone star 240 pc behind M7 must be clipped when clip_cones_to_sphere=true");
+
+        st.settings.clip_cones_to_sphere = false;
+        st.rebuild_flat_stars();
+        assert_eq!(st.stars.iter().filter(|s| s.catalog_id == 900002).count(), 1);
     }
 }

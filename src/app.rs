@@ -1096,6 +1096,15 @@ impl StarMapApp {
                 ui.toggle_value(&mut self.gaia3d.settings.show_cutoff_rings, "Cutoff Rings");
                 ui.toggle_value(&mut self.gaia3d.settings.always_show_sun, "Pin Sun");
                 ui.toggle_value(&mut self.gaia3d.settings.include_deep_cones, "Deep Cones");
+                if ui
+                    .toggle_value(&mut self.gaia3d.settings.clip_cones_to_sphere, "Clip Cones")
+                    .on_hover_text("Clip cluster cones (M7, M6, etc.) to a 3D sphere around each cluster to hide radial searchlight beams")
+                    .changed()
+                {
+                    self.gaia3d.rebuild_flat_stars();
+                }
+                ui.toggle_value(&mut self.gaia3d.settings.stream_visible_cells, "Live 3D Stream")
+                    .on_hover_text("Lazily stream & permanently cache 40 pc Gaia DR3 3D voxels visible around the camera (polite 1-at-a-time TAP)");
             });
         });
 
@@ -1210,6 +1219,9 @@ impl StarMapApp {
                     {
                         self.gaia3d.retry_failed();
                     }
+                    if !self.gaia3d.cell_queue.is_empty() && ui.small_button("Pause Q").clicked() {
+                        self.gaia3d.clear_cell_queue();
+                    }
                 });
             });
             let n_all = self.gaia3d.datasets.get("allsky").map(|v| v.len()).unwrap_or(0);
@@ -1224,6 +1236,43 @@ impl StarMapApp {
                 .monospace()
                 .size(10.0)
                 .color(egui::Color32::from_rgb(155, 175, 200)),
+            );
+            let cell_status = if let Some(c) = self.gaia3d.cell_in_flight {
+                format!(
+                    "⏳ Streaming 40 pc cell ({},{},{}) • {} queued • {} loaded ({} disk / {} net)",
+                    c.ix,
+                    c.iy,
+                    c.iz,
+                    self.gaia3d.cell_queue.len(),
+                    self.gaia3d.cells_loaded_count,
+                    self.gaia3d.cells_disk_hits,
+                    self.gaia3d.cells_net_fetched,
+                )
+            } else if !self.gaia3d.cell_queue.is_empty() {
+                format!(
+                    "⏳ {} visible 3D cells queued • {} loaded ({} disk / {} net)",
+                    self.gaia3d.cell_queue.len(),
+                    self.gaia3d.cells_loaded_count,
+                    self.gaia3d.cells_disk_hits,
+                    self.gaia3d.cells_net_fetched,
+                )
+            } else {
+                format!(
+                    "3D Voxel Cache (40 pc): {} loaded ({} disk / {} net)",
+                    self.gaia3d.cells_loaded_count,
+                    self.gaia3d.cells_disk_hits,
+                    self.gaia3d.cells_net_fetched,
+                )
+            };
+            ui.label(
+                egui::RichText::new(cell_status)
+                    .monospace()
+                    .size(9.5)
+                    .color(if self.gaia3d.cell_in_flight.is_some() {
+                        egui::Color32::from_rgb(120, 225, 255)
+                    } else {
+                        egui::Color32::from_rgb(135, 195, 165)
+                    }),
             );
             for msg in self.gaia3d.failed_messages.values() {
                 ui.label(
@@ -2405,7 +2454,7 @@ impl eframe::App for StarMapApp {
         self.hips.set_hdr_settings(self.settings.hdr);
         let hips_updated = self.hips.poll_uploads(ctx, self.frame_idx);
         let roman_updated = self.roman.poll_uploads(ctx, self.frame_idx);
-        let gaia3d_updated = self.gaia3d.poll_background();
+        let gaia3d_updated = self.gaia3d.poll_background(now);
 
         // Advance camera animation if active
         let animating_2d = if let Some(anim) = &self.animation {
@@ -2533,6 +2582,37 @@ impl eframe::App for StarMapApp {
                             .size(11.0)
                             .color(egui::Color32::from_rgb(255, 212, 118)),
                         );
+                        if self.gaia3d.cell_in_flight.is_some()
+                            || !self.gaia3d.cell_queue.is_empty()
+                            || self.gaia3d.cells_loaded_count > 0
+                        {
+                            ui.separator();
+                            let (txt, col) = if self.gaia3d.cell_in_flight.is_some() {
+                                (
+                                    format!(
+                                        "⏳ 3D Stream: 1 act / {} q ({} cached)",
+                                        self.gaia3d.cell_queue.len(),
+                                        self.gaia3d.cells_loaded_count
+                                    ),
+                                    egui::Color32::from_rgb(120, 225, 255),
+                                )
+                            } else if !self.gaia3d.cell_queue.is_empty() {
+                                (
+                                    format!(
+                                        "⏳ 3D Stream: {} q ({} cached)",
+                                        self.gaia3d.cell_queue.len(),
+                                        self.gaia3d.cells_loaded_count
+                                    ),
+                                    egui::Color32::from_rgb(155, 210, 240),
+                                )
+                            } else {
+                                (
+                                    format!("✓ {} 3D cells", self.gaia3d.cells_loaded_count),
+                                    egui::Color32::from_rgb(125, 205, 160),
+                                )
+                            };
+                            ui.label(egui::RichText::new(txt).monospace().size(10.5).color(col));
+                        }
                         return;
                     }
 
@@ -2811,6 +2891,7 @@ impl eframe::App for StarMapApp {
                     }
 
                     let painter = ui.painter();
+                    self.gaia3d.update_visible_cell_streaming(rect, now);
                     let stats3d = render_gaia_3d_viewport(
                         ctx,
                         painter,
