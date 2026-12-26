@@ -102,6 +102,11 @@ pub struct StarMapApp {
     goto_dec_str: String,
     goto_error: Option<String>,
     paste_view_str: String,
+    esa_login_open: bool,
+    esa_user_input: String,
+    esa_pass_input: String,
+    esa_remember: bool,
+    esa_auth_status: Option<(String, bool)>,
     last_viewport_size: egui::Vec2,
     toast_msg: Option<(String, f64)>,
     dragging_split: bool,
@@ -199,6 +204,11 @@ impl StarMapApp {
             goto_dec_str: String::new(),
             goto_error: None,
             paste_view_str: String::new(),
+            esa_login_open: false,
+            esa_user_input: String::new(),
+            esa_pass_input: String::new(),
+            esa_remember: true,
+            esa_auth_status: None,
             last_viewport_size: egui::vec2(1440.0, 900.0),
             toast_msg: None,
             dragging_split: false,
@@ -1507,12 +1517,102 @@ impl StarMapApp {
                 let hpx_n = self.gaia3d.hpx_disk_cached_chunks_count();
                 ui.label(
                     egui::RichText::new(format!(
-                        "HPX L1: {} chunks (0% waste) • RAM T0:{} T1:{} T2:{} T3:{} T4:{} T5:{}",
+                        "HPX L1: {} chunks (async, 0% waste) • T0:{} T1:{} T2:{} T3:{} T4:{} T5:{}",
                         hpx_n, t[0], t[1], t[2], t[3], t[4], t[5]
                     ))
                     .monospace()
                     .size(9.0)
                     .color(egui::Color32::from_rgb(132, 194, 170)),
+                );
+            }
+            // Optional ESA Gaia Archive Account sign-in (dedicated 5-slot async queue, 120m timeout)
+            ui.horizontal(|ui| {
+                if let Some(user) = crate::gaia3d::esa_signed_in_user() {
+                    ui.label(
+                        egui::RichText::new(format!("🔑 ESA: {} (5 async)", user))
+                            .monospace()
+                            .size(9.5)
+                            .color(egui::Color32::from_rgb(130, 225, 165)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Sign Out").clicked() {
+                            crate::gaia3d::esa_logout(&self.gaia3d.cache_dir);
+                            self.esa_auth_status = Some(("Signed out of ESA".to_string(), false));
+                        }
+                    });
+                } else {
+                    ui.label(
+                        egui::RichText::new("ESA: Anonymous (4 async)")
+                            .monospace()
+                            .size(9.5)
+                            .color(egui::Color32::from_rgb(150, 168, 192)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(if self.esa_login_open { "✕ Close" } else { "🔑 ESA Login" })
+                            .on_hover_text("Sign in with a free ESA Cosmos / Gaia Archive account (or set ESA_GAIA_USER & ESA_GAIA_PASS env vars)")
+                            .clicked()
+                        {
+                            self.esa_login_open = !self.esa_login_open;
+                        }
+                    });
+                }
+            });
+            if self.esa_login_open && crate::gaia3d::esa_signed_in_user().is_none() {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("User:").size(9.5));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.esa_user_input)
+                                .hint_text("ESA Cosmos username")
+                                .desired_width(ui.available_width()),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Pass:").size(9.5));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.esa_pass_input)
+                                .password(true)
+                                .hint_text("password")
+                                .desired_width(ui.available_width()),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.esa_remember, egui::RichText::new("Remember locally").size(9.5))
+                            .on_hover_text("Saves to gitignored data/gaia3d/esa_credentials.json");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Sign In").clicked() {
+                                match crate::gaia3d::esa_login_and_save(
+                                    &self.gaia3d.cache_dir,
+                                    &self.esa_user_input,
+                                    &self.esa_pass_input,
+                                    self.esa_remember,
+                                ) {
+                                    Ok(u) => {
+                                        self.esa_pass_input.clear();
+                                        self.esa_login_open = false;
+                                        self.esa_auth_status =
+                                            Some((format!("Signed in as {}", u), false));
+                                        self.gaia3d.retry_failed();
+                                    }
+                                    Err(e) => {
+                                        self.esa_auth_status = Some((e.to_string(), true));
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+            }
+            if let Some((ref msg, is_err)) = self.esa_auth_status {
+                ui.label(
+                    egui::RichText::new(msg)
+                        .size(9.0)
+                        .color(if is_err {
+                            egui::Color32::from_rgb(255, 145, 125)
+                        } else {
+                            egui::Color32::from_rgb(130, 220, 165)
+                        }),
                 );
             }
             for msg in self.gaia3d.failed_messages.values() {

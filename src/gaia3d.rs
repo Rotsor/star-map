@@ -1,7 +1,7 @@
 use crate::constellations::{all_constellations, Constellation};
 use crate::gaia_hpx_tiered::{
-    covering_hpx_tiered_chunks_for_cell, fetch_hpx_tiered_chunk_for_app,
-    filter_stars_for_tiered_cell, load_hpx_tiered_chunk_from_disk, HpxTieredFetchMsg, HpxTieredKey,
+    covering_hpx_tiered_chunks_for_cell, fetch_hpx_band_for_app, filter_stars_for_tiered_cell,
+    load_hpx_tiered_chunk_from_disk, HpxBandFetchMsg, HpxBandJob, HpxTieredKey,
 };
 use crate::gaia_tiered::{
     tier_spec, TieredCellKey, NUM_TIERS, TIERED_MAX_G, TIERED_MIN_G,
@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub const PC_TO_LY: f64 = 3.261563777;
@@ -23,6 +24,8 @@ const STAR_RECORD_BYTES: usize = 41;
 const IRSA_TAP_URL: &str = "https://irsa.ipac.caltech.edu/TAP/sync";
 pub(crate) const ESA_TAP_URL: &str = "https://gea.esac.esa.int/tap-server/tap/sync";
 pub(crate) const ESA_TAP_ASYNC_URL: &str = "https://gea.esac.esa.int/tap-server/tap/async";
+const ESA_LOGIN_URL: &str = "https://gea.esac.esa.int/tap-server/login";
+const ESA_LOGOUT_URL: &str = "https://gea.esac.esa.int/tap-server/logout";
 const GAVO_TAP_URL: &str = "https://dc.g-vo.org/tap/sync";
 
 /// Precomputed bright Hipparcos star missing from Gaia DR3, ready for 2D Gaia sky-map patching.
@@ -1688,8 +1691,173 @@ pub(crate) fn run_tap_query_maxrec(
     Ok(body)
 }
 
-/// Execute an ESA Gaia DR3 query via IVOA UWS `TAP/async` (completely bypasses ESA's 150-job
-/// `TAP/sync` 503 queue bottleneck and 60s sync `408 Request Timeout`!).
+#[derive(Default)]
+struct EsaAuthState {
+    username: Option<String>,
+    password: Option<String>,
+    jsession_cookie: Option<String>,
+}
+
+static ESA_AUTH: OnceLock<Mutex<EsaAuthState>> = OnceLock::new();
+
+fn esa_auth_lock() -> &'static Mutex<EsaAuthState> {
+    ESA_AUTH.get_or_init(|| Mutex::new(EsaAuthState::default()))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedEsaCreds {
+    username: String,
+    password: String,
+}
+
+fn esa_creds_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("esa_credentials.json")
+}
+
+/// Perform HTTP login against `https://gea.esac.esa.int/tap-server/login` and return `JSESSIONID=...`.
+fn perform_esa_login(username: &str, password: &str) -> Result<String> {
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(25))
+        .user_agent("RomanStarMapExplorer/0.2")
+        .build()?;
+    let resp = client
+        .post(ESA_LOGIN_URL)
+        .form(&[("username", username), ("password", password)])
+        .send()?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(anyhow!("ESA login rejected (HTTP {}): check username/password", status));
+    }
+    if !status.is_success() && !status.is_redirection() {
+        return Err(anyhow!("ESA login failed (HTTP {})", status));
+    }
+    for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(s) = val.to_str() {
+            for part in s.split(';') {
+                let p = part.trim();
+                if p.starts_with("JSESSIONID=") && p.len() > "JSESSIONID=".len() {
+                    return Ok(p.to_string());
+                }
+            }
+        }
+    }
+    Err(anyhow!("ESA login returned HTTP {} without JSESSIONID cookie (invalid credentials?)", status))
+}
+
+/// Load ESA Gaia credentials (without blocking startup on network) from env vars
+/// (`ESA_GAIA_USER` + `ESA_GAIA_PASS`) or gitignored `data/gaia3d/esa_credentials.json`.
+pub fn init_esa_auth_from_env_or_disk(cache_dir: &Path) {
+    let mut guard = esa_auth_lock().lock().unwrap();
+    if guard.username.is_some() {
+        return;
+    }
+    if let (Ok(u), Ok(p)) = (std::env::var("ESA_GAIA_USER"), std::env::var("ESA_GAIA_PASS")) {
+        if !u.trim().is_empty() && !p.is_empty() {
+            guard.username = Some(u.trim().to_string());
+            guard.password = Some(p);
+            return;
+        }
+    }
+    let path = esa_creds_path(cache_dir);
+    if let Ok(txt) = fs::read_to_string(&path) {
+        if let Ok(creds) = serde_json::from_str::<SavedEsaCreds>(&txt) {
+            if !creds.username.trim().is_empty() && !creds.password.is_empty() {
+                guard.username = Some(creds.username.trim().to_string());
+                guard.password = Some(creds.password);
+            }
+        }
+    }
+}
+
+/// Sign in to an ESA Gaia Archive account, verify the `JSESSIONID` cookie live, and optionally save
+/// credentials to gitignored `data/gaia3d/esa_credentials.json`.
+pub fn esa_login_and_save(
+    cache_dir: &Path,
+    username: &str,
+    password: &str,
+    remember: bool,
+) -> Result<String> {
+    let user = username.trim().to_string();
+    if user.is_empty() || password.is_empty() {
+        return Err(anyhow!("Enter both ESA username and password"));
+    }
+    let cookie = perform_esa_login(&user, password)?;
+    {
+        let mut guard = esa_auth_lock().lock().unwrap();
+        guard.username = Some(user.clone());
+        guard.password = Some(password.to_string());
+        guard.jsession_cookie = Some(cookie);
+    }
+    if remember {
+        let path = esa_creds_path(cache_dir);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let payload = serde_json::to_string_pretty(&SavedEsaCreds {
+            username: user.clone(),
+            password: password.to_string(),
+        })?;
+        let _ = fs::write(&path, payload);
+    }
+    Ok(user)
+}
+
+/// Sign out of ESA Gaia Archive and remove any locally stored `esa_credentials.json`.
+pub fn esa_logout(cache_dir: &Path) {
+    let cookie = {
+        let mut guard = esa_auth_lock().lock().unwrap();
+        guard.username = None;
+        guard.password = None;
+        guard.jsession_cookie.take()
+    };
+    let _ = fs::remove_file(esa_creds_path(cache_dir));
+    if let Some(c) = cookie {
+        std::thread::spawn(move || {
+            if let Ok(client) = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+            {
+                let _ = client
+                    .post(ESA_LOGOUT_URL)
+                    .header(reqwest::header::COOKIE, c)
+                    .send();
+            }
+        });
+    }
+}
+
+/// Currently configured ESA Gaia Archive username (if signed in or configured via env/disk).
+pub fn esa_signed_in_user() -> Option<String> {
+    esa_auth_lock().lock().unwrap().username.clone()
+}
+
+fn get_esa_session_cookie(force_relogin: bool) -> Option<String> {
+    let (user, pass, existing) = {
+        let guard = esa_auth_lock().lock().unwrap();
+        (
+            guard.username.clone(),
+            guard.password.clone(),
+            guard.jsession_cookie.clone(),
+        )
+    };
+    if !force_relogin {
+        if let Some(c) = existing {
+            return Some(c);
+        }
+    }
+    let (u, p) = (user?, pass?);
+    if let Ok(cookie) = perform_esa_login(&u, &p) {
+        let mut guard = esa_auth_lock().lock().unwrap();
+        guard.jsession_cookie = Some(cookie.clone());
+        return Some(cookie);
+    }
+    None
+}
+
+/// Execute an ESA Gaia DR3 query unconditionally via IVOA UWS `TAP/async` (attaching `JSESSIONID`
+/// when signed into an ESA Gaia Archive account, and cleanly deleting the job after download).
 pub(crate) fn run_esa_tap_async_maxrec(
     adql: &str,
     maxrec: usize,
@@ -1707,18 +1875,33 @@ pub(crate) fn run_esa_tap_async_maxrec(
         .user_agent("RomanStarMapExplorer/0.2")
         .build()?;
 
+    let mut cookie = get_esa_session_cookie(false);
     let maxrec_s = maxrec.to_string();
-    let resp = no_redir
-        .post(ESA_TAP_ASYNC_URL)
-        .form(&[
+
+    let submit = |ck: &Option<String>| {
+        let mut req = no_redir.post(ESA_TAP_ASYNC_URL).form(&[
             ("REQUEST", "doQuery"),
             ("LANG", "ADQL"),
             ("FORMAT", "csv"),
             ("PHASE", "RUN"),
             ("MAXREC", maxrec_s.as_str()),
             ("QUERY", adql),
-        ])
-        .send()?;
+        ]);
+        if let Some(c) = ck {
+            req = req.header(reqwest::header::COOKIE, c.as_str());
+        }
+        req.send()
+    };
+
+    let mut resp = submit(&cookie)?;
+    // If an authenticated session expired, re-authenticate once cleanly
+    if (resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        || resp.status() == reqwest::StatusCode::FORBIDDEN)
+        && cookie.is_some()
+    {
+        cookie = get_esa_session_cookie(true);
+        resp = submit(&cookie)?;
+    }
 
     let status = resp.status();
     if status != reqwest::StatusCode::SEE_OTHER && !status.is_success() {
@@ -1735,15 +1918,22 @@ pub(crate) fn run_esa_tap_async_maxrec(
     let result_url = format!("{}/results/result", job_url.trim_end_matches('/'));
     let deadline = std::time::Instant::now() + Duration::from_secs(max_wait_secs);
 
-    let mut poll_ms = 900u64;
+    let with_cookie = |mut rb: reqwest::blocking::RequestBuilder, ck: &Option<String>| {
+        if let Some(c) = ck {
+            rb = rb.header(reqwest::header::COOKIE, c.as_str());
+        }
+        rb
+    };
+
+    let mut poll_ms = 800u64;
     loop {
         std::thread::sleep(Duration::from_millis(poll_ms));
-        poll_ms = (poll_ms + 300).min(2_500);
+        poll_ms = (poll_ms + 250).min(2_000);
         if std::time::Instant::now() > deadline {
-            let _ = dl_client.delete(&job_url).send();
+            let _ = with_cookie(dl_client.delete(&job_url), &cookie).send();
             return Err(anyhow!("ESA TAP/async timed out after {}s", max_wait_secs));
         }
-        let phase_resp = match dl_client.get(&phase_url).send() {
+        let phase_resp = match with_cookie(dl_client.get(&phase_url), &cookie).send() {
             Ok(r) => r,
             Err(_) => continue,
         };
@@ -1754,12 +1944,14 @@ pub(crate) fn run_esa_tap_async_maxrec(
         match phase.trim() {
             "COMPLETED" => break,
             "ERROR" | "ABORTED" => {
-                let err_detail = dl_client
-                    .get(format!("{}/error", job_url.trim_end_matches('/')))
-                    .send()
-                    .and_then(|r| r.text())
-                    .unwrap_or_default();
-                let _ = dl_client.delete(&job_url).send();
+                let err_detail = with_cookie(
+                    dl_client.get(format!("{}/error", job_url.trim_end_matches('/'))),
+                    &cookie,
+                )
+                .send()
+                .and_then(|r| r.text())
+                .unwrap_or_default();
+                let _ = with_cookie(dl_client.delete(&job_url), &cookie).send();
                 let snippet: String = err_detail.chars().take(180).collect();
                 return Err(anyhow!("ESA TAP/async {}: {}", phase.trim(), snippet));
             }
@@ -1767,15 +1959,15 @@ pub(crate) fn run_esa_tap_async_maxrec(
         }
     }
 
-    let res = dl_client.get(&result_url).send()?;
+    let res = with_cookie(dl_client.get(&result_url), &cookie).send()?;
     let dl_status = res.status();
     let body = if dl_status.is_success() {
         res.text()?
     } else {
-        let _ = dl_client.delete(&job_url).send();
+        let _ = with_cookie(dl_client.delete(&job_url), &cookie).send();
         return Err(anyhow!("ESA TAP/async result returned HTTP {}", dl_status));
     };
-    let _ = dl_client.delete(&job_url).send();
+    let _ = with_cookie(dl_client.delete(&job_url), &cookie).send();
 
     let head = body.lines().next().unwrap_or("").to_ascii_lowercase();
     if !head.contains("ra") || !head.contains("dec") {
@@ -1785,22 +1977,18 @@ pub(crate) fn run_esa_tap_async_maxrec(
     Ok(body)
 }
 
-/// Resilient ESA Gaia DR3 query runner: tries fast 1-RTT `TAP/sync` first, and on HTTP `503` / `408`
-/// or transient error immediately falls back to `TAP/async` (which has its own non-503 job queue!).
+/// Unconditional ESA Gaia DR3 `TAP/async` query runner (no slow `TAP/sync` fallback; polite retries
+/// on transient network errors; automatically uses signed-in ESA session cookie when configured).
 pub(crate) fn run_esa_tap_resilient(
-    client: &reqwest::blocking::Client,
+    _client: &reqwest::blocking::Client,
     adql: &str,
     maxrec: usize,
 ) -> Result<String> {
-    if let Ok(csv) = run_tap_query_maxrec(client, ESA_TAP_URL, adql, maxrec) {
-        return Ok(csv);
-    }
-    // Immediate TAP/async fallback (up to 3 attempts with polite backoff)
     let mut last_err = match run_esa_tap_async_maxrec(adql, maxrec, 240) {
         Ok(csv) => return Ok(csv),
         Err(e) => e,
     };
-    for &wait_ms in &[3_000u64, 8_000] {
+    for &wait_ms in &[2_500u64, 6_000] {
         std::thread::sleep(Duration::from_millis(wait_ms));
         match run_esa_tap_async_maxrec(adql, maxrec, 240) {
             Ok(csv) => return Ok(csv),
@@ -2691,13 +2879,13 @@ pub struct Gaia3DState {
     pub offline_mode: bool,
     last_cam_sig: (f64, f64, f64, f64, f64, f64),
     last_cam_move_time: f64,
-    /// Queued curved HEALPix L1 chunks waiting to fetch (0% cone waste, primary-key source_id index!).
-    pub hpx_queue: Vec<HpxTieredKey>,
+    /// Queued single-pass multi-tier HEALPix band jobs waiting to fetch (0% waste, unconditional TAP/async!).
+    pub hpx_queue: Vec<HpxBandJob>,
     /// Unloaded visible tiered cubes in the current viewport (`(cell, is_currently_fetching)`), updated every frame!
     pub unloaded_visible_cells: Vec<(TieredCellKey, bool)>,
-    pub hpx_jobs_in_flight: HashSet<HpxTieredKey>,
+    pub hpx_jobs_in_flight: HashSet<HpxBandJob>,
     last_cell_launch_time: f64,
-    hpx_failed_until: HashMap<HpxTieredKey, f64>,
+    hpx_failed_until: HashMap<HpxBandJob, f64>,
     cached_empty_cells: HashSet<TieredCellKey>,
     /// In-memory index of materialized `data/gaia3d/tiered_cells/t{tier}_{ix}_{iy}_{iz}.bin` files on disk.
     known_disk_cells: HashSet<TieredCellKey>,
@@ -2732,8 +2920,8 @@ pub struct Gaia3DState {
     hdr_tex: Option<egui::TextureHandle>,
     tx: Sender<FetchResult>,
     rx: Receiver<FetchResult>,
-    hpx_tx: Sender<HpxTieredFetchMsg>,
-    hpx_rx: Receiver<HpxTieredFetchMsg>,
+    hpx_tx: Sender<HpxBandFetchMsg>,
+    hpx_rx: Receiver<HpxBandFetchMsg>,
     batch_tx: Sender<BatchFetchMsg>,
     batch_rx: Receiver<BatchFetchMsg>,
     egui_ctx: Option<egui::Context>,
@@ -2751,6 +2939,7 @@ impl Gaia3DState {
         datasets.insert("curated".to_string(), curated_bright_stars());
 
         let cache_dir = data_root.join("gaia3d");
+        init_esa_auth_from_env_or_disk(&cache_dir);
         let mut known_disk_cells = HashSet::new();
         if let Ok(entries) = fs::read_dir(cache_dir.join("tiered_cells")) {
             for entry in entries.flatten() {
@@ -3108,18 +3297,18 @@ impl Gaia3DState {
         });
     }
 
-    fn launch_hpx_tiered_job(&mut self, key: HpxTieredKey) {
+    fn launch_hpx_band_job(&mut self, job: HpxBandJob) {
         if self.offline_mode {
             return;
         }
-        self.hpx_jobs_in_flight.insert(key);
-        self.failed_messages.remove(&key.display_label());
+        self.hpx_jobs_in_flight.insert(job);
+        self.failed_messages.remove(&job.display_label());
         let cache_dir = self.cache_dir.clone();
         let tx = self.hpx_tx.clone();
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let res = fetch_hpx_tiered_chunk_for_app(&cache_dir, key).map_err(|e| e.to_string());
-            let _ = tx.send(HpxTieredFetchMsg { key, result: res });
+            let res = fetch_hpx_band_for_app(&cache_dir, job).map_err(|e| e.to_string());
+            let _ = tx.send(HpxBandFetchMsg { job, result: res });
             if let Some(c) = ctx {
                 c.request_repaint();
             }
@@ -3504,8 +3693,8 @@ impl Gaia3DState {
         //    curved HEALPix L1 chunks (works even OFFLINE, 0 network calls!).
         let mut disk_loaded = 0usize;
         let mut materialized = 0usize;
-        let mut hpx_needed: Vec<HpxTieredKey> = Vec::new();
-        let mut hpx_needed_set: HashSet<HpxTieredKey> = HashSet::new();
+        let mut hpx_needed: Vec<HpxBandJob> = Vec::new();
+        let mut hpx_needed_set: HashSet<HpxBandJob> = HashSet::new();
         let mut unloaded_vis: Vec<(TieredCellKey, bool)> = Vec::new();
 
         for &(_, cell, _) in &ranked {
@@ -3570,14 +3759,16 @@ impl Gaia3DState {
                 }
             }
 
-            let in_flight = cover.iter().any(|hk| self.hpx_jobs_in_flight.contains(hk));
+            let in_flight = cover
+                .iter()
+                .any(|&hk| self.hpx_jobs_in_flight.contains(&HpxBandJob::for_chunk(hk)));
             unloaded_vis.push((cell, in_flight));
             for hk in cover {
-                if !self.is_hpx_chunk_ready(hk)
-                    && !self.hpx_jobs_in_flight.contains(&hk)
-                    && hpx_needed_set.insert(hk)
-                {
-                    hpx_needed.push(hk);
+                if !self.is_hpx_chunk_ready(hk) {
+                    let bjob = HpxBandJob::for_chunk(hk);
+                    if !self.hpx_jobs_in_flight.contains(&bjob) && hpx_needed_set.insert(bjob) {
+                        hpx_needed.push(bjob);
+                    }
                 }
             }
         }
@@ -3599,26 +3790,30 @@ impl Gaia3DState {
 
         self.hpx_queue = hpx_needed;
 
-        // 2) Polite concurrent curved HEALPix L1 fetch (ESA primary-key source_id index + TAP/async fallback,
-        //    0% cone waste! One fetched HEALPix chunk populates dozens of T0..T5 Cartesian cubes at once!)
-        const MAX_CONCURRENT_JOBS: usize = 4;
-        if !self.hpx_queue.is_empty() && self.hpx_jobs_in_flight.len() < MAX_CONCURRENT_JOBS {
+        // 2) Unconditional ESA TAP/async single-pass multi-tier band fetch:
+        //    5 concurrent jobs when signed in to an ESA Gaia account (4 when anonymous)!
+        let max_concurrent_jobs: usize = if esa_signed_in_user().is_some() { 5 } else { 4 };
+        if !self.hpx_queue.is_empty() && self.hpx_jobs_in_flight.len() < max_concurrent_jobs {
             if idle_s >= 0.35 && (now - self.last_cell_launch_time) >= 0.30 {
-                let chosen = self.hpx_queue.iter().copied().find(|&hk| {
-                    !self.hpx_jobs_in_flight.contains(&hk)
-                        && !self.hpx_failed_until.get(&hk).is_some_and(|&u| now < u)
+                let chosen = self.hpx_queue.iter().copied().find(|&bjob| {
+                    !self.hpx_jobs_in_flight.contains(&bjob)
+                        && !self.hpx_failed_until.get(&bjob).is_some_and(|&u| now < u)
                 });
-                if let Some(hk) = chosen {
+                if let Some(bjob) = chosen {
                     self.last_cell_launch_time = now;
-                    self.launch_hpx_tiered_job(hk);
-                    self.hpx_queue.retain(|&q| q != hk);
+                    self.launch_hpx_band_job(bjob);
+                    self.hpx_queue.retain(|&q| q != bjob);
                     for (c, inf) in &mut self.unloaded_visible_cells {
-                        if !*inf && covering_hpx_tiered_chunks_for_cell(*c).contains(&hk) {
+                        if !*inf
+                            && covering_hpx_tiered_chunks_for_cell(*c)
+                                .iter()
+                                .any(|&hk| HpxBandJob::for_chunk(hk) == bjob)
+                        {
                             *inf = true;
                         }
                     }
                     if !self.hpx_queue.is_empty()
-                        && self.hpx_jobs_in_flight.len() < MAX_CONCURRENT_JOBS
+                        && self.hpx_jobs_in_flight.len() < max_concurrent_jobs
                     {
                         if let Some(ctx) = &self.egui_ctx {
                             ctx.request_repaint_after(Duration::from_millis(320));
@@ -3688,26 +3883,31 @@ impl Gaia3DState {
             }
         }
         while let Ok(msg) = self.hpx_rx.try_recv() {
-            self.hpx_jobs_in_flight.remove(&msg.key);
-            let lbl = msg.key.display_label();
+            self.hpx_jobs_in_flight.remove(&msg.job);
+            let lbl = msg.job.display_label();
             match msg.result {
-                Ok((stars, raw_rows)) => {
+                Ok((populated_bins, populated_splits, raw_rows)) => {
                     self.failed_messages.remove(&lbl);
-                    self.hpx_chunks_net_fetched += 1;
+                    self.hpx_chunks_net_fetched += populated_bins.len();
                     self.hpx_rows_downloaded += raw_rows;
-                    self.known_hpx_chunks.insert(msg.key);
-                    if self.hpx_chunk_ram.len() >= 64 {
-                        if let Some(evict) = self.hpx_chunk_ram.keys().next().copied() {
-                            self.hpx_chunk_ram.remove(&evict);
-                        }
+                    for sk in populated_splits {
+                        self.known_hpx_splits.insert(sk);
                     }
-                    self.hpx_chunk_ram.insert(msg.key, stars);
+                    for (hk, stars) in populated_bins {
+                        self.known_hpx_chunks.insert(hk);
+                        if self.hpx_chunk_ram.len() >= 96 {
+                            if let Some(evict) = self.hpx_chunk_ram.keys().next().copied() {
+                                self.hpx_chunk_ram.remove(&evict);
+                            }
+                        }
+                        self.hpx_chunk_ram.insert(hk, stars);
+                    }
                     if let Some(ctx) = &self.egui_ctx {
                         ctx.request_repaint();
                     }
                 }
                 Err(e) => {
-                    self.hpx_failed_until.insert(msg.key, now + 45.0);
+                    self.hpx_failed_until.insert(msg.job, now + 45.0);
                     self.failed_messages.insert(lbl.clone(), format!("{}: {}", lbl, e));
                 }
             }

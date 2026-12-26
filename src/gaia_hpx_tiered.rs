@@ -35,50 +35,76 @@ use std::time::{Duration, Instant};
 
 pub const HPX_TIERED_MAXREC: usize = 300_000;
 
-/// Tier- and distance-adaptive base HEALPix NESTED order for `(tier, shell)`.
-/// Coarse `M_G` tiers (`T0..T2`) are sparse and stay at `order 0–2` (12–192 chunks all-sky);
-/// fine dwarf tiers (`T3..T5`) step cleanly from `order 0` (inner) to `order 3` (outer), keeping
-/// every chunk around ~1k–30k stars (~2–6 s on ESA's primary-key index).
+/// Multi-tier ESA fetch band so nearby shells (`67–588 pc`) fetch ALL tiers `T0..T5` in ONE
+/// single primary-key scan (5×–6× fewer ESA queries!), while distant shells (`588–12,500 pc`)
+/// split into sparse bright giants (`T0+T1`, `M_G < 1.0`) vs. deep stars (`T2..T5`, `1.0 <= M_G < 7.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HpxBand {
+    AllTiers,
+    BrightT0T1,
+    DeepT2T5,
+}
+
+impl HpxBand {
+    #[inline]
+    pub const fn for_tier_shell(tier: u8, shell: u8) -> Self {
+        if shell <= 5 {
+            HpxBand::AllTiers
+        } else if tier <= 1 {
+            HpxBand::BrightT0T1
+        } else {
+            HpxBand::DeepT2T5
+        }
+    }
+
+    pub const fn tiers(self) -> &'static [u8] {
+        match self {
+            HpxBand::AllTiers => &[0, 1, 2, 3, 4, 5],
+            HpxBand::BrightT0T1 => &[0, 1],
+            HpxBand::DeepT2T5 => &[2, 3, 4, 5],
+        }
+    }
+
+    pub fn mg_sql_filter(self) -> Option<&'static str> {
+        match self {
+            // Local shells fetch all M_G < 7.0 in one pass!
+            HpxBand::AllTiers => Some("parallax * POWER(10, 0.2 * phot_g_mean_mag) < 2511.886432"),
+            // Distant bright giants/supergiants: M_G < 1.0
+            HpxBand::BrightT0T1 => Some("parallax * POWER(10, 0.2 * phot_g_mean_mag) < 158.489319"),
+            // Distant deep stars: 1.0 <= M_G < 7.0
+            HpxBand::DeepT2T5 => Some(
+                "parallax * POWER(10, 0.2 * phot_g_mean_mag) >= 158.489319 AND parallax * POWER(10, 0.2 * phot_g_mean_mag) < 2511.886432",
+            ),
+        }
+    }
+
+    pub const fn tag(self) -> &'static str {
+        match self {
+            HpxBand::AllTiers => "T0-5",
+            HpxBand::BrightT0T1 => "T0-1",
+            HpxBand::DeepT2T5 => "T2-5",
+        }
+    }
+}
+
+/// Band- and distance-adaptive base HEALPix NESTED order for `(tier, shell)`.
+/// Every tier inside the same `(band, shell)` shares the EXACT same `(order, ipix)` so one single
+/// ESA `TAP/async` query populates all tiers of that band simultaneously!
 #[inline]
 pub const fn default_order_for_tier_shell(tier: u8, shell: u8) -> u8 {
-    match tier {
-        // T0 (M_G < -0.5, 550..12,500 pc): ultra-sparse supergiants
-        0 => match shell {
-            0..=9 => 0,
-            _ => 1,
+    match HpxBand::for_tier_shell(tier, shell) {
+        HpxBand::AllTiers => match shell {
+            0..=1 => 0, // 67–150 pc:  12 chunks all-sky (fills T2..T5 in 1 scan!)
+            2..=3 => 1, // 150–295 pc: 48 chunks all-sky (fills T1..T5 in 1 scan!)
+            _ => 2,     // 295–588 pc: 192 chunks (~3–5s each, fills T0..T5 in 1 scan!)
         },
-        // T1 (-0.5..1.0, 275..12,500 pc): luminous giants
-        1 => match shell {
-            0..=6 => 0,
-            7..=10 => 1,
-            _ => 2,
+        HpxBand::BrightT0T1 => match shell {
+            0..=9 => 0, // 588–2,381 pc:  12 chunks all-sky (fills T0+T1 in 1 scan!)
+            _ => 1,     // 2,381–12,500 pc: 48 chunks all-sky (fills T0+T1 in 1 scan!)
         },
-        // T2 (1.0..2.5, 138..6,918 pc): A/early-F stars
-        2 => match shell {
-            0..=4 => 0,
-            5..=8 => 1,
-            _ => 2,
-        },
-        // T3 (2.5..4.0, 69..3,467 pc): F/early-G stars
-        3 => match shell {
-            0..=2 => 0,
-            3..=6 => 1,
-            7..=9 => 2,
-            _ => 3,
-        },
-        // T4 (4.0..5.5, 67..1,738 pc): Sun-like G dwarfs
-        4 => match shell {
-            0..=1 => 0,
-            2..=4 => 1,
-            5..=7 => 2,
-            _ => 3,
-        },
-        // T5 (5.5..7.0, 67..871 pc): late-G / K dwarfs
-        _ => match shell {
-            0 => 0,
-            1..=3 => 1,
-            4..=6 => 2,
-            _ => 3,
+        HpxBand::DeepT2T5 => match shell {
+            0..=7 => 2, // 588–1,176 pc:   192 chunks (~4s each, fills T2..T5 in 1 scan!)
+            _ => 3,     // 1,176–7,692 pc: 768 chunks (~3s each, fills T2..T4 in 1 scan!)
         },
     }
 }
@@ -109,6 +135,7 @@ impl HpxTieredKey {
         ))
     }
 
+    #[allow(dead_code)]
     pub fn display_label(self) -> String {
         format!(
             "HPX T{} s{:02} o{} p{}",
@@ -274,26 +301,233 @@ pub fn load_hpx_tiered_chunk_from_disk(cache_dir: &Path, key: HpxTieredKey) -> R
     Err(anyhow!("HPX chunk {:?} not cached on disk", key))
 }
 
-/// Background message delivered to `Gaia3DState` when a curved HEALPix L1 chunk finishes fetching.
-pub struct HpxTieredFetchMsg {
-    pub key: HpxTieredKey,
-    pub result: Result<(Vec<Star3D>, usize), String>,
+/// Single-pass ESA `TAP/async` fetch job covering an entire `HpxBand` of tiers for one `(shell, order, ipix)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HpxBandJob {
+    pub band: HpxBand,
+    pub shell: u8,
+    pub order: u8,
+    pub ipix: u64,
 }
 
-/// Fetch one curved HEALPix L1 chunk in a background worker thread (uses ESA `TAP/sync` with
-/// automatic `TAP/async` fallback and 0% cone waste).
-pub fn fetch_hpx_tiered_chunk_for_app(
+impl HpxBandJob {
+    #[inline]
+    pub const fn for_chunk(key: HpxTieredKey) -> Self {
+        Self {
+            band: HpxBand::for_tier_shell(key.tier, key.shell),
+            shell: key.shell,
+            order: key.order,
+            ipix: key.ipix,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn display_label(self) -> String {
+        format!(
+            "HPX {} s{:02} o{} p{}",
+            self.band.tag(),
+            self.shell,
+            self.order,
+            self.ipix
+        )
+    }
+
+    pub fn covered_chunks(self) -> Vec<HpxTieredKey> {
+        self.band
+            .tiers()
+            .iter()
+            .map(|&tier| HpxTieredKey {
+                tier,
+                shell: self.shell,
+                order: self.order,
+                ipix: self.ipix,
+            })
+            .collect()
+    }
+
+    pub fn children(self) -> [HpxBandJob; 4] {
+        let o = self.order + 1;
+        let base = self.ipix << 2;
+        [
+            HpxBandJob { band: self.band, shell: self.shell, order: o, ipix: base },
+            HpxBandJob { band: self.band, shell: self.shell, order: o, ipix: base + 1 },
+            HpxBandJob { band: self.band, shell: self.shell, order: o, ipix: base + 2 },
+            HpxBandJob { band: self.band, shell: self.shell, order: o, ipix: base + 3 },
+        ]
+    }
+}
+
+/// Format the single-pass multi-tier ESA ADQL query for one `HpxBandJob`.
+pub fn format_hpx_band_tap_sql(job: HpxBandJob, maxrec: usize) -> String {
+    let (id_min, id_max) = hpx_source_id_range(job.order, job.ipix);
+    let (p_lo, p_hi) = shell_plx_bounds(job.shell);
+    let mg_clause = job
+        .band
+        .mg_sql_filter()
+        .map(|p| format!(" AND {}", p))
+        .unwrap_or_default();
+    format!(
+        "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE source_id >= {} AND source_id <= {} AND parallax >= {:.4} AND parallax < {:.4} AND parallax_over_error > 5 AND phot_g_mean_mag >= {:.2} AND phot_g_mean_mag < {:.2}{}",
+        maxrec, id_min, id_max, p_lo, p_hi, TIERED_MIN_G, TIERED_MAX_G, mg_clause
+    )
+}
+
+/// Parse an ESA Gaia CSV directly into per-tier `Star3D` buckets using exact 64-bit `plx * 10^(0.2 * g)`
+/// (matches PostgreSQL's `parallax * POWER(10, 0.2 * phot_g_mean_mag)` down to 64-bit precision!).
+fn parse_gaia_csv_by_tier(csv: &str) -> [Vec<Star3D>; NUM_TIERS as usize] {
+    let mut out: [Vec<Star3D>; NUM_TIERS as usize] = Default::default();
+    let k_bounds: [(f64, f64); NUM_TIERS as usize] = std::array::from_fn(|t| {
+        let sp = tier_spec(t as u8);
+        let lo = sp.k_lo_sql.map_or(f64::NEG_INFINITY, |s| s.parse().unwrap());
+        let hi = sp.k_hi_sql.parse().unwrap();
+        (lo, hi)
+    });
+    let mut lines = csv.lines();
+    let Some(_header) = lines.next() else {
+        return out;
+    };
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split(',');
+        let catalog_id = cols
+            .next()
+            .and_then(|s| s.trim().trim_matches('"').parse::<u64>().ok())
+            .unwrap_or(0);
+        let Some(ra) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(dec) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(plx) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let plx_err = cols
+            .next()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let Some(g_mag_f64) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let bp_rp = cols
+            .next()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.82);
+        if !plx.is_finite() || plx <= 0.05 || !ra.is_finite() || !dec.is_finite() {
+            continue;
+        }
+        let dist_pc = 1000.0 / plx;
+        if dist_pc > 15000.0 {
+            continue;
+        }
+        let k = plx * 10.0_f64.powf(0.2 * g_mag_f64);
+        let mut tier_idx = None;
+        for (t, &(lo, hi)) in k_bounds.iter().enumerate() {
+            if k >= lo && k < hi {
+                tier_idx = Some(t);
+                break;
+            }
+        }
+        let Some(ti) = tier_idx else {
+            continue;
+        };
+        out[ti].push(Star3D::from_icrs(
+            catalog_id,
+            ra,
+            dec,
+            dist_pc,
+            plx_err,
+            g_mag_f64 as f32,
+            bp_rp,
+            LAYER_CELL,
+        ));
+    }
+    out
+}
+
+/// Background message delivered to `Gaia3DState` when a single-pass multi-tier HEALPix band finishes.
+pub struct HpxBandFetchMsg {
+    pub job: HpxBandJob,
+    pub result: Result<(Vec<(HpxTieredKey, Vec<Star3D>)>, Vec<HpxTieredKey>, usize), String>,
+}
+
+/// Fetch one `HpxBandJob` via unconditional ESA `TAP/async`, automatically subdividing (`order -> order + 1`)
+/// if `HPX_TIERED_MAXREC` is reached, and locally splitting into all covered per-tier `.bin` files in 1 pass!
+pub fn fetch_hpx_band_for_app(
     cache_dir: &Path,
-    key: HpxTieredKey,
-) -> Result<(Vec<Star3D>, usize)> {
+    job: HpxBandJob,
+) -> Result<(Vec<(HpxTieredKey, Vec<Star3D>)>, Vec<HpxTieredKey>, usize)> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(90))
         .user_agent("RomanStarMapExplorer/0.2")
         .build()?;
-    let mut stats = HpxFetchStats::default();
-    let stars = fetch_or_load_hpx_tiered_chunk(cache_dir, &client, key, &mut stats)?;
-    Ok((stars, stats.net_rows_downloaded))
+
+    let mut populated_bins = Vec::new();
+    let mut populated_splits = Vec::new();
+    let mut total_raw_rows = 0usize;
+    fetch_hpx_band_recursive(
+        cache_dir,
+        &client,
+        job,
+        &mut populated_bins,
+        &mut populated_splits,
+        &mut total_raw_rows,
+    )?;
+    Ok((populated_bins, populated_splits, total_raw_rows))
+}
+
+fn fetch_hpx_band_recursive(
+    cache_dir: &Path,
+    client: &reqwest::blocking::Client,
+    job: HpxBandJob,
+    populated_bins: &mut Vec<(HpxTieredKey, Vec<Star3D>)>,
+    populated_splits: &mut Vec<HpxTieredKey>,
+    total_raw_rows: &mut usize,
+) -> Result<()> {
+    let sql = format_hpx_band_tap_sql(job, HPX_TIERED_MAXREC);
+    let csv = run_esa_tap_with_retries(client, &sql, HPX_TIERED_MAXREC)?;
+    let raw_rows = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
+    *total_raw_rows += raw_rows;
+
+    if raw_rows >= HPX_TIERED_MAXREC && job.order < MAX_HPX_ORDER {
+        for hk in job.covered_chunks() {
+            let sp = hk.split_marker_path(cache_dir);
+            if let Some(parent) = sp.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&sp, b"SPLT");
+            populated_splits.push(hk);
+        }
+        for child in job.children() {
+            fetch_hpx_band_recursive(
+                cache_dir,
+                client,
+                child,
+                populated_bins,
+                populated_splits,
+                total_raw_rows,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let mut by_tier = parse_gaia_csv_by_tier(&csv);
+    for &tier in job.band.tiers() {
+        let hk = HpxTieredKey {
+            tier,
+            shell: job.shell,
+            order: job.order,
+            ipix: job.ipix,
+        };
+        let stars = std::mem::take(&mut by_tier[tier as usize]);
+        save_stars_cache(&hk.bin_path(cache_dir), &stars)?;
+        populated_bins.push((hk, stars));
+    }
+    Ok(())
 }
 
 /// Compute the complete covering set of curved-coordinate `HpxTieredKey` chunks guaranteed to
