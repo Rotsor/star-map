@@ -8,7 +8,7 @@ use crate::catalog::{
 use crate::constellations::{all_constellations, Constellation};
 use crate::gaia3d::{
     render_gaia_3d_viewport, Camera3D, Camera3DAnimation, ErrorBarMode, Gaia3DState,
-    Landmark3DKind,
+    Landmark3DKind, MissingDataVizMode,
 };
 use crate::hips::{HdrColormap, HdrToneSettings, HipsManager};
 use crate::landmarks::{all_landmarks, Landmark};
@@ -254,7 +254,7 @@ impl StarMapApp {
                 s.focus_radius_pc,
                 if s.include_deep_cones { 1 } else { 0 },
                 if s.clip_cones_to_sphere { 1 } else { 0 },
-                if s.show_missing_placeholders { 1 } else { 0 },
+                s.missing_viz_mode.config_key(),
                 if self.offline_mode { 1 } else { 0 },
                 self.last_viewport_size.x.round() as u32,
                 self.last_viewport_size.y.round() as u32,
@@ -318,7 +318,11 @@ impl StarMapApp {
                         "fr" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.focus_radius_pc = val; },
                         "cones" => self.gaia3d.settings.include_deep_cones = b,
                         "clip" => { self.gaia3d.settings.clip_cones_to_sphere = b; self.gaia3d.rebuild_flat_stars(); },
-                        "miss" => self.gaia3d.settings.show_missing_placeholders = b,
+                        "miss" => {
+                            if let Some(mode) = MissingDataVizMode::from_config_key(v) {
+                                self.gaia3d.settings.missing_viz_mode = mode;
+                            }
+                        }
                         "offline" => {
                             self.offline_mode = b;
                             self.hips.set_offline_mode(b);
@@ -1239,10 +1243,94 @@ impl StarMapApp {
                 }
                 ui.toggle_value(&mut self.gaia3d.settings.stream_visible_cells, "Live 3D Stream")
                     .on_hover_text("Lazily stream & permanently cache 40 pc Gaia DR3 voxels in adaptive octree batches (<220 pc all-sky shell, 2×2×2 = 8, 4×4×4 = 64, or 8×8×8 = 512 cells per ESA query)");
-                ui.toggle_value(&mut self.gaia3d.settings.show_missing_placeholders, "Missing ?")
-                    .on_hover_text("Fill unloaded visible 40 pc blocks with magnitude-calibrated '?' markers showing where faint star data (G >= 8.2) is missing");
             });
         });
+
+        // 3b. Missing Data Visualization Card
+        let miss_enabled = self.gaia3d.settings.missing_viz_mode != MissingDataVizMode::Off;
+        Self::layer_card(
+            ui,
+            miss_enabled,
+            egui::Color32::from_rgb(255, 198, 108),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("MISSING DATA VISUALIZATION")
+                            .strong()
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(255, 206, 122)),
+                    );
+                    let n_unloaded = self.gaia3d.unloaded_visible_cells.len();
+                    let n_streaming = self
+                        .gaia3d
+                        .unloaded_visible_cells
+                        .iter()
+                        .filter(|(_, inf)| *inf)
+                        .count();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(if n_streaming > 0 {
+                                format!("{} ({} dl)", n_unloaded, n_streaming)
+                            } else {
+                                format!("{} blocks", n_unloaded)
+                            })
+                            .monospace()
+                            .size(9.5)
+                            .color(if n_unloaded > 0 {
+                                egui::Color32::from_rgb(255, 198, 108)
+                            } else {
+                                egui::Color32::from_rgb(130, 195, 160)
+                            }),
+                        );
+                    });
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    let modes = [
+                        (
+                            MissingDataVizMode::Off,
+                            "Hide unloaded-block indicators (show only loaded stars)",
+                        ),
+                        (
+                            MissingDataVizMode::TranslucentCubes,
+                            "Translucent 3D hatched/tinted wireframe cubes showing exact unloaded 40 pc voxel bounds",
+                        ),
+                        (
+                            MissingDataVizMode::WholeCubeQuestionMarks,
+                            "Fill the entire unloaded 40 pc cube with magnitude-calibrated '?' markers",
+                        ),
+                        (
+                            MissingDataVizMode::VisiblePartsQuestionMarks,
+                            "Fine 3×3×3 sub-grid: ONLY fill the parts of each cube where missing faint stars (G >= 8.2) would actually be visible",
+                        ),
+                        (
+                            MissingDataVizMode::FogOfWar,
+                            "Soft volumetric amber/cyan 'fog of war' nebula mist (zero text clutter) that parts into crisp stars as batches arrive",
+                        ),
+                    ];
+                    for (mode, tip) in modes {
+                        ui.selectable_value(
+                            &mut self.gaia3d.settings.missing_viz_mode,
+                            mode,
+                            mode.short_label(),
+                        )
+                        .on_hover_text(tip);
+                    }
+                });
+
+                if miss_enabled {
+                    ui.add(
+                        egui::Slider::new(
+                            &mut self.gaia3d.settings.missing_viz_opacity,
+                            0.2..=2.0,
+                        )
+                        .text("Overlay Opacity")
+                        .fixed_decimals(2),
+                    )
+                    .on_hover_text("Scales visibility of amber (unloaded/offline) and cyan (streaming) missing-data indicators");
+                }
+            },
+        );
 
         // 4. Curated 3D Landmarks List
         Self::layer_card(ui, true, rgb(COLOR_RUBIN), |ui| {

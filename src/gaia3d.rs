@@ -2385,6 +2385,54 @@ impl ErrorBarMode {
     }
 }
 
+/// Visual representation for unloaded visible 40 pc Gaia DR3 voxels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingDataVizMode {
+    /// Hide missing-data overlays completely (show only loaded stars).
+    Off,
+    /// Translucent 3D hatched/tinted cubes showing exact unloaded 40 pc voxel bounds.
+    TranslucentCubes,
+    /// Fill the entire unloaded cube with magnitude-calibrated `?` glyphs.
+    WholeCubeQuestionMarks,
+    /// Only fill the sub-regions of each cube where missing stars (`G >= 8.2`) would actually be visible.
+    VisiblePartsQuestionMarks,
+    /// Soft volumetric amber/cyan "fog of war" nebula clouds (zero text clutter).
+    FogOfWar,
+}
+
+impl MissingDataVizMode {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "None",
+            Self::TranslucentCubes => "Cubes",
+            Self::WholeCubeQuestionMarks => "Whole ?",
+            Self::VisiblePartsQuestionMarks => "Visible ?",
+            Self::FogOfWar => "Fog",
+        }
+    }
+
+    pub fn config_key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::TranslucentCubes => "cubes",
+            Self::WholeCubeQuestionMarks => "whole_q",
+            Self::VisiblePartsQuestionMarks => "visible_q",
+            Self::FogOfWar => "fog",
+        }
+    }
+
+    pub fn from_config_key(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" | "false" => Some(Self::Off),
+            "cubes" | "cube" => Some(Self::TranslucentCubes),
+            "whole_q" | "whole" | "1" | "true" => Some(Self::WholeCubeQuestionMarks),
+            "visible_q" | "visible" => Some(Self::VisiblePartsQuestionMarks),
+            "fog" | "mist" => Some(Self::FogOfWar),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Gaia3DSettings {
     /// Optional heliocentric Sun distance slice (`false` = continuous Full Milky Way with no hard outer wall).
@@ -2436,8 +2484,10 @@ pub struct Gaia3DSettings {
     pub clip_cones_to_sphere: bool,
     /// Lazily stream & permanently cache 40 pc Gaia DR3 3D voxels visible around the camera (up to 4 concurrent TAP workers).
     pub stream_visible_cells: bool,
-    /// Fill unloaded visible 40 pc voxels with magnitude-calibrated `?` markers indicating missing faint-star data.
-    pub show_missing_placeholders: bool,
+    /// Visual style for marking unloaded visible 40 pc voxels where faint stars (`G >= 8.2`) are missing.
+    pub missing_viz_mode: MissingDataVizMode,
+    /// Opacity multiplier for the missing-data visualization overlay (`0.2..=2.0`, default `1.0`).
+    pub missing_viz_opacity: f32,
 }
 
 impl Default for Gaia3DSettings {
@@ -2471,7 +2521,8 @@ impl Default for Gaia3DSettings {
             include_deep_cones: true,
             clip_cones_to_sphere: true,
             stream_visible_cells: true,
-            show_missing_placeholders: true,
+            missing_viz_mode: MissingDataVizMode::VisiblePartsQuestionMarks,
+            missing_viz_opacity: 1.0,
         }
     }
 }
@@ -4164,11 +4215,13 @@ pub fn render_gaia_3d_viewport(
         }
     }
 
-    // 3b. Honest missing-data placeholders (`?`) inside unloaded visible 40 pc blocks,
-    // sized & illuminated to match the apparent brightness of the missing faint stars (G >= 8.2).
+    // 3b. Honest missing-data visualization inside unloaded visible 40 pc blocks
+    // (None / Translucent Hatched Cubes / Whole Cube '?' / Visible Parts '?' / Soft Fog of War).
     stats.unloaded_blocks_visible = state.unloaded_visible_cells.len();
-    if state.settings.show_missing_placeholders && !state.unloaded_visible_cells.is_empty() {
-        draw_unloaded_block_placeholders(&cp, &view, state, pivot);
+    if state.settings.missing_viz_mode != MissingDataVizMode::Off
+        && !state.unloaded_visible_cells.is_empty()
+    {
+        draw_unloaded_block_placeholders(ctx, &cp, &view, state, pivot);
     }
 
     // 4. Clean, non-noisy 3D landmarks (Solar System, M7, major nearby clusters)
@@ -4395,17 +4448,186 @@ fn smoothstep_desc(outer: f64, inner: f64, x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Fill unloaded visible 40 pc voxels with deterministic 3D `?` glyphs whose size and brightness
-/// match the apparent magnitude of the missing faint stars (`G >= 8.2`) from the current camera eye,
-/// modulated by a smooth C1 spherical bubble fade so NO cube ever pops in or out as a block!
+/// Dispatch unloaded-block missing-data visualization according to `settings.missing_viz_mode`.
 fn draw_unloaded_block_placeholders(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    view: &View3D,
+    state: &mut Gaia3DState,
+    pivot: Vec3,
+) {
+    match state.settings.missing_viz_mode {
+        MissingDataVizMode::Off => {}
+        MissingDataVizMode::TranslucentCubes => {
+            draw_missing_translucent_cubes(painter, view, state, pivot);
+        }
+        MissingDataVizMode::WholeCubeQuestionMarks => {
+            draw_missing_question_marks(painter, view, state, pivot, false);
+        }
+        MissingDataVizMode::VisiblePartsQuestionMarks => {
+            draw_missing_question_marks(painter, view, state, pivot, true);
+        }
+        MissingDataVizMode::FogOfWar => {
+            draw_missing_fog_of_war(ctx, painter, view, state, pivot);
+        }
+    }
+}
+
+/// Mode 1: Translucent 3D hatched/tinted cubes showing exact unloaded 40 pc voxel bounds.
+fn draw_missing_translucent_cubes(
     painter: &egui::Painter,
     view: &View3D,
     state: &Gaia3DState,
     pivot: Vec3,
 ) {
-    const SAMPLES_PER_CELL: usize = 6;
-    const DM_LEVELS: [f32; SAMPLES_PER_CELL] = [0.15, 0.55, 0.95, 1.35, 1.80, 2.25];
+    const MAX_CUBES: usize = 140;
+    let settings = &state.settings;
+    let opacity_mult = settings.missing_viz_opacity.clamp(0.1, 2.5);
+    let (r_eye, r_pivot, pivot_weight) = state.streaming_bubble_radii();
+    let eye = view.eye;
+    let realistic = settings.realistic_photometry;
+    let vis_lim = if realistic {
+        settings.limiting_mag() + 0.35
+    } else {
+        settings.viz_mag_limit + 0.6
+    };
+
+    // Sort back-to-front so translucent faces alpha-blend cleanly
+    let mut ordered: Vec<(f64, CellKey, bool)> = state
+        .unloaded_visible_cells
+        .iter()
+        .take(MAX_CUBES)
+        .map(|&(cell, inf)| (cell.center_pc().sub(eye).norm(), cell, inf))
+        .collect();
+    ordered.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    // 12 edges connecting the 8 corners indexed by (dx | dy<<1 | dz<<2)
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1), (2, 3), (4, 5), (6, 7),
+        (0, 2), (1, 3), (4, 6), (5, 7),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    // 6 faces (4 corner indices in CCW order + outward normal)
+    const FACES: [([usize; 4], [f64; 3]); 6] = [
+        ([0, 2, 3, 1], [0.0, 0.0, -1.0]), // -Z
+        ([4, 5, 7, 6], [0.0, 0.0, 1.0]),  // +Z
+        ([0, 1, 5, 4], [0.0, -1.0, 0.0]), // -Y
+        ([2, 6, 7, 3], [0.0, 1.0, 0.0]),  // +Y
+        ([0, 4, 6, 2], [-1.0, 0.0, 0.0]), // -X
+        ([1, 3, 7, 5], [1.0, 0.0, 0.0]),  // +X
+    ];
+
+    for (d_eye, cell, is_in_flight) in ordered {
+        let center = cell.center_pc();
+        let w_eye = smoothstep_desc(r_eye, r_eye * 0.58, d_eye);
+        let w_pivot = if pivot_weight > 0.001 {
+            pivot_weight * smoothstep_desc(r_pivot, r_pivot * 0.58, center.sub(pivot).norm())
+        } else {
+            0.0
+        };
+        let bubble_fade = w_eye.max(w_pivot) as f32;
+        if bubble_fade <= 0.01 {
+            continue;
+        }
+        let d_sun = center.norm().max(1.0) as f32;
+        let app_mag = 8.2 + 5.0 * ((d_eye as f32).max(1.0) / d_sun).log10();
+        let mag_fade = ((vis_lim - app_mag) / 2.4).clamp(0.0, 1.0);
+        let strength = (bubble_fade * mag_fade * opacity_mult).clamp(0.0, 1.4);
+        if strength <= 0.015 {
+            continue;
+        }
+
+        let ((x0, x1), (y0, y1), (z0, z1)) = cell.bounds_pc();
+        let corners_3d = [
+            Vec3::new(x0, y0, z0),
+            Vec3::new(x1, y0, z0),
+            Vec3::new(x0, y1, z0),
+            Vec3::new(x1, y1, z0),
+            Vec3::new(x0, y0, z1),
+            Vec3::new(x1, y0, z1),
+            Vec3::new(x0, y1, z1),
+            Vec3::new(x1, y1, z1),
+        ];
+
+        let (r, g, b) = if is_in_flight {
+            (96u8, 212u8, 255u8)
+        } else {
+            (255u8, 194u8, 96u8)
+        };
+
+        // Project all 8 corners for translucent front-facing faces + subtle diagonal hatch texture
+        let proj_corners: [Option<egui::Pos2>; 8] = std::array::from_fn(|i| {
+            view.project(corners_3d[i]).map(|(p, _)| p)
+        });
+        let fill_a = (strength * 19.0).round().clamp(0.0, 48.0) as u8;
+        let hatch_a = (strength * 34.0).round().clamp(0.0, 76.0) as u8;
+        if fill_a > 0 {
+            let fill_col = egui::Color32::from_rgba_unmultiplied(r, g, b, fill_a);
+            let hatch_stroke = egui::Stroke::new(
+                0.75_f32,
+                egui::Color32::from_rgba_unmultiplied(r, g, b, hatch_a),
+            );
+            for &(f_idx, n) in &FACES {
+                let fc = Vec3::new(
+                    0.25 * (corners_3d[f_idx[0]].x + corners_3d[f_idx[1]].x + corners_3d[f_idx[2]].x + corners_3d[f_idx[3]].x),
+                    0.25 * (corners_3d[f_idx[0]].y + corners_3d[f_idx[1]].y + corners_3d[f_idx[2]].y + corners_3d[f_idx[3]].y),
+                    0.25 * (corners_3d[f_idx[0]].z + corners_3d[f_idx[1]].z + corners_3d[f_idx[2]].z + corners_3d[f_idx[3]].z),
+                );
+                let to_face = fc.sub(eye);
+                if to_face.x * n[0] + to_face.y * n[1] + to_face.z * n[2] >= 0.0 {
+                    continue;
+                }
+                if let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                    proj_corners[f_idx[0]],
+                    proj_corners[f_idx[1]],
+                    proj_corners[f_idx[2]],
+                    proj_corners[f_idx[3]],
+                ) {
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![p0, p1, p2, p3],
+                        fill_col,
+                        egui::Stroke::NONE,
+                    ));
+                    // Subtle diagonal hatching texture across front faces
+                    if hatch_a >= 8 && (p0 - p2).length_sq() > 220.0 {
+                        let lerp = |a: egui::Pos2, b: egui::Pos2, t: f32| {
+                            egui::pos2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+                        };
+                        painter.line_segment([lerp(p0, p1, 0.5), lerp(p0, p3, 0.5)], hatch_stroke);
+                        painter.line_segment([p1, p3], hatch_stroke);
+                        painter.line_segment([lerp(p1, p2, 0.5), lerp(p3, p2, 0.5)], hatch_stroke);
+                    }
+                }
+            }
+        }
+
+        // Crisp 3D wireframe edges (clipped smoothly against camera near-plane!)
+        let edge_a = (strength * 78.0).round().clamp(0.0, 155.0) as u8;
+        if edge_a > 0 {
+            let edge_stroke = egui::Stroke::new(
+                0.85_f32,
+                egui::Color32::from_rgba_unmultiplied(r, g, b, edge_a),
+            );
+            for &(a, b) in &EDGES {
+                if let Some((pa, pb)) = view.project_segment(corners_3d[a], corners_3d[b]) {
+                    painter.line_segment([pa, pb], edge_stroke);
+                }
+            }
+        }
+    }
+}
+
+/// Modes 2 & 3: Deterministic 3D `?` glyphs (`only_visible_parts = false` fills the whole cube;
+/// `only_visible_parts = true` samples a finer 3×3×3 sub-grid and ONLY draws `?` at sub-voxels
+/// where a missing `G >= 8.2` star would actually exceed the active visibility limit!).
+fn draw_missing_question_marks(
+    painter: &egui::Painter,
+    view: &View3D,
+    state: &Gaia3DState,
+    pivot: Vec3,
+    only_visible_parts: bool,
+) {
+    const WHOLE_DM_LEVELS: [f32; 6] = [0.15, 0.55, 0.95, 1.35, 1.80, 2.25];
     const MAX_GLYPHS: usize = 1800;
 
     let settings = &state.settings;
@@ -4413,6 +4635,7 @@ fn draw_unloaded_block_placeholders(
     let m_lim = settings.limiting_mag();
     let brightness = settings.brightness;
     let size_mult = settings.star_size;
+    let opacity_mult = settings.missing_viz_opacity.clamp(0.1, 2.5);
     let min_d = settings.min_dist_pc;
     let max_d = settings.max_dist_pc;
     let use_focus = settings.use_focus_cutoff;
@@ -4431,14 +4654,28 @@ fn draw_unloaded_block_placeholders(
             ^ ((cell.iy as i64 as u64).wrapping_mul(19349663))
             ^ ((cell.iz as i64 as u64).wrapping_mul(83492791));
 
-        for (k, &dm) in DM_LEVELS.iter().enumerate() {
+        let sample_count = if only_visible_parts { 27usize } else { WHOLE_DM_LEVELS.len() };
+        for k in 0..sample_count {
             if drawn >= MAX_GLYPHS {
                 break;
             }
             let s = base_seed.wrapping_add((k as u64).wrapping_mul(0x517cc1b727220a95));
-            let ux = 0.10 + 0.80 * hash_unit_f64(s ^ 1);
-            let uy = 0.10 + 0.80 * hash_unit_f64(s ^ 2);
-            let uz = 0.10 + 0.80 * hash_unit_f64(s ^ 3);
+            let (ux, uy, uz, dm) = if only_visible_parts {
+                let gx = (k % 3) as f64;
+                let gy = ((k / 3) % 3) as f64;
+                let gz = (k / 9) as f64;
+                let jx = (gx + 0.18 + 0.64 * hash_unit_f64(s ^ 1)) / 3.0;
+                let jy = (gy + 0.18 + 0.64 * hash_unit_f64(s ^ 2)) / 3.0;
+                let jz = (gz + 0.18 + 0.64 * hash_unit_f64(s ^ 3)) / 3.0;
+                (jx, jy, jz, 0.0_f32)
+            } else {
+                (
+                    0.10 + 0.80 * hash_unit_f64(s ^ 1),
+                    0.10 + 0.80 * hash_unit_f64(s ^ 2),
+                    0.10 + 0.80 * hash_unit_f64(s ^ 3),
+                    WHOLE_DM_LEVELS[k],
+                )
+            };
             let px64 = x0 + ux * CELL_SIZE_PC;
             let py64 = y0 + uy * CELL_SIZE_PC;
             let pz64 = z0 + uz * CELL_SIZE_PC;
@@ -4459,8 +4696,6 @@ fn draw_unloaded_block_placeholders(
                 }
             }
 
-            // Smooth C1 spherical envelope around eye & pivot so individual `?` dissolve smoothly to 0
-            // well before their cube leaves the candidate set — zero whole-cube popping!
             let p_vec = Vec3::new(px64, py64, pz64);
             let w_eye = smoothstep_desc(r_eye, r_eye * 0.62, p_vec.sub(eye).norm());
             let w_pivot = if pivot_weight > 0.001 {
@@ -4481,17 +4716,28 @@ fn draw_unloaded_block_placeholders(
                 continue;
             }
 
-            // Apparent magnitude of a missing star (`G = 8.2 + dm`) as seen from the 3D camera eye
             let app_mag = (8.2 + dm) + 5.0 * (cz.max(0.05) / d_sun).log10();
 
-            let (font_px, alpha_u8) = if realistic {
+            let (font_px, alpha_u8) = if only_visible_parts {
+                let cutoff = if realistic { m_lim } else { settings.viz_mag_limit };
+                let excess = cutoff - app_mag;
+                if excess <= 0.0 {
+                    continue;
+                }
+                let vis_ramp = (excess / 1.8).clamp(0.0, 1.0);
+                let a = ((1.0 - (-0.55 * excess).exp()) * vis_ramp * bubble_fade * opacity_mult * 195.0)
+                    .round()
+                    .clamp(0.0, 225.0) as u8;
+                let px_sz = (6.8 + 1.15 * excess * size_mult.sqrt()).clamp(6.8, 15.0);
+                (px_sz, a)
+            } else if realistic {
                 let excess = (m_lim + 0.35) - app_mag;
                 if excess <= 0.0 {
                     continue;
                 }
-                let a = ((1.0 - (-0.42 * excess).exp()) * bubble_fade * 215.0)
+                let a = ((1.0 - (-0.42 * excess).exp()) * bubble_fade * opacity_mult * 215.0)
                     .round()
-                    .clamp(0.0, 215.0) as u8;
+                    .clamp(0.0, 225.0) as u8;
                 let px_sz = (7.5 + 1.35 * excess).clamp(7.5, 16.0);
                 (px_sz, a)
             } else {
@@ -4504,9 +4750,10 @@ fn draw_unloaded_block_placeholders(
                 let a = (((0.18 + 0.085 * lum) * brightness).clamp(0.08, 0.85)
                     * vis_fade
                     * bubble_fade
+                    * opacity_mult
                     * 255.0)
                     .round()
-                    .clamp(0.0, 220.0) as u8;
+                    .clamp(0.0, 225.0) as u8;
                 let px_sz = (7.2 + 0.72 * lum * size_mult).clamp(7.2, 15.5);
                 (px_sz, a)
             };
@@ -4515,10 +4762,8 @@ fn draw_unloaded_block_placeholders(
             }
 
             let col = if is_in_flight {
-                // Actively streaming right now: cool cyan `?`
                 egui::Color32::from_rgba_unmultiplied(110, 215, 255, alpha_u8)
             } else {
-                // Unloaded / offline / paused: warm amber `?` clearly flagging missing data
                 egui::Color32::from_rgba_unmultiplied(255, 198, 108, alpha_u8)
             };
             painter.text(
@@ -4530,6 +4775,135 @@ fn draw_unloaded_block_placeholders(
             );
             drawn += 1;
         }
+    }
+}
+
+/// Mode 4: Soft volumetric "Fog of War" mist clouds (zero text clutter, single batched GPU mesh!).
+fn draw_missing_fog_of_war(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    view: &View3D,
+    state: &mut Gaia3DState,
+    pivot: Vec3,
+) {
+    const PUFFS_PER_CELL: usize = 4;
+    const MAX_CELLS: usize = 220;
+
+    let sprite_id = state.ensure_star_sprite(ctx);
+    let settings = &state.settings;
+    let realistic = settings.realistic_photometry;
+    let cutoff = if realistic {
+        settings.limiting_mag() + 0.35
+    } else {
+        settings.viz_mag_limit + 0.6
+    };
+    let opacity_mult = settings.missing_viz_opacity.clamp(0.1, 2.5);
+    let min_d = settings.min_dist_pc;
+    let max_d = settings.max_dist_pc;
+    let use_focus = settings.use_focus_cutoff;
+    let focus_r2 = settings.focus_radius_pc * settings.focus_radius_pc;
+    let (r_eye, r_pivot, pivot_weight) = state.streaming_bubble_radii();
+    let eye = view.eye;
+    let focal = view.focal_px as f32;
+    let rect = view.rect.expand(160.0);
+
+    let mut mesh = egui::Mesh::with_texture(sprite_id);
+    for &(cell, is_in_flight) in state.unloaded_visible_cells.iter().take(MAX_CELLS) {
+        let ((x0, _), (y0, _), (z0, _)) = cell.bounds_pc();
+        let base_seed = ((cell.ix as i64 as u64).wrapping_mul(73856093))
+            ^ ((cell.iy as i64 as u64).wrapping_mul(19349663))
+            ^ ((cell.iz as i64 as u64).wrapping_mul(83492791));
+
+        for k in 0..PUFFS_PER_CELL {
+            let s = base_seed.wrapping_add((k as u64).wrapping_mul(0x94d049bb133111eb));
+            let ux = 0.22 + 0.56 * hash_unit_f64(s ^ 11);
+            let uy = 0.22 + 0.56 * hash_unit_f64(s ^ 22);
+            let uz = 0.22 + 0.56 * hash_unit_f64(s ^ 33);
+            let px64 = x0 + ux * CELL_SIZE_PC;
+            let py64 = y0 + uy * CELL_SIZE_PC;
+            let pz64 = z0 + uz * CELL_SIZE_PC;
+            let px = px64 as f32;
+            let py = py64 as f32;
+            let pz = pz64 as f32;
+
+            let d_sun = (px * px + py * py + pz * pz).sqrt();
+            if d_sun < 66.7 || (settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d)) {
+                continue;
+            }
+            if use_focus {
+                let dx = px - pivot.x as f32;
+                let dy = py - pivot.y as f32;
+                let dz = pz - pivot.z as f32;
+                if dx * dx + dy * dy + dz * dz > focus_r2 {
+                    continue;
+                }
+            }
+
+            let p_vec = Vec3::new(px64, py64, pz64);
+            let w_eye = smoothstep_desc(r_eye, r_eye * 0.58, p_vec.sub(eye).norm());
+            let w_pivot = if pivot_weight > 0.001 {
+                pivot_weight * smoothstep_desc(r_pivot, r_pivot * 0.58, p_vec.sub(pivot).norm())
+            } else {
+                0.0
+            };
+            let bubble_fade = w_eye.max(w_pivot) as f32;
+            if bubble_fade <= 0.005 {
+                continue;
+            }
+
+            let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
+                continue;
+            };
+            if !rect.contains(egui::pos2(sx, sy)) {
+                continue;
+            }
+
+            let app_mag = 8.2 + 5.0 * (cz.max(0.05) / d_sun).log10();
+            let mag_fade = ((cutoff - app_mag) / 2.5).clamp(0.0, 1.0);
+            if mag_fade <= 0.01 {
+                continue;
+            }
+
+            let rad = (26.0 * focal / cz.max(5.0)).clamp(10.0, 150.0);
+            let alpha = (bubble_fade * mag_fade * opacity_mult * 36.0)
+                .round()
+                .clamp(0.0, 90.0) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let col = if is_in_flight {
+                egui::Color32::from_rgba_unmultiplied(88, 205, 255, alpha)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(255, 178, 82, alpha)
+            };
+
+            let base = mesh.vertices.len() as u32;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(sx - rad, sy - rad),
+                uv: egui::pos2(0.0, 0.0),
+                color: col,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(sx + rad, sy - rad),
+                uv: egui::pos2(1.0, 0.0),
+                color: col,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(sx + rad, sy + rad),
+                uv: egui::pos2(1.0, 1.0),
+                color: col,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(sx - rad, sy + rad),
+                uv: egui::pos2(0.0, 1.0),
+                color: col,
+            });
+            mesh.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 
