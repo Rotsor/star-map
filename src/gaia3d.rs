@@ -2056,7 +2056,58 @@ impl View3D {
         Some((sx, sy, cz as f32))
     }
 
+    /// Exact 5-plane frustum-vs-AABB intersection test (near, left, right, top, bottom).
+    /// Eliminates false positives on large 320–640 pc cubes whose circumsphere extended in front
+    /// of the camera even when the entire cube sat behind the camera!
+    #[inline]
+    pub fn aabb_in_frustum(&self, bounds: ((f64, f64), (f64, f64), (f64, f64))) -> bool {
+        let ((x0, x1), (y0, y1), (z0, z1)) = bounds;
+        let tan_x = (self.rect.width() as f64 * 0.5) / self.focal_px;
+        let tan_y = (self.rect.height() as f64 * 0.5) / self.focal_px;
+        let f = self.forward;
+        let r = self.right;
+        let u = self.up;
+        let e = self.eye;
+
+        let planes: [(Vec3, f64); 5] = [
+            // Near plane: (p - e) · f >= 0.05
+            (f, f.dot(e) + 0.05),
+            // Right plane: (p - e) · (f * tan_x - r) >= 0
+            (
+                Vec3::new(f.x * tan_x - r.x, f.y * tan_x - r.y, f.z * tan_x - r.z),
+                0.0,
+            ),
+            // Left plane: (p - e) · (f * tan_x + r) >= 0
+            (
+                Vec3::new(f.x * tan_x + r.x, f.y * tan_x + r.y, f.z * tan_x + r.z),
+                0.0,
+            ),
+            // Top plane: (p - e) · (f * tan_y - u) >= 0
+            (
+                Vec3::new(f.x * tan_y - u.x, f.y * tan_y - u.y, f.z * tan_y - u.z),
+                0.0,
+            ),
+            // Bottom plane: (p - e) · (f * tan_y + u) >= 0
+            (
+                Vec3::new(f.x * tan_y + u.x, f.y * tan_y + u.y, f.z * tan_y + u.z),
+                0.0,
+            ),
+        ];
+
+        for (i, (n, near_rhs)) in planes.into_iter().enumerate() {
+            let rhs = if i == 0 { near_rhs } else { n.dot(e) };
+            let px = if n.x >= 0.0 { x1 } else { x0 };
+            let py = if n.y >= 0.0 { y1 } else { y0 };
+            let pz = if n.z >= 0.0 { z1 } else { z0 };
+            if px * n.x + py * n.y + pz * n.z < rhs {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Conservative 3D frustum-vs-sphere intersection test for spatial cell visibility culling.
+    #[allow(dead_code)]
     #[inline]
     pub fn sphere_in_frustum(&self, center: Vec3, radius: f64) -> bool {
         let rel = center.sub(self.eye);
@@ -3018,7 +3069,7 @@ impl Gaia3DState {
             {
                 continue;
             }
-            if !view.sphere_in_frustum(center, CELL_CIRCUMRADIUS_PC) {
+            if !view.aabb_in_frustum(cell.bounds_pc()) {
                 continue;
             }
             let d_sun = center.norm().max(1.0);
@@ -3174,7 +3225,6 @@ impl Gaia3DState {
         for tier in 0..NUM_TIERS {
             let spec = tier_spec(tier);
             let size = spec.size_pc;
-            let circum_r = size * 0.866_025_403_784_438_6;
 
             // Exact physics visibility radius from camera eye for this tier's brightest star M_lo!
             let phys_r = match spec.mg_lo {
@@ -3249,10 +3299,11 @@ impl Gaia3DState {
                         if d_cam_near > r_eye_tier {
                             continue;
                         }
-                        let center = cell.center_pc();
-                        if !view.sphere_in_frustum(center, circum_r) {
+                        let bounds = cell.bounds_pc();
+                        if !view.aabb_in_frustum(bounds) {
                             continue;
                         }
+                        let center = cell.center_pc();
 
                         // Exact physics brightness gate combining M_lo(tier) AND G >= 8.2!
                         let m_brightest = cell.brightest_possible_app_mag_from(eye);
@@ -3271,8 +3322,10 @@ impl Gaia3DState {
                         } else {
                             1.0
                         };
-                        // Perceptual priority: brightest missing stars near screen center load first!
-                        let center_penalty = (1.0 - fwd_cos.clamp(0.0, 1.0)) * 1.2;
+                        // Perceptual priority: cubes squarely in front of the camera near screen center
+                        // load BEFORE giant cubes whose centers sit behind/beside the camera!
+                        let behind_penalty = if fwd_cos < 0.0 { 4.0 } else { 0.0 };
+                        let center_penalty = (1.0 - fwd_cos.clamp(0.0, 1.0)) * 2.5 + behind_penalty;
                         let score = m_brightest + center_penalty;
                         ranked.push((score, cell, in_flight));
                     }
@@ -4724,7 +4777,10 @@ fn draw_missing_translucent_cubes(
     };
     let (r_eye, r_pivot, pivot_weight) = state.legacy_streaming_bubble_radii();
 
-    let mut ordered: Vec<(f64, UnloadedBox)> = collect_unloaded_boxes(state, eye)
+    let mut boxes = collect_unloaded_boxes(state, eye);
+    // Guarantee every actively downloading (blue) cube is kept inside MAX_CUBES!
+    boxes.sort_by_key(|b| !b.in_flight);
+    let mut ordered: Vec<(f64, UnloadedBox)> = boxes
         .into_iter()
         .take(MAX_CUBES)
         .map(|b| (b.center.sub(eye).norm(), b))
@@ -4783,7 +4839,14 @@ fn draw_missing_translucent_cubes(
             (255u8, 194u8, 96u8)
         };
 
-        // Project all 8 corners for translucent front-facing faces + subtle diagonal hatch texture
+        let eye_inside = eye.x > x0
+            && eye.x < x1
+            && eye.y > y0
+            && eye.y < y1
+            && eye.z > z0
+            && eye.z < z1;
+
+        // Project all 8 corners for translucent faces + subtle diagonal hatch texture
         let proj_corners: [Option<egui::Pos2>; 8] = std::array::from_fn(|i| {
             view.project(corners_3d[i]).map(|(p, _)| p)
         });
@@ -4802,7 +4865,9 @@ fn draw_missing_translucent_cubes(
                     0.25 * (corners_3d[f_idx[0]].z + corners_3d[f_idx[1]].z + corners_3d[f_idx[2]].z + corners_3d[f_idx[3]].z),
                 );
                 let to_face = fc.sub(eye);
-                if to_face.x * n[0] + to_face.y * n[1] + to_face.z * n[2] >= 0.0 {
+                let dot = to_face.x * n[0] + to_face.y * n[1] + to_face.z * n[2];
+                // Outside cube: draw front-facing faces (dot < 0). Inside cube: draw interior walls (dot > 0)!
+                if (!eye_inside && dot >= 0.0) || (eye_inside && dot <= 0.0) {
                     continue;
                 }
                 if let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
@@ -5742,6 +5807,19 @@ mod tests {
         assert!(rect.expand(4.0).contains(p0));
         assert!(rect.expand(4.0).contains(p1));
         assert!((p0 - p1).length() > 100.0, "Clipped line should span visibly across viewport");
+
+        // Exact 5-plane AABB frustum test must reject a giant 640 pc cube strictly behind the camera
+        // (even though its 554 pc circumsphere would falsely protrude in front of the near plane!)
+        let behind_640 = ((-650.0, -10.0), (-320.0, 320.0), (-320.0, 320.0));
+        assert!(
+            !view.aabb_in_frustum(behind_640),
+            "640 pc cube strictly behind camera (x <= -10) must be rejected by exact AABB frustum test"
+        );
+        let in_front_640 = ((10.0, 650.0), (-320.0, 320.0), (-320.0, 320.0));
+        assert!(
+            view.aabb_in_frustum(in_front_640),
+            "640 pc cube directly in front of camera must pass AABB frustum test"
+        );
     }
 
     #[test]
