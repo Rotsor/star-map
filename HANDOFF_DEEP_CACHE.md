@@ -125,6 +125,43 @@ What follows from this:
 - **Fill time:** extend `--bench-populate` with that distant view.
 - `cargo test --release` and `--verify-gpu-stars` pass.
 
+## Results of the checks (2026-12-26)
+
+"Old" is the version before this work with the user's cache, "new" is this one with a cache downloaded from scratch. All views are 1440 × 900.
+
+| Check | Result |
+|---|---|
+| Complete (`--verify-boxes`) | Passed. 155,902 stars at five places are the same in the boxes and in direct queries, bit for bit. 94,329 of them have `G ≥ 15.2`. |
+| Nothing twice | Passed in all 23 views of `--verify-gpu-stars`. |
+| Nothing lost | Passed. No star that the old version drew is missing in any of the 23 views. Up to 85,338 are new. |
+| Honest `?` | Passed. 2,000 pc away with an empty cache, 870 boxes are marked. Once downloaded, none are. |
+| Speed (`--bench-3d-window`) | **Slower.** See below. |
+| Startup | 80 to 97 ms with 100,000 files. |
+| Fill time (`--bench-populate`) | 2,000 pc away: first stars after 6 s, complete after 75 s. Around the Sun: 68% after 90 s, where the old version had 87%. M7: 75 s instead of 32 s. |
+| Memory | At most 1,951 MB for all views together, 1,712 MB before. |
+| Tests | 74 passed. |
+| Older layouts | `--verify-hpx-tiered-local`: 36.7 million stars, no difference. |
+
+Median time per frame in ms, two runs each, alternating:
+
+| Stage | Old | New |
+|---|---:|---:|
+| solar neighborhood | 4.6, 4.3 | 4.9, 4.5 |
+| 2000 pc away | 1.1, 0.9 | 1.5, 1.6 |
+| 3000 pc overview | 5.0, 4.2 | 5.8, 5.8 |
+| deep neighborhood (to mag 13) | 7.1, 7.3 | 8.9, 8.5 |
+| faintest limit (to mag 13.5) | 4.7, 5.0 | 8.8, 9.8 |
+| night sky +6 EV | 4.1, 5.0 | 4.5, 4.7 |
+| +6 EV to mag 13 | 5.3, 6.5 | 6.6, 6.8 |
+
+The likely reason is the number of boxes: each one is looked up, tested against the view and drawn on its own. Fewer draw calls would be the next thing to try if this matters.
+
+What the checks turned up, and what changed because of it:
+
+- Stars from boxes faded out 0.6 mag earlier than those of `local_65pc.bin` had. In the default view, 1,404 faint stars near the Sun were missing. Boxes within 67 pc now fade like the base catalogs.
+- Boxes just outside the picture were not loaded, although sprites of their stars can reach into it.
+- ESA aborted queries at the Galactic centre, and repeating them unchanged cost minutes.
+
 ## Easy to get wrong
 
 - `NUM_TIERS` and `TIER_SPECS` are shared with the `TieredMg` backend and the `--verify-hpx-*` commands. These should keep working with their old limit. Do not delete old backends without asking.
