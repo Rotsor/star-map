@@ -1266,6 +1266,20 @@ impl StarMapApp {
                     {
                         self.set_offline_mode(!self.offline_mode, now);
                     }
+                    if !self.gaia3d.mid_shell_done
+                        && self.gaia3d.inner_shell_done
+                        && !self.offline_mode
+                        && !self
+                            .gaia3d
+                            .batches_in_flight
+                            .contains(&crate::gaia3d::BatchKey::mid_shell())
+                        && ui
+                            .small_button("⬇ 220–295pc")
+                            .on_hover_text("Download the entire 220–295 pc all-sky spherical Gaia shell (~700 cells, including M7) in 1 single query")
+                            .clicked()
+                    {
+                        self.gaia3d.request_mid_shell();
+                    }
                     if !self.gaia3d.inner_shell_done
                         && !self.offline_mode
                         && !self
@@ -1274,7 +1288,7 @@ impl StarMapApp {
                             .contains(&crate::gaia3d::BatchKey::inner_shell())
                         && ui
                             .small_button("⬇ <220pc")
-                            .on_hover_text("Download the entire 67–220 pc all-sky spherical Gaia shell (~380 cells) in 1 single query")
+                            .on_hover_text("Download the entire 67–220 pc all-sky spherical Gaia shell (~494 cells) in 1 single query")
                             .clicked()
                     {
                         self.gaia3d.request_inner_shell();

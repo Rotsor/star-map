@@ -38,8 +38,14 @@ pub const CELL_HALF_PC: f64 = CELL_SIZE_PC * 0.5;
 pub const CELL_CIRCUMRADIUS_PC: f64 = 34.64101615137755; // 20 * sqrt(3)
 pub const CELL_MIN_CENTER_DIST_PC: f64 = 68.0;
 pub const CELL_MAX_CENTER_DIST_PC: f64 = 1500.0;
-/// Outer radius of the one-shot all-sky spherical parallax shell (`66.7–220 pc`, zero sky-cone waste).
+/// Outer radius of the one-shot all-sky spherical parallax shell 1 (`66.7–220 pc`, zero sky-cone waste).
 pub const INNER_SHELL_MAX_PC: f64 = 220.0;
+/// Outer radius of spherical parallax shell 2 (`d_far ∈ (220, 295] pc`, queried over `150–295.4 pc` so
+/// every straddling 40 pc cube's inner corner `d_near >= 220 - 40*sqrt(3) = 150.7 pc` is 100% enclosed!).
+pub const MID_SHELL_MAX_PC: f64 = 295.0;
+pub const MID_SHELL_MIN_PLX: f64 = 3.385; // 1000 / 295.4 pc
+pub const MID_SHELL_MAX_PLX: f64 = 6.670; // 1000 / 149.9 pc
+pub const MID_SHELL_MAX_G: f32 = 13.88; // M_G <= 6.5 at 295.4 pc is 13.85 < 13.88
 
 /// Exact 3D Galactic Cartesian voxel `(ix, iy, iz)` of side `CELL_SIZE_PC` (40 pc).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -227,9 +233,31 @@ impl BatchKey {
         }
     }
 
+    /// Special sentinel batch representing the one-shot all-sky `220–295 pc` spherical parallax shell
+    /// (queried over `150–295.4 pc` so every cube with `220 < d_far <= 295` has 100% of its corners enclosed!).
+    #[inline]
+    pub const fn mid_shell() -> Self {
+        Self {
+            bx: 0,
+            by: 0,
+            bz: 0,
+            span: -1,
+        }
+    }
+
     #[inline]
     pub const fn is_inner_shell(self) -> bool {
         self.span == 0
+    }
+
+    #[inline]
+    pub const fn is_mid_shell(self) -> bool {
+        self.span == -1
+    }
+
+    #[inline]
+    pub const fn is_shell(self) -> bool {
+        self.span <= 0
     }
 
     /// True iff this 40 pc leaf cube lies 100% inside the `66.7–220 pc` all-sky spherical parallax shell.
@@ -238,15 +266,42 @@ impl BatchKey {
             .is_some_and(|q| q.d_far_pc <= INNER_SHELL_MAX_PC)
     }
 
+    /// True iff this 40 pc leaf cube belongs strictly to Shell 2 (`220 < d_far <= 295 pc`) with all 8 corners
+    /// strictly inside `[150.5, 295.0] pc` (zero overlap with Shell 1, zero clipped inner corners!).
+    pub fn cell_fits_mid_shell(cell: CellKey) -> bool {
+        cell.tap_bounding_query().is_some_and(|q| {
+            q.d_far_pc > INNER_SHELL_MAX_PC
+                && q.d_far_pc <= MID_SHELL_MAX_PC
+                && q.d_near_pc >= 150.5
+        })
+    }
+
     /// Every 40 pc leaf voxel completely enclosed inside the `66.7–220 pc` spherical parallax shell.
     pub fn inner_shell_cells() -> Vec<CellKey> {
         let r = (INNER_SHELL_MAX_PC / CELL_SIZE_PC).ceil() as i32;
-        let mut out = Vec::with_capacity(420);
+        let mut out = Vec::with_capacity(520);
         for ix in -r..r {
             for iy in -r..r {
                 for iz in -r..r {
                     let c = CellKey { ix, iy, iz };
                     if Self::cell_fits_inner_shell(c) {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Every 40 pc leaf voxel belonging strictly to Shell 2 (`220 < d_far <= 295 pc`, 100% enclosed in `[150, 295] pc`).
+    pub fn mid_shell_cells() -> Vec<CellKey> {
+        let r = (MID_SHELL_MAX_PC / CELL_SIZE_PC).ceil() as i32;
+        let mut out = Vec::with_capacity(750);
+        for ix in -r..r {
+            for iy in -r..r {
+                for iz in -r..r {
+                    let c = CellKey { ix, iy, iz };
+                    if Self::cell_fits_mid_shell(c) {
                         out.push(c);
                     }
                 }
@@ -271,6 +326,9 @@ impl BatchKey {
         if self.is_inner_shell() {
             return Self::cell_fits_inner_shell(cell);
         }
+        if self.is_mid_shell() {
+            return Self::cell_fits_mid_shell(cell);
+        }
         cell.ix >= self.bx
             && cell.ix < self.bx + self.span
             && cell.iy >= self.by
@@ -281,20 +339,18 @@ impl BatchKey {
 
     #[inline]
     pub fn overlaps(self, other: BatchKey) -> bool {
-        if self.is_inner_shell() && other.is_inner_shell() {
+        if self == other {
             return true;
         }
-        if self.is_inner_shell() {
-            return other
-                .child_cells()
-                .into_iter()
-                .any(Self::cell_fits_inner_shell);
+        // Shell 1 (d_far <= 220) and Shell 2 (220 < d_far <= 295) are strictly disjoint!
+        if self.is_shell() && other.is_shell() {
+            return false;
         }
-        if other.is_inner_shell() {
-            return self
-                .child_cells()
-                .into_iter()
-                .any(Self::cell_fits_inner_shell);
+        if self.is_shell() {
+            return other.child_cells().into_iter().any(|c| self.contains_cell(c));
+        }
+        if other.is_shell() {
+            return self.child_cells().into_iter().any(|c| other.contains_cell(c));
         }
         self.bx < other.bx + other.span
             && other.bx < self.bx + self.span
@@ -326,6 +382,8 @@ impl BatchKey {
     pub fn leaf_count(self) -> usize {
         if self.is_inner_shell() {
             Self::inner_shell_cells().len()
+        } else if self.is_mid_shell() {
+            Self::mid_shell_cells().len()
         } else {
             (self.span * self.span * self.span) as usize
         }
@@ -334,6 +392,9 @@ impl BatchKey {
     pub fn child_cells(self) -> Vec<CellKey> {
         if self.is_inner_shell() {
             return Self::inner_shell_cells();
+        }
+        if self.is_mid_shell() {
+            return Self::mid_shell_cells();
         }
         let mut out = Vec::with_capacity((self.span * self.span * self.span) as usize);
         for dx in 0..self.span {
@@ -352,7 +413,10 @@ impl BatchKey {
 
     pub fn display_label(self) -> String {
         if self.is_inner_shell() {
-            return "All-Sky Shell (67–220 pc)".to_string();
+            return "All-Sky Shell 1 (67–220 pc)".to_string();
+        }
+        if self.is_mid_shell() {
+            return "All-Sky Shell 2 (220–295 pc)".to_string();
         }
         format!(
             "{}×{}×{} batch ({},{},{})",
@@ -363,7 +427,7 @@ impl BatchKey {
     /// Exact bounding ICRS sky cone + parallax shell + adaptive G-mag ceiling enclosing
     /// all `span³` child 40 pc voxels, with geometric guardrails near the Solar System.
     pub fn tap_bounding_query(self) -> Option<CellTapQuery> {
-        if self.is_inner_shell() {
+        if self.is_shell() {
             return None;
         }
         if self.span == 1 {
@@ -488,19 +552,25 @@ fn fetch_spatial_batch(cache_dir: &Path, batch: BatchKey) -> Result<BatchOutcome
             .user_agent("RomanStarMapExplorer/0.2")
             .build()?;
 
-        // All-sky spherical shell 66.7–220 pc (parallax 4.54..15.0 mas, M_G <= 6.5 -> G < 13.25)
-        // ZERO sky-cone waste! Covers all ~380 inner 40 pc voxels in one ESA query (~15–25 s).
+        // All-sky spherical shell 1: 66.7–220 pc (parallax 4.54..15.0 mas, M_G <= 6.5 -> G < 13.25)
+        // ZERO sky-cone waste! Covers all ~494 inner 40 pc voxels in one ESA query (~15–25 s).
         // CRITICAL: Must pass MAXREC in TAP POST form or ESA silently truncates anonymous sync queries at 50,000 rows!
+        let maxrec = 700_000usize;
         let q_esa = "SELECT TOP 700000 source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE parallax >= 4.5400 AND parallax < 15.0000 AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.20 AND phot_g_mean_mag < 13.25";
-        let csv = run_tap_query_maxrec(&client, ESA_TAP_URL, q_esa, 700_000)
+        let csv = run_tap_query_maxrec(&client, ESA_TAP_URL, q_esa, maxrec)
             .or_else(|_| {
                 std::thread::sleep(Duration::from_millis(1500));
-                run_tap_query_maxrec(&client, ESA_TAP_URL, q_esa, 700_000)
+                run_tap_query_maxrec(&client, ESA_TAP_URL, q_esa, maxrec)
             })
             .or_else(|_| {
                 std::thread::sleep(Duration::from_millis(3000));
-                run_tap_query_maxrec(&client, ESA_TAP_URL, q_esa, 700_000)
+                run_tap_query_maxrec(&client, ESA_TAP_URL, q_esa, maxrec)
             })?;
+
+        let raw_rows = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
+        if raw_rows >= maxrec {
+            return Ok(BatchOutcome::TruncatedNeedsSplit);
+        }
 
         let stars = parse_gaia_csv(&csv, LAYER_CELL);
         let partitioned = batch.partition_stars(stars);
@@ -513,6 +583,50 @@ fn fetch_spatial_batch(cache_dir: &Path, batch: BatchKey) -> Result<BatchOutcome
             keys.push(*cell);
         }
         let _ = fs::write(cache_dir.join("cells").join(".inner_shell_220.done"), b"1");
+        return Ok(BatchOutcome::PopulatedDiskCells(keys));
+    }
+
+    if batch.is_mid_shell() {
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(180))
+            .user_agent("RomanStarMapExplorer/0.2")
+            .build()?;
+
+        // All-sky spherical shell 2: writes strictly every 40 pc cube with `220 < d_far <= 295 pc`.
+        // Queried over `150–295.4 pc` (`parallax 3.385..6.670`) so every cube straddling the 220 pc boundary
+        // has 100% of its inner corners (`d_near >= 220 - 40*sqrt(3) = 150.7 pc`) completely enclosed!
+        let maxrec = 1_100_000usize;
+        let q_esa = format!(
+            "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE parallax >= {:.4} AND parallax <= {:.4} AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.20 AND phot_g_mean_mag < {:.2}",
+            maxrec, MID_SHELL_MIN_PLX, MID_SHELL_MAX_PLX, MID_SHELL_MAX_G
+        );
+        let csv = run_tap_query_maxrec(&client, ESA_TAP_URL, &q_esa, maxrec)
+            .or_else(|_| {
+                std::thread::sleep(Duration::from_millis(1500));
+                run_tap_query_maxrec(&client, ESA_TAP_URL, &q_esa, maxrec)
+            })
+            .or_else(|_| {
+                std::thread::sleep(Duration::from_millis(3000));
+                run_tap_query_maxrec(&client, ESA_TAP_URL, &q_esa, maxrec)
+            })?;
+
+        let raw_rows = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
+        if raw_rows >= maxrec {
+            return Ok(BatchOutcome::TruncatedNeedsSplit);
+        }
+
+        let stars = parse_gaia_csv(&csv, LAYER_CELL);
+        let partitioned = batch.partition_stars(stars);
+        let mut keys = Vec::with_capacity(partitioned.len());
+        for (cell, leaf_stars) in &partitioned {
+            let p = cache_dir.join(cell.cache_rel_path());
+            if !p.exists() {
+                let _ = save_stars_cache(&p, leaf_stars);
+            }
+            keys.push(*cell);
+        }
+        let _ = fs::write(cache_dir.join("cells").join(".mid_shell_295.done"), b"1");
         return Ok(BatchOutcome::PopulatedDiskCells(keys));
     }
 
@@ -2459,6 +2573,7 @@ pub struct Gaia3DState {
     /// In-memory index of `data/gaia3d/cells/c40_*.bin` files on disk (O(1) lookup, zero per-frame syscalls).
     known_disk_cells: HashSet<CellKey>,
     pub inner_shell_done: bool,
+    pub mid_shell_done: bool,
     pub cells_loaded_count: usize,
     pub cells_net_fetched: usize,
     pub cells_disk_hits: usize,
@@ -2500,6 +2615,7 @@ impl Gaia3DState {
         }
 
         let inner_shell_done = cache_dir.join("cells").join(".inner_shell_220.done").exists();
+        let mid_shell_done = cache_dir.join("cells").join(".mid_shell_295.done").exists();
 
         let mut s = Self {
             cache_dir,
@@ -2530,6 +2646,7 @@ impl Gaia3DState {
             cached_empty_cells: HashSet::new(),
             known_disk_cells,
             inner_shell_done,
+            mid_shell_done,
             cells_loaded_count: 0,
             cells_net_fetched: 0,
             cells_disk_hits: 0,
@@ -2627,6 +2744,17 @@ impl Gaia3DState {
         }
     }
 
+    /// Manually trigger the one-shot all-sky `220–295 pc` spherical parallax shell download.
+    pub fn request_mid_shell(&mut self) {
+        if self.offline_mode {
+            return;
+        }
+        let shell = BatchKey::mid_shell();
+        if !self.batches_in_flight.contains(&shell) {
+            self.launch_spatial_batch(shell);
+        }
+    }
+
     /// Total number of 40 pc leaf cells currently being fetched across all in-flight octree batches.
     pub fn in_flight_leaf_cells(&self) -> usize {
         self.batches_in_flight.iter().map(|b| b.leaf_count()).sum()
@@ -2634,12 +2762,14 @@ impl Gaia3DState {
 
     /// Choose the largest valid batch enclosing `cell`:
     /// 1) One-shot all-sky `66.7–220 pc` spherical parallax shell (zero sky-cone waste for inner space!)
-    /// 2) Octree super-blocks `8×8×8` (512 cells) → `4×4×4` (64) → `2×2×2` (8) → `1×1×1` (1).
+    /// 2) One-shot all-sky `220–295 pc` spherical parallax shell (queried 150–295.4 pc so boundary cubes are 100% intact!)
+    /// 3) Octree super-blocks `8×8×8` (512 cells) → `4×4×4` (64) → `2×2×2` (8) → `1×1×1` (1).
     fn choose_batch_for_cell(&self, cell: CellKey, now: f64) -> Option<BatchKey> {
-        // 1. Inner spherical shell (66.7–220 pc): fills all ~380 inner voxels in ONE cone-free ESA query!
+        // 1. Inner spherical shell (66.7–220 pc): fills all ~494 inner voxels in ONE cone-free ESA query!
         if !self.inner_shell_done && BatchKey::cell_fits_inner_shell(cell) {
             let shell = BatchKey::inner_shell();
-            let shell_ok = !self.batch_failed_until.get(&shell).is_some_and(|&u| now < u)
+            let shell_ok = !self.truncated_batches.contains(&shell)
+                && !self.batch_failed_until.get(&shell).is_some_and(|&u| now < u)
                 && !self.batches_in_flight.iter().any(|&inf| inf.overlaps(shell));
             if shell_ok {
                 let mut uncached_inner = 0usize;
@@ -2650,6 +2780,28 @@ impl Gaia3DState {
                     {
                         uncached_inner += 1;
                         if uncached_inner >= 4 {
+                            return Some(shell);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Mid spherical shell (220 < d_far <= 295 pc): fills all ~650 middle voxels (including M7!) in 1 query!
+        if !self.mid_shell_done && BatchKey::cell_fits_mid_shell(cell) {
+            let shell = BatchKey::mid_shell();
+            let shell_ok = !self.truncated_batches.contains(&shell)
+                && !self.batch_failed_until.get(&shell).is_some_and(|&u| now < u)
+                && !self.batches_in_flight.iter().any(|&inf| inf.overlaps(shell));
+            if shell_ok {
+                let mut uncached_mid = 0usize;
+                for c in BatchKey::mid_shell_cells() {
+                    if !self.cached_empty_cells.contains(&c)
+                        && !self.datasets.contains_key(&c.dataset_key())
+                        && !self.known_disk_cells.contains(&c)
+                    {
+                        uncached_mid += 1;
+                        if uncached_mid >= 12 {
                             return Some(shell);
                         }
                     }
@@ -3011,6 +3163,8 @@ impl Gaia3DState {
                     self.batches_net_fetched += 1;
                     if msg.batch.is_inner_shell() {
                         self.inner_shell_done = true;
+                    } else if msg.batch.is_mid_shell() {
+                        self.mid_shell_done = true;
                     }
                     for cell in cells {
                         if self.known_disk_cells.insert(cell) {
@@ -5081,6 +5235,49 @@ mod tests {
         assert!(BatchKey::cell_fits_inner_shell(near_cell));
         let chosen_shell = st.choose_batch_for_cell(near_cell, 10.0).unwrap();
         assert!(chosen_shell.is_inner_shell());
+
+        // 5. Exhaustive mathematical proof for Shell 2 (220 < d_far <= 295 pc):
+        //    - Strictly disjoint from Shell 1 (zero duplicate cubes)
+        //    - Every single corner of EVERY cube in Shell 2 lies strictly inside [MID_SHELL_MIN_PLX, MID_SHELL_MAX_PLX]
+        //      and every M_G <= 6.5 star at every corner has G < MID_SHELL_MAX_G!
+        let inner_set: HashSet<CellKey> = inner_cells.into_iter().collect();
+        let mid_cells = BatchKey::mid_shell_cells();
+        assert!(
+            mid_cells.len() > 500 && mid_cells.len() < 1200,
+            "Mid 220–295 pc shell should cover ~600–900 leaf cubes, got {}",
+            mid_cells.len()
+        );
+        for c in &mid_cells {
+            assert!(
+                !inner_set.contains(c),
+                "Shell 2 cube {:?} must be strictly disjoint from Shell 1!",
+                c
+            );
+            let ((x0, x1), (y0, y1), (z0, z1)) = c.bounds_pc();
+            for &x in &[x0, x1] {
+                for &y in &[y0, y1] {
+                    for &z in &[z0, z1] {
+                        let d = Vec3::new(x, y, z).norm();
+                        let plx = 1000.0 / d;
+                        assert!(
+                            plx >= MID_SHELL_MIN_PLX && plx <= MID_SHELL_MAX_PLX,
+                            "Shell 2 cube {:?} corner ({},{},{}) d={:.2}pc plx={:.4} outside [{:.4}, {:.4}]!",
+                            c, x, y, z, d, plx, MID_SHELL_MIN_PLX, MID_SHELL_MAX_PLX
+                        );
+                        let g_at_mg65 = (6.5 + 5.0 * d.log10() - 5.0) as f32;
+                        assert!(
+                            g_at_mg65 < MID_SHELL_MAX_G,
+                            "Shell 2 cube {:?} corner G(M_G=6.5)={:.3} >= {:.2}!",
+                            c, g_at_mg65, MID_SHELL_MAX_G
+                        );
+                    }
+                }
+            }
+        }
+        // M7's home cube (~280 pc) should be cleanly inside Shell 2 and select mid_shell automatically!
+        let m7_home = CellKey::from_pos(Vec3::new(260.0, -10.0, -10.0));
+        assert!(BatchKey::cell_fits_mid_shell(m7_home));
+        assert!(st.choose_batch_for_cell(m7_home, 10.0).unwrap().is_mid_shell());
     }
 
     #[test]
