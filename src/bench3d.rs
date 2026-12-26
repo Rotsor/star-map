@@ -1,0 +1,276 @@
+//! 3D frame-time benchmark (`--bench-3d` and `--bench-3d-window`, each with `[hpx|tiered|legacy]`).
+//!
+//! Flies a scripted tour through the real on-disk Gaia cache with networking disabled, driving the
+//! exact per-frame path of the app (`poll_background` -> `update_visible_cell_streaming` ->
+//! `render_gaia_3d_viewport`). The tour accumulates loaded data on purpose, to expose slowdowns that
+//! build up over a session.
+//!
+//! The headless variant reports CPU time including egui tessellation, with stars drawn as meshes. The
+//! window variant opens a real window without vsync and reports the time from frame to frame, so it
+//! includes the GPU.
+//!
+//! `--bench-populate` measures the other half: how long the live archive takes to fill an empty cache
+//! for two views.
+
+use crate::gaia3d::{render_gaia_3d_viewport, CacheBackend3D, Gaia3DState};
+use crate::wcs::Vec3;
+use anyhow::{anyhow, Result};
+use std::path::Path;
+use std::time::Instant;
+
+const FRAMES_PER_STAGE: usize = 60;
+
+struct Stage {
+    label: &'static str,
+    target: Vec3,
+    dist: f64,
+    /// `Some(ev)` renders in Realistic Night-Sky mode at that exposure, `None` in Data Viz mode.
+    exposure_ev: Option<f32>,
+    mag_limit: f32,
+    yaw_step: f64,
+}
+
+fn stages() -> Vec<Stage> {
+    let sun = Vec3::new(0.0, 0.0, 0.0);
+    let m7 = Vec3::new(278.4, -20.2, -21.9);
+    let m6 = Vec3::new(480.0, -35.0, -10.0);
+    let lagoon = Vec3::new(1240.0, 120.0, -25.0);
+    let viz = |label, target, dist, mag_limit, yaw_step| Stage {
+        label,
+        target,
+        dist,
+        exposure_ev: None,
+        mag_limit,
+        yaw_step,
+    };
+    vec![
+        viz("solar neighborhood", sun, 240.0, 11.0, 0.05),
+        viz("M7 close-up", m7, 65.0, 11.0, 0.05),
+        viz("M6 mid-range", m6, 140.0, 11.5, 0.05),
+        viz("Lagoon", lagoon, 300.0, 11.5, 0.05),
+        viz("3000 pc overview", sun, 3000.0, 11.0, 0.05),
+        viz("deep neighborhood", sun, 240.0, 13.0, 0.05),
+        viz("back at the Sun", sun, 240.0, 11.0, 0.05),
+        viz("Sun, camera still", sun, 240.0, 11.0, 0.0),
+        Stage {
+            label: "night sky +3 EV",
+            target: sun,
+            dist: 0.02,
+            exposure_ev: Some(3.0),
+            mag_limit: 11.0,
+            yaw_step: 0.05,
+        },
+    ]
+}
+
+fn quantile(values: &mut [f64], q: f64) -> f64 {
+    values.sort_by(|a, b| a.total_cmp(b));
+    if values.is_empty() {
+        return 0.0;
+    }
+    values[((values.len() - 1) as f64 * q).round() as usize]
+}
+
+struct Tour {
+    state: Gaia3DState,
+    stages: Vec<Stage>,
+    frame: usize,
+    upd_ms: Vec<f64>,
+    draw_ms: Vec<f64>,
+    all_ms: Vec<f64>,
+}
+
+impl Tour {
+    fn new(data_root: &Path, backend: &str, ctx: Option<egui::Context>) -> Result<Self> {
+        let backend = CacheBackend3D::from_cli_name(backend)
+            .ok_or_else(|| anyhow!("Unknown cache backend '{}'", backend))?;
+        let mut state = Gaia3DState::new(data_root, ctx);
+        state.set_offline_mode(true);
+        state.set_cache_backend(backend);
+        state.ensure_default_loaded();
+        println!("3D bench: backend={} frames/stage={}", backend.cli_name(), FRAMES_PER_STAGE);
+        println!(
+            "{:<20} {:>9} {:>8} | {:>8} {:>8} | {:>8} {:>8} | {:>8} {:>8} {:>8}",
+            "stage (ms)", "in RAM", "drawn", "upd p50", "upd max", "draw p50", "draw max",
+            "all p50", "all p95", "all max"
+        );
+        Ok(Self {
+            state,
+            stages: stages(),
+            frame: 0,
+            upd_ms: Vec::new(),
+            draw_ms: Vec::new(),
+            all_ms: Vec::new(),
+        })
+    }
+
+    fn done(&self) -> bool {
+        self.frame >= self.stages.len() * FRAMES_PER_STAGE
+    }
+
+    fn draw_frame(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: egui::Rect) {
+        let now = 1.0 + self.frame as f64 / 60.0;
+        let st = &self.stages[self.frame / FRAMES_PER_STAGE];
+        let state = &mut self.state;
+        if self.frame % FRAMES_PER_STAGE == 0 {
+            state.camera.target = st.target;
+            state.camera.distance = st.dist;
+            state.camera.pitch = 0.42;
+            state.camera.yaw = -0.78;
+            state.settings.realistic_photometry = st.exposure_ev.is_some();
+            state.settings.exposure_ev = st.exposure_ev.unwrap_or(0.0);
+            state.settings.viz_mag_limit = st.mag_limit;
+        }
+        state.camera.yaw += st.yaw_step;
+        let start = Instant::now();
+        state.poll_background(now);
+        state.update_visible_cell_streaming(rect, now);
+        let updated = Instant::now();
+        state.last_stats = render_gaia_3d_viewport(ctx, painter, rect, state, None);
+        self.upd_ms.push((updated - start).as_secs_f64() * 1e3);
+        self.draw_ms.push(updated.elapsed().as_secs_f64() * 1e3);
+    }
+
+    /// Record the total time of the frame just drawn, and report at the end of each stage.
+    fn end_frame(&mut self, total_ms: f64) {
+        self.all_ms.push(total_ms);
+        let label = self.stages[self.frame / FRAMES_PER_STAGE].label;
+        self.frame += 1;
+        if self.frame % FRAMES_PER_STAGE != 0 {
+            return;
+        }
+        println!(
+            "{:<20} {:>9} {:>8} | {:>8.2} {:>8.2} | {:>8.2} {:>8.2} | {:>8.2} {:>8.2} {:>8.2}",
+            label,
+            self.state.last_stats.stars_total,
+            self.state.last_stats.stars_drawn,
+            quantile(&mut self.upd_ms, 0.5),
+            quantile(&mut self.upd_ms, 1.0),
+            quantile(&mut self.draw_ms, 0.5),
+            quantile(&mut self.draw_ms, 1.0),
+            quantile(&mut self.all_ms, 0.5),
+            quantile(&mut self.all_ms, 0.95),
+            quantile(&mut self.all_ms, 1.0)
+        );
+        for v in [&mut self.upd_ms, &mut self.draw_ms, &mut self.all_ms] {
+            v.clear();
+        }
+    }
+}
+
+pub fn run_headless(data_root: &Path, backend: &str) -> Result<()> {
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0));
+    let mut tour = Tour::new(data_root, backend, None)?;
+    while !tour.done() {
+        let input = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+        let start = Instant::now();
+        let out = ctx.run(input, |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            tour.draw_frame(ctx, &painter, rect);
+        });
+        let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+        tour.end_frame(start.elapsed().as_secs_f64() * 1e3);
+    }
+    Ok(())
+}
+
+struct WindowBench {
+    tour: Tour,
+    last_frame: Option<Instant>,
+}
+
+impl eframe::App for WindowBench {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(last) = self.last_frame.replace(Instant::now()).filter(|_| !self.tour.done()) {
+            self.tour.end_frame(last.elapsed().as_secs_f64() * 1e3);
+        }
+        if self.tour.done() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        self.tour.draw_frame(ctx, &painter, ctx.screen_rect());
+        ctx.request_repaint();
+    }
+}
+
+pub fn run_in_window(data_root: &Path, backend: &str) -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
+        vsync: false,
+        ..Default::default()
+    };
+    let (data_root, backend) = (data_root.to_path_buf(), backend.to_string());
+    eframe::run_native(
+        "Roman Star Map 3D benchmark",
+        options,
+        Box::new(move |cc| {
+            let mut tour = Tour::new(&data_root, &backend, Some(cc.egui_ctx.clone()))?;
+            tour.state.enable_gpu_stars(cc);
+            println!("GPU star drawing: {}", tour.state.gpu_stars.is_some());
+            Ok(Box::new(WindowBench { tour, last_frame: None }))
+        }),
+    )
+    .map_err(|e| anyhow!("eframe error: {}", e))
+}
+
+/// Fill an empty scratch cache from the live ESA archive for two views, and report how fast missing
+/// chunks arrive. Only the small base catalogs are copied over from `data_root`.
+pub fn run_populate(data_root: &Path, backend: &str) -> Result<()> {
+    const TIME_LIMIT_S: f64 = 90.0;
+    let backend = CacheBackend3D::from_cli_name(backend)
+        .ok_or_else(|| anyhow!("Unknown cache backend '{}'", backend))?;
+    let scratch = std::env::temp_dir().join(format!("populate_bench_{}", std::process::id()));
+    std::fs::create_dir_all(scratch.join("gaia3d"))?;
+    for entry in std::fs::read_dir(data_root.join("gaia3d"))?.flatten() {
+        if entry.path().extension().is_some_and(|e| e == "bin") {
+            std::fs::copy(entry.path(), scratch.join("gaia3d").join(entry.file_name()))?;
+        }
+    }
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0));
+    let mut state = Gaia3DState::new(&scratch, None);
+    state.set_cache_backend(backend);
+    state.ensure_default_loaded();
+    println!("Populate bench: backend={}, empty cache, live ESA archive", backend.cli_name());
+    let clock = Instant::now();
+    for (label, target, dist) in [
+        ("solar neighborhood", Vec3::new(0.0, 0.0, 0.0), 240.0),
+        ("M7 close-up", Vec3::new(278.4, -20.2, -21.9), 65.0),
+    ] {
+        state.camera.target = target;
+        state.camera.distance = dist;
+        let start = Instant::now();
+        let (mut at_first, mut most_missing, mut seconds) = (None, 0, 0.0);
+        let mut left = usize::MAX;
+        while left > 0 && seconds < TIME_LIMIT_S {
+            let now = 10.0 + clock.elapsed().as_secs_f64();
+            state.poll_background(now);
+            state.update_visible_cell_streaming(rect, now);
+            left = state.active_unloaded_count();
+            most_missing = most_missing.max(left);
+            seconds = start.elapsed().as_secs_f64();
+            if left < most_missing {
+                at_first.get_or_insert(seconds);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        println!(
+            "{:<20} {:>4} chunks missing | first arrived {:>5.1} s | {} of {} after {:.1} s | {} files",
+            label,
+            most_missing,
+            at_first.unwrap_or(f64::NAN),
+            most_missing - left,
+            most_missing,
+            seconds,
+            state.hpx_disk_cached_chunks_count()
+        );
+    }
+    let log = std::fs::read_to_string(scratch.join("gaia3d").join("tap_query.log"));
+    println!("{} queries completed", log.map_or(0, |l| l.matches("status=OK").count()));
+    for e in state.failed_messages.values() {
+        println!("error: {}", e);
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    Ok(())
+}

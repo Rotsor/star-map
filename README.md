@@ -23,7 +23,8 @@ A vastly zoomable (`450,000×+` continuous zoom) native GPU Rust desktop **2D Sk
 - **Observatory Tools**: Double-precision (`f64`) Stereographic / Gnomonic / Orthographic projections, draggable **Split-Screen Swipe Curtain (`S`)**, unified per-observatory footprint colors (`F`), RA/Dec graticule (`G`), 55+ J2000 landmarks (`L`), Copy/Paste viewport state (`C` / `--view`), and a floating **Network Diagnostics & Retry** panel.
 
 ### 3D Gaia DR3 Star Map (`[V]` or `--3d`)
-- **Real Gaia DR3 + Hipparcos 3D Coordinates & Colors**: Streams and caches (`data/gaia3d/`, compact `G3D2` binary cache) real Gaia DR3 all-sky bright stars (`G < 8.2`), the Solar Neighborhood (`< 67 pc`), a deduplicated **Hipparcos bright-star supplement (`V < 5.0`)** filling every Gaia-saturated bright star, and deep cluster cones (starting with **M7 — Ptolemy's Cluster / NGC 6475** and on-demand streaming for Pleiades, Hyades, M6, Orion, Beehive) in heliocentric Galactic Cartesian coordinates.
+- **Real Gaia DR3 + Hipparcos 3D Coordinates & Colors**: Streams and caches (`data/gaia3d/`, compact `G3D3` binary cache) real Gaia DR3 all-sky bright stars (`G < 8.2`), the Solar Neighborhood (`< 67 pc`), a deduplicated **Hipparcos bright-star supplement (`V < 5.0`)** filling every Gaia-saturated bright star, and deep cluster cones (starting with **M7 — Ptolemy's Cluster / NGC 6475** and on-demand streaming for Pleiades, Hyades, M6, Orion, Beehive) in heliocentric Galactic Cartesian coordinates.
+- **Deep All-Sky Streaming (`G < 15.2`, 67 pc – 12.5 kpc)**: Stars around your viewpoint stream from the ESA Gaia Archive as *sky columns*: one query per 29° HEALPix pixel fetches every distance shell the view needs, so the whole sky takes about 50 queries. A background loader keeps up to 12 million stars in RAM and drops the ones you have not looked at for longest. Stars are drawn as GPU instances. Signing in to a free ESA account (`🔑 ESA Login`) allows 5 queries at a time instead of 4.
 - **Distance Cutoff Controls**: Heliocentric `Min` / `Max` distance shell sliders (`pc` or `ly`) + optional **Focus Sphere Cutoff** around your orbit pivot to strip away foreground and Milky Way bulge stars and isolate clusters like **M7** (`245–315 pc`) in 3D space.
 - **Parallax Uncertainty & Error Bars (`[P]`)**: Displays exact asymmetric radial distance bounds ($d = 1000 / (\varpi \pm k\sigma_\varpi)$) along the Solar System → Star sightline on hover or across all visible stars (`1σ / 2σ / 3σ / 5σ`), plus a live **`Max σ_ϖ/ϖ (%)`** precision filter.
 - **Transverse $\sigma_r$ Jitter Experiment (`[J]`)**: Optional toggle that adds independent deterministic Gaussian offsets perpendicular to the Sun–star line matching each star's own 1σ radial parallax uncertainty, letting you visually test how much of a cluster's radial "Finger of God" elongation is caused by parallax error.
@@ -58,6 +59,21 @@ cargo run --release -- --verify-alignment orion_nebula
 ### Run Unit Tests
 ```bash
 cargo test
+```
+
+### Check & Benchmark the 3D Star Cache
+```bash
+# Frame times along a fixed camera tour over the local cache (no network). Backends: hpx, tiered, legacy
+cargo run --release -- --bench-3d hpx
+# The same tour in a real window, including the GPU
+cargo run --release -- --bench-3d-window hpx
+
+# Time to fill an empty temporary cache from the live ESA archive for two views (up to 3 minutes)
+cargo run --release -- --bench-populate hpx
+# Fetch 5 sky columns live and compare every star bit for bit with the local cache
+cargo run --release -- --verify-hpx-columns
+# Prove on all locally cached stars that both cache layouts hold the same stars (no network)
+cargo run --release -- --verify-hpx-tiered-local
 ```
 
 ## Controls & Shortcuts

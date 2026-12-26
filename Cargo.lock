@@ -3056,6 +3056,7 @@ name = "roman-star-map"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "cdshealpix",
  "crossbeam-channel",
  "eframe",

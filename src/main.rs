@@ -1,14 +1,20 @@
 mod app;
+mod bench3d;
 mod catalog;
 mod constellations;
+mod esa_tap;
 mod gaia3d;
 mod gaia_hpx;
+mod gaia_hpx_columns;
 mod gaia_hpx_tiered;
 mod gaia_tiered;
 mod hips;
 mod landmarks;
 mod renderer;
 mod roman_tiles;
+mod star_bricks;
+mod star_gpu;
+mod star_render;
 mod wcs;
 
 use anyhow::Result;
@@ -79,6 +85,9 @@ fn main() -> Result<()> {
         return gaia_hpx_tiered::run_large_scale_tiered_verification(&data_root);
     }
 
+    if args.iter().any(|a| a == "--verify-hpx-columns") {
+        return gaia_hpx_columns::run_live_column_verification(&data_root);
+    }
     if args.iter().any(|a| a == "--verify-hpx-tiered-local") {
         return gaia_hpx_tiered::run_local_dual_pipeline_verification(&data_root);
     }
@@ -91,6 +100,17 @@ fn main() -> Result<()> {
             .map(|s| s.as_str())
             .unwrap_or("fornax_a");
         return run_verify_alignment(&data_root, target_id);
+    }
+
+    for (flag, run) in [
+        ("--bench-3d", bench3d::run_headless as fn(&std::path::Path, &str) -> _),
+        ("--bench-3d-window", bench3d::run_in_window),
+        ("--bench-populate", bench3d::run_populate),
+    ] {
+        if let Some(pos) = args.iter().position(|a| a == flag) {
+            let backend = args.get(pos + 1).map(|s| s.as_str()).filter(|s| !s.starts_with("--"));
+            return run(&data_root, backend.unwrap_or("hpx"));
+        }
     }
 
     let start_3d = args.iter().any(|a| a == "--3d");
@@ -134,7 +154,11 @@ USAGE:
     roman-star-map --verify-hpx-cartesian         Verify Step 1+2 HEALPix L1 cache vs legacy Cartesian bit-exactness
     roman-star-map --probe-tiered-cartesian       Live ESA probe of Option-A tiered M_G Cartesian octree (T0..T5)
     roman-star-map --verify-hpx-tiered            Large-scale live ESA Phase-2 bit-exact verification (HEALPix -> T0..T5)
+    roman-star-map --verify-hpx-columns           Live check: a few ESA sky-column queries vs. the local cache, bit for bit
     roman-star-map --verify-hpx-tiered-local      Fast 1M+ star local dual-pipeline bit-exact proof (zero network)
+    roman-star-map --bench-3d [hpx|tiered|legacy] Headless 3D frame-time benchmark over the local cache (zero network)
+    roman-star-map --bench-3d-window [hpx|...]    The same benchmark in a real window, including the GPU
+    roman-star-map --bench-populate [hpx|tiered]  Time to fill an empty cache from the live ESA archive for two views
     roman-star-map --download [all|pillars|hubble|<id>] [--tier preview|highres|ultrares]
                                                   Download official STScI/ESA JPEGs & build local tile pyramids
     roman-star-map --verify-alignment [<id>]      Render an offscreen WCS alignment verification composite PNG

@@ -3,6 +3,14 @@
 > **Target Workspace:** `c:\F-rescue\Work\star-map` (GitHub: `https://github.com/Rotsor/star-map`, branch `main`)  
 > **Baseline Commit:** `23d3d7a` (`27/27` unit tests passing, `0` warnings in debug & release)
 
+> **Status, 2026-12-26:** Phase 3 is implemented, and fetching and drawing were reworked on top of it. Where the sections below describe `HpxBandJob`, per-shell queries or synchronous loading, this replaces them:
+>
+> - **Fetching** ([src/gaia_hpx_columns.rs](src/gaia_hpx_columns.rs), [src/esa_tap.rs](src/esa_tap.rs)): the archive scans a pixel's whole `source_id` range whatever the parallax filter is, so one query per order-1 pixel (48 for the full sky) now fetches all shells and tiers the view needs. Shells `0..=5` always come complete; shells `6..=13` only with the tiers in view. The two Galactic-centre pixels (28 and 41) take 25-50 s as one query, so they are fetched as 4 parallel quarters. Results are binary FITS. Jobs are created first and started when an execution slot frees up; stalled requests are sent again.
+> - **Loading** ([src/star_bricks.rs](src/star_bricks.rs)): 4 background threads read chunks into bricks sorted by absolute magnitude. Bricks out of view are evicted, least recently used first, above 12 million stars.
+> - **Drawing** ([src/star_render.rs](src/star_render.rs), [src/star_gpu.rs](src/star_gpu.rs)): bricks are culled in parallel and drawn as GPU instances, with egui meshes as the fallback.
+> - **Checks:** `--verify-hpx-columns`, `--bench-3d`, `--bench-3d-window`, `--bench-populate` (see `--help`).
+> - **Default backend:** `DirectHpx` since 2026-12-26, confirmed by the user as section 3 asks. `TieredMg` and `Legacy40pc` remain selectable in the 3D Catalogs panel and with `cache=tiered|legacy`.
+
 ---
 
 ## 1. Where We Are Today (Verified Baseline)

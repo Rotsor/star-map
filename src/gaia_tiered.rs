@@ -288,10 +288,6 @@ impl TieredCellKey {
         m_from_tier.max(m_from_g82)
     }
 
-    pub fn dataset_key(self) -> String {
-        format!("tcell_{}_{}_{}_{}", self.tier, self.ix, self.iy, self.iz)
-    }
-
     pub fn cache_rel_path(self) -> String {
         format!("tiered_cells/t{}_{}_{}_{}.bin", self.tier, self.ix, self.iy, self.iz)
     }

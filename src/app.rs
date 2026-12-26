@@ -146,6 +146,7 @@ impl StarMapApp {
         let hips = HipsManager::new(data_root.join("cache").join("hips"), Some(cc.egui_ctx.clone()));
         let roman = RomanTileManager::new(&data_root, Some(cc.egui_ctx.clone()));
         let mut gaia3d = Gaia3DState::new(&data_root, Some(cc.egui_ctx.clone()));
+        gaia3d.enable_gpu_stars(cc);
         // Pre-load Hipparcos + Gaia DR3 bright-star dedup patch so 2D Gaia maps patch saturated stars immediately
         gaia3d.ensure_bright_patch_loaded();
 
@@ -1478,18 +1479,11 @@ impl StarMapApp {
             let queue_len = self.gaia3d.active_queue_len();
             let disk_total = self.gaia3d.disk_cached_cells_count();
             let ram_loaded = self.gaia3d.active_ram_loaded_count();
-            let (mode_tag, unit_lbl, max_slots) = match self.gaia3d.cache_backend {
-                crate::gaia3d::CacheBackend3D::DirectHpx => (
-                    "Direct HPX (T0–T5)",
-                    "bands",
-                    if crate::gaia3d::esa_signed_in_user().is_some() { 5 } else { 4 },
-                ),
-                crate::gaia3d::CacheBackend3D::TieredMg => (
-                    "M_G Octree (T0–T5)",
-                    "bands",
-                    if crate::gaia3d::esa_signed_in_user().is_some() { 5 } else { 4 },
-                ),
-                crate::gaia3d::CacheBackend3D::Legacy40pc => ("Legacy 40 pc Cache", "cubes", 4),
+            let disk_pending = self.gaia3d.disk_loads_pending;
+            let (mode_tag, unit_lbl) = match self.gaia3d.cache_backend {
+                crate::gaia3d::CacheBackend3D::DirectHpx => ("Direct HPX (T0–T5)", "sky columns"),
+                crate::gaia3d::CacheBackend3D::TieredMg => ("M_G Octree (T0–T5)", "sky columns"),
+                crate::gaia3d::CacheBackend3D::Legacy40pc => ("Legacy 40 pc Cache", "cubes"),
             };
             let cell_status = if self.offline_mode {
                 format!(
@@ -1498,13 +1492,18 @@ impl StarMapApp {
                 )
             } else if active_batches > 0 {
                 format!(
-                    "⏳ {}/{} jobs ({} {}) • {} rem • {} on disk ({} in RAM)",
-                    active_batches, max_slots, active_leaves, unit_lbl, queue_len, disk_total, ram_loaded,
+                    "⏳ fetching {} {} • {} rem • {} on disk ({} in RAM)",
+                    active_leaves, unit_lbl, queue_len, disk_total, ram_loaded,
                 )
             } else if queue_len > 0 {
                 format!(
-                    "⏳ {} visible rem • {} on disk ({} in RAM)",
-                    queue_len, disk_total, ram_loaded,
+                    "⏳ {} {} rem • {} on disk ({} in RAM)",
+                    queue_len, unit_lbl, disk_total, ram_loaded,
+                )
+            } else if disk_pending > 0 {
+                format!(
+                    "⏳ reading {} from disk • {} on disk ({} in RAM)",
+                    disk_pending, disk_total, ram_loaded,
                 )
             } else if missing_vis > 0 {
                 format!(
@@ -1533,7 +1532,7 @@ impl StarMapApp {
             );
             match self.gaia3d.cache_backend {
                 crate::gaia3d::CacheBackend3D::DirectHpx => {
-                    let t = self.gaia3d.direct_hpx_loaded_per_tier;
+                    let t = self.gaia3d.ram_loaded_per_tier();
                     let hpx_n = self.gaia3d.hpx_disk_cached_chunks_count();
                     ui.label(
                         egui::RichText::new(format!(
@@ -1546,7 +1545,7 @@ impl StarMapApp {
                     );
                 }
                 crate::gaia3d::CacheBackend3D::TieredMg => {
-                    let t = self.gaia3d.tiered_loaded_per_tier;
+                    let t = self.gaia3d.ram_loaded_per_tier();
                     let hpx_n = self.gaia3d.hpx_disk_cached_chunks_count();
                     ui.label(
                         egui::RichText::new(format!(
@@ -3046,8 +3045,7 @@ impl eframe::App for StarMapApp {
                                 } else if active_batches > 0 {
                                     (
                                         format!(
-                                            "⏳ 3D Octree: {}/4 req ({} cells) / {} rem • {} on disk",
-                                            active_batches,
+                                            "⏳ 3D: fetching {} / {} rem • {} on disk",
                                             active_leaves,
                                             self.gaia3d.active_queue_len(),
                                             disk_total

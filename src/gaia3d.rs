@@ -1,23 +1,33 @@
 use crate::constellations::{all_constellations, Constellation};
-use crate::gaia_hpx::{MAX_HPX_ORDER, NUM_SHELLS};
+use crate::esa_tap::{execution_slots, run_async_query, TapFormat};
+use crate::gaia_hpx::NUM_SHELLS;
+use crate::gaia_hpx_columns::{
+    fetch_column, plan_column_jobs, ColumnPixel, HpxChunkIndex, HpxColumnJob, HpxColumnMsg,
+};
 use crate::gaia_hpx_tiered::{
-    covering_hpx_tiered_chunks_for_cell, default_order_for_tier_shell, effective_radial_bounds,
-    fetch_hpx_band_for_app, filter_stars_for_tiered_cell, hpx_dxdy_to_galactic,
-    load_hpx_tiered_chunk_from_disk, HpxBandFetchMsg, HpxBandJob, HpxFrustum3D, HpxTieredKey,
+    covering_hpx_tiered_chunks_for_cell, effective_radial_bounds, hpx_dxdy_to_galactic,
+    HpxFrustum3D, HpxTieredKey,
 };
 use crate::gaia_tiered::{
     tier_spec, TieredCellKey, NUM_TIERS, TIERED_MAX_G, TIERED_MIN_G,
 };
+use crate::star_bricks::{
+    BaseStars, BrickKey, BrickLoader, BrickSource, BrickStore, LoadRequest, MAX_STARS_IN_RAM,
+};
+use crate::star_gpu::GpuStars;
+use crate::star_render::{
+    draw_realistic_error_bars, render_realistic_hdr_stars, render_star_sprites, StarHit,
+};
 use crate::wcs::{galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, vec_to_radec_deg, Vec3};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const PC_TO_LY: f64 = 3.261563777;
@@ -1545,7 +1555,12 @@ pub fn save_stars_cache(path: &Path, stars: &[Star3D]) -> Result<()> {
         buf.extend_from_slice(&s.bp_rp.to_le_bytes());
         buf.push(s.layer);
     }
-    let tmp = path.with_extension("bin.tmp");
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "{}-{}.tmp",
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::write(&tmp, &buf)?;
     let _ = fs::rename(&tmp, path).or_else(|_| {
         fs::copy(&tmp, path)?;
@@ -1836,7 +1851,7 @@ pub fn esa_signed_in_user() -> Option<String> {
     esa_auth_lock().lock().unwrap().username.clone()
 }
 
-fn get_esa_session_cookie(force_relogin: bool) -> Option<String> {
+pub(crate) fn get_esa_session_cookie(force_relogin: bool) -> Option<String> {
     let (user, pass, existing) = {
         let guard = esa_auth_lock().lock().unwrap();
         (
@@ -1870,19 +1885,26 @@ pub fn init_tap_query_log(cache_dir: &Path) {
     *g = Some(cache_dir.join("tap_query.log"));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn append_tap_query_log(
+/// Per-phase timings of one ESA `TAP/async` job, as written to `tap_query.log`.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct TapTimings {
+    pub total_s: f64,
+    pub submit_s: f64,
+    /// Waiting for one of our execution slots.
+    pub slot_s: f64,
+    pub queued_s: f64,
+    pub exec_s: f64,
+    pub dl_s: f64,
+    pub polls: usize,
+    pub rows: usize,
+    pub bytes: usize,
+}
+
+pub(crate) fn append_tap_query_log(
     label: &str,
     status: &str,
     auth: &str,
-    total_s: f64,
-    submit_s: f64,
-    queued_s: f64,
-    exec_s: f64,
-    dl_s: f64,
-    polls: usize,
-    rows: usize,
-    bytes: usize,
+    t: &TapTimings,
     adql: &str,
 ) {
     let path_opt = tap_log_lock().lock().unwrap().clone();
@@ -1905,7 +1927,7 @@ fn append_tap_query_log(
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(
             f,
-            "{:02}:{:02}:{:02}Z (t={}) | label=\"{}\" | status={} | auth={} | total={:.2}s (submit={:.2}s queued={:.2}s exec={:.2}s dl={:.2}s polls={}) | rows={} | bytes={} | sql=\"{}\"",
+            "{:02}:{:02}:{:02}Z (t={}) | label=\"{}\" | status={} | auth={} | total={:.2}s (submit={:.2}s slot={:.2}s queued={:.2}s exec={:.2}s dl={:.2}s polls={}) | rows={} | bytes={} | sql=\"{}\"",
             hh,
             mm,
             ss,
@@ -1913,255 +1935,37 @@ fn append_tap_query_log(
             label,
             clean_status,
             auth,
-            total_s,
-            submit_s,
-            queued_s,
-            exec_s,
-            dl_s,
-            polls,
-            rows,
-            bytes,
+            t.total_s,
+            t.submit_s,
+            t.slot_s,
+            t.queued_s,
+            t.exec_s,
+            t.dl_s,
+            t.polls,
+            t.rows,
+            t.bytes,
             clean_sql
         );
     }
 }
 
-/// Execute an ESA Gaia DR3 query unconditionally via IVOA UWS `TAP/async` (attaching `JSESSIONID`
-/// when signed into an ESA Gaia Archive account, logging per-phase timings to `tap_query.log`,
-/// and cleanly deleting the job after download).
-pub(crate) fn run_esa_tap_async_labeled(
+/// Run an ESA Gaia DR3 query via `TAP/async` with polite retries, returning the validated body and row count.
+pub(crate) fn run_esa_tap_async_with_retries(
     label: &str,
     adql: &str,
     maxrec: usize,
-    max_wait_secs: u64,
-) -> Result<String> {
-    let t_start = std::time::Instant::now();
-    let auth_tag = esa_signed_in_user().unwrap_or_else(|| "anon".to_string());
-
-    let no_redir = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(45))
-        .user_agent("RomanStarMapExplorer/0.2")
-        .build()?;
-    let dl_client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
-        .user_agent("RomanStarMapExplorer/0.2")
-        .build()?;
-
-    let mut cookie = get_esa_session_cookie(false);
-    let maxrec_s = maxrec.to_string();
-
-    let submit = |ck: &Option<String>| {
-        let mut req = no_redir.post(ESA_TAP_ASYNC_URL).form(&[
-            ("REQUEST", "doQuery"),
-            ("LANG", "ADQL"),
-            ("FORMAT", "csv"),
-            ("PHASE", "RUN"),
-            ("MAXREC", maxrec_s.as_str()),
-            ("QUERY", adql),
-        ]);
-        if let Some(c) = ck {
-            req = req.header(reqwest::header::COOKIE, c.as_str());
+    format: TapFormat,
+) -> Result<(Vec<u8>, usize)> {
+    let run = || run_async_query(label, adql, maxrec, format, Duration::from_secs(240));
+    let mut last = run();
+    for wait_ms in [2_500u64, 6_000] {
+        if last.is_ok() {
+            break;
         }
-        req.send()
-    };
-
-    let mut resp = match submit(&cookie) {
-        Ok(r) => r,
-        Err(e) => {
-            let tot = t_start.elapsed().as_secs_f64();
-            append_tap_query_log(label, &format!("ERR(submit:{})", e), &auth_tag, tot, tot, 0.0, 0.0, 0.0, 0, 0, 0, adql);
-            return Err(e.into());
-        }
-    };
-    if (resp.status() == reqwest::StatusCode::UNAUTHORIZED
-        || resp.status() == reqwest::StatusCode::FORBIDDEN)
-        && cookie.is_some()
-    {
-        cookie = get_esa_session_cookie(true);
-        resp = submit(&cookie)?;
-    }
-
-    let t_submitted = std::time::Instant::now();
-    let submit_s = (t_submitted - t_start).as_secs_f64();
-
-    let status = resp.status();
-    if status != reqwest::StatusCode::SEE_OTHER && !status.is_success() {
-        let err = format!("HTTP_{}", status.as_u16());
-        append_tap_query_log(label, &err, &auth_tag, submit_s, submit_s, 0.0, 0.0, 0.0, 0, 0, 0, adql);
-        return Err(anyhow!("ESA TAP/async submit returned HTTP {}", status));
-    }
-    let job_url = resp
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
-        .ok_or_else(|| anyhow!("ESA TAP/async missing Location header (HTTP {})", status))?;
-
-    let phase_url = format!("{}/phase", job_url.trim_end_matches('/'));
-    let result_url = format!("{}/results/result", job_url.trim_end_matches('/'));
-    let deadline = std::time::Instant::now() + Duration::from_secs(max_wait_secs);
-
-    let with_cookie = |mut rb: reqwest::blocking::RequestBuilder, ck: &Option<String>| {
-        if let Some(c) = ck {
-            rb = rb.header(reqwest::header::COOKIE, c.as_str());
-        }
-        rb
-    };
-
-    let mut poll_ms = 800u64;
-    let mut polls = 0usize;
-    let mut t_first_exec: Option<std::time::Instant> = None;
-    let mut saw_queued = false;
-    loop {
-        std::thread::sleep(Duration::from_millis(poll_ms));
-        poll_ms = (poll_ms + 250).min(2_000);
-        if std::time::Instant::now() > deadline {
-            let _ = with_cookie(dl_client.delete(&job_url), &cookie).send();
-            let now_i = std::time::Instant::now();
-            let queued_s = match t_first_exec {
-                Some(te) => (te - t_submitted).as_secs_f64(),
-                None => (now_i - t_submitted).as_secs_f64(),
-            };
-            let exec_s = match t_first_exec {
-                Some(te) => (now_i - te).as_secs_f64(),
-                None => 0.0,
-            };
-            append_tap_query_log(
-                label,
-                &format!("TIMEOUT({}s)", max_wait_secs),
-                &auth_tag,
-                (now_i - t_start).as_secs_f64(),
-                submit_s,
-                queued_s,
-                exec_s,
-                0.0,
-                polls,
-                0,
-                0,
-                adql,
-            );
-            return Err(anyhow!("ESA TAP/async timed out after {}s", max_wait_secs));
-        }
-        polls += 1;
-        let phase_resp = match with_cookie(dl_client.get(&phase_url), &cookie).send() {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        if !phase_resp.status().is_success() {
-            continue;
-        }
-        let phase = phase_resp.text().unwrap_or_default();
-        match phase.trim() {
-            "QUEUED" | "PENDING" => {
-                saw_queued = true;
-            }
-            "EXECUTING" => {
-                if t_first_exec.is_none() {
-                    t_first_exec = Some(std::time::Instant::now());
-                }
-            }
-            "COMPLETED" => break,
-            "ERROR" | "ABORTED" => {
-                let err_detail = with_cookie(
-                    dl_client.get(format!("{}/error", job_url.trim_end_matches('/'))),
-                    &cookie,
-                )
-                .send()
-                .and_then(|r| r.text())
-                .unwrap_or_default();
-                let _ = with_cookie(dl_client.delete(&job_url), &cookie).send();
-                let snippet: String = err_detail.chars().take(180).collect();
-                let now_i = std::time::Instant::now();
-                append_tap_query_log(
-                    label,
-                    &format!("{}:{}", phase.trim(), snippet),
-                    &auth_tag,
-                    (now_i - t_start).as_secs_f64(),
-                    submit_s,
-                    0.0,
-                    (now_i - t_submitted).as_secs_f64(),
-                    0.0,
-                    polls,
-                    0,
-                    0,
-                    adql,
-                );
-                return Err(anyhow!("ESA TAP/async {}: {}", phase.trim(), snippet));
-            }
-            _ => {}
-        }
-    }
-
-    let t_completed = std::time::Instant::now();
-    let (queued_s, exec_s) = match t_first_exec {
-        Some(te) => ((te - t_submitted).as_secs_f64(), (t_completed - te).as_secs_f64()),
-        None if saw_queued => ((t_completed - t_submitted).as_secs_f64(), 0.0),
-        None => (0.0, (t_completed - t_submitted).as_secs_f64()),
-    };
-
-    let res = with_cookie(dl_client.get(&result_url), &cookie).send()?;
-    let dl_status = res.status();
-    let body = if dl_status.is_success() {
-        res.text()?
-    } else {
-        let _ = with_cookie(dl_client.delete(&job_url), &cookie).send();
-        let now_i = std::time::Instant::now();
-        append_tap_query_log(
-            label,
-            &format!("DL_HTTP_{}", dl_status.as_u16()),
-            &auth_tag,
-            (now_i - t_start).as_secs_f64(),
-            submit_s,
-            queued_s,
-            exec_s,
-            (now_i - t_completed).as_secs_f64(),
-            polls,
-            0,
-            0,
-            adql,
-        );
-        return Err(anyhow!("ESA TAP/async result returned HTTP {}", dl_status));
-    };
-    let t_downloaded = std::time::Instant::now();
-    let _ = with_cookie(dl_client.delete(&job_url), &cookie).send();
-
-    let dl_s = (t_downloaded - t_completed).as_secs_f64();
-    let total_s = (t_downloaded - t_start).as_secs_f64();
-    let bytes = body.len();
-    let rows = body.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
-
-    let head = body.lines().next().unwrap_or("").to_ascii_lowercase();
-    if !head.contains("ra") || !head.contains("dec") {
-        let snippet: String = body.chars().take(160).collect();
-        append_tap_query_log(label, "BAD_CSV", &auth_tag, total_s, submit_s, queued_s, exec_s, dl_s, polls, rows, bytes, adql);
-        return Err(anyhow!("Unexpected ESA TAP/async CSV: {}", snippet));
-    }
-
-    append_tap_query_log(label, "OK", &auth_tag, total_s, submit_s, queued_s, exec_s, dl_s, polls, rows, bytes, adql);
-    Ok(body)
-}
-
-/// Unconditional ESA Gaia DR3 `TAP/async` query runner with labeled timing logs and polite retries.
-pub(crate) fn run_esa_tap_async_with_label(
-    label: &str,
-    adql: &str,
-    maxrec: usize,
-) -> Result<String> {
-    let mut last_err = match run_esa_tap_async_labeled(label, adql, maxrec, 240) {
-        Ok(csv) => return Ok(csv),
-        Err(e) => e,
-    };
-    for &wait_ms in &[2_500u64, 6_000] {
         std::thread::sleep(Duration::from_millis(wait_ms));
-        match run_esa_tap_async_labeled(label, adql, maxrec, 240) {
-            Ok(csv) => return Ok(csv),
-            Err(e) => last_err = e,
-        }
+        last = run();
     }
-    Err(last_err)
+    last
 }
 
 /// Unconditional ESA Gaia DR3 `TAP/async` query runner (compatibility wrapper).
@@ -2170,7 +1974,8 @@ pub(crate) fn run_esa_tap_resilient(
     adql: &str,
     maxrec: usize,
 ) -> Result<String> {
-    run_esa_tap_async_with_label("esa_tap", adql, maxrec)
+    let (body, _) = run_esa_tap_async_with_retries("esa_tap", adql, maxrec, TapFormat::Csv)?;
+    Ok(String::from_utf8(body)?)
 }
 
 /// Map an MK spectral type string (e.g. `"B8Ia"`, `"A0Vvar"`, `"G2V"`, `"K2IIIp"`, `"M1-2Ia-ab"`)
@@ -2966,6 +2771,16 @@ impl Gaia3DSettings {
         6.5 + self.exposure_ev * 0.752575
     }
 
+    /// Faintest apparent magnitude streamed for the current mode. Deliberately more generous than the
+    /// fade-out of stars and `?` glyphs, so both reach zero opacity before leaving the visible set.
+    fn streaming_mag_limit(&self) -> f64 {
+        if self.realistic_photometry {
+            self.limiting_mag() as f64 + 0.50
+        } else {
+            self.viz_mag_limit as f64 + 0.70
+        }
+    }
+
     pub fn format_dist(&self, pc: f64) -> String {
         if self.use_light_years {
             let ly = pc * PC_TO_LY;
@@ -3003,7 +2818,7 @@ pub struct Gaia3DFrameStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheBackend3D {
     /// Phase 3: Direct straight-to-HEALPix 3D frustum culling, streaming & rendering from `hpx_tiered/`
-    /// (zero Cartesian `.bin` materialization, zero boundary over-fetching).
+    /// (zero Cartesian `.bin` materialization, zero boundary over-fetching). The default.
     DirectHpx,
     /// Option-A scale-invariant M_G tiered Cartesian octree (`T0..T5`: `640..20 pc`, `1.5 mag` steps).
     TieredMg,
@@ -3030,6 +2845,41 @@ impl CacheBackend3D {
     }
 }
 
+/// Most disk loads handed to the background loader at once. More follow as these finish.
+const MAX_LOAD_REQUESTS: usize = 256;
+
+/// Load-order handicap (in magnitudes) for chunks away from the view center or behind the camera.
+fn view_penalty(view: &View3D, center: Vec3) -> f64 {
+    let rel = center.sub(view.eye);
+    let d_eye = rel.norm();
+    let fwd_cos = if d_eye > 1e-3 { rel.dot(view.forward) / d_eye } else { 1.0 };
+    let behind = if fwd_cos < 0.0 { 4.0 } else { 0.0 };
+    (1.0 - fwd_cos.clamp(0.0, 1.0)) * 2.5 + behind
+}
+
+/// Everything the set of visible bricks depends on. While it is unchanged, nothing is recomputed.
+#[derive(Clone, Copy, PartialEq)]
+struct StreamSignature {
+    epoch: u64,
+    backend: CacheBackend3D,
+    online: bool,
+    camera: [f64; 7],
+    viewport: egui::Vec2,
+    mag_limit: f64,
+    dist_cutoff: Option<(f32, f32)>,
+    focus_radius: Option<f32>,
+}
+
+/// Inputs of the cached [`Gaia3DState::count_stars_in_cutoff`] result.
+#[derive(Clone, Copy, PartialEq)]
+struct CutoffSignature {
+    epoch: u64,
+    backend: CacheBackend3D,
+    max_plx_rel_err_pct: f32,
+    dist_cutoff: Option<(f32, f32)>,
+    focus: Option<(f32, [f64; 3])>,
+}
+
 pub struct Gaia3DState {
     pub cache_dir: PathBuf,
     pub cache_backend: CacheBackend3D,
@@ -3042,9 +2892,9 @@ pub struct Gaia3DState {
     /// Star pinned by clicking in 3D view (for easy inspection & clipboard copy).
     pub selected_star: Option<Star3D>,
 
-    /// Loaded star buckets keyed by dataset ID (`"curated"`, `"allsky"`, `"local"`, `"cell_*"`, ...).
+    /// Base catalogs keyed by dataset ID (`"curated"`, `"hipparcos"`, `"allsky"`, `"local"`).
     pub datasets: HashMap<String, Vec<Star3D>>,
-    /// Flattened array for blazing-fast inner-loop rendering.
+    /// Deduplicated base catalog stars, drawn in every view. Spatial chunks live in `bricks`.
     pub stars: Vec<Star3D>,
     /// Bright Hipparcos stars (V < 5.0) verified missing from Gaia DR3, ready for 2D Gaia sky-map patching.
     pub missing_bright_2d: Vec<BrightStar2D>,
@@ -3059,32 +2909,33 @@ pub struct Gaia3DState {
     pub offline_mode: bool,
     last_cam_sig: (f64, f64, f64, f64, f64, f64),
     last_cam_move_time: f64,
-    /// Queued single-pass multi-tier HEALPix band jobs waiting to fetch (0% waste, unconditional TAP/async!).
-    pub hpx_queue: Vec<HpxBandJob>,
-    /// Unloaded visible tiered cubes in the current viewport (`(cell, is_currently_fetching)`), updated every frame!
+    /// Sky-column queries still needed for the current view, most important first.
+    pub hpx_queue: Vec<HpxColumnJob>,
+    /// Visible tiered cubes whose data is not on disk yet (`(cell, is_currently_fetching)`).
     pub unloaded_visible_cells: Vec<(TieredCellKey, bool)>,
-    pub hpx_jobs_in_flight: HashSet<HpxBandJob>,
+    /// Column queries being fetched, including those waiting for an execution slot.
+    pub hpx_jobs_in_flight: HashSet<HpxColumnJob>,
     last_cell_launch_time: f64,
-    hpx_failed_until: HashMap<HpxBandJob, f64>,
-    cached_empty_cells: HashSet<TieredCellKey>,
+    hpx_failed_until: HashMap<ColumnPixel, f64>,
     /// In-memory index of materialized `data/gaia3d/tiered_cells/t{tier}_{ix}_{iy}_{iz}.bin` files on disk.
     known_disk_cells: HashSet<TieredCellKey>,
     /// In-memory index of curved L1 `data/gaia3d/hpx_tiered/*.bin` and `*.split` files on disk.
-    known_hpx_chunks: HashSet<HpxTieredKey>,
-    known_hpx_splits: HashSet<HpxTieredKey>,
-    /// Warm RAM cache of recently loaded curved HEALPix L1 chunks so materializing 50 neighboring cubes is instant.
-    hpx_chunk_ram: HashMap<HpxTieredKey, Vec<Star3D>>,
-    pub tiered_loaded_per_tier: [usize; NUM_TIERS as usize],
-    pub cells_loaded_count: usize,
-    pub cells_materialized_from_hpx: usize,
-    pub hpx_chunks_net_fetched: usize,
-    pub hpx_rows_downloaded: usize,
-
-    // Phase-3 Direct Straight-to-HEALPix 3D backend (zero Cartesian materialization, shares `hpx_tiered/` L1!)
+    pub hpx_index: HpxChunkIndex,
+    /// Visible curved chunks whose data is not on disk yet (`(chunk, is_currently_fetching)`).
     pub direct_hpx_unloaded_visible: Vec<(HpxTieredKey, bool)>,
-    direct_hpx_cached_empty: HashSet<HpxTieredKey>,
-    pub direct_hpx_loaded_per_tier: [usize; NUM_TIERS as usize],
-    pub direct_hpx_loaded_count: usize,
+
+    /// Spatial chunks held in memory, for all backends.
+    pub bricks: BrickStore,
+    loader: BrickLoader,
+    /// Visible chunks that are on disk and still being read.
+    pub disk_loads_pending: usize,
+    /// Bumped whenever cached files, loaded bricks or running jobs change.
+    stream_epoch: u64,
+    stream_sig: Option<StreamSignature>,
+    /// Chunk geometry is a pure function of its key and costly to derive.
+    frustums: HashMap<HpxTieredKey, Option<HpxFrustum3D>>,
+    cube_covers: HashMap<TieredCellKey, Arc<[HpxTieredKey]>>,
+    cutoff_count: Option<(CutoffSignature, usize)>,
 
     // Legacy 40 pc Cartesian cache backend (kept warm alongside TieredMg for 1-click A/B comparison!)
     pub legacy_cell_queue: Vec<CellKey>,
@@ -3092,22 +2943,21 @@ pub struct Gaia3DState {
     pub legacy_batches_in_flight: HashSet<BatchKey>,
     legacy_failed_until: HashMap<BatchKey, f64>,
     legacy_truncated_batches: HashSet<BatchKey>,
-    legacy_cached_empty: HashSet<CellKey>,
     legacy_known_disk_cells: HashSet<CellKey>,
     pub legacy_inner_shell_done: bool,
     pub legacy_mid_shell_done: bool,
-    pub legacy_cells_loaded_count: usize,
 
     pub last_stats: Gaia3DFrameStats,
 
     star_sprite: Option<egui::TextureHandle>,
-    hdr_buf: Vec<f32>,
-    hdr_dims: (usize, usize),
-    hdr_tex: Option<egui::TextureHandle>,
+    /// Fast star drawing, when the window's OpenGL context supports it.
+    pub gpu_stars: Option<GpuStars>,
+    pub(crate) hdr_buf: Vec<f32>,
+    pub(crate) hdr_tex: Option<egui::TextureHandle>,
     tx: Sender<FetchResult>,
     rx: Receiver<FetchResult>,
-    hpx_tx: Sender<HpxBandFetchMsg>,
-    hpx_rx: Receiver<HpxBandFetchMsg>,
+    hpx_tx: Sender<HpxColumnMsg>,
+    hpx_rx: Receiver<HpxColumnMsg>,
     batch_tx: Sender<BatchFetchMsg>,
     batch_rx: Receiver<BatchFetchMsg>,
     egui_ctx: Option<egui::Context>,
@@ -3137,21 +2987,7 @@ impl Gaia3DState {
                 }
             }
         }
-        let mut known_hpx_chunks = HashSet::new();
-        let mut known_hpx_splits = HashSet::new();
-        if let Ok(entries) = fs::read_dir(cache_dir.join("hpx_tiered")) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if let Some((hk, is_split)) = HpxTieredKey::from_filename(name) {
-                        if is_split {
-                            known_hpx_splits.insert(hk);
-                        } else {
-                            known_hpx_chunks.insert(hk);
-                        }
-                    }
-                }
-            }
-        }
+        let hpx_index = HpxChunkIndex::scan(&cache_dir);
         let mut legacy_known_disk_cells = HashSet::new();
         if let Ok(entries) = fs::read_dir(cache_dir.join("cells")) {
             for entry in entries.flatten() {
@@ -3167,7 +3003,7 @@ impl Gaia3DState {
 
         let mut s = Self {
             cache_dir,
-            cache_backend: CacheBackend3D::TieredMg,
+            cache_backend: CacheBackend3D::DirectHpx,
             camera: Camera3D::default(),
             animation: None,
             settings: Gaia3DSettings::default(),
@@ -3191,34 +3027,29 @@ impl Gaia3DState {
             hpx_jobs_in_flight: HashSet::new(),
             last_cell_launch_time: -10.0,
             hpx_failed_until: HashMap::new(),
-            cached_empty_cells: HashSet::new(),
             known_disk_cells,
-            known_hpx_chunks,
-            known_hpx_splits,
-            hpx_chunk_ram: HashMap::new(),
-            tiered_loaded_per_tier: [0; NUM_TIERS as usize],
-            cells_loaded_count: 0,
-            cells_materialized_from_hpx: 0,
-            hpx_chunks_net_fetched: 0,
-            hpx_rows_downloaded: 0,
+            hpx_index,
             direct_hpx_unloaded_visible: Vec::new(),
-            direct_hpx_cached_empty: HashSet::new(),
-            direct_hpx_loaded_per_tier: [0; NUM_TIERS as usize],
-            direct_hpx_loaded_count: 0,
+            bricks: BrickStore::default(),
+            loader: BrickLoader::new(egui_ctx.clone()),
+            disk_loads_pending: 0,
+            stream_epoch: 0,
+            stream_sig: None,
+            frustums: HashMap::new(),
+            cube_covers: HashMap::new(),
+            cutoff_count: None,
             legacy_cell_queue: Vec::new(),
             legacy_unloaded_visible: Vec::new(),
             legacy_batches_in_flight: HashSet::new(),
             legacy_failed_until: HashMap::new(),
             legacy_truncated_batches: HashSet::new(),
-            legacy_cached_empty: HashSet::new(),
             legacy_known_disk_cells,
             legacy_inner_shell_done,
             legacy_mid_shell_done,
-            legacy_cells_loaded_count: 0,
             last_stats: Gaia3DFrameStats::default(),
             star_sprite: None,
+            gpu_stars: None,
             hdr_buf: Vec::new(),
-            hdr_dims: (0, 0),
             hdr_tex: None,
             tx,
             rx,
@@ -3228,8 +3059,19 @@ impl Gaia3DState {
             batch_rx,
             egui_ctx,
         };
-        s.rebuild_flat_stars();
+        s.rebuild_base_stars();
         s
+    }
+
+    /// Draw stars with [`GpuStars`] if this window's OpenGL context supports it.
+    pub fn enable_gpu_stars(&mut self, cc: &eframe::CreationContext<'_>) {
+        let Some(gl) = &cc.gl else {
+            return;
+        };
+        match GpuStars::new(gl, &star_sprite_image()) {
+            Ok(gpu) => self.gpu_stars = Some(gpu),
+            Err(e) => eprintln!("Drawing stars without the fast GPU path: {}", e),
+        }
     }
 
     /// Lightweight startup loader for 2D Gaia bright-star patching (`allsky` + `hipparcos`).
@@ -3264,33 +3106,7 @@ impl Gaia3DState {
     }
 
     pub fn hpx_disk_cached_chunks_count(&self) -> usize {
-        self.known_hpx_chunks.len()
-    }
-
-    fn is_hpx_chunk_ready(&self, key: HpxTieredKey) -> bool {
-        if self.known_hpx_chunks.contains(&key) {
-            return true;
-        }
-        if self.known_hpx_splits.contains(&key) {
-            return key.children().into_iter().all(|c| self.is_hpx_chunk_ready(c));
-        }
-        false
-    }
-
-    fn load_hpx_chunk_cached(&mut self, key: HpxTieredKey) -> Option<Vec<Star3D>> {
-        if let Some(v) = self.hpx_chunk_ram.get(&key) {
-            return Some(v.clone());
-        }
-        if let Ok(stars) = load_hpx_tiered_chunk_from_disk(&self.cache_dir, key) {
-            if self.hpx_chunk_ram.len() >= 64 {
-                if let Some(evict) = self.hpx_chunk_ram.keys().next().copied() {
-                    self.hpx_chunk_ram.remove(&evict);
-                }
-            }
-            self.hpx_chunk_ram.insert(key, stars.clone());
-            return Some(stars);
-        }
-        None
+        self.hpx_index.len()
     }
 
     /// Instantly switch between the new Tiered M_G octree (`tiered_cells/`) and Legacy 40 pc cache (`cells/`).
@@ -3300,7 +3116,6 @@ impl Gaia3DState {
         }
         self.cache_backend = backend;
         self.last_cam_sig.0 = f64::NAN;
-        self.rebuild_flat_stars();
         if let Some(ctx) = &self.egui_ctx {
             ctx.request_repaint();
         }
@@ -3309,18 +3124,69 @@ impl Gaia3DState {
     /// Active backend's permanently cached cube/brick count on disk.
     pub fn disk_cached_cells_count(&self) -> usize {
         match self.cache_backend {
-            CacheBackend3D::DirectHpx => self.known_hpx_chunks.len(),
+            CacheBackend3D::DirectHpx => self.hpx_index.len(),
             CacheBackend3D::TieredMg => self.known_disk_cells.len(),
             CacheBackend3D::Legacy40pc => self.legacy_known_disk_cells.len(),
         }
     }
 
     pub fn active_ram_loaded_count(&self) -> usize {
-        match self.cache_backend {
-            CacheBackend3D::DirectHpx => self.direct_hpx_loaded_count,
-            CacheBackend3D::TieredMg => self.cells_loaded_count,
-            CacheBackend3D::Legacy40pc => self.legacy_cells_loaded_count,
+        self.bricks.brick_count(self.cache_backend)
+    }
+
+    pub fn ram_loaded_per_tier(&self) -> [usize; NUM_TIERS as usize] {
+        self.bricks.bricks_per_tier(self.cache_backend)
+    }
+
+    /// Every star in memory that belongs to the current view mode: base catalogs plus loaded chunks.
+    #[cfg(test)]
+    pub fn loaded_stars(&self) -> impl Iterator<Item = &Star3D> {
+        self.stars
+            .iter()
+            .chain(self.bricks.bricks(self.cache_backend).flat_map(|b| b.stars.iter()))
+    }
+
+    pub fn loaded_star_count(&self) -> usize {
+        self.stars.len() + self.bricks.star_count(self.cache_backend)
+    }
+
+    /// Loaded stars that pass the user's cutoff settings, recounted only when either changes.
+    fn count_stars_in_cutoff(&mut self) -> usize {
+        let settings = &self.settings;
+        let pivot = self.camera.target;
+        let sig = CutoffSignature {
+            epoch: self.stream_epoch,
+            backend: self.cache_backend,
+            max_plx_rel_err_pct: settings.max_plx_rel_err_pct,
+            dist_cutoff: settings
+                .use_dist_cutoff
+                .then_some((settings.min_dist_pc, settings.max_dist_pc)),
+            focus: settings
+                .use_focus_cutoff
+                .then_some((settings.focus_radius_pc, [pivot.x, pivot.y, pivot.z])),
+        };
+        if let Some((_, count)) = self.cutoff_count.filter(|(s, _)| *s == sig) {
+            return count;
         }
+        let unrestricted = sig.dist_cutoff.is_none()
+            && sig.focus.is_none()
+            && settings.max_plx_rel_err_pct >= 19.95;
+        let count = if unrestricted {
+            self.loaded_star_count()
+        } else {
+            use rayon::prelude::*;
+            let count_in = |stars: &[Star3D]| {
+                stars.iter().filter(|s| settings.star_passes_cutoff(s, pivot)).count()
+            };
+            let bricks: Vec<_> = self
+                .bricks
+                .bricks(self.cache_backend)
+                .filter(|b| b.may_pass_cutoff(settings, pivot))
+                .collect();
+            count_in(&self.stars) + bricks.par_iter().map(|b| count_in(&b.stars)).sum::<usize>()
+        };
+        self.cutoff_count = Some((sig, count));
+        count
     }
 
     pub fn active_unloaded_count(&self) -> usize {
@@ -3409,8 +3275,7 @@ impl Gaia3DState {
             if ok {
                 let mut uncached = 0usize;
                 for c in BatchKey::inner_shell_cells() {
-                    if !self.legacy_cached_empty.contains(&c)
-                        && !self.datasets.contains_key(&c.dataset_key())
+                    if !self.bricks.is_settled(&BrickKey::Legacy(c))
                         && !self.legacy_known_disk_cells.contains(&c)
                     {
                         uncached += 1;
@@ -3429,8 +3294,7 @@ impl Gaia3DState {
             if ok {
                 let mut uncached = 0usize;
                 for c in BatchKey::mid_shell_cells() {
-                    if !self.legacy_cached_empty.contains(&c)
-                        && !self.datasets.contains_key(&c.dataset_key())
+                    if !self.bricks.is_settled(&BrickKey::Legacy(c))
                         && !self.legacy_known_disk_cells.contains(&c)
                     {
                         uncached += 1;
@@ -3458,8 +3322,7 @@ impl Gaia3DState {
                 };
                 let mut uncached = 0usize;
                 for child in b.child_cells() {
-                    if self.legacy_cached_empty.contains(&child)
-                        || self.datasets.contains_key(&child.dataset_key())
+                    if self.bricks.is_settled(&BrickKey::Legacy(child))
                         || self.legacy_known_disk_cells.contains(&child)
                     {
                         continue;
@@ -3496,7 +3359,7 @@ impl Gaia3DState {
         });
     }
 
-    fn launch_hpx_band_job(&mut self, job: HpxBandJob) {
+    fn launch_hpx_column(&mut self, job: HpxColumnJob) {
         if self.offline_mode {
             return;
         }
@@ -3506,62 +3369,214 @@ impl Gaia3DState {
         let tx = self.hpx_tx.clone();
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let res = fetch_hpx_band_for_app(&cache_dir, job).map_err(|e| e.to_string());
-            let _ = tx.send(HpxBandFetchMsg { job, result: res });
+            let _ = tx.send(HpxColumnMsg { job, result: fetch_column(&cache_dir, job) });
             if let Some(c) = ctx {
                 c.request_repaint();
             }
         });
     }
 
-    /// Dispatch per-frame streaming & unloaded-cube tracking to the selected 3D cache backend.
-    pub fn update_visible_cell_streaming(&mut self, rect: egui::Rect, now: f64) {
-        if !self.initialized {
-            self.hpx_queue.clear();
-            self.unloaded_visible_cells.clear();
-            self.direct_hpx_unloaded_visible.clear();
-            self.legacy_cell_queue.clear();
-            self.legacy_unloaded_visible.clear();
-            return;
-        }
-        match self.cache_backend {
-            CacheBackend3D::DirectHpx => {
-                self.unloaded_visible_cells.clear();
-                self.legacy_cell_queue.clear();
-                self.legacy_unloaded_visible.clear();
-                self.update_direct_hpx_streaming(rect, now);
-            }
-            CacheBackend3D::TieredMg => {
-                self.direct_hpx_unloaded_visible.clear();
-                self.legacy_cell_queue.clear();
-                self.legacy_unloaded_visible.clear();
-                self.update_tiered_cell_streaming(rect, now);
-            }
-            CacheBackend3D::Legacy40pc => {
-                self.hpx_queue.clear();
-                self.unloaded_visible_cells.clear();
-                self.direct_hpx_unloaded_visible.clear();
-                self.update_legacy_cell_streaming(rect, now);
-            }
+    fn repaint_after(&self, seconds: f64) {
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint_after(Duration::from_secs_f64(seconds.max(0.0)));
         }
     }
 
-    /// Top-down hierarchical HEALPix frustum traversal (`order = 0` -> `target_order` + `.split` subdivisions)
-    /// returning all visible, magnitude-relevant curved bricks `(priority_score, HpxTieredKey)` not yet in RAM.
-    fn collect_visible_direct_hpx_leaves(
-        &self,
+    /// Track camera motion. Returns true while the camera is moving, when no new queries start.
+    fn note_camera_motion(&mut self, now: f64) -> bool {
+        let c = &self.camera;
+        let sig = (c.target.x, c.target.y, c.target.z, c.distance, c.yaw, c.pitch);
+        let last = self.last_cam_sig;
+        let moved = last.0.is_nan()
+            || (sig.0 - last.0).abs() > 0.25
+            || (sig.1 - last.1).abs() > 0.25
+            || (sig.2 - last.2).abs() > 0.25
+            || (sig.3 - last.3).abs() > 0.25
+            || (sig.4 - last.4).abs() > 0.005
+            || (sig.5 - last.5).abs() > 0.005;
+        if moved || self.animation.is_some() {
+            self.last_cam_sig = sig;
+            self.last_cam_move_time = now;
+        }
+        moved || self.animation.is_some()
+    }
+
+    /// Per-frame streaming for the selected cache backend: find the visible chunks that are not in
+    /// memory, load the ones on disk in the background, and fetch the rest from ESA.
+    pub fn update_visible_cell_streaming(&mut self, rect: egui::Rect, now: f64) {
+        self.bricks.begin_frame();
+        if !self.initialized {
+            self.clear_visible_state();
+            return;
+        }
+        let moving = self.note_camera_motion(now);
+        let online = !self.offline_mode && self.settings.stream_visible_cells;
+        let c = &self.camera;
+        let s = &self.settings;
+        let sig = StreamSignature {
+            epoch: self.stream_epoch,
+            backend: self.cache_backend,
+            online,
+            camera: [c.target.x, c.target.y, c.target.z, c.distance, c.yaw, c.pitch, c.fov_deg],
+            viewport: rect.size(),
+            mag_limit: s.streaming_mag_limit(),
+            dist_cutoff: s.use_dist_cutoff.then_some((s.min_dist_pc, s.max_dist_pc)),
+            focus_radius: s.use_focus_cutoff.then_some(s.focus_radius_pc),
+        };
+        if self.stream_sig != Some(sig) {
+            self.stream_sig = Some(sig);
+            self.clear_visible_state();
+            let view = self.camera.build_view(rect);
+            match self.cache_backend {
+                CacheBackend3D::DirectHpx => self.refresh_direct_hpx(&view, sig.mag_limit),
+                CacheBackend3D::TieredMg => self.refresh_tiered_cubes(&view, sig.mag_limit),
+                CacheBackend3D::Legacy40pc => self.refresh_legacy_cells(&view, sig.mag_limit),
+            }
+            self.bricks.evict_beyond(MAX_STARS_IN_RAM);
+        }
+        if !online {
+            self.hpx_queue.clear();
+            self.legacy_cell_queue.clear();
+            return;
+        }
+        if self.hpx_queue.is_empty() && self.legacy_cell_queue.is_empty() {
+            return;
+        }
+        // Wait until the camera rests, so flying past something does not queue queries for it.
+        const SETTLE_S: f64 = 0.35;
+        let idle_s = now - self.last_cam_move_time;
+        if moving || idle_s < SETTLE_S {
+            self.repaint_after(SETTLE_S - idle_s + 0.01);
+            return;
+        }
+        match self.cache_backend {
+            CacheBackend3D::Legacy40pc => self.launch_queued_legacy_batches(now),
+            _ => self.launch_queued_hpx_columns(now),
+        }
+    }
+
+    fn clear_visible_state(&mut self) {
+        self.hpx_queue.clear();
+        self.unloaded_visible_cells.clear();
+        self.direct_hpx_unloaded_visible.clear();
+        self.legacy_cell_queue.clear();
+        self.legacy_unloaded_visible.clear();
+        self.disk_loads_pending = 0;
+    }
+
+    fn launch_queued_hpx_columns(&mut self, now: f64) {
+        // Besides the executing queries, some download and some stand by for the next free slot.
+        let max_jobs = 2 * execution_slots();
+        let mut next_retry = f64::INFINITY;
+        let mut launched = false;
+        for job in self.hpx_queue.clone() {
+            if self.hpx_jobs_in_flight.len() >= max_jobs {
+                break;
+            }
+            if self.hpx_jobs_in_flight.iter().any(|j| j.pixel() == job.pixel()) {
+                continue;
+            }
+            if let Some(&until) = self.hpx_failed_until.get(&job.pixel()).filter(|&&u| now < u) {
+                next_retry = next_retry.min(until);
+                continue;
+            }
+            self.hpx_queue.retain(|&q| q != job);
+            self.launch_hpx_column(job);
+            launched = true;
+        }
+        if launched {
+            // Re-list next frame, to show the new jobs' chunks as downloading.
+            self.stream_epoch += 1;
+            self.repaint_after(0.0);
+        } else if next_retry.is_finite() {
+            self.repaint_after(next_retry - now + 0.01);
+        }
+    }
+
+    fn launch_queued_legacy_batches(&mut self, now: f64) {
+        const MAX_CONCURRENT_BATCHES: usize = 4;
+        const SPACING_S: f64 = 0.30;
+        if self.legacy_batches_in_flight.len() >= MAX_CONCURRENT_BATCHES {
+            return;
+        }
+        let since_last = now - self.last_cell_launch_time;
+        if since_last < SPACING_S {
+            self.repaint_after(SPACING_S - since_last);
+            return;
+        }
+        let batch = self
+            .legacy_cell_queue
+            .iter()
+            .find_map(|&c| self.choose_legacy_batch_for_cell(c, now));
+        if let Some(batch) = batch {
+            self.last_cell_launch_time = now;
+            self.launch_legacy_batch(batch);
+            self.stream_epoch += 1;
+            self.repaint_after(SPACING_S);
+        } else if let Some(until) =
+            self.legacy_failed_until.values().copied().filter(|&u| u > now).reduce(f64::min)
+        {
+            self.repaint_after(until - now + 0.01);
+        }
+    }
+
+    /// Hand the visible on-disk chunks to the background loader, most important first.
+    fn request_loads(&mut self, loads: Vec<LoadRequest>, total: usize) {
+        self.disk_loads_pending = total;
+        self.loader.set_wanted(loads);
+    }
+
+    fn is_hpx_in_flight(&self, key: HpxTieredKey) -> bool {
+        self.hpx_jobs_in_flight.iter().any(|job| job.covers(key))
+    }
+
+    /// Queue the column queries that provide `missing` (most important first) and are not running.
+    fn plan_hpx_queue(&mut self, missing: impl IntoIterator<Item = HpxTieredKey>) {
+        let mut seen = HashSet::new();
+        let wanted: Vec<HpxTieredKey> = missing
+            .into_iter()
+            .filter(|&k| seen.insert(k) && !self.is_hpx_in_flight(k))
+            .collect();
+        self.hpx_queue = plan_column_jobs(&wanted, |k| self.hpx_index.is_split(k));
+    }
+
+    fn refresh_direct_hpx(&mut self, view: &View3D, vis_lim: f64) {
+        let mut loads = Vec::new();
+        let mut pending = 0;
+        let mut missing = Vec::new();
+        for (_, key) in self.rank_visible_direct_hpx_bricks(view, vis_lim) {
+            if !self.hpx_index.is_cached(key) {
+                missing.push(key);
+                continue;
+            }
+            pending += 1;
+            if loads.len() < MAX_LOAD_REQUESTS {
+                loads.push(LoadRequest {
+                    key: BrickKey::Hpx(key),
+                    source: BrickSource::File(key.bin_path(&self.cache_dir)),
+                });
+            }
+        }
+        self.request_loads(loads, pending);
+        self.direct_hpx_unloaded_visible =
+            missing.iter().map(|&k| (k, self.is_hpx_in_flight(k))).collect();
+        self.plan_hpx_queue(missing);
+    }
+
+    /// Top-down hierarchical HEALPix frustum traversal returning every visible, magnitude-relevant
+    /// curved brick that is not in memory yet, most important first. Bricks already in memory are
+    /// marked as seen.
+    fn rank_visible_direct_hpx_bricks(
+        &mut self,
         view: &View3D,
         vis_lim: f64,
-        pivot: Vec3,
     ) -> Vec<(f64, HpxTieredKey)> {
         let eye = view.eye;
+        let pivot = self.camera.target;
         let r_eye = eye.norm();
         let r_piv = pivot.norm();
         let (min_d, max_d) = if self.settings.use_dist_cutoff {
-            (
-                self.settings.min_dist_pc as f64,
-                self.settings.max_dist_pc as f64,
-            )
+            (self.settings.min_dist_pc as f64, self.settings.max_dist_pc as f64)
         } else {
             (0.0, CELL_MAX_CENTER_DIST_PC + 3_000.0)
         };
@@ -3569,17 +3584,15 @@ impl Gaia3DState {
         let focus_r = self.settings.focus_radius_pc as f64;
 
         let mut ranked: Vec<(f64, HpxTieredKey)> = Vec::new();
-
+        let mut stack: Vec<HpxTieredKey> = Vec::with_capacity(64);
         for tier in 0..NUM_TIERS {
-            let spec = tier_spec(tier);
-            let phys_r = match spec.mg_lo {
+            let phys_r = match tier_spec(tier).mg_lo {
                 Some(m_lo) => 10.0_f64.powf((vis_lim - m_lo + 5.0) / 5.0),
                 None => CELL_MAX_CENTER_DIST_PC + 2_500.0,
             };
             if phys_r < 0.05 {
                 continue;
             }
-
             for shell in 0..NUM_SHELLS {
                 let Some((d_near, d_far)) = effective_radial_bounds(tier, shell) else {
                     continue;
@@ -3603,255 +3616,187 @@ impl Gaia3DState {
                     continue;
                 }
 
-                let target_order = default_order_for_tier_shell(tier, shell);
-
-                // Iterative DFS stack starting from the 12 base order=0 HEALPix diamonds
-                let mut stack: Vec<HpxTieredKey> = Vec::with_capacity(32);
-                for ipix in 0..12u64 {
-                    stack.push(HpxTieredKey {
-                        tier,
-                        shell,
-                        order: 0,
-                        ipix,
-                    });
-                }
-
-                while let Some(node_key) = stack.pop() {
-                    let Some(frustum) = HpxFrustum3D::from_key(node_key) else {
+                stack.extend((0..12).map(|ipix| HpxTieredKey { tier, shell, order: 0, ipix }));
+                while let Some(node) = stack.pop() {
+                    let frustum = self
+                        .frustums
+                        .entry(node)
+                        .or_insert_with(|| HpxFrustum3D::from_key(node));
+                    let Some(frustum) = frustum else {
                         continue;
                     };
-                    if !view.aabb_in_frustum(frustum.aabb) {
+                    if !view.aabb_in_frustum(frustum.aabb)
+                        || (use_focus && frustum.min_dist_to_point(pivot) > focus_r)
+                    {
                         continue;
                     }
-                    if use_focus && frustum.min_dist_to_point(pivot) > focus_r {
-                        continue;
-                    }
-                    let d_cam_near = frustum.min_dist_to_point(eye);
-                    if d_cam_near > phys_r {
+                    // For tiers with a bright limit, the magnitude test below already implies `phys_r`.
+                    if tier == 0 && frustum.min_dist_to_point(eye) > phys_r {
                         continue;
                     }
                     let m_brightest = frustum.brightest_possible_app_mag_from(eye);
                     if m_brightest >= vis_lim {
                         continue;
                     }
-
-                    let must_subdivide = node_key.order < target_order
-                        || (self.known_hpx_splits.contains(&node_key)
-                            && node_key.order < MAX_HPX_ORDER);
-                    if must_subdivide {
-                        for child in node_key.children() {
-                            stack.push(child);
-                        }
+                    if !self.hpx_index.is_cached(node) && self.hpx_index.must_descend(node) {
+                        stack.extend(node.children());
                         continue;
                     }
-
-                    // Leaf curved brick!
-                    if self.direct_hpx_cached_empty.contains(&node_key)
-                        || self.datasets.contains_key(&node_key.dataset_key())
-                    {
+                    if self.bricks.touch(&BrickKey::Hpx(node)) {
                         continue;
                     }
-                    let center = frustum.center_pc();
-                    let rel = center.sub(eye);
-                    let d_eye = rel.norm();
-                    let fwd_cos = if d_eye > 1e-3 {
-                        rel.dot(view.forward) / d_eye
-                    } else {
-                        1.0
-                    };
-                    let behind_penalty = if fwd_cos < 0.0 { 4.0 } else { 0.0 };
-                    let center_penalty = (1.0 - fwd_cos.clamp(0.0, 1.0)) * 2.5 + behind_penalty;
-                    let score = m_brightest + center_penalty;
-                    ranked.push((score, node_key));
+                    ranked.push((m_brightest + view_penalty(view, frustum.center_pc()), node));
                 }
             }
         }
-
-        ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
         ranked
     }
 
-    /// Phase 3: Direct Straight-to-HEALPix streaming — culls, prioritizes, loads, and fetches
-    /// curved 3D HEALPix bricks directly from `data/gaia3d/hpx_tiered/` with ZERO Cartesian
-    /// `.bin` materialization and ZERO neighbor over-fetching!
-    fn update_direct_hpx_streaming(&mut self, rect: egui::Rect, now: f64) {
-        let cam_sig = (
-            self.camera.target.x,
-            self.camera.target.y,
-            self.camera.target.z,
-            self.camera.distance,
-            self.camera.yaw,
-            self.camera.pitch,
-        );
-        let moved = self.last_cam_sig.0.is_nan()
-            || (cam_sig.0 - self.last_cam_sig.0).abs() > 0.25
-            || (cam_sig.1 - self.last_cam_sig.1).abs() > 0.25
-            || (cam_sig.2 - self.last_cam_sig.2).abs() > 0.25
-            || (cam_sig.3 - self.last_cam_sig.3).abs() > 0.25
-            || (cam_sig.4 - self.last_cam_sig.4).abs() > 0.005
-            || (cam_sig.5 - self.last_cam_sig.5).abs() > 0.005;
-        if moved || self.animation.is_some() {
-            self.last_cam_sig = cam_sig;
-            self.last_cam_move_time = now;
-            if !self.offline_mode && self.settings.stream_visible_cells {
-                if let Some(ctx) = &self.egui_ctx {
-                    ctx.request_repaint_after(Duration::from_millis(400));
+    fn refresh_tiered_cubes(&mut self, view: &View3D, vis_lim: f64) {
+        let mut loads = Vec::new();
+        let mut pending = 0;
+        let mut unloaded = Vec::new();
+        let mut needed = Vec::new();
+        for (_, cell) in self.rank_visible_tiered_cubes(view, vis_lim) {
+            let cube_path = self.cache_dir.join(cell.cache_rel_path());
+            let source = if self.known_disk_cells.contains(&cell) {
+                BrickSource::File(cube_path)
+            } else {
+                let cover = self
+                    .cube_covers
+                    .entry(cell)
+                    .or_insert_with(|| covering_hpx_tiered_chunks_for_cell(cell).into());
+                let (mut found, mut missing) = (Vec::new(), Vec::new());
+                for &hk in cover.iter() {
+                    self.hpx_index.resolve(hk, &mut found, &mut missing);
                 }
-            }
-        }
-
-        let idle_s = now - self.last_cam_move_time;
-        let view = self.camera.build_view(rect);
-        let pivot = self.camera.target;
-        let vis_lim: f64 = if self.settings.realistic_photometry {
-            self.settings.limiting_mag() as f64 + 0.50
-        } else {
-            self.settings.viz_mag_limit as f64 + 0.70
-        };
-
-        let ranked = self.collect_visible_direct_hpx_leaves(&view, vis_lim, pivot);
-
-        // 1) Immediately load cached curved HEALPix chunks from RAM/disk into `self.datasets["hpx_*"]`
-        //    (works even OFFLINE, zero Cartesian materialization!).
-        let mut disk_loaded = 0usize;
-        let mut hpx_needed: Vec<HpxBandJob> = Vec::new();
-        let mut hpx_needed_set: HashSet<HpxBandJob> = HashSet::new();
-        let mut unloaded_vis: Vec<(HpxTieredKey, bool)> = Vec::new();
-
-        for &(_, hk) in &ranked {
-            if self.known_hpx_chunks.contains(&hk) {
-                if disk_loaded < 48 {
-                    let loaded = if let Some(ram_stars) = self.hpx_chunk_ram.get(&hk) {
-                        Ok(ram_stars.clone())
-                    } else {
-                        load_stars_cache(&hk.bin_path(&self.cache_dir))
-                    };
-                    match loaded {
-                        Ok(stars) => {
-                            self.direct_hpx_loaded_count += 1;
-                            self.direct_hpx_loaded_per_tier[hk.tier as usize] += 1;
-                            if stars.is_empty() {
-                                self.direct_hpx_cached_empty.insert(hk);
-                            } else {
-                                self.datasets.insert(hk.dataset_key(), stars);
-                            }
-                            disk_loaded += 1;
-                            continue;
-                        }
-                        Err(_) => {
-                            self.known_hpx_chunks.remove(&hk);
-                        }
-                    }
-                } else {
-                    unloaded_vis.push((hk, true));
+                if !missing.is_empty() {
+                    unloaded.push((cell, missing.iter().any(|&hk| self.is_hpx_in_flight(hk))));
+                    needed.extend(missing);
                     continue;
                 }
-            }
-
-            let bjob = HpxBandJob::for_chunk(hk);
-            let in_flight = self.hpx_jobs_in_flight.contains(&bjob);
-            unloaded_vis.push((hk, in_flight));
-            if !in_flight && hpx_needed_set.insert(bjob) {
-                hpx_needed.push(bjob);
-            }
-        }
-
-        if disk_loaded > 0 {
-            self.rebuild_flat_stars();
-            if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint();
-            }
-        }
-
-        self.direct_hpx_unloaded_visible = unloaded_vis;
-
-        if self.offline_mode || !self.settings.stream_visible_cells || moved || self.animation.is_some()
-        {
-            self.hpx_queue.clear();
-            return;
-        }
-
-        self.hpx_queue = hpx_needed;
-
-        // 2) Unconditional ESA TAP/async single-pass multi-tier band fetch:
-        //    5 concurrent jobs when signed in to an ESA Gaia account (4 when anonymous)!
-        let max_concurrent_jobs: usize = if esa_signed_in_user().is_some() { 5 } else { 4 };
-        if !self.hpx_queue.is_empty() && self.hpx_jobs_in_flight.len() < max_concurrent_jobs {
-            if idle_s >= 0.35 && (now - self.last_cell_launch_time) >= 0.30 {
-                let chosen = self.hpx_queue.iter().copied().find(|&bjob| {
-                    !self.hpx_jobs_in_flight.contains(&bjob)
-                        && !self.hpx_failed_until.get(&bjob).is_some_and(|&u| now < u)
-                });
-                if let Some(bjob) = chosen {
-                    self.last_cell_launch_time = now;
-                    self.launch_hpx_band_job(bjob);
-                    self.hpx_queue.retain(|&q| q != bjob);
-                    for (hk, inf) in &mut self.direct_hpx_unloaded_visible {
-                        if !*inf && HpxBandJob::for_chunk(*hk) == bjob {
-                            *inf = true;
-                        }
-                    }
-                    if !self.hpx_queue.is_empty()
-                        && self.hpx_jobs_in_flight.len() < max_concurrent_jobs
-                    {
-                        if let Some(ctx) = &self.egui_ctx {
-                            ctx.request_repaint_after(Duration::from_millis(320));
-                        }
-                    }
+                found.sort_unstable();
+                found.dedup();
+                BrickSource::CubeFromChunks {
+                    chunk_paths: found.iter().map(|hk| hk.bin_path(&self.cache_dir)).collect(),
+                    cube_path,
                 }
-            } else if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint_after(Duration::from_millis(200));
+            };
+            pending += 1;
+            if loads.len() < MAX_LOAD_REQUESTS {
+                loads.push(LoadRequest { key: BrickKey::Cube(cell), source });
             }
         }
+        self.request_loads(loads, pending);
+        self.unloaded_visible_cells = unloaded;
+        self.plan_hpx_queue(needed);
     }
 
-    fn update_legacy_cell_streaming(&mut self, rect: egui::Rect, now: f64) {
-        let cam_sig = (
-            self.camera.target.x,
-            self.camera.target.y,
-            self.camera.target.z,
-            self.camera.distance,
-            self.camera.yaw,
-            self.camera.pitch,
-        );
-        let moved = self.last_cam_sig.0.is_nan()
-            || (cam_sig.0 - self.last_cam_sig.0).abs() > 0.25
-            || (cam_sig.1 - self.last_cam_sig.1).abs() > 0.25
-            || (cam_sig.2 - self.last_cam_sig.2).abs() > 0.25
-            || (cam_sig.3 - self.last_cam_sig.3).abs() > 0.25
-            || (cam_sig.4 - self.last_cam_sig.4).abs() > 0.005
-            || (cam_sig.5 - self.last_cam_sig.5).abs() > 0.005;
-        if moved || self.animation.is_some() {
-            self.last_cam_sig = cam_sig;
-            self.last_cam_move_time = now;
-            if !self.offline_mode && self.settings.stream_visible_cells {
-                if let Some(ctx) = &self.egui_ctx {
-                    ctx.request_repaint_after(Duration::from_millis(400));
+    /// Every visible, magnitude-relevant tiered cube that is not in memory yet, most important first.
+    /// Cubes already in memory are marked as seen.
+    fn rank_visible_tiered_cubes(
+        &mut self,
+        view: &View3D,
+        vis_lim: f64,
+    ) -> Vec<(f64, TieredCellKey)> {
+        let eye = view.eye;
+        let pivot = self.camera.target;
+        let (min_d, max_d) = if self.settings.use_dist_cutoff {
+            (self.settings.min_dist_pc as f64, self.settings.max_dist_pc as f64)
+        } else {
+            (0.0, CELL_MAX_CENTER_DIST_PC + 700.0)
+        };
+        let use_focus = self.settings.use_focus_cutoff;
+        let focus_r = self.settings.focus_radius_pc as f64;
+
+        let mut ranked: Vec<(f64, TieredCellKey)> = Vec::new();
+        for tier in 0..NUM_TIERS {
+            let spec = tier_spec(tier);
+            let size = spec.size_pc;
+
+            // Exact physics visibility radius from camera eye for this tier's brightest star M_lo!
+            let phys_r = match spec.mg_lo {
+                Some(m_lo) => 10.0_f64.powf((vis_lim - m_lo + 5.0) / 5.0),
+                None => CELL_MAX_CENTER_DIST_PC,
+            };
+            // Scale-invariant per-frame box cap (`12*L`, or `14*L` for Tier 0 = 8,960 pc past Sgr A*)
+            // bounds the enumeration even at extreme exposures (m_lim = 13.5).
+            let max_scan_r = if tier == 0 { 14.0 * size } else { 12.0 * size };
+            let r_eye_tier = phys_r.min(max_scan_r);
+            if r_eye_tier < 0.05 {
+                continue;
+            }
+
+            // Tight index bounds intersecting the camera physics sphere, the tier's valid Sun-distance
+            // sphere, the optional Sun-distance cutoff and the optional focus sphere.
+            let sun_r = if self.settings.use_dist_cutoff {
+                spec.max_sun_dist_pc.min(max_d)
+            } else {
+                spec.max_sun_dist_pc
+            };
+            let index_range = |eye_v: f64, pivot_v: f64| {
+                let mut lo = (eye_v - r_eye_tier - size).max(-sun_r);
+                let mut hi = (eye_v + r_eye_tier + size).min(sun_r);
+                if use_focus {
+                    lo = lo.max(pivot_v - focus_r);
+                    hi = hi.min(pivot_v + focus_r);
+                }
+                if lo > hi {
+                    1..=0
+                } else {
+                    (lo / size).floor() as i32..=(hi / size).floor() as i32
+                }
+            };
+            let (xs, ys, zs) = (
+                index_range(eye.x, pivot.x),
+                index_range(eye.y, pivot.y),
+                index_range(eye.z, pivot.z),
+            );
+            for ix in xs {
+                for iy in ys.clone() {
+                    for iz in zs.clone() {
+                        let cell = TieredCellKey { tier, ix, iy, iz };
+                        // Cheapest rejections first: this loop visits tens of thousands of cubes.
+                        if cell.min_dist_to_point(eye) > r_eye_tier
+                            || !view.aabb_in_frustum(cell.bounds_pc())
+                            || (use_focus && cell.min_dist_to_point(pivot) > focus_r)
+                        {
+                            continue;
+                        }
+                        // Exact physics brightness gate combining M_lo(tier) AND G >= 8.2!
+                        let m_brightest = cell.brightest_possible_app_mag_from(eye);
+                        if m_brightest >= vis_lim || self.bricks.touch(&BrickKey::Cube(cell)) {
+                            continue;
+                        }
+                        let Some(q) = cell.tap_bounding_query() else {
+                            continue;
+                        };
+                        if q.d_far_pc < min_d || q.d_near_pc > max_d {
+                            continue;
+                        }
+                        ranked.push((m_brightest + view_penalty(view, cell.center_pc()), cell));
+                    }
                 }
             }
         }
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ranked
+    }
 
-        let idle_s = now - self.last_cam_move_time;
-        let view = self.camera.build_view(rect);
+    fn refresh_legacy_cells(&mut self, view: &View3D, vis_lim: f64) {
         let eye = view.eye;
         let pivot = self.camera.target;
-        let vis_lim: f64 = if self.settings.realistic_photometry {
-            self.settings.limiting_mag() as f64 + 0.50
-        } else {
-            self.settings.viz_mag_limit as f64 + 0.70
-        };
         let (r_eye, r_pivot, pivot_weight) = self.legacy_streaming_bubble_radii();
         let mut candidates: HashSet<CellKey> = HashSet::new();
         let mut add_box = |center: Vec3, radius_pc: f64| {
-            let ix0 = ((center.x - radius_pc) / CELL_SIZE_PC).floor() as i32;
-            let ix1 = ((center.x + radius_pc) / CELL_SIZE_PC).floor() as i32;
-            let iy0 = ((center.y - radius_pc) / CELL_SIZE_PC).floor() as i32;
-            let iy1 = ((center.y + radius_pc) / CELL_SIZE_PC).floor() as i32;
-            let iz0 = ((center.z - radius_pc) / CELL_SIZE_PC).floor() as i32;
-            let iz1 = ((center.z + radius_pc) / CELL_SIZE_PC).floor() as i32;
-            for ix in ix0..=ix1 {
-                for iy in iy0..=iy1 {
-                    for iz in iz0..=iz1 {
+            let range = |v: f64| {
+                ((v - radius_pc) / CELL_SIZE_PC).floor() as i32
+                    ..=((v + radius_pc) / CELL_SIZE_PC).floor() as i32
+            };
+            for ix in range(center.x) {
+                for iy in range(center.y) {
+                    for iz in range(center.z) {
                         candidates.insert(CellKey { ix, iy, iz });
                     }
                 }
@@ -3863,32 +3808,20 @@ impl Gaia3DState {
         }
 
         let (min_d, max_d) = if self.settings.use_dist_cutoff {
-            (
-                self.settings.min_dist_pc as f64,
-                self.settings.max_dist_pc as f64,
-            )
+            (self.settings.min_dist_pc as f64, self.settings.max_dist_pc as f64)
         } else {
             (0.0, CELL_MAX_CENTER_DIST_PC + 500.0)
         };
         let focus_r = self.settings.focus_radius_pc as f64;
 
-        let mut ranked: Vec<(f64, CellKey, bool)> = Vec::new();
+        let mut ranked: Vec<(f64, CellKey)> = Vec::new();
         for cell in candidates {
-            if self.legacy_cached_empty.contains(&cell) || self.datasets.contains_key(&cell.dataset_key()) {
-                continue;
-            }
-            let Some(q) = cell.tap_bounding_query() else {
-                continue;
-            };
-            if q.d_far_pc < min_d || q.d_near_pc > max_d {
-                continue;
-            }
             let center = cell.center_pc();
-            if self.settings.use_focus_cutoff && center.sub(pivot).norm() > focus_r + CELL_CIRCUMRADIUS_PC {
-                continue;
-            }
             let d_eye = center.sub(eye).norm();
             let d_pivot = center.sub(pivot).norm();
+            if self.settings.use_focus_cutoff && d_pivot > focus_r + CELL_CIRCUMRADIUS_PC {
+                continue;
+            }
             if d_eye > r_eye + CELL_CIRCUMRADIUS_PC
                 && !(pivot_weight > 0.001 && d_pivot <= r_pivot + CELL_CIRCUMRADIUS_PC)
             {
@@ -3899,398 +3832,46 @@ impl Gaia3DState {
             }
             let d_sun = center.norm().max(1.0);
             let d_cam_min = (d_eye - CELL_CIRCUMRADIUS_PC).max(1.0);
-            if 8.2 + 5.0 * (d_cam_min / d_sun).log10() >= vis_lim {
+            if 8.2 + 5.0 * (d_cam_min / d_sun).log10() >= vis_lim
+                || self.bricks.touch(&BrickKey::Legacy(cell))
+            {
                 continue;
             }
-            let in_flight = self
-                .legacy_batches_in_flight
-                .iter()
-                .any(|&b| b.contains_cell(cell));
-            let rel = center.sub(eye);
+            let Some(q) = cell.tap_bounding_query() else {
+                continue;
+            };
+            if q.d_far_pc < min_d || q.d_near_pc > max_d {
+                continue;
+            }
             let fwd_cos = if d_eye > 1e-3 {
-                rel.dot(view.forward) / d_eye
+                center.sub(eye).dot(view.forward) / d_eye
             } else {
                 1.0
             };
-            ranked.push((d_pivot.min(d_eye) + (1.0 - fwd_cos.clamp(0.0, 1.0)) * 80.0, cell, in_flight));
+            ranked.push((d_pivot.min(d_eye) + (1.0 - fwd_cos.clamp(0.0, 1.0)) * 80.0, cell));
         }
-        ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        let mut disk_loaded = 0usize;
-        let mut net_needed = Vec::new();
-        let mut unloaded_vis = Vec::new();
-        for &(_, cell, in_flight) in &ranked {
+        let mut loads = Vec::new();
+        let mut pending = 0;
+        for (_, cell) in ranked {
             if self.legacy_known_disk_cells.contains(&cell) {
-                if disk_loaded < 32 {
-                    match load_stars_cache(&self.cache_dir.join(cell.cache_rel_path())) {
-                        Ok(stars) => {
-                            self.legacy_cells_loaded_count += 1;
-                            if stars.is_empty() {
-                                self.legacy_cached_empty.insert(cell);
-                            } else {
-                                self.datasets.insert(cell.dataset_key(), stars);
-                            }
-                            disk_loaded += 1;
-                        }
-                        Err(_) => {
-                            self.legacy_known_disk_cells.remove(&cell);
-                            unloaded_vis.push((cell, in_flight));
-                            if !in_flight {
-                                net_needed.push(cell);
-                            }
-                        }
-                    }
-                } else {
-                    unloaded_vis.push((cell, true));
+                pending += 1;
+                if loads.len() < MAX_LOAD_REQUESTS {
+                    loads.push(LoadRequest {
+                        key: BrickKey::Legacy(cell),
+                        source: BrickSource::File(self.cache_dir.join(cell.cache_rel_path())),
+                    });
                 }
-            } else {
-                unloaded_vis.push((cell, in_flight));
-                if !in_flight {
-                    net_needed.push(cell);
-                }
-            }
-        }
-        if disk_loaded > 0 {
-            self.rebuild_flat_stars();
-            if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint();
-            }
-        }
-        self.legacy_unloaded_visible = unloaded_vis;
-        if self.offline_mode || !self.settings.stream_visible_cells || moved || self.animation.is_some() {
-            self.legacy_cell_queue.clear();
-            return;
-        }
-        self.legacy_cell_queue = net_needed;
-        const MAX_CONCURRENT_BATCHES: usize = 4;
-        if !self.legacy_cell_queue.is_empty()
-            && self.legacy_batches_in_flight.len() < MAX_CONCURRENT_BATCHES
-        {
-            if idle_s >= 0.35 && (now - self.last_cell_launch_time) >= 0.30 {
-                if let Some(batch) = self
-                    .legacy_cell_queue
-                    .iter()
-                    .find_map(|&c| self.choose_legacy_batch_for_cell(c, now))
-                {
-                    self.last_cell_launch_time = now;
-                    self.launch_legacy_batch(batch);
-                    self.legacy_cell_queue.retain(|&c| !batch.contains_cell(c));
-                    for (c, inf) in &mut self.legacy_unloaded_visible {
-                        if batch.contains_cell(*c) {
-                            *inf = true;
-                        }
-                    }
-                    if !self.legacy_cell_queue.is_empty()
-                        && self.legacy_batches_in_flight.len() < MAX_CONCURRENT_BATCHES
-                    {
-                        if let Some(ctx) = &self.egui_ctx {
-                            ctx.request_repaint_after(Duration::from_millis(320));
-                        }
-                    }
-                }
-            } else if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint_after(Duration::from_millis(200));
-            }
-        }
-    }
-
-    fn update_tiered_cell_streaming(&mut self, rect: egui::Rect, now: f64) {
-
-        let cam_sig = (
-            self.camera.target.x,
-            self.camera.target.y,
-            self.camera.target.z,
-            self.camera.distance,
-            self.camera.yaw,
-            self.camera.pitch,
-        );
-        let moved = self.last_cam_sig.0.is_nan()
-            || (cam_sig.0 - self.last_cam_sig.0).abs() > 0.25
-            || (cam_sig.1 - self.last_cam_sig.1).abs() > 0.25
-            || (cam_sig.2 - self.last_cam_sig.2).abs() > 0.25
-            || (cam_sig.3 - self.last_cam_sig.3).abs() > 0.25
-            || (cam_sig.4 - self.last_cam_sig.4).abs() > 0.005
-            || (cam_sig.5 - self.last_cam_sig.5).abs() > 0.005;
-        if moved || self.animation.is_some() {
-            self.last_cam_sig = cam_sig;
-            self.last_cam_move_time = now;
-            if !self.offline_mode && self.settings.stream_visible_cells {
-                if let Some(ctx) = &self.egui_ctx {
-                    ctx.request_repaint_after(Duration::from_millis(400));
-                }
-            }
-        }
-
-        let idle_s = now - self.last_cam_move_time;
-        let view = self.camera.build_view(rect);
-        let eye = view.eye;
-        let pivot = self.camera.target;
-
-        // Candidate magnitude gate is strictly MORE generous than per-glyph fade-to-zero (`+0.35` / `+0.60`),
-        // guaranteeing every `?` / cube fades strictly to alpha=0 before exiting the candidate set!
-        let vis_lim: f64 = if self.settings.realistic_photometry {
-            self.settings.limiting_mag() as f64 + 0.50
-        } else {
-            self.settings.viz_mag_limit as f64 + 0.70
-        };
-
-        let (min_d, max_d) = if self.settings.use_dist_cutoff {
-            (
-                self.settings.min_dist_pc as f64,
-                self.settings.max_dist_pc as f64,
-            )
-        } else {
-            (0.0, CELL_MAX_CENTER_DIST_PC + 700.0)
-        };
-        let use_focus = self.settings.use_focus_cutoff;
-        let focus_r = self.settings.focus_radius_pc as f64;
-
-        let mut ranked: Vec<(f64, TieredCellKey, bool)> = Vec::new();
-
-        for tier in 0..NUM_TIERS {
-            let spec = tier_spec(tier);
-            let size = spec.size_pc;
-
-            // Exact physics visibility radius from camera eye for this tier's brightest star M_lo!
-            let phys_r = match spec.mg_lo {
-                Some(m_lo) => 10.0_f64.powf((vis_lim - m_lo + 5.0) / 5.0),
-                None => CELL_MAX_CENTER_DIST_PC,
-            };
-            // Scale-invariant per-frame box cap (`12*L`, or `14*L` for Tier 0 = 8,960 pc past Sgr A*)
-            // keeps enumeration < 0.4 ms/frame even at extreme exposures (m_lim = 13.5).
-            let max_scan_r = if tier == 0 { 14.0 * size } else { 12.0 * size };
-            let r_eye_tier = phys_r.min(max_scan_r);
-            if r_eye_tier < 0.05 {
                 continue;
             }
-
-            // Compute tight axis-aligned index bounds intersecting:
-            //   1) camera physics sphere (eye ± (r_eye_tier + size)),
-            //   2) tier valid Sun-distance sphere (±spec.max_sun_dist_pc),
-            //   3) optional Sun-distance cutoff (±max_d) & optional focus sphere (pivot ± focus_r).
-            let mut bx0 = (eye.x - r_eye_tier - size).max(-spec.max_sun_dist_pc);
-            let mut bx1 = (eye.x + r_eye_tier + size).min(spec.max_sun_dist_pc);
-            let mut by0 = (eye.y - r_eye_tier - size).max(-spec.max_sun_dist_pc);
-            let mut by1 = (eye.y + r_eye_tier + size).min(spec.max_sun_dist_pc);
-            let mut bz0 = (eye.z - r_eye_tier - size).max(-spec.max_sun_dist_pc);
-            let mut bz1 = (eye.z + r_eye_tier + size).min(spec.max_sun_dist_pc);
-            if self.settings.use_dist_cutoff {
-                bx0 = bx0.max(-max_d);
-                bx1 = bx1.min(max_d);
-                by0 = by0.max(-max_d);
-                by1 = by1.min(max_d);
-                bz0 = bz0.max(-max_d);
-                bz1 = bz1.min(max_d);
-            }
-            if use_focus {
-                bx0 = bx0.max(pivot.x - focus_r);
-                bx1 = bx1.min(pivot.x + focus_r);
-                by0 = by0.max(pivot.y - focus_r);
-                by1 = by1.min(pivot.y + focus_r);
-                bz0 = bz0.max(pivot.z - focus_r);
-                bz1 = bz1.min(pivot.z + focus_r);
-            }
-            if bx0 > bx1 || by0 > by1 || bz0 > bz1 {
-                continue;
-            }
-
-            let ix0 = (bx0 / size).floor() as i32;
-            let ix1 = (bx1 / size).floor() as i32;
-            let iy0 = (by0 / size).floor() as i32;
-            let iy1 = (by1 / size).floor() as i32;
-            let iz0 = (bz0 / size).floor() as i32;
-            let iz1 = (bz1 / size).floor() as i32;
-
-            for ix in ix0..=ix1 {
-                for iy in iy0..=iy1 {
-                    for iz in iz0..=iz1 {
-                        let cell = TieredCellKey { tier, ix, iy, iz };
-                        if self.cached_empty_cells.contains(&cell) {
-                            continue;
-                        }
-                        if self.datasets.contains_key(&cell.dataset_key()) {
-                            continue;
-                        }
-                        let Some(q) = cell.tap_bounding_query() else {
-                            continue;
-                        };
-                        if q.d_far_pc < min_d || q.d_near_pc > max_d {
-                            continue;
-                        }
-                        if use_focus && cell.min_dist_to_point(pivot) > focus_r {
-                            continue;
-                        }
-                        let d_cam_near = cell.min_dist_to_point(eye);
-                        if d_cam_near > r_eye_tier {
-                            continue;
-                        }
-                        let bounds = cell.bounds_pc();
-                        if !view.aabb_in_frustum(bounds) {
-                            continue;
-                        }
-                        let center = cell.center_pc();
-
-                        // Exact physics brightness gate combining M_lo(tier) AND G >= 8.2!
-                        let m_brightest = cell.brightest_possible_app_mag_from(eye);
-                        if m_brightest >= vis_lim {
-                            continue;
-                        }
-
-                        let rel = center.sub(eye);
-                        let d_eye = rel.norm();
-                        let fwd_cos = if d_eye > 1e-3 {
-                            rel.dot(view.forward) / d_eye
-                        } else {
-                            1.0
-                        };
-                        // Perceptual priority: cubes squarely in front of the camera near screen center
-                        // load BEFORE giant cubes whose centers sit behind/beside the camera!
-                        let behind_penalty = if fwd_cos < 0.0 { 4.0 } else { 0.0 };
-                        let center_penalty = (1.0 - fwd_cos.clamp(0.0, 1.0)) * 2.5 + behind_penalty;
-                        let score = m_brightest + center_penalty;
-                        ranked.push((score, cell, false));
-                    }
-                }
+            let in_flight = self.legacy_batches_in_flight.iter().any(|b| b.contains_cell(cell));
+            self.legacy_unloaded_visible.push((cell, in_flight));
+            if !in_flight {
+                self.legacy_cell_queue.push(cell);
             }
         }
-
-        ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-        // 1) Immediately load disk-cached Cartesian cubes OR materialize straight from already-cached
-        //    curved HEALPix L1 chunks (works even OFFLINE, 0 network calls!).
-        let mut disk_loaded = 0usize;
-        let mut materialized = 0usize;
-        let mut hpx_needed: Vec<HpxBandJob> = Vec::new();
-        let mut hpx_needed_set: HashSet<HpxBandJob> = HashSet::new();
-        let mut unloaded_vis: Vec<(TieredCellKey, bool)> = Vec::new();
-
-        for &(_, cell, _) in &ranked {
-            if self.known_disk_cells.contains(&cell) {
-                if disk_loaded < 32 {
-                    let cache_path = self.cache_dir.join(cell.cache_rel_path());
-                    match load_stars_cache(&cache_path) {
-                        Ok(stars) => {
-                            self.cells_loaded_count += 1;
-                            self.tiered_loaded_per_tier[cell.tier as usize] += 1;
-                            if stars.is_empty() {
-                                self.cached_empty_cells.insert(cell);
-                            } else {
-                                self.datasets.insert(cell.dataset_key(), stars);
-                            }
-                            disk_loaded += 1;
-                            continue;
-                        }
-                        Err(_) => {
-                            self.known_disk_cells.remove(&cell);
-                        }
-                    }
-                } else {
-                    unloaded_vis.push((cell, true));
-                    continue;
-                }
-            }
-
-            let cover = covering_hpx_tiered_chunks_for_cell(cell);
-            let all_ready = !cover.is_empty() && cover.iter().all(|&hk| self.is_hpx_chunk_ready(hk));
-            if all_ready {
-                if materialized < 48 {
-                    let mut pool = Vec::new();
-                    let mut ok = true;
-                    for &hk in &cover {
-                        if let Some(chunk_stars) = self.load_hpx_chunk_cached(hk) {
-                            pool.extend(chunk_stars);
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        let stars = filter_stars_for_tiered_cell(cell, pool);
-                        let p = self.cache_dir.join(cell.cache_rel_path());
-                        let _ = save_stars_cache(&p, &stars);
-                        self.known_disk_cells.insert(cell);
-                        self.cells_loaded_count += 1;
-                        self.cells_materialized_from_hpx += 1;
-                        self.tiered_loaded_per_tier[cell.tier as usize] += 1;
-                        if stars.is_empty() {
-                            self.cached_empty_cells.insert(cell);
-                        } else {
-                            self.datasets.insert(cell.dataset_key(), stars);
-                        }
-                        materialized += 1;
-                        continue;
-                    }
-                } else {
-                    unloaded_vis.push((cell, true));
-                    continue;
-                }
-            }
-
-            let in_flight = cover
-                .iter()
-                .any(|&hk| self.hpx_jobs_in_flight.contains(&HpxBandJob::for_chunk(hk)));
-            unloaded_vis.push((cell, in_flight));
-            for hk in cover {
-                if !self.is_hpx_chunk_ready(hk) {
-                    let bjob = HpxBandJob::for_chunk(hk);
-                    if !self.hpx_jobs_in_flight.contains(&bjob) && hpx_needed_set.insert(bjob) {
-                        hpx_needed.push(bjob);
-                    }
-                }
-            }
-        }
-
-        if disk_loaded > 0 || materialized > 0 {
-            self.rebuild_flat_stars();
-            if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint();
-            }
-        }
-
-        self.unloaded_visible_cells = unloaded_vis;
-
-        if self.offline_mode || !self.settings.stream_visible_cells || moved || self.animation.is_some()
-        {
-            self.hpx_queue.clear();
-            return;
-        }
-
-        self.hpx_queue = hpx_needed;
-
-        // 2) Unconditional ESA TAP/async single-pass multi-tier band fetch:
-        //    5 concurrent jobs when signed in to an ESA Gaia account (4 when anonymous)!
-        let max_concurrent_jobs: usize = if esa_signed_in_user().is_some() { 5 } else { 4 };
-        if !self.hpx_queue.is_empty() && self.hpx_jobs_in_flight.len() < max_concurrent_jobs {
-            if idle_s >= 0.35 && (now - self.last_cell_launch_time) >= 0.30 {
-                let chosen = self.hpx_queue.iter().copied().find(|&bjob| {
-                    !self.hpx_jobs_in_flight.contains(&bjob)
-                        && !self.hpx_failed_until.get(&bjob).is_some_and(|&u| now < u)
-                });
-                if let Some(bjob) = chosen {
-                    self.last_cell_launch_time = now;
-                    self.launch_hpx_band_job(bjob);
-                    self.hpx_queue.retain(|&q| q != bjob);
-                    for (c, inf) in &mut self.unloaded_visible_cells {
-                        if !*inf
-                            && covering_hpx_tiered_chunks_for_cell(*c)
-                                .iter()
-                                .any(|&hk| HpxBandJob::for_chunk(hk) == bjob)
-                        {
-                            *inf = true;
-                        }
-                    }
-                    if !self.hpx_queue.is_empty()
-                        && self.hpx_jobs_in_flight.len() < max_concurrent_jobs
-                    {
-                        if let Some(ctx) = &self.egui_ctx {
-                            ctx.request_repaint_after(Duration::from_millis(320));
-                        }
-                    }
-                }
-            } else if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint_after(Duration::from_millis(200));
-            }
-        }
+        self.request_loads(loads, pending);
     }
 
     fn request_job(&mut self, key: &str, job: CatalogJobKind) {
@@ -4303,7 +3884,7 @@ impl Gaia3DState {
             if let Ok(stars) = load_stars_cache(&cache_path) {
                 if !stars.is_empty() {
                     self.datasets.insert(key.to_string(), stars);
-                    self.rebuild_flat_stars();
+                    self.rebuild_base_stars();
                     return;
                 }
             }
@@ -4349,38 +3930,47 @@ impl Gaia3DState {
                 }
             }
         }
-        while let Ok(msg) = self.hpx_rx.try_recv() {
-            self.hpx_jobs_in_flight.remove(&msg.job);
-            let lbl = msg.job.display_label();
-            match msg.result {
-                Ok((populated_bins, populated_splits, raw_rows)) => {
+        while let Ok(HpxColumnMsg { job, result }) = self.hpx_rx.try_recv() {
+            self.hpx_jobs_in_flight.remove(&job);
+            self.stream_epoch += 1;
+            for key in result.split {
+                self.hpx_index.insert_split(key);
+            }
+            for key in result.chunks {
+                self.hpx_index.insert(key);
+            }
+            let lbl = job.display_label();
+            match result.error {
+                None => {
                     self.failed_messages.remove(&lbl);
-                    self.hpx_chunks_net_fetched += populated_bins.len();
-                    self.hpx_rows_downloaded += raw_rows;
-                    for sk in populated_splits {
-                        self.known_hpx_splits.insert(sk);
-                    }
-                    for (hk, stars) in populated_bins {
-                        self.known_hpx_chunks.insert(hk);
-                        if self.hpx_chunk_ram.len() >= 96 {
-                            if let Some(evict) = self.hpx_chunk_ram.keys().next().copied() {
-                                self.hpx_chunk_ram.remove(&evict);
-                            }
-                        }
-                        self.hpx_chunk_ram.insert(hk, stars);
-                    }
-                    if let Some(ctx) = &self.egui_ctx {
-                        ctx.request_repaint();
-                    }
                 }
-                Err(e) => {
-                    self.hpx_failed_until.insert(msg.job, now + 45.0);
+                Some(e) => {
+                    self.hpx_failed_until.insert(job.pixel(), now + 45.0);
                     self.failed_messages.insert(lbl.clone(), format!("{}: {}", lbl, e));
                 }
             }
         }
+        for loaded in self.loader.finished() {
+            self.stream_epoch += 1;
+            match loaded.brick {
+                Ok(brick) => {
+                    match loaded.key {
+                        // A coarser chunk fetched in the meantime already contains these stars.
+                        BrickKey::Hpx(k) if !self.hpx_index.is_coarsest_cached(k) => continue,
+                        BrickKey::Hpx(k) => self.bricks.remove_hpx_descendants(k),
+                        BrickKey::Cube(c) => {
+                            self.known_disk_cells.insert(c);
+                        }
+                        BrickKey::Legacy(_) => {}
+                    }
+                    self.bricks.insert(loaded.key, brick);
+                }
+                Err(unreadable) => self.forget_cache_file(&unreadable),
+            }
+        }
         while let Ok(msg) = self.batch_rx.try_recv() {
             self.legacy_batches_in_flight.remove(&msg.batch);
+            self.stream_epoch += 1;
             let lbl = msg.batch.display_label();
             match msg.result {
                 Ok(BatchOutcome::TruncatedNeedsSplit) => {
@@ -4411,19 +4001,33 @@ impl Gaia3DState {
             }
         }
         if changed {
-            self.rebuild_flat_stars();
+            self.rebuild_base_stars();
         }
         changed
     }
 
-    pub fn rebuild_flat_stars(&mut self) {
-        let total: usize = self.datasets.values().map(|v| v.len()).sum();
-        let has_allsky = self.datasets.contains_key("allsky");
-        let mut flat = Vec::with_capacity(total);
-        // Safety-net Gaia DR3 source_id set (`allsky`, `local`, and `cell_*` are already disjoint by G/parallax/cube)
-        let mut seen_gaia_ids: HashSet<u64> = HashSet::with_capacity(total.min(200_000));
+    /// Drop an unreadable cache file from the index, so its data is fetched or rebuilt again.
+    fn forget_cache_file(&mut self, path: &Path) {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        if let Some((key, false)) = HpxTieredKey::from_filename(name) {
+            self.hpx_index.remove(key);
+        } else if let Some(cell) = TieredCellKey::from_cache_filename(name) {
+            self.known_disk_cells.remove(&cell);
+        } else if let Some(cell) = CellKey::from_cache_filename(name) {
+            self.legacy_known_disk_cells.remove(&cell);
+        }
+    }
 
-        // 1. All-Sky (G < 8.2) & Solar Neighborhood Shell 0 (< 66.7 pc, 8.2 <= G < 12.5)
+    /// Rebuild the deduplicated base star list from `datasets`. Spatial chunks reload afterwards,
+    /// because the stars they must leave out have changed.
+    pub fn rebuild_base_stars(&mut self) {
+        let has_allsky = self.datasets.contains_key("allsky");
+        let mut flat = Vec::new();
+        let mut seen_gaia_ids: HashSet<u64> = HashSet::new();
+
+        // All-Sky (G < 8.2) & Solar Neighborhood Shell 0 (< 66.7 pc, 8.2 <= G < 12.5)
         for key in ["allsky", "local"] {
             if let Some(v) = self.datasets.get(key) {
                 for &s in v {
@@ -4433,30 +4037,12 @@ impl Gaia3DState {
                 }
             }
         }
-
-        // 2. Lazily streamed 3D spatial cells for the ACTIVE cache backend (`hpx_*` vs `tcell_*` vs `cell_*`)
-        let prefix = match self.cache_backend {
-            CacheBackend3D::DirectHpx => "hpx_",
-            CacheBackend3D::TieredMg => "tcell_",
-            CacheBackend3D::Legacy40pc => "cell_",
-        };
-        let mut cell_keys: Vec<&String> = self
-            .datasets
-            .keys()
-            .filter(|k| k.starts_with(prefix))
-            .collect();
-        cell_keys.sort();
-        for k in cell_keys {
-            let v = &self.datasets[k];
-            for &s in v {
-                if has_allsky && s.g_mag < 8.2 {
-                    continue;
-                }
-                if s.catalog_id == 0 || seen_gaia_ids.insert(s.catalog_id) {
-                    flat.push(s);
-                }
-            }
-        }
+        self.loader.reset(BaseStars {
+            gaia_ids: seen_gaia_ids,
+            has_all_brighter_than: has_allsky.then_some(8.2),
+        });
+        self.bricks.clear();
+        self.stream_epoch += 1;
 
         // Deduplicate Hipparcos bright stars (or fallback 28-star curated list while Hipparcos loads)
         // strictly against Gaia DR3 `allsky` so Gaia's superior parallax ALWAYS wins when present,
@@ -4670,36 +4256,37 @@ impl Gaia3DState {
     /// Build a crisp procedural 64x64 radial star PSF sprite texture once (shared by 3D & 2D bright patch).
     pub fn ensure_star_sprite(&mut self, ctx: &egui::Context) -> egui::TextureId {
         let tex = self.star_sprite.get_or_insert_with(|| {
-            let n = 64usize;
-            let mut pixels = vec![egui::Color32::TRANSPARENT; n * n];
-            let half = (n as f32 - 1.0) * 0.5;
-            for y in 0..n {
-                for x in 0..n {
-                    let dx = (x as f32 - half) / half;
-                    let dy = (y as f32 - half) / half;
-                    let r2 = dx * dx + dy * dy;
-                    if r2 >= 1.0 {
-                        continue;
-                    }
-                    // Hot Airy-like core + soft Gaussian halo
-                    let core = (-r2 * 16.0).exp();
-                    let halo = (-r2 * 3.8).exp() * 0.42;
-                    let falloff = (1.0 - r2).powi(2);
-                    let intensity = ((core + halo) * falloff).clamp(0.0, 1.0);
-                    let a = (intensity * 255.0).round() as u8;
-                    // White tintable sprite with smooth alpha
-                    let v = (intensity.powf(0.55) * 255.0).round() as u8;
-                    pixels[y * n + x] = egui::Color32::from_rgba_unmultiplied(v, v, v, a);
-                }
-            }
-            let img = egui::ColorImage {
-                size: [n, n],
-                pixels,
-            };
-            ctx.load_texture("gaia3d_star_psf", img, egui::TextureOptions::LINEAR)
+            ctx.load_texture("gaia3d_star_psf", star_sprite_image(), egui::TextureOptions::LINEAR)
         });
         tex.id()
     }
+}
+
+/// Crisp procedural 64x64 radial star PSF: white and tintable, with smooth alpha.
+pub fn star_sprite_image() -> egui::ColorImage {
+    let n = 64usize;
+    let mut pixels = vec![egui::Color32::TRANSPARENT; n * n];
+    let half = (n as f32 - 1.0) * 0.5;
+    for y in 0..n {
+        for x in 0..n {
+            let dx = (x as f32 - half) / half;
+            let dy = (y as f32 - half) / half;
+            let r2 = dx * dx + dy * dy;
+            if r2 >= 1.0 {
+                continue;
+            }
+            // Hot Airy-like core + soft Gaussian halo
+            let core = (-r2 * 16.0).exp();
+            let halo = (-r2 * 3.8).exp() * 0.42;
+            let falloff = (1.0 - r2).powi(2);
+            let intensity = ((core + halo) * falloff).clamp(0.0, 1.0);
+            let a = (intensity * 255.0).round() as u8;
+            // White tintable sprite with smooth alpha
+            let v = (intensity.powf(0.55) * 255.0).round() as u8;
+            pixels[y * n + x] = egui::Color32::from_rgba_unmultiplied(v, v, v, a);
+        }
+    }
+    egui::ColorImage { size: [n, n], pixels }
 }
 
 // =========================================================================
@@ -4768,276 +4355,6 @@ pub fn transverse_jitter_offset(star: &Star3D, star_idx: usize, seed: u64, scale
     )
 }
 
-/// Exact IEC 61966-2-1 linear RGB -> sRGB electro-optical transfer function.
-#[inline]
-fn linear_to_srgb_iec(c: f32) -> u8 {
-    let v = c.clamp(0.0, 1.0);
-    let s = if v <= 0.0031308 {
-        12.92 * v
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
-    };
-    (s * 255.0).round().clamp(0.0, 255.0) as u8
-}
-
-/// Convert an sRGB `[u8; 3]` star color to luminance-normalized linear RGB (`0.2126 R + 0.7152 G + 0.0722 B = 1.0`)
-/// so a star's visual magnitude flux strictly controls its total photopic energy regardless of hue.
-#[inline]
-fn srgb_u8_to_unit_lum_linear(rgb: [u8; 3]) -> [f32; 3] {
-    #[inline]
-    fn to_lin(u: u8) -> f32 {
-        let s = u as f32 / 255.0;
-        if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    let lr = to_lin(rgb[0]);
-    let lg = to_lin(rgb[1]);
-    let lb = to_lin(rgb[2]);
-    let lum = (0.2126 * lr + 0.7152 * lg + 0.0722 * lb).max(1e-5);
-    [lr / lum, lg / lum, lb / lum]
-}
-
-/// Physically-based linear-light `f32` HDR renderer for `Realistic Night-Sky` mode:
-/// - True exponential flux `F = 10^(-0.4 * (m_app - m0)) * 2^EV`
-/// - Universal energy-normalized 2-component CIE ocular PSF (sub-pixel Gaussian core + CIE `r^-2.5` veiling glare)
-/// - Exact additive linear photon accumulation (no alpha-occlusion between overlapping cluster stars!)
-/// - Purkinje scotopic rod-to-cone transition + Naka-Rushton retinal compression + exact IEC sRGB output
-#[allow(clippy::too_many_arguments)]
-fn render_realistic_hdr_stars(
-    ctx: &egui::Context,
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    view: &View3D,
-    state: &mut Gaia3DState,
-    pivot: Vec3,
-    hover_pos: Option<egui::Pos2>,
-    stats: &mut Gaia3DFrameStats,
-) -> Option<(f32, Star3D, (f32, f32, f32))> {
-    // Render at logical viewport resolution (clamped to max 1920x1200 for locked 60+ FPS on 4K displays)
-    let mut w = (rect.width().round() as usize).clamp(64, 1920);
-    let mut h = (rect.height().round() as usize).clamp(64, 1200);
-    if rect.width() > 1920.0 || rect.height() > 1200.0 {
-        let s = (1920.0 / rect.width()).min(1200.0 / rect.height());
-        w = ((rect.width() * s).round() as usize).clamp(64, 1920);
-        h = ((rect.height() * s).round() as usize).clamp(64, 1200);
-    }
-    let scale_x = w as f32 / rect.width().max(1.0);
-    let scale_y = h as f32 / rect.height().max(1.0);
-    let px_scale = 0.5 * (scale_x + scale_y);
-
-    let needed = w * h * 3;
-    if state.hdr_dims != (w, h) || state.hdr_buf.len() != needed {
-        state.hdr_buf = vec![0.0_f32; needed];
-        state.hdr_dims = (w, h);
-    } else {
-        state.hdr_buf.fill(0.0);
-    }
-
-    // Universal CIE / Moffat human-eye optical PSF parameters (identical for EVERY star!)
-    // - Core: fixed sub-pixel anti-aliasing Gaussian (sigma_c = 0.65 logical px) to prevent pixel-grid shimmer
-    // - Veiling Glare: CIE power-law Moffat (beta = 1.25 -> r^-2.5 tail, exact analytic norm 0.25 / (pi * r_g^2))
-    let psf_scale = px_scale;
-    let sigma_c = 0.65_f32 * psf_scale;
-    let inv_2sig2 = 1.0 / (2.0 * sigma_c * sigma_c);
-    let r_g = 2.2_f32 * psf_scale;
-    let inv_rg2 = 1.0 / (r_g * r_g);
-    let f_glare = (0.18_f32 * state.settings.cie_glare_strength.clamp(0.0, 2.5)).clamp(0.0, 0.55);
-    let core_norm = (1.0 - f_glare) / (2.0 * std::f32::consts::PI * sigma_c * sigma_c);
-    let glare_norm = f_glare * 0.25 / (std::f32::consts::PI * r_g * r_g); // (beta - 1) = 0.25 for beta = 1.25
-
-    // Linear flux reference: at EV = 0.0, m_0 = 2.5 gives Sirius (~24 px visible CIE glare veil) and
-    // dark-sky naked-eye mag 6.5 stars cleanly around ~12–16/255 sRGB, smoothly fading to 0/255 with zero pop!
-    let ev_mult = 2.0_f32.powf(state.settings.exposure_ev);
-    const M0: f32 = 2.5;
-    // Truncate PSF splat strictly below 0.0004 linear (~1/255 sRGB — mathematically invisible!)
-    const EPS_LIN: f32 = 0.0004;
-    const MAX_SPLAT_R: f32 = 96.0;
-
-    let use_jitter =
-        state.settings.transverse_jitter_experiment && state.settings.transverse_jitter_scale > 0.0;
-    let jitter_scale = state.settings.transverse_jitter_scale;
-    let jitter_seed = state.settings.transverse_jitter_seed;
-
-    let buf = &mut state.hdr_buf;
-    let mut best_hover: Option<(f32, Star3D, (f32, f32, f32))> = None;
-
-    for (star_idx, star) in state.stars.iter().enumerate() {
-        if !state.settings.star_passes_cutoff(star, pivot) {
-            continue;
-        }
-        stats.stars_in_cutoff += 1;
-
-        let (ox, oy, oz) = if use_jitter {
-            transverse_jitter_offset(star, star_idx, jitter_seed, jitter_scale)
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-        let px = star.x + ox;
-        let py = star.y + oy;
-        let pz = star.z + oz;
-
-        let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
-            continue;
-        };
-
-        // Exact physical inverse-square apparent magnitude from live 3D camera eye
-        let app_mag = star.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
-        let flux = 10.0_f32.powf(-0.4 * (app_mag - M0)) * ev_mult;
-
-        // Early reject only when peak PSF radiance at r=0 is below display quantization (< 1/255 sRGB)
-        let peak_core = flux * core_norm;
-        let peak_glare = flux * glare_norm;
-        if peak_core + peak_glare < EPS_LIN {
-            continue;
-        }
-
-        // Exact analytical splat radius where core & CIE glare wings fall below EPS_LIN
-        let r_core = if peak_core > EPS_LIN {
-            sigma_c * (2.0 * (peak_core / EPS_LIN).ln()).sqrt()
-        } else {
-            0.0
-        };
-        let r_glare = if peak_glare > EPS_LIN {
-            // Solve peak_glare * (1 + r^2/r_g^2)^(-1.25) = EPS_LIN  ->  (peak/eps)^0.8 - 1
-            let ratio = peak_glare / EPS_LIN;
-            r_g * (ratio.powf(0.8) - 1.0).max(0.0).sqrt()
-        } else {
-            0.0
-        };
-        let splat_r = r_core.max(r_glare).min(MAX_SPLAT_R);
-
-        // Buffer coordinates (sub-pixel accurate!)
-        let bx = (sx - rect.left()) * scale_x;
-        let by = (sy - rect.top()) * scale_y;
-        if bx + splat_r < 0.0 || bx - splat_r >= w as f32 || by + splat_r < 0.0 || by - splat_r >= h as f32 {
-            continue;
-        }
-
-        let [lr, lg, lb] = srgb_u8_to_unit_lum_linear(star.color_rgb);
-        let x0 = ((bx - splat_r).floor() as isize).max(0) as usize;
-        let x1 = ((bx + splat_r).ceil() as isize).min((w - 1) as isize) as usize;
-        let y0 = ((by - splat_r).floor() as isize).max(0) as usize;
-        let y1 = ((by + splat_r).ceil() as isize).min((h - 1) as isize) as usize;
-        let r2_max = splat_r * splat_r;
-        let has_glare = peak_glare > EPS_LIN * 0.25;
-        let r_core2_max = (r_core + 0.5) * (r_core + 0.5);
-
-        for iy in y0..=y1 {
-            let dy = (iy as f32 + 0.5) - by;
-            let dy2 = dy * dy;
-            let row_off = iy * w * 3;
-            for ix in x0..=x1 {
-                let dx = (ix as f32 + 0.5) - bx;
-                let r2 = dx * dx + dy2;
-                if r2 > r2_max {
-                    continue;
-                }
-                let mut w_psf = if r2 <= r_core2_max {
-                    peak_core * (-r2 * inv_2sig2).exp()
-                } else {
-                    0.0
-                };
-                if has_glare {
-                    // Exact (1 + r^2/r_g^2)^(-1.25) = t * sqrt(sqrt(t)) with ZERO powf!
-                    let t = 1.0 / (1.0 + r2 * inv_rg2);
-                    w_psf += peak_glare * t * t.sqrt().sqrt();
-                }
-                let idx = row_off + ix * 3;
-                buf[idx] += lr * w_psf;
-                buf[idx + 1] += lg * w_psf;
-                buf[idx + 2] += lb * w_psf;
-            }
-        }
-        stats.stars_drawn += 1;
-
-        if let Some(hp) = hover_pos {
-            let d2 = (sx - hp.x) * (sx - hp.x) + (sy - hp.y) * (sy - hp.y);
-            let pick_r = (splat_r / px_scale).clamp(7.0, 16.0);
-            if d2 <= pick_r * pick_r {
-                let score = d2 - (10.0 - app_mag).max(0.0) * 2.0;
-                if best_hover.map_or(true, |(bs, _, _)| score < bs) {
-                    best_hover = Some((score, *star, (ox, oy, oz)));
-                }
-            }
-        }
-    }
-
-    // Parallel physiological photoreceptor tone-mapping (Purkinje scotopic + Naka-Rushton + exact IEC sRGB)
-    let mut pixels = vec![egui::Color32::BLACK; w * h];
-    let bg_r = 0.00055_f32;
-    let bg_g = 0.00085_f32;
-    let bg_b = 0.00210_f32;
-
-    pixels
-        .par_chunks_mut(w)
-        .enumerate()
-        .for_each(|(y, out_row)| {
-            let row_off = y * w * 3;
-            for x in 0..w {
-                let idx = row_off + x * 3;
-                let mut r = state.hdr_buf[idx];
-                let mut g = state.hdr_buf[idx + 1];
-                let mut b = state.hdr_buf[idx + 2];
-
-                // Purkinje / Scotopic rod-to-cone color transition (Ferwerda 1996):
-                // Below cone threshold (L < ~0.045), rod vision renders dim stars silvery-achromatic;
-                // brighter stars & glare halos engage cones for rich natural hue!
-                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                if lum > 1e-6 && lum < 0.12 {
-                    let cone_weight = ((lum / 0.045).clamp(0.0, 1.0)).powf(0.65) * 0.75 + 0.25;
-                    r = lum + (r - lum) * cone_weight;
-                    g = lum + (g - lum) * cone_weight;
-                    b = lum + (b - lum) * cone_weight;
-                }
-
-                // Add subtle linear night-sky floor
-                r += bg_r;
-                g += bg_g;
-                b += bg_b;
-
-                // Per-channel Naka-Rushton / Michaelis-Menten retinal compression: c' = c / (1 + c)
-                // Preserves true hue in glare wings (c << 1) and naturally saturates super-bright cores to white (c >> 1)!
-                let tr = r / (1.0 + r);
-                let tg = g / (1.0 + g);
-                let tb = b / (1.0 + b);
-
-                out_row[x] = egui::Color32::from_rgb(
-                    linear_to_srgb_iec(tr),
-                    linear_to_srgb_iec(tg),
-                    linear_to_srgb_iec(tb),
-                );
-            }
-        });
-
-    let color_img = egui::ColorImage {
-        size: [w, h],
-        pixels,
-    };
-    let tex = match &mut state.hdr_tex {
-        Some(handle) => {
-            handle.set(color_img, egui::TextureOptions::LINEAR);
-            handle.id()
-        }
-        None => {
-            let handle = ctx.load_texture("gaia3d_hdr_sky", color_img, egui::TextureOptions::LINEAR);
-            let id = handle.id();
-            state.hdr_tex = Some(handle);
-            id
-        }
-    };
-    painter.image(
-        tex,
-        rect,
-        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-        egui::Color32::WHITE,
-    );
-
-    best_hover
-}
-
 pub fn render_gaia_3d_viewport(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -5046,7 +4363,8 @@ pub fn render_gaia_3d_viewport(
     hover_pos: Option<egui::Pos2>,
 ) -> Gaia3DFrameStats {
     let mut stats = Gaia3DFrameStats {
-        stars_total: state.stars.len(),
+        stars_total: state.loaded_star_count(),
+        stars_in_cutoff: state.count_stars_in_cutoff(),
         ..Default::default()
     };
 
@@ -5055,13 +4373,12 @@ pub fn render_gaia_3d_viewport(
     let pivot = state.camera.target;
 
     let realistic = state.settings.realistic_photometry;
-    let draw_all_err_bars = state.settings.error_bar_mode == ErrorBarMode::AllVisible;
     let err_sigma = state.settings.error_bar_sigma;
 
     // In Realistic Night-Sky mode, render the exact linear f32 HDR starfield FIRST as the base sky,
     // then layer crisp HiDPI vectors (grid, constellations, error bars, landmarks, HUD) cleanly on top!
-    let mut best_hover: Option<(f32, Star3D, (f32, f32, f32))> = if realistic {
-        render_realistic_hdr_stars(ctx, &cp, rect, &view, state, pivot, hover_pos, &mut stats)
+    let mut best_hover: Option<StarHit> = if realistic {
+        render_realistic_hdr_stars(ctx, &cp, &view, state, hover_pos, &mut stats)
     } else {
         painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(5, 7, 13));
         None
@@ -5086,230 +4403,11 @@ pub fn render_gaia_3d_viewport(
         }
     }
 
-    // 3. Render stars (Data-Viz batched PSF sprites) OR radial error bars (both modes when AllVisible)
-    let brightness = state.settings.brightness;
-    let size_mult = state.settings.star_size;
-    let use_jitter =
-        state.settings.transverse_jitter_experiment && state.settings.transverse_jitter_scale > 0.0;
-    let jitter_scale = state.settings.transverse_jitter_scale;
-    let jitter_seed = state.settings.transverse_jitter_seed;
-    let mut err_bars_drawn = 0usize;
-    const MAX_ALL_ERROR_BARS: usize = 9_000;
-
-    if !realistic {
-        let sprite_id = state.ensure_star_sprite(ctx);
-        let pad = 28.0_f32;
-        let min_x = rect.left() - pad;
-        let max_x = rect.right() + pad;
-        let min_y = rect.top() - pad;
-        let max_y = rect.bottom() + pad;
-
-        // Split into 2 quick draw passes (dimmer/smaller stars first, bright stars on top) to keep star cores crisp
-        const MAX_QUADS_PER_MESH: usize = 12_000;
-        let mut dim_mesh = egui::Mesh::with_texture(sprite_id);
-        let mut bright_mesh = egui::Mesh::with_texture(sprite_id);
-        let mut flush_meshes: Vec<egui::Mesh> = Vec::new();
-
-        for (star_idx, star) in state.stars.iter().enumerate() {
-            if !state.settings.star_passes_cutoff(star, pivot) {
-                continue;
-            }
-            stats.stars_in_cutoff += 1;
-
-            let (ox, oy, oz) = if use_jitter {
-                transverse_jitter_offset(star, star_idx, jitter_seed, jitter_scale)
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            let px = star.x + ox;
-            let py = star.y + oy;
-            let pz = star.z + oz;
-
-            let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
-                continue;
-            };
-            if sx < min_x || sx > max_x || sy < min_y || sy > max_y {
-                continue;
-            }
-
-            // Physical apparent magnitude as seen from the 3D camera's current eye position!
-            let app_mag = star.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
-            let viz_lim = state.settings.viz_mag_limit;
-            // Smoothly fade faint stars past `viz_mag_limit` (streamed voxels fade gently so loaded
-            // 40 pc cubes never show hard borders; Realistic HDR handles this physically).
-            let vis_fade = if star.layer == LAYER_CELL {
-                ((viz_lim + 0.6 - app_mag) / 2.2).clamp(0.0, 1.0)
-            } else if app_mag > viz_lim + 0.2 {
-                (viz_lim + 1.2 - app_mag).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            if vis_fade <= 0.015 {
-                continue;
-            }
-            let [r0, g0, b0] = star.color_rgb;
-            let lum = ((viz_lim + 0.5) - app_mag).clamp(0.2, 13.5);
-            let radius = ((0.65 + 0.125 * lum * lum) * size_mult).clamp(1.2, 15.0);
-            let alpha_f = ((0.18 + 0.085 * lum) * brightness).clamp(0.08, 1.0) * vis_fade;
-            let alpha = (alpha_f * 255.0).round() as u8;
-
-            let core_lift = ((lum - 6.0) / 8.0).clamp(0.0, 0.55);
-            let r = (r0 as f32 + (255.0 - r0 as f32) * core_lift).round() as u8;
-            let g = (g0 as f32 + (255.0 - g0 as f32) * core_lift).round() as u8;
-            let b = (b0 as f32 + (255.0 - b0 as f32) * core_lift).round() as u8;
-            let col = egui::Color32::from_rgba_unmultiplied(r, g, b, alpha);
-
-            // Optional radial parallax error bar along the Solar System -> Star sightline (drawn behind stars!)
-            if draw_all_err_bars && err_bars_drawn < MAX_ALL_ERROR_BARS && star.plx_err_mas > 1e-6 && star.dist_pc > 0.05 {
-                let (d_near, d_far) = star.dist_bounds_sigma(err_sigma);
-                let s_near = d_near / star.dist_pc;
-                let s_far = d_far / star.dist_pc;
-                if let (Some((nx, ny, _)), Some((fx, fy, _))) = (
-                    view.project_f32(star.x * s_near + ox, star.y * s_near + oy, star.z * s_near + oz),
-                    view.project_f32(star.x * s_far + ox, star.y * s_far + oy, star.z * s_far + oz),
-                ) {
-                    let dx = fx - nx;
-                    let dy = fy - ny;
-                    let len2 = dx * dx + dy * dy;
-                    if len2 >= 2.5 && len2 <= 1800.0 * 1800.0 {
-                        let bar_a = ((0.22 + 0.045 * lum) * brightness * 255.0).clamp(32.0, 150.0) as u8;
-                        cp.line_segment(
-                            [egui::pos2(nx, ny), egui::pos2(fx, fy)],
-                            egui::Stroke::new(
-                                0.9_f32,
-                                egui::Color32::from_rgba_unmultiplied(r0, g0, b0, bar_a),
-                            ),
-                        );
-                        err_bars_drawn += 1;
-                    }
-                }
-            }
-
-            let target_mesh = if lum >= 5.2 {
-                if bright_mesh.vertices.len() >= MAX_QUADS_PER_MESH * 4 {
-                    flush_meshes.push(std::mem::replace(
-                        &mut bright_mesh,
-                        egui::Mesh::with_texture(sprite_id),
-                    ));
-                }
-                &mut bright_mesh
-            } else {
-                if dim_mesh.vertices.len() >= MAX_QUADS_PER_MESH * 4 {
-                    flush_meshes.push(std::mem::replace(
-                        &mut dim_mesh,
-                        egui::Mesh::with_texture(sprite_id),
-                    ));
-                }
-                &mut dim_mesh
-            };
-
-            let base = target_mesh.vertices.len() as u32;
-            target_mesh.vertices.push(egui::epaint::Vertex {
-                pos: egui::pos2(sx - radius, sy - radius),
-                uv: egui::pos2(0.0, 0.0),
-                color: col,
-            });
-            target_mesh.vertices.push(egui::epaint::Vertex {
-                pos: egui::pos2(sx + radius, sy - radius),
-                uv: egui::pos2(1.0, 0.0),
-                color: col,
-            });
-            target_mesh.vertices.push(egui::epaint::Vertex {
-                pos: egui::pos2(sx + radius, sy + radius),
-                uv: egui::pos2(1.0, 1.0),
-                color: col,
-            });
-            target_mesh.vertices.push(egui::epaint::Vertex {
-                pos: egui::pos2(sx - radius, sy + radius),
-                uv: egui::pos2(0.0, 1.0),
-                color: col,
-            });
-            target_mesh.indices.extend_from_slice(&[
-                base,
-                base + 1,
-                base + 2,
-                base,
-                base + 2,
-                base + 3,
-            ]);
-            stats.stars_drawn += 1;
-
-            if let Some(hp) = hover_pos {
-                let d2 = (sx - hp.x) * (sx - hp.x) + (sy - hp.y) * (sy - hp.y);
-                let pick_r = (radius + 5.0).max(8.0);
-                if d2 <= pick_r * pick_r {
-                    let score = d2 - lum * 2.0;
-                    if best_hover.map_or(true, |(bs, _, _)| score < bs) {
-                        best_hover = Some((score, *star, (ox, oy, oz)));
-                    }
-                }
-            }
-        }
-
-        for m in flush_meshes {
-            if !m.indices.is_empty() {
-                cp.add(egui::Shape::mesh(m));
-            }
-        }
-        if !dim_mesh.indices.is_empty() {
-            cp.add(egui::Shape::mesh(dim_mesh));
-        }
-        if !bright_mesh.indices.is_empty() {
-            cp.add(egui::Shape::mesh(bright_mesh));
-        }
-    } else if draw_all_err_bars {
-        // Draw radial parallax error bars for visible stars in Realistic Night-Sky mode too!
-        let m_lim = state.settings.limiting_mag();
-        for (star_idx, star) in state.stars.iter().enumerate() {
-            if err_bars_drawn >= MAX_ALL_ERROR_BARS {
-                break;
-            }
-            if !state.settings.star_passes_cutoff(star, pivot)
-                || star.plx_err_mas <= 1e-6
-                || star.dist_pc <= 0.05
-            {
-                continue;
-            }
-            let (ox, oy, oz) = if use_jitter {
-                transverse_jitter_offset(star, star_idx, jitter_seed, jitter_scale)
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            let Some((_, _, cz)) = view.project_f32(star.x + ox, star.y + oy, star.z + oz) else {
-                continue;
-            };
-            let app_mag = star.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
-            if app_mag > m_lim + 1.0 {
-                continue;
-            }
-            let (d_near, d_far) = star.dist_bounds_sigma(err_sigma);
-            let s_near = d_near / star.dist_pc;
-            let s_far = d_far / star.dist_pc;
-            if let Some((p0, p1)) = view.project_segment(
-                Vec3::new(
-                    (star.x * s_near + ox) as f64,
-                    (star.y * s_near + oy) as f64,
-                    (star.z * s_near + oz) as f64,
-                ),
-                Vec3::new(
-                    (star.x * s_far + ox) as f64,
-                    (star.y * s_far + oy) as f64,
-                    (star.z * s_far + oz) as f64,
-                ),
-            ) {
-                if (p1 - p0).length_sq() >= 2.5 {
-                    let [r0, g0, b0] = star.color_rgb;
-                    cp.line_segment(
-                        [p0, p1],
-                        egui::Stroke::new(
-                            0.9_f32,
-                            egui::Color32::from_rgba_unmultiplied(r0, g0, b0, 85),
-                        ),
-                    );
-                    err_bars_drawn += 1;
-                }
-            }
-        }
+    // 3. Data-Viz star sprites, or radial error bars on top of the realistic sky.
+    if realistic {
+        draw_realistic_error_bars(&cp, &view, state);
+    } else {
+        best_hover = render_star_sprites(ctx, &cp, &view, state, hover_pos, &mut stats);
     }
 
     // 3b. Honest missing-data visualization inside unloaded visible cubes
@@ -5342,7 +4440,7 @@ pub fn render_gaia_3d_viewport(
             cp.circle_stroke(egui::pos2(sx, sy), 9.5, egui::Stroke::new(1.3_f32, gold));
         }
     }
-    if let Some((_, st, (ox, oy, oz))) = best_hover {
+    if let Some(StarHit { star: st, offset: (ox, oy, oz), .. }) = best_hover {
         stats.hovered_star = Some(st);
         if state.settings.error_bar_mode != ErrorBarMode::Off && st.plx_err_mas > 1e-6 && st.dist_pc > 0.05 {
             let (d_near, d_far) = st.dist_bounds_sigma(err_sigma);
@@ -5544,6 +4642,28 @@ fn hash_unit_f64(seed: u64) -> f64 {
 fn smoothstep_desc(outer: f64, inner: f64, x: f64) -> f64 {
     let t = ((outer - x) / (outer - inner).max(1e-6)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Draws many `?` glyphs from a handful of pre-laid-out ones.
+///
+/// egui never frees the glyph atlas entries of a font size once it has been used, so drawing with
+/// continuously varying sizes makes text slower and uses more memory for as long as the app runs.
+/// Half-pixel steps look the same and need about 20 sizes in total.
+#[derive(Default)]
+struct QuestionMarkStamp {
+    by_half_px: HashMap<u32, Arc<egui::Galley>>,
+}
+
+impl QuestionMarkStamp {
+    fn draw(&mut self, painter: &egui::Painter, pos: egui::Pos2, font_px: f32, col: egui::Color32) {
+        let half_px = (font_px * 2.0).round() as u32;
+        let galley = self.by_half_px.entry(half_px).or_insert_with(|| {
+            let font = egui::FontId::monospace(half_px as f32 * 0.5);
+            painter.layout_no_wrap("?".to_string(), font, egui::Color32::PLACEHOLDER)
+        });
+        let rect = egui::Align2::CENTER_CENTER.anchor_size(pos, galley.size());
+        painter.galley_with_override_text_color(rect.min, galley.clone(), col);
+    }
 }
 
 /// Unified cube descriptor shared by all missing-data visualizers for BOTH `TieredMg` and `Legacy40pc`.
@@ -5861,6 +4981,7 @@ fn draw_missing_curved_hpx_question_marks(
     let focus_r2 = settings.focus_radius_pc * settings.focus_radius_pc;
     let rect = view.rect.expand(12.0);
 
+    let mut glyphs = QuestionMarkStamp::default();
     let mut drawn = 0usize;
     for &(hk, is_in_flight) in &state.direct_hpx_unloaded_visible {
         if drawn >= MAX_GLYPHS {
@@ -5979,13 +5100,7 @@ fn draw_missing_curved_hpx_question_marks(
             } else {
                 egui::Color32::from_rgba_unmultiplied(255, 198, 108, alpha_u8)
             };
-            painter.text(
-                pos,
-                egui::Align2::CENTER_CENTER,
-                "?",
-                egui::FontId::monospace(font_px),
-                col,
-            );
+            glyphs.draw(painter, pos, font_px, col);
             drawn += 1;
         }
     }
@@ -6294,6 +5409,7 @@ fn draw_missing_question_marks(
     let rect = view.rect.expand(12.0);
     let boxes = collect_unloaded_boxes(state, eye);
 
+    let mut glyphs = QuestionMarkStamp::default();
     let mut drawn = 0usize;
     for bx in boxes {
         if drawn >= MAX_GLYPHS {
@@ -6433,13 +5549,7 @@ fn draw_missing_question_marks(
             } else {
                 egui::Color32::from_rgba_unmultiplied(255, 198, 108, alpha_u8)
             };
-            painter.text(
-                pos,
-                egui::Align2::CENTER_CENTER,
-                "?",
-                egui::FontId::monospace(font_px),
-                col,
-            );
+            glyphs.draw(painter, pos, font_px, col);
             drawn += 1;
         }
     }
@@ -7141,7 +6251,7 @@ mod tests {
                 Star3D::from_icrs(32349, 101.287, -16.716, 2.64, 1.34, -1.44, 0.0, LAYER_CURATED),
             ],
         );
-        st.rebuild_flat_stars();
+        st.rebuild_base_stars();
         assert_eq!(st.hipparcos_patched_count, 1);
         assert_eq!(st.missing_bright_2d.len(), 1);
         assert!((st.missing_bright_2d[0].v_mag - (-1.44)).abs() < 1e-4);
@@ -7246,18 +6356,28 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         assert!(loaded.is_empty(), "Empty 0-star G3D3 cache must round-trip cleanly");
 
-        let mut st = Gaia3DState::new(Path::new("data"), None);
-        st.cache_backend = CacheBackend3D::Legacy40pc;
-        let m7_star = Star3D::from_icrs(900001, 268.463, -34.793, 280.0, 0.03, 10.5, 0.2, LAYER_CELL);
-        let dup_star = Star3D::from_icrs(900001, 268.463, -34.793, 280.0, 0.03, 10.5, 0.2, LAYER_LOCAL);
-        let cell_key = CellKey::from_pos(m7_star.pos()).dataset_key();
+        // A star of the base catalogs must not be drawn again from a spatial cell.
+        let dir = std::env::temp_dir().join(format!("gaia3d_dedup_test_{}", std::process::id()));
+        let cell_star =
+            |id| Star3D::from_icrs(id, 268.463, -34.793, 280.0, 0.03, 10.5, 0.2, LAYER_CELL);
+        let cell = CellKey::from_pos(cell_star(900001).pos());
+        let cell_path = dir.join("gaia3d").join(cell.cache_rel_path());
+        save_stars_cache(&cell_path, &[cell_star(900001), cell_star(900002)]).unwrap();
 
-        st.datasets.insert("local".to_string(), vec![dup_star]);
-        st.datasets.insert(cell_key, vec![m7_star]);
-        st.rebuild_flat_stars();
+        let mut st = Gaia3DState::new(&dir, None);
+        st.initialized = true;
+        st.set_offline_mode(true);
+        st.set_cache_backend(CacheBackend3D::Legacy40pc);
+        st.datasets.insert("local".to_string(), vec![cell_star(900001)]);
+        st.rebuild_base_stars();
+        st.camera.target = cell_star(900001).pos();
+        st.camera.distance = 60.0;
+        load_everything_on_disk(&mut st, test_viewport());
+        fs::remove_dir_all(&dir).unwrap();
 
-        let count_m7 = st.stars.iter().filter(|s| s.catalog_id == 900001).count();
-        assert_eq!(count_m7, 1, "Shared Gaia source_id across layers must not double-draw");
+        let count = |id| st.loaded_stars().filter(|s| s.catalog_id == id).count();
+        assert_eq!(count(900001), 1, "Shared Gaia source_id across layers must not double-draw");
+        assert_eq!(count(900002), 1);
     }
 
     #[test]
@@ -7424,6 +6544,7 @@ mod tests {
 
         let mut st = Gaia3DState::new(Path::new("__nonexistent_offline_test__"), None);
         st.initialized = true;
+        st.set_cache_backend(CacheBackend3D::TieredMg);
         st.set_offline_mode(true);
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
 
@@ -7483,7 +6604,7 @@ mod tests {
 
         let mut st = Gaia3DState::new(Path::new("__nonexistent_direct_hpx_test__"), None);
         st.initialized = true;
-        st.set_cache_backend(CacheBackend3D::DirectHpx);
+        assert_eq!(st.cache_backend, CacheBackend3D::DirectHpx, "Direct HPX is the default");
         st.set_offline_mode(true);
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
 
@@ -7501,7 +6622,8 @@ mod tests {
 
         // 1b. `.split` subdivision: marking a visible brick as split causes traversal to emit its order+1 children!
         let split_target = st.direct_hpx_unloaded_visible[0].0;
-        st.known_hpx_splits.insert(split_target);
+        st.hpx_index.insert_split(split_target);
+        st.stream_epoch += 1;
         st.update_visible_cell_streaming(rect, 1.5);
         assert!(
             !st.direct_hpx_unloaded_visible.iter().any(|(hk, _)| *hk == split_target),
@@ -7547,7 +6669,29 @@ mod tests {
     }
 
     #[test]
-    fn test_direct_hpx_vs_tiered_cartesian_star_equivalence() {
+    fn test_direct_hpx_vs_tiered_star_equivalence_m7() {
+        check_backend_equivalence("M7 close-up", Vec3::new(278.4, -20.2, -21.9), 65.0, -0.8, 0.25, 11.0);
+    }
+
+    #[test]
+    fn test_direct_hpx_vs_tiered_star_equivalence_m6() {
+        check_backend_equivalence("M6 mid-range", Vec3::new(480.0, -35.0, -10.0), 140.0, -0.4, 0.35, 11.5);
+    }
+
+    #[test]
+    fn test_direct_hpx_vs_tiered_star_equivalence_solar_wide() {
+        check_backend_equivalence("Solar wide", Vec3::new(0.0, 0.0, 0.0), 260.0, -0.2, 0.30, 10.5);
+    }
+
+    fn check_backend_equivalence(
+        label: &str,
+        target: Vec3,
+        dist: f64,
+        yaw: f64,
+        pitch: f64,
+        m_lim: f32,
+    ) {
+        use rayon::prelude::*;
         use crate::gaia_hpx::{shell_plx_bounds, source_id_to_hpx_ipix};
         use crate::gaia_hpx_tiered::classify_star_tier;
 
@@ -7590,83 +6734,99 @@ mod tests {
         }
         assert!(pool.len() > 250, "Expected rich synthetic star pool, got {}", pool.len());
 
-        // Partition the exact same star pool into curved HPX bricks AND Cartesian TieredCellKey cubes
-        let mut hpx_map: HashMap<HpxTieredKey, Vec<Star3D>> = HashMap::new();
-        let mut cart_map: HashMap<TieredCellKey, Vec<Star3D>> = HashMap::new();
-        for &s in &pool {
-            let tier = classify_star_tier(&s).unwrap();
-            let plx = 1000.0 / (s.dist_pc as f64);
-            let shell = (0..NUM_SHELLS)
-                .find(|&sh| {
-                    let (lo, hi) = shell_plx_bounds(sh);
-                    plx >= lo && plx < hi
-                })
-                .unwrap();
-            let order = default_order_for_tier_shell(tier, shell);
-            let ipix = source_id_to_hpx_ipix(s.catalog_id, order);
-            hpx_map
-                .entry(HpxTieredKey { tier, shell, order, ipix })
-                .or_default()
-                .push(s);
-            cart_map
-                .entry(TieredCellKey::from_pos(tier, s.pos()))
-                .or_default()
-                .push(s);
+        // Stand-in for the ESA archive: answer column jobs from the star pool, as chunk files.
+        let shell_of = |s: &Star3D| {
+            let plx = 1000.0 / s.dist_pc as f64;
+            (0..NUM_SHELLS).find(|&sh| {
+                let (lo, hi) = shell_plx_bounds(sh);
+                plx >= lo && plx < hi
+            })
+        };
+        let mut by_tier_shell: HashMap<(u8, u8), Vec<Star3D>> = HashMap::new();
+        for s in &pool {
+            let key = (classify_star_tier(s).unwrap(), shell_of(s).unwrap());
+            by_tier_shell.entry(key).or_default().push(*s);
         }
+        let write_chunk = |cache_dir: &Path, key: HpxTieredKey| {
+            let stars: Vec<Star3D> = by_tier_shell
+                .get(&(key.tier, key.shell))
+                .into_iter()
+                .flatten()
+                .filter(|s| source_id_to_hpx_ipix(s.catalog_id, key.order) == key.ipix)
+                .copied()
+                .collect();
+            save_stars_cache(&key.bin_path(cache_dir), &stars).unwrap();
+        };
 
-        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
-        let poses = [
-            ("M7 close-up", Vec3::new(278.4, -20.2, -21.9), 65.0, -0.8, 0.25, 11.0_f32),
-            ("M6 mid-range", Vec3::new(480.0, -35.0, -10.0), 140.0, -0.4, 0.35, 11.5_f32),
-            ("Solar wide", Vec3::new(0.0, 0.0, 0.0), 260.0, -0.2, 0.30, 10.5_f32),
-        ];
+        let rect = test_viewport();
+        {
+            let load_view = |backend: CacheBackend3D| -> (Gaia3DState, usize) {
+                let dir = std::env::temp_dir().join(format!(
+                    "gaia3d_eq_{}_{}_{}",
+                    backend.cli_name(),
+                    dist,
+                    std::process::id()
+                ));
+                let mut st = Gaia3DState::new(&dir, None);
+                st.datasets.clear();
+                st.rebuild_base_stars();
+                st.initialized = true;
+                st.set_offline_mode(true);
+                st.set_cache_backend(backend);
+                st.camera.target = target;
+                st.camera.distance = dist;
+                st.camera.yaw = yaw;
+                st.camera.pitch = pitch;
+                st.settings.viz_mag_limit = m_lim;
+                st.update_visible_cell_streaming(rect, 1.0);
 
-        for (label, target, dist, yaw, pitch, m_lim) in poses {
-            let mut st_hpx = Gaia3DState::new(Path::new("__nonexistent_eq_hpx__"), None);
-            st_hpx.datasets.clear();
-            st_hpx.initialized = true;
-            st_hpx.set_offline_mode(true);
-            st_hpx.set_cache_backend(CacheBackend3D::DirectHpx);
-            st_hpx.camera.target = target;
-            st_hpx.camera.distance = dist;
-            st_hpx.camera.yaw = yaw;
-            st_hpx.camera.pitch = pitch;
-            st_hpx.settings.viz_mag_limit = m_lim;
-
-            let mut st_cart = Gaia3DState::new(Path::new("__nonexistent_eq_cart__"), None);
-            st_cart.datasets.clear();
-            st_cart.initialized = true;
-            st_cart.set_offline_mode(true);
-            st_cart.set_cache_backend(CacheBackend3D::TieredMg);
-            st_cart.camera = st_hpx.camera.clone();
-            st_cart.settings.viz_mag_limit = m_lim;
-
-            // Load EVERY visible curved brick into st_hpx and EVERY visible Cartesian cube into st_cart
-            st_hpx.update_visible_cell_streaming(rect, 1.0);
-            let hpx_vis_keys: Vec<HpxTieredKey> =
-                st_hpx.direct_hpx_unloaded_visible.iter().map(|&(k, _)| k).collect();
-            for hk in &hpx_vis_keys {
-                if let Some(v) = hpx_map.get(hk) {
-                    st_hpx.datasets.insert(hk.dataset_key(), v.clone());
+                let mut missing: Vec<HpxTieredKey> =
+                    st.direct_hpx_unloaded_visible.iter().map(|&(k, _)| k).collect();
+                for &(cell, _) in &st.unloaded_visible_cells {
+                    missing.extend(covering_hpx_tiered_chunks_for_cell(cell));
                 }
-            }
-            st_hpx.rebuild_flat_stars();
-
-            st_cart.update_visible_cell_streaming(rect, 1.0);
-            let cart_vis_keys: Vec<TieredCellKey> =
-                st_cart.unloaded_visible_cells.iter().map(|&(k, _)| k).collect();
-            for ck in &cart_vis_keys {
-                if let Some(v) = cart_map.get(ck) {
-                    st_cart.datasets.insert(ck.dataset_key(), v.clone());
+                missing.sort_unstable();
+                missing.dedup();
+                // Part of the sky is already cached one order finer, as by earlier app versions.
+                let mut files: Vec<HpxTieredKey> = missing
+                    .iter()
+                    .filter(|k| (4..=5).contains(&k.shell) && k.at_order(0).ipix % 2 == 0)
+                    .flat_map(|k| k.at_order(1).children())
+                    .collect();
+                for &key in &files {
+                    st.hpx_index.insert(key);
                 }
-            }
-            st_cart.rebuild_flat_stars();
+                let (mut found, mut gaps) = (Vec::new(), Vec::new());
+                for &key in &missing {
+                    st.hpx_index.resolve(key, &mut found, &mut gaps);
+                }
+                let jobs = plan_column_jobs(&gaps, |_| false);
+                let gaps: HashSet<HpxTieredKey> = gaps.into_iter().collect();
+                for key in jobs.iter().flat_map(|job| job.chunk_keys()) {
+                    // The view never opens a job's other chunks.
+                    let needed = (0..=key.order).any(|o| gaps.contains(&key.at_order(o)))
+                        || gaps.iter().any(|g| g.order > key.order && g.at_order(key.order) == key);
+                    if needed {
+                        st.hpx_index.insert(key);
+                        files.push(key);
+                    }
+                }
+                files.sort_unstable();
+                files.dedup();
+                files.par_iter().for_each(|&key| write_chunk(&st.cache_dir, key));
+                st.stream_epoch += 1;
+                load_everything_on_disk(&mut st, rect);
+                assert_eq!(st.active_unloaded_count(), 0, "'{}': all data was provided", label);
+                let _ = fs::remove_dir_all(&dir);
+                (st, jobs.len())
+            };
+            let (mut st_hpx, hpx_jobs) = load_view(CacheBackend3D::DirectHpx);
+            let (mut st_cart, cart_jobs) = load_view(CacheBackend3D::TieredMg);
 
             // Compare the EXACT set of stars inside the camera frustum with app_mag <= m_lim!
             let view = st_hpx.camera.build_view(rect);
-            let visible_ids = |st: &Gaia3DState| -> HashSet<u64> {
-                st.stars
-                    .iter()
+            let visible_ids = |stars: &mut dyn Iterator<Item = &Star3D>| -> Vec<u64> {
+                let mut ids: Vec<u64> = stars
                     .filter_map(|s| {
                         let (sx, sy, cz) = view.project_f32(s.x, s.y, s.z)?;
                         if !rect.contains(egui::pos2(sx, sy)) {
@@ -7675,41 +6835,80 @@ mod tests {
                         let app_mag = s.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
                         (app_mag <= m_lim).then_some(s.catalog_id)
                     })
-                    .collect()
+                    .collect();
+                ids.sort_unstable();
+                ids
             };
-
-            let ids_hpx = visible_ids(&st_hpx);
-            let ids_cart = visible_ids(&st_cart);
+            // Lists, not sets: a star loaded twice must not go unnoticed.
+            let expected = visible_ids(&mut pool.iter());
+            assert!(!expected.is_empty(), "Pose '{}' should have visible stars", label);
+            assert_eq!(visible_ids(&mut st_hpx.loaded_stars()), expected, "'{}': DirectHpx", label);
+            assert_eq!(visible_ids(&mut st_cart.loaded_stars()), expected, "'{}': TieredMg", label);
             assert!(
-                !ids_hpx.is_empty(),
-                "Pose '{}' should have visible stars in frustum",
-                label
-            );
-            assert_eq!(
-                ids_hpx, ids_cart,
-                "Pose '{}': DirectHpx ({} stars) vs TieredMg ({} stars) mismatch! only_hpx={:?} only_cart={:?}",
+                hpx_jobs <= cart_jobs,
+                "Pose '{}': DirectHpx needs {} queries, TieredMg {} (expected <=)",
                 label,
-                ids_hpx.len(),
-                ids_cart.len(),
-                ids_hpx.difference(&ids_cart).take(5).collect::<Vec<_>>(),
-                ids_cart.difference(&ids_hpx).take(5).collect::<Vec<_>>()
+                hpx_jobs,
+                cart_jobs
             );
 
-            // Also verify DirectHpx requests <= HpxBandJobs than TieredMg (zero Cartesian seam over-fetch!)
-            let hpx_jobs: HashSet<HpxBandJob> =
-                hpx_vis_keys.iter().map(|&hk| HpxBandJob::for_chunk(hk)).collect();
-            let cart_jobs: HashSet<HpxBandJob> = cart_vis_keys
-                .iter()
-                .flat_map(|&ck| covering_hpx_tiered_chunks_for_cell(ck))
-                .map(HpxBandJob::for_chunk)
-                .collect();
-            assert!(
-                hpx_jobs.len() <= cart_jobs.len(),
-                "Pose '{}': DirectHpx requested {} band jobs vs TieredMg {} band jobs (expected <=)",
-                label,
-                hpx_jobs.len(),
-                cart_jobs.len()
-            );
+            // Culling whole bricks and faint brick tails must not lose a single drawn star.
+            for realistic in [false, true] {
+                for st in [&mut st_hpx, &mut st_cart] {
+                    st.settings.realistic_photometry = realistic;
+                    st.settings.exposure_ev = 3.0;
+                    let ctx = egui::Context::default();
+                    let mut drawn = 0;
+                    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                        let painter = ctx.layer_painter(egui::LayerId::background());
+                        drawn = render_gaia_3d_viewport(ctx, &painter, rect, st, None).stars_drawn;
+                    });
+                    // With jitter on, every loaded star is tested. A tiny scale leaves them in place.
+                    st.settings.transverse_jitter_experiment = true;
+                    st.settings.transverse_jitter_scale = 1e-12;
+                    let mut drawn_unculled = 0;
+                    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                        let painter = ctx.layer_painter(egui::LayerId::background());
+                        drawn_unculled =
+                            render_gaia_3d_viewport(ctx, &painter, rect, st, None).stars_drawn;
+                    });
+                    st.settings.transverse_jitter_experiment = false;
+                    assert!(drawn > 0);
+                    assert_eq!(drawn, drawn_unculled, "'{}' realistic={}", label, realistic);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_question_marks_use_few_font_sizes() {
+        let ctx = egui::Context::default();
+        let mut stamp = QuestionMarkStamp::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            for i in 0..2_000 {
+                let size = 6.8 + 9.2 * i as f32 / 2_000.0;
+                stamp.draw(&painter, egui::pos2(50.0, 50.0), size, egui::Color32::WHITE);
+            }
+        });
+        assert!(stamp.by_half_px.len() <= 20, "{} sizes", stamp.by_half_px.len());
+    }
+
+    fn test_viewport() -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0))
+    }
+
+    /// Run frames until the background loader has delivered every visible chunk that is on disk.
+    fn load_everything_on_disk(st: &mut Gaia3DState, rect: egui::Rect) {
+        let start = std::time::Instant::now();
+        loop {
+            st.update_visible_cell_streaming(rect, 1.0);
+            if st.disk_loads_pending == 0 {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "background loads never finished");
+            std::thread::sleep(Duration::from_millis(1));
+            st.poll_background(1.0);
         }
     }
 }
