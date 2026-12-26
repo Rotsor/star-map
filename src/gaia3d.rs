@@ -37,7 +37,8 @@ pub const CELL_SIZE_PC: f64 = 40.0;
 pub const CELL_HALF_PC: f64 = CELL_SIZE_PC * 0.5;
 pub const CELL_CIRCUMRADIUS_PC: f64 = 34.64101615137755; // 20 * sqrt(3)
 pub const CELL_MIN_CENTER_DIST_PC: f64 = 68.0;
-pub const CELL_MAX_CENTER_DIST_PC: f64 = 1500.0;
+/// Outer ceiling for 3D Gaia voxel streaming (reaches past the Galactic Center at 8,178 pc!).
+pub const CELL_MAX_CENTER_DIST_PC: f64 = 10_000.0;
 /// Outer radius of the one-shot all-sky spherical parallax shell 1 (`66.7–220 pc`, zero sky-cone waste).
 pub const INNER_SHELL_MAX_PC: f64 = 220.0;
 /// Outer radius of spherical parallax shell 2 (`d_far ∈ (220, 295] pc`, queried over `150–295.4 pc` so
@@ -187,7 +188,7 @@ impl CellKey {
         }
 
         let (ra_deg, dec_deg) = vec_to_radec_deg(galactic_to_icrs(u_c));
-        let min_plx = (1000.0 / (d_far + 0.5)).max(0.4);
+        let min_plx = (1000.0 / (d_far + 0.5)).max(0.08);
         let max_plx = (1000.0 / (d_near - 0.5).max(1.0)).min(15.0);
         if max_plx <= min_plx {
             return None;
@@ -487,7 +488,7 @@ impl BatchKey {
         }
         let d_near = d_near_raw.max(66.67);
         let (ra_deg, dec_deg) = vec_to_radec_deg(galactic_to_icrs(u_c));
-        let min_plx = (1000.0 / (d_far + 0.5)).max(0.4);
+        let min_plx = (1000.0 / (d_far + 0.5)).max(0.08);
         let max_plx = (1000.0 / (d_near - 0.5).max(1.0)).min(15.0);
         if max_plx <= min_plx {
             return None;
@@ -2093,7 +2094,7 @@ impl Default for Camera3D {
 
 impl Camera3D {
     pub const MIN_DIST_PC: f64 = 0.01;
-    pub const MAX_DIST_PC: f64 = 12000.0;
+    pub const MAX_DIST_PC: f64 = 20_000.0;
 
     pub fn clamp(&mut self) {
         self.distance = self.distance.clamp(Self::MIN_DIST_PC, Self::MAX_DIST_PC);
@@ -2386,9 +2387,11 @@ impl ErrorBarMode {
 
 #[derive(Debug, Clone)]
 pub struct Gaia3DSettings {
-    /// Minimum heliocentric distance from Solar System (parsecs).
+    /// Optional heliocentric Sun distance slice (`false` = continuous Full Milky Way with no hard outer wall).
+    pub use_dist_cutoff: bool,
+    /// Minimum heliocentric distance from Solar System (parsecs) when `use_dist_cutoff` is enabled.
     pub min_dist_pc: f32,
-    /// Maximum heliocentric distance from Solar System (parsecs).
+    /// Maximum heliocentric distance from Solar System (parsecs) when `use_dist_cutoff` is enabled.
     pub max_dist_pc: f32,
     /// Optional spherical cutoff around current 3D orbit pivot (isolates a single cluster in 3D!).
     pub use_focus_cutoff: bool,
@@ -2440,6 +2443,7 @@ pub struct Gaia3DSettings {
 impl Default for Gaia3DSettings {
     fn default() -> Self {
         Self {
+            use_dist_cutoff: false,
             min_dist_pc: 0.0,
             max_dist_pc: 500.0,
             use_focus_cutoff: false,
@@ -2475,7 +2479,7 @@ impl Default for Gaia3DSettings {
 impl Gaia3DSettings {
     #[inline]
     pub fn star_passes_cutoff(&self, star: &Star3D, pivot: Vec3) -> bool {
-        if star.dist_pc < self.min_dist_pc || star.dist_pc > self.max_dist_pc {
+        if self.use_dist_cutoff && (star.dist_pc < self.min_dist_pc || star.dist_pc > self.max_dist_pc) {
             return false;
         }
         if self.max_plx_rel_err_pct < 19.95 && star.plx_err_mas > 0.0 {
@@ -2951,8 +2955,14 @@ impl Gaia3DState {
             add_box(pivot, r_pivot);
         }
 
-        let min_d = self.settings.min_dist_pc as f64;
-        let max_d = self.settings.max_dist_pc as f64;
+        let (min_d, max_d) = if self.settings.use_dist_cutoff {
+            (
+                self.settings.min_dist_pc as f64,
+                self.settings.max_dist_pc as f64,
+            )
+        } else {
+            (0.0, CELL_MAX_CENTER_DIST_PC + 500.0)
+        };
         let focus_r = self.settings.focus_radius_pc as f64;
 
         let mut ranked: Vec<(f64, CellKey, bool)> = Vec::new();
@@ -3393,6 +3403,7 @@ impl Gaia3DState {
             self.settings.show_landmarks = true;
             self.settings.minimal_landmarks = true;
             self.settings.always_show_sun = true;
+            self.settings.use_dist_cutoff = true;
             self.settings.min_dist_pc = 235.0;
             self.settings.max_dist_pc = 325.0;
             self.settings.use_focus_cutoff = true;
@@ -3400,7 +3411,7 @@ impl Gaia3DState {
         }
     }
 
-    /// Preset 2: Solar System & Local Neighborhood — full Data Viz 3D star map centered on the Sun.
+    /// Preset 2: Solar System & Local Neighborhood — full Data Viz 3D star map centered on the Sun (no hard distance wall).
     pub fn apply_preset_solar_neighborhood(&mut self, now: f64) {
         if let Some(sun_idx) = self.landmarks.iter().position(|l| l.id == "solar_system") {
             self.selected_landmark = Some(sun_idx);
@@ -3422,6 +3433,7 @@ impl Gaia3DState {
         self.settings.show_landmarks = true;
         self.settings.minimal_landmarks = false;
         self.settings.always_show_sun = true;
+        self.settings.use_dist_cutoff = false;
         self.settings.min_dist_pc = 0.0;
         self.settings.max_dist_pc = 500.0;
         self.settings.use_focus_cutoff = false;
@@ -3449,6 +3461,7 @@ impl Gaia3DState {
         self.settings.show_m7_guide = false;
         self.settings.show_landmarks = false;
         self.settings.minimal_landmarks = false;
+        self.settings.use_dist_cutoff = false;
         self.settings.min_dist_pc = 0.0;
         self.settings.max_dist_pc = 5000.0;
         self.settings.use_focus_cutoff = false;
@@ -3460,6 +3473,7 @@ impl Gaia3DState {
             self.request_cluster_cone(idx);
             self.fly_to_landmark(idx, now);
             self.settings.show_m7_guide = true;
+            self.settings.use_dist_cutoff = true;
             if isolate_sphere {
                 self.settings.min_dist_pc = 235.0;
                 self.settings.max_dist_pc = 325.0;
@@ -4242,6 +4256,7 @@ fn draw_3d_constellations(
     );
     let label_col = egui::Color32::from_rgba_unmultiplied(135, 182, 242, 125);
     let mut placed_labels: Vec<egui::Rect> = Vec::new();
+    let use_cutoff = settings.use_dist_cutoff;
     let min_d = settings.min_dist_pc as f64;
     let max_d = settings.max_dist_pc as f64;
 
@@ -4250,8 +4265,10 @@ fn draw_3d_constellations(
         for &(a, b) in c.edges {
             let sa = c.stars[a];
             let sb = c.stars[b];
-            // Only draw segments whose anchor stars pass the active heliocentric distance cutoff
-            if sa.dist_pc < min_d || sa.dist_pc > max_d || sb.dist_pc < min_d || sb.dist_pc > max_d {
+            // Only draw segments whose anchor stars pass the active heliocentric distance slice (when enabled)
+            if use_cutoff
+                && (sa.dist_pc < min_d || sa.dist_pc > max_d || sb.dist_pc < min_d || sb.dist_pc > max_d)
+            {
                 continue;
             }
             if let Some((pa, pb)) = view.project_segment(sa.galactic_pos_pc(), sb.galactic_pos_pc()) {
@@ -4281,9 +4298,13 @@ fn draw_3d_constellations(
 
 fn draw_galactic_grid(painter: &egui::Painter, view: &View3D, settings: &Gaia3DSettings) {
     let origin = Vec3::new(0.0, 0.0, 0.0);
-    let max_r = (settings.max_dist_pc as f64).max(100.0);
-    // Pick 3–4 clean concentric rings appropriate for the active max cutoff
-    let candidates: &[f64] = &[25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0];
+    // When distance slicing is off, dynamically scale Galactic rings to match camera zoom out to Galactic Center!
+    let max_r = if settings.use_dist_cutoff {
+        (settings.max_dist_pc as f64).max(100.0)
+    } else {
+        (view.eye.norm() * 2.2).clamp(400.0, 10_000.0)
+    };
+    let candidates: &[f64] = &[25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 8178.0];
     let ring_stroke = egui::Stroke::new(0.85_f32, egui::Color32::from_rgba_unmultiplied(68, 94, 138, 48));
     for &r in candidates {
         if r > max_r * 1.05 || r < max_r * 0.06 {
@@ -4394,7 +4415,7 @@ fn draw_unloaded_block_placeholders(
             let pz = (z0 + uz * CELL_SIZE_PC) as f32;
 
             let d_sun = (px * px + py * py + pz * pz).sqrt();
-            if d_sun < min_d || d_sun > max_d || d_sun < 66.7 {
+            if d_sun < 66.7 || (settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d)) {
                 continue;
             }
             if use_focus {
@@ -4465,29 +4486,30 @@ fn draw_cutoff_shell_rings(
     pivot: Vec3,
 ) {
     let origin = Vec3::new(0.0, 0.0, 0.0);
-    // Max heliocentric cutoff boundary ring in Galactic plane
-    if settings.max_dist_pc < 4950.0 {
-        draw_3d_ring(
-            painter,
-            view,
-            origin,
-            settings.max_dist_pc as f64,
-            112,
-            egui::Stroke::new(1.1_f32, egui::Color32::from_rgba_unmultiplied(95, 205, 255, 95)),
-            false,
-        );
-    }
-    // Min heliocentric cutoff inner ring when > 0
-    if settings.min_dist_pc > 1.0 {
-        draw_3d_ring(
-            painter,
-            view,
-            origin,
-            settings.min_dist_pc as f64,
-            96,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 198, 92, 90)),
-            false,
-        );
+    // Heliocentric slice boundary rings (only drawn when Sun distance slice is enabled!)
+    if settings.use_dist_cutoff {
+        if settings.max_dist_pc < 11_900.0 {
+            draw_3d_ring(
+                painter,
+                view,
+                origin,
+                settings.max_dist_pc as f64,
+                112,
+                egui::Stroke::new(1.1_f32, egui::Color32::from_rgba_unmultiplied(95, 205, 255, 95)),
+                false,
+            );
+        }
+        if settings.min_dist_pc > 1.0 {
+            draw_3d_ring(
+                painter,
+                view,
+                origin,
+                settings.min_dist_pc as f64,
+                96,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 198, 92, 90)),
+                false,
+            );
+        }
     }
     // Optional focus sphere rings around current pivot
     if settings.use_focus_cutoff {
@@ -4582,9 +4604,10 @@ fn draw_3d_landmarks(
             continue;
         }
 
-        // Respect distance cutoff unless it's Solar System (anchor) or M7 (when guide enabled) or selected
-        let in_heliocentric = (lm.dist_pc as f32 >= settings.min_dist_pc
-            && lm.dist_pc as f32 <= settings.max_dist_pc)
+        // Respect distance slice when enabled (Solar System, M7 guide, and selected landmark always shown)
+        let in_heliocentric = !settings.use_dist_cutoff
+            || (lm.dist_pc as f32 >= settings.min_dist_pc
+                && lm.dist_pc as f32 <= settings.max_dist_pc)
             || (is_sun && settings.always_show_sun)
             || (is_m7 && settings.show_m7_guide)
             || is_selected;
@@ -4606,8 +4629,11 @@ fn draw_3d_landmarks(
             continue;
         }
 
-        // Clamp Galactic Center marker direction to visible range if far away
-        let draw_pos = if lm.kind == Landmark3DKind::GalacticCenter && settings.max_dist_pc < 4000.0 {
+        // Clamp Galactic Center marker direction only when sliced closer than 4,000 pc
+        let draw_pos = if lm.kind == Landmark3DKind::GalacticCenter
+            && settings.use_dist_cutoff
+            && settings.max_dist_pc < 4000.0
+        {
             pos.normalize().scale((settings.max_dist_pc as f64 * 1.05).max(320.0))
         } else {
             pos
@@ -4736,21 +4762,29 @@ fn draw_3d_hud(
     stats: &Gaia3DFrameStats,
 ) {
     let mut lines = Vec::new();
-    let cutoff_str = if state.settings.use_focus_cutoff {
+    let cutoff_str = if state.settings.use_focus_cutoff && state.settings.use_dist_cutoff {
         format!(
-            "3D GAIA DR3  •  Shell {}–{}  •  Focus ≤ {}  •  {} stars",
+            "3D GAIA DR3  •  Slice {}–{}  •  Focus ≤ {}  •  {} stars",
             state.settings.format_dist(state.settings.min_dist_pc as f64),
             state.settings.format_dist(state.settings.max_dist_pc as f64),
             state.settings.format_dist(state.settings.focus_radius_pc as f64),
             stats.stars_in_cutoff,
         )
-    } else {
+    } else if state.settings.use_focus_cutoff {
         format!(
-            "3D GAIA DR3  •  Distance {}–{}  •  {} stars",
+            "3D GAIA DR3  •  Focus ≤ {}  •  {} stars",
+            state.settings.format_dist(state.settings.focus_radius_pc as f64),
+            stats.stars_in_cutoff,
+        )
+    } else if state.settings.use_dist_cutoff {
+        format!(
+            "3D GAIA DR3  •  Slice {}–{}  •  {} stars",
             state.settings.format_dist(state.settings.min_dist_pc as f64),
             state.settings.format_dist(state.settings.max_dist_pc as f64),
             stats.stars_in_cutoff,
         )
+    } else {
+        format!("3D GAIA DR3  •  Full Milky Way  •  {} stars", stats.stars_in_cutoff)
     };
     lines.push((cutoff_str, egui::Color32::from_rgb(135, 220, 255)));
 
@@ -4904,6 +4938,8 @@ mod tests {
         assert!(df - 280.0 > 280.0 - dn, "1/(ϖ-σ) far tail should be slightly wider than near tail");
 
         let mut cfg = Gaia3DSettings::default();
+        assert!(cfg.star_passes_cutoff(&bg_bulge, pos), "With use_dist_cutoff=false, full Milky Way passes");
+        cfg.use_dist_cutoff = true;
         cfg.min_dist_pc = 245.0;
         cfg.max_dist_pc = 315.0;
         assert!(cfg.star_passes_cutoff(&m7_star, pos));

@@ -868,57 +868,78 @@ impl StarMapApp {
                 });
             });
 
-            // Max heliocentric distance (logarithmic slider)
-            ui.add(
-                egui::Slider::new(&mut self.gaia3d.settings.max_dist_pc, 15.0..=5000.0)
-                    .logarithmic(true)
-                    .text("Max (pc)")
-                    .fixed_decimals(0),
+            ui.checkbox(
+                &mut self.gaia3d.settings.use_dist_cutoff,
+                "Enable Sun Distance Slice",
             )
-            .on_hover_text("Hide all stars farther than this distance from the Solar System");
-
-            // Min heliocentric distance
-            let min_upper = (self.gaia3d.settings.max_dist_pc - 5.0).max(0.0);
-            if self.gaia3d.settings.min_dist_pc > min_upper {
-                self.gaia3d.settings.min_dist_pc = min_upper;
-            }
-            ui.add(
-                egui::Slider::new(&mut self.gaia3d.settings.min_dist_pc, 0.0..=min_upper.max(1.0))
-                    .text("Min (pc)")
-                    .fixed_decimals(0),
-            )
-            .on_hover_text("Hide foreground stars closer than this distance from the Solar System");
-
-            ui.label(
-                egui::RichText::new(format!(
-                    "Active shell: {}  →  {}  ({} / {} stars)",
-                    self.gaia3d
-                        .settings
-                        .format_dist(self.gaia3d.settings.min_dist_pc as f64),
-                    self.gaia3d
-                        .settings
-                        .format_dist(self.gaia3d.settings.max_dist_pc as f64),
-                    self.gaia3d.last_stats.stars_in_cutoff,
-                    self.gaia3d.last_stats.stars_total,
-                ))
-                .monospace()
-                .size(10.0)
-                .color(egui::Color32::from_rgb(168, 195, 224)),
+            .on_hover_text(
+                "Optional 3D tomography slice from the Solar System (off by default so the full Milky Way renders continuously without a hard wall)",
             );
+
+            if self.gaia3d.settings.use_dist_cutoff {
+                // Max heliocentric distance (logarithmic slider)
+                ui.add(
+                    egui::Slider::new(&mut self.gaia3d.settings.max_dist_pc, 15.0..=12000.0)
+                        .logarithmic(true)
+                        .text("Max (pc)")
+                        .fixed_decimals(0),
+                )
+                .on_hover_text("Hide all stars farther than this distance from the Solar System");
+
+                // Min heliocentric distance
+                let min_upper = (self.gaia3d.settings.max_dist_pc - 5.0).max(0.0);
+                if self.gaia3d.settings.min_dist_pc > min_upper {
+                    self.gaia3d.settings.min_dist_pc = min_upper;
+                }
+                ui.add(
+                    egui::Slider::new(&mut self.gaia3d.settings.min_dist_pc, 0.0..=min_upper.max(1.0))
+                        .text("Min (pc)")
+                        .fixed_decimals(0),
+                )
+                .on_hover_text("Hide foreground stars closer than this distance from the Solar System");
+
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Active slice: {}  →  {}  ({} / {} stars)",
+                        self.gaia3d
+                            .settings
+                            .format_dist(self.gaia3d.settings.min_dist_pc as f64),
+                        self.gaia3d
+                            .settings
+                            .format_dist(self.gaia3d.settings.max_dist_pc as f64),
+                        self.gaia3d.last_stats.stars_in_cutoff,
+                        self.gaia3d.last_stats.stars_total,
+                    ))
+                    .monospace()
+                    .size(10.0)
+                    .color(egui::Color32::from_rgb(168, 195, 224)),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Full Milky Way (no Sun cutoff) • {} stars in RAM",
+                        self.gaia3d.last_stats.stars_in_cutoff,
+                    ))
+                    .monospace()
+                    .size(10.0)
+                    .color(egui::Color32::from_rgb(145, 210, 175)),
+                );
+            }
 
             ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.small_button("All").clicked() {
-                    self.gaia3d.settings.min_dist_pc = 0.0;
-                    self.gaia3d.settings.max_dist_pc = 5000.0;
+                if ui.small_button("All (No Slice)").clicked() {
+                    self.gaia3d.settings.use_dist_cutoff = false;
                     self.gaia3d.settings.use_focus_cutoff = false;
                 }
                 if ui.small_button("100 pc").clicked() {
+                    self.gaia3d.settings.use_dist_cutoff = true;
                     self.gaia3d.settings.min_dist_pc = 0.0;
                     self.gaia3d.settings.max_dist_pc = 100.0;
                     self.gaia3d.settings.use_focus_cutoff = false;
                 }
                 if ui.small_button("350 pc").clicked() {
+                    self.gaia3d.settings.use_dist_cutoff = true;
                     self.gaia3d.settings.min_dist_pc = 0.0;
                     self.gaia3d.settings.max_dist_pc = 350.0;
                     self.gaia3d.settings.use_focus_cutoff = false;
@@ -928,6 +949,7 @@ impl StarMapApp {
                     .on_hover_text("245–315 pc shell around M7")
                     .clicked()
                 {
+                    self.gaia3d.settings.use_dist_cutoff = true;
                     self.gaia3d.settings.min_dist_pc = 245.0;
                     self.gaia3d.settings.max_dist_pc = 315.0;
                     self.gaia3d.settings.use_focus_cutoff = false;
@@ -1218,12 +1240,14 @@ impl StarMapApp {
             if let Some(idx) = fly_idx {
                 self.gaia3d.fly_to_landmark(idx, now);
                 // Gently ensure the target landmark isn't hidden by a tight cutoff
-                let d = self.gaia3d.landmarks[idx].dist_pc as f32;
-                if d > 0.0 && d > self.gaia3d.settings.max_dist_pc && d <= 4800.0 {
-                    self.gaia3d.settings.max_dist_pc = (d * 1.2).min(5000.0);
-                }
-                if d > 0.0 && d < self.gaia3d.settings.min_dist_pc {
-                    self.gaia3d.settings.min_dist_pc = (d * 0.85).max(0.0);
+                if self.gaia3d.settings.use_dist_cutoff {
+                    let d = self.gaia3d.landmarks[idx].dist_pc as f32;
+                    if d > 0.0 && d > self.gaia3d.settings.max_dist_pc && d <= 11_500.0 {
+                        self.gaia3d.settings.max_dist_pc = (d * 1.2).min(12_000.0);
+                    }
+                    if d > 0.0 && d < self.gaia3d.settings.min_dist_pc {
+                        self.gaia3d.settings.min_dist_pc = (d * 0.85).max(0.0);
+                    }
                 }
                 if self.gaia3d.landmarks[idx].deep_cone.is_some() {
                     self.gaia3d.request_cluster_cone(idx);
@@ -2674,9 +2698,9 @@ impl eframe::App for StarMapApp {
                             .color(egui::Color32::from_rgb(190, 225, 255)),
                         );
                         ui.separator();
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Cutoff {}–{}  •  {} stars",
+                        let slice_lbl = if self.gaia3d.settings.use_dist_cutoff {
+                            format!(
+                                "Slice {}–{}  •  {} stars",
                                 self.gaia3d
                                     .settings
                                     .format_dist(self.gaia3d.settings.min_dist_pc as f64),
@@ -2684,10 +2708,15 @@ impl eframe::App for StarMapApp {
                                     .settings
                                     .format_dist(self.gaia3d.settings.max_dist_pc as f64),
                                 self.gaia3d.last_stats.stars_drawn,
-                            ))
-                            .monospace()
-                            .size(11.0)
-                            .color(egui::Color32::from_rgb(255, 212, 118)),
+                            )
+                        } else {
+                            format!("Full Milky Way  •  {} stars", self.gaia3d.last_stats.stars_drawn)
+                        };
+                        ui.label(
+                            egui::RichText::new(slice_lbl)
+                                .monospace()
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(255, 212, 118)),
                         );
                         let active_batches = self.gaia3d.batches_in_flight.len();
                         let active_leaves = self.gaia3d.in_flight_leaf_cells();
