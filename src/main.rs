@@ -3,6 +3,7 @@ mod catalog;
 mod constellations;
 mod gaia3d;
 mod gaia_hpx;
+mod gaia_tiered;
 mod hips;
 mod landmarks;
 mod renderer;
@@ -69,6 +70,10 @@ fn main() -> Result<()> {
         return gaia_hpx::run_differential_verification(&data_root);
     }
 
+    if args.iter().any(|a| a == "--probe-tiered-cartesian") {
+        return gaia_tiered::run_tiered_cartesian_live_probe(&data_root);
+    }
+
     if args.iter().any(|a| a == "--verify-alignment") {
         let target_id = args
             .iter()
@@ -118,6 +123,7 @@ USAGE:
     roman-star-map --3d                           Launch directly into 3D Gaia Star Map mode
     roman-star-map --download-gaia3d              Pre-download real Gaia DR3 3D catalogs (All-Sky, Local, M7)
     roman-star-map --verify-hpx-cartesian         Verify Step 1+2 HEALPix L1 cache vs legacy Cartesian bit-exactness
+    roman-star-map --probe-tiered-cartesian       Live ESA probe of Option-A tiered M_G Cartesian octree (T0..T5)
     roman-star-map --download [all|pillars|hubble|<id>] [--tier preview|highres|ultrares]
                                                   Download official STScI/ESA JPEGs & build local tile pyramids
     roman-star-map --verify-alignment [<id>]      Render an offscreen WCS alignment verification composite PNG

@@ -1,4 +1,8 @@
 use crate::constellations::{all_constellations, Constellation};
+use crate::gaia_tiered::{
+    fetch_tiered_cartesian_job, tier_spec, TieredCellKey, TieredFetchJob, TieredFetchMsg,
+    NUM_TIERS, TIERED_MAX_G, TIERED_MIN_G,
+};
 use crate::wcs::{galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, vec_to_radec_deg, Vec3};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -33,18 +37,25 @@ pub const LAYER_CELL: u8 = 4;
 
 /// 3D spatial voxel grid constants for lazy on-demand Gaia DR3 streaming.
 pub const CELL_SIZE_PC: f64 = 40.0;
+#[allow(dead_code)]
 pub const CELL_HALF_PC: f64 = CELL_SIZE_PC * 0.5;
+#[allow(dead_code)]
 pub const CELL_CIRCUMRADIUS_PC: f64 = 34.64101615137755; // 20 * sqrt(3)
 pub const CELL_MIN_CENTER_DIST_PC: f64 = 68.0;
 /// Outer ceiling for 3D Gaia voxel streaming (reaches past the Galactic Center at 8,178 pc!).
 pub const CELL_MAX_CENTER_DIST_PC: f64 = 10_000.0;
 /// Outer radius of the one-shot all-sky spherical parallax shell 1 (`66.7–220 pc`, zero sky-cone waste).
+#[allow(dead_code)]
 pub const INNER_SHELL_MAX_PC: f64 = 220.0;
 /// Outer radius of spherical parallax shell 2 (`d_far ∈ (220, 295] pc`, queried over `150–295.4 pc` so
 /// every straddling 40 pc cube's inner corner `d_near >= 220 - 40*sqrt(3) = 150.7 pc` is 100% enclosed!).
+#[allow(dead_code)]
 pub const MID_SHELL_MAX_PC: f64 = 295.0;
+#[allow(dead_code)]
 pub const MID_SHELL_MIN_PLX: f64 = 3.385; // 1000 / 295.4 pc
+#[allow(dead_code)]
 pub const MID_SHELL_MAX_PLX: f64 = 6.670; // 1000 / 149.9 pc
+#[allow(dead_code)]
 pub const MID_SHELL_MAX_G: f32 = 13.88; // M_G <= 6.5 at 295.4 pc is 13.85 < 13.88
 
 /// Exact 3D Galactic Cartesian voxel `(ix, iy, iz)` of side `CELL_SIZE_PC` (40 pc).
@@ -106,6 +117,7 @@ impl CellKey {
         x >= x0 && x < x1 && y >= y0 && y < y1 && z >= z0 && z < z1
     }
 
+    #[allow(dead_code)]
     pub fn dataset_key(self) -> String {
         format!("cell_{}_{}_{}", self.ix, self.iy, self.iz)
     }
@@ -114,6 +126,7 @@ impl CellKey {
         format!("cells/c40_{}_{}_{}.bin", self.ix, self.iy, self.iz)
     }
 
+    #[allow(dead_code)]
     pub fn from_cache_filename(name: &str) -> Option<Self> {
         let stem = name.strip_prefix("c40_")?.strip_suffix(".bin")?;
         let mut parts = stem.split('_');
@@ -213,6 +226,7 @@ impl CellKey {
 /// (`span = 0` → all-sky 67–220 pc spherical parallax shell; `1` → 40 pc / 1 cell; `2` → 80 pc / 8 cells;
 /// `4` → 160 pc / 64 cells; `8` → 320 pc / 512 cells).
 /// Fetches an entire subtree in a single ESA Gaia TAP query and persists all leaf `c40_*.bin` files to disk!
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BatchKey {
     pub bx: i32,
@@ -221,6 +235,7 @@ pub struct BatchKey {
     pub span: i32,
 }
 
+#[allow(dead_code)]
 impl BatchKey {
     /// Special sentinel batch representing the one-shot all-sky `66.7–220 pc` spherical parallax shell.
     #[inline]
@@ -528,6 +543,7 @@ impl BatchKey {
     }
 }
 
+#[allow(dead_code)]
 enum BatchOutcome {
     /// Successfully fetched, partitioned into all leaf `CellKey` buckets, and persisted to `cells/c40_*.bin`.
     /// Main thread registers these keys in `known_disk_cells` and streams only visible leaves into RAM!
@@ -536,6 +552,7 @@ enum BatchOutcome {
     TruncatedNeedsSplit,
 }
 
+#[allow(dead_code)]
 struct BatchFetchMsg {
     batch: BatchKey,
     result: Result<BatchOutcome, String>,
@@ -554,6 +571,7 @@ pub(crate) fn format_cell_tap_sql(q: &CellTapQuery, max_rows: usize) -> String {
 /// Fetch either the one-shot all-sky `66.7–220 pc` spherical parallax shell OR an octree super-block
 /// (`1×1×1`, `2×2×2`, `4×4×4`, or `8×8×8` of 40 pc voxels) in a SINGLE ESA Gaia TAP query,
 /// detect `TOP N` truncation losslessly, partition into exact 40 pc leaf cells, and persist all leaves to disk.
+#[allow(dead_code)]
 fn fetch_spatial_batch(cache_dir: &Path, batch: BatchKey) -> Result<BatchOutcome> {
     if batch.is_inner_shell() {
         let client = reqwest::blocking::Client::builder()
@@ -2465,26 +2483,26 @@ pub struct Gaia3DState {
     pub initialized: bool,
     bright_patch_requested: bool,
 
-    // Lazy in-app 3D octree-subtree batch streamer (up to 4 concurrent ESA TAP workers + permanent leaf cache)
+    // Scale-invariant M_G Tiered Cartesian Octree streamer (T0..T5: 640..20 pc cubes, 1.5 mag steps)
     pub offline_mode: bool,
     last_cam_sig: (f64, f64, f64, f64, f64, f64),
     last_cam_move_time: f64,
-    pub cell_queue: Vec<CellKey>,
-    /// Unloaded visible 40 pc blocks in the current viewport (`(cell, is_currently_fetching)`), updated every frame!
-    pub unloaded_visible_cells: Vec<(CellKey, bool)>,
-    pub batches_in_flight: HashSet<BatchKey>,
+    pub cell_queue: Vec<TieredCellKey>,
+    /// Unloaded visible tiered cubes in the current viewport (`(cell, is_currently_fetching)`), updated every frame!
+    pub unloaded_visible_cells: Vec<(TieredCellKey, bool)>,
+    pub tiered_jobs_in_flight: HashSet<TieredFetchJob>,
     last_cell_launch_time: f64,
-    batch_failed_until: HashMap<BatchKey, f64>,
-    truncated_batches: HashSet<BatchKey>,
-    cached_empty_cells: HashSet<CellKey>,
-    /// In-memory index of `data/gaia3d/cells/c40_*.bin` files on disk (O(1) lookup, zero per-frame syscalls).
-    known_disk_cells: HashSet<CellKey>,
-    pub inner_shell_done: bool,
-    pub mid_shell_done: bool,
+    tiered_failed_until: HashMap<TieredFetchJob, f64>,
+    cached_empty_cells: HashSet<TieredCellKey>,
+    /// In-memory index of `data/gaia3d/tiered_cells/t{tier}_{ix}_{iy}_{iz}.bin` files on disk (O(1) lookup).
+    known_disk_cells: HashSet<TieredCellKey>,
+    pub tiered_loaded_per_tier: [usize; NUM_TIERS as usize],
     pub cells_loaded_count: usize,
     pub cells_net_fetched: usize,
     pub cells_disk_hits: usize,
     pub batches_net_fetched: usize,
+    pub tiered_raw_rows_downloaded: usize,
+    pub tiered_kept_rows: usize,
 
     pub last_stats: Gaia3DFrameStats,
 
@@ -2494,15 +2512,15 @@ pub struct Gaia3DState {
     hdr_tex: Option<egui::TextureHandle>,
     tx: Sender<FetchResult>,
     rx: Receiver<FetchResult>,
-    batch_tx: Sender<BatchFetchMsg>,
-    batch_rx: Receiver<BatchFetchMsg>,
+    tiered_tx: Sender<TieredFetchMsg>,
+    tiered_rx: Receiver<TieredFetchMsg>,
     egui_ctx: Option<egui::Context>,
 }
 
 impl Gaia3DState {
     pub fn new(data_root: &Path, egui_ctx: Option<egui::Context>) -> Self {
         let (tx, rx) = unbounded();
-        let (batch_tx, batch_rx) = unbounded();
+        let (tiered_tx, tiered_rx) = unbounded();
         let landmarks = all_3d_landmarks();
         let constellations = all_constellations();
         let sun_idx = landmarks.iter().position(|l| l.id == "solar_system");
@@ -2511,18 +2529,15 @@ impl Gaia3DState {
 
         let cache_dir = data_root.join("gaia3d");
         let mut known_disk_cells = HashSet::new();
-        if let Ok(entries) = fs::read_dir(cache_dir.join("cells")) {
+        if let Ok(entries) = fs::read_dir(cache_dir.join("tiered_cells")) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
-                    if let Some(ck) = CellKey::from_cache_filename(name) {
+                    if let Some(ck) = TieredCellKey::from_cache_filename(name) {
                         known_disk_cells.insert(ck);
                     }
                 }
             }
         }
-
-        let inner_shell_done = cache_dir.join("cells").join(".inner_shell_220.done").exists();
-        let mid_shell_done = cache_dir.join("cells").join(".mid_shell_295.done").exists();
 
         let mut s = Self {
             cache_dir,
@@ -2546,18 +2561,18 @@ impl Gaia3DState {
             last_cam_move_time: -10.0,
             cell_queue: Vec::new(),
             unloaded_visible_cells: Vec::new(),
-            batches_in_flight: HashSet::new(),
+            tiered_jobs_in_flight: HashSet::new(),
             last_cell_launch_time: -10.0,
-            batch_failed_until: HashMap::new(),
-            truncated_batches: HashSet::new(),
+            tiered_failed_until: HashMap::new(),
             cached_empty_cells: HashSet::new(),
             known_disk_cells,
-            inner_shell_done,
-            mid_shell_done,
+            tiered_loaded_per_tier: [0; NUM_TIERS as usize],
             cells_loaded_count: 0,
             cells_net_fetched: 0,
             cells_disk_hits: 0,
             batches_net_fetched: 0,
+            tiered_raw_rows_downloaded: 0,
+            tiered_kept_rows: 0,
             last_stats: Gaia3DFrameStats::default(),
             star_sprite: None,
             hdr_buf: Vec::new(),
@@ -2565,8 +2580,8 @@ impl Gaia3DState {
             hdr_tex: None,
             tx,
             rx,
-            batch_tx,
-            batch_rx,
+            tiered_tx,
+            tiered_rx,
             egui_ctx,
         };
         s.rebuild_flat_stars();
@@ -2598,133 +2613,30 @@ impl Gaia3DState {
 
     pub fn retry_failed(&mut self) {
         self.failed_messages.clear();
-        self.batch_failed_until.clear();
+        self.tiered_failed_until.clear();
         self.initialized = false;
         self.ensure_default_loaded();
     }
 
-    /// Total 40 pc voxels permanently cached on disk in `data/gaia3d/cells/`.
+    /// Total tiered M_G cubes permanently cached on disk in `data/gaia3d/tiered_cells/`.
     pub fn disk_cached_cells_count(&self) -> usize {
         self.known_disk_cells.len()
     }
 
-    /// Manually trigger the one-shot all-sky `66.7–220 pc` spherical parallax shell download.
-    pub fn request_inner_shell(&mut self) {
-        if self.offline_mode {
-            return;
-        }
-        let shell = BatchKey::inner_shell();
-        if !self.batches_in_flight.contains(&shell) {
-            self.launch_spatial_batch(shell);
-        }
+    /// Active tiered fetch jobs currently running in the background.
+    pub fn active_tiered_jobs_count(&self) -> usize {
+        self.tiered_jobs_in_flight.len()
     }
 
-    /// Manually trigger the one-shot all-sky `220–295 pc` spherical parallax shell download.
-    pub fn request_mid_shell(&mut self) {
-        if self.offline_mode {
-            return;
-        }
-        let shell = BatchKey::mid_shell();
-        if !self.batches_in_flight.contains(&shell) {
-            self.launch_spatial_batch(shell);
-        }
-    }
-
-    /// Total number of 40 pc leaf cells currently being fetched across all in-flight octree batches.
+    /// Total tiered cubes covered by all in-flight jobs (1 per SingleCell, 8 per OriginOctant).
     pub fn in_flight_leaf_cells(&self) -> usize {
-        self.batches_in_flight.iter().map(|b| b.leaf_count()).sum()
-    }
-
-    /// Choose the largest valid batch enclosing `cell`:
-    /// 1) One-shot all-sky `66.7–220 pc` spherical parallax shell (zero sky-cone waste for inner space!)
-    /// 2) One-shot all-sky `220–295 pc` spherical parallax shell (queried 150–295.4 pc so boundary cubes are 100% intact!)
-    /// 3) Octree super-blocks `8×8×8` (512 cells) → `4×4×4` (64) → `2×2×2` (8) → `1×1×1` (1).
-    fn choose_batch_for_cell(&self, cell: CellKey, now: f64) -> Option<BatchKey> {
-        // 1. Inner spherical shell (66.7–220 pc): fills all ~494 inner voxels in ONE cone-free ESA query!
-        if !self.inner_shell_done && BatchKey::cell_fits_inner_shell(cell) {
-            let shell = BatchKey::inner_shell();
-            let shell_ok = !self.truncated_batches.contains(&shell)
-                && !self.batch_failed_until.get(&shell).is_some_and(|&u| now < u)
-                && !self.batches_in_flight.iter().any(|&inf| inf.overlaps(shell));
-            if shell_ok {
-                let mut uncached_inner = 0usize;
-                for c in BatchKey::inner_shell_cells() {
-                    if !self.cached_empty_cells.contains(&c)
-                        && !self.datasets.contains_key(&c.dataset_key())
-                        && !self.known_disk_cells.contains(&c)
-                    {
-                        uncached_inner += 1;
-                        if uncached_inner >= 4 {
-                            return Some(shell);
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Mid spherical shell (220 < d_far <= 295 pc): fills all ~650 middle voxels (including M7!) in 1 query!
-        if !self.mid_shell_done && BatchKey::cell_fits_mid_shell(cell) {
-            let shell = BatchKey::mid_shell();
-            let shell_ok = !self.truncated_batches.contains(&shell)
-                && !self.batch_failed_until.get(&shell).is_some_and(|&u| now < u)
-                && !self.batches_in_flight.iter().any(|&inf| inf.overlaps(shell));
-            if shell_ok {
-                let mut uncached_mid = 0usize;
-                for c in BatchKey::mid_shell_cells() {
-                    if !self.cached_empty_cells.contains(&c)
-                        && !self.datasets.contains_key(&c.dataset_key())
-                        && !self.known_disk_cells.contains(&c)
-                    {
-                        uncached_mid += 1;
-                        if uncached_mid >= 12 {
-                            return Some(shell);
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Outer octree super-blocks (8x8x8 = 512 cells down to 1x1x1)
-        for &span in &[8_i32, 4, 2, 1] {
-            let b = BatchKey::enclosing(cell, span);
-            if b.tap_bounding_query().is_none() {
-                continue;
-            }
-            if self.truncated_batches.contains(&b) {
-                continue;
-            }
-            if self.batch_failed_until.get(&b).is_some_and(|&u| now < u) {
-                continue;
-            }
-            if self.batches_in_flight.iter().any(|&inf| inf.overlaps(b)) {
-                continue;
-            }
-            if span > 1 {
-                let min_uncached = match span {
-                    8 => 24,
-                    4 => 6,
-                    _ => 2,
-                };
-                let mut uncached = 0usize;
-                for child in b.child_cells() {
-                    if self.cached_empty_cells.contains(&child)
-                        || self.datasets.contains_key(&child.dataset_key())
-                        || self.known_disk_cells.contains(&child)
-                    {
-                        continue;
-                    }
-                    uncached += 1;
-                    if uncached >= min_uncached {
-                        break;
-                    }
-                }
-                if uncached < min_uncached {
-                    continue;
-                }
-            }
-            return Some(b);
-        }
-        None
+        self.tiered_jobs_in_flight
+            .iter()
+            .map(|j| match j {
+                TieredFetchJob::SingleCell(_) => 1,
+                TieredFetchJob::OriginOctant(_) => 8,
+            })
+            .sum()
     }
 
     pub fn set_offline_mode(&mut self, offline: bool) {
@@ -2734,42 +2646,27 @@ impl Gaia3DState {
         }
     }
 
-    fn launch_spatial_batch(&mut self, batch: BatchKey) {
+    fn launch_tiered_job(&mut self, job: TieredFetchJob) {
         if self.offline_mode {
             return;
         }
-        self.batches_in_flight.insert(batch);
-        self.failed_messages.remove(&batch.display_label());
+        self.tiered_jobs_in_flight.insert(job);
+        self.failed_messages.remove(&job.display_label());
         let cache_dir = self.cache_dir.clone();
-        let tx = self.batch_tx.clone();
+        let tx = self.tiered_tx.clone();
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let res = fetch_spatial_batch(&cache_dir, batch).map_err(|e| e.to_string());
-            let _ = tx.send(BatchFetchMsg { batch, result: res });
+            let res = fetch_tiered_cartesian_job(&cache_dir, job).map_err(|e| e.to_string());
+            let _ = tx.send(TieredFetchMsg { job, result: res });
             if let Some(c) = ctx {
                 c.request_repaint();
             }
         });
     }
 
-    /// Shared continuous spherical streaming/placeholder bubble parameters: `(r_eye, r_pivot, pivot_weight)`.
-    /// Both `update_visible_cell_streaming` and `draw_unloaded_block_placeholders` use this exact envelope
-    /// so every individual `?` fades smoothly to 0 alpha BEFORE its cube can ever exit the candidate set!
-    pub fn streaming_bubble_radii(&self) -> (f64, f64, f64) {
-        let r_eye = 115.0_f64;
-        // Smooth C1 ramp from 1.0 (dist <= 260 pc) down to 0.0 (dist >= 360 pc): no cliff at 320 pc!
-        let t_piv = ((360.0 - self.camera.distance) / (360.0 - 260.0)).clamp(0.0, 1.0);
-        let pivot_weight = t_piv * t_piv * (3.0 - 2.0 * t_piv);
-        let r_pivot = if self.settings.use_focus_cutoff {
-            (self.settings.focus_radius_pc as f64 + CELL_HALF_PC).min(125.0)
-        } else {
-            (self.camera.distance * 0.65).clamp(55.0, 125.0)
-        };
-        (r_eye, r_pivot, pivot_weight)
-    }
-
-    /// Track unloaded visible 40 pc voxels every frame (for honest `?` placeholders), load
-    /// disk-cached voxels immediately, and politely stream uncached octree batches when online.
+    /// Track unloaded visible tiered M_G cubes every frame (using exact inverse-square physics
+    /// `M_lo(tier) + 5*log10(d_cam_near) - 5 <= vis_lim` with ZERO arbitrary distance bubble!),
+    /// load disk-cached cubes immediately, and politely stream uncached cubes when online.
     pub fn update_visible_cell_streaming(&mut self, rect: egui::Rect, now: f64) {
         if !self.initialized {
             self.cell_queue.clear();
@@ -2808,37 +2705,12 @@ impl Gaia3DState {
         let pivot = self.camera.target;
 
         // Candidate magnitude gate is strictly MORE generous than per-glyph fade-to-zero (`+0.35` / `+0.60`),
-        // guaranteeing every `?` has already faded strictly to alpha=0 before its cube leaves the candidate set!
+        // guaranteeing every `?` / cube fades strictly to alpha=0 before exiting the candidate set!
         let vis_lim: f64 = if self.settings.realistic_photometry {
             self.settings.limiting_mag() as f64 + 0.50
         } else {
             self.settings.viz_mag_limit as f64 + 0.70
         };
-
-        let (r_eye, r_pivot, pivot_weight) = self.streaming_bubble_radii();
-
-        // Gather integer grid boxes strictly enclosing the smooth spherical bubbles (+ CELL_CIRCUMRADIUS_PC margin)
-        let mut candidates: HashSet<CellKey> = HashSet::new();
-        let mut add_box = |center: Vec3, radius_pc: f64| {
-            let ix0 = ((center.x - radius_pc) / CELL_SIZE_PC).floor() as i32;
-            let ix1 = ((center.x + radius_pc) / CELL_SIZE_PC).floor() as i32;
-            let iy0 = ((center.y - radius_pc) / CELL_SIZE_PC).floor() as i32;
-            let iy1 = ((center.y + radius_pc) / CELL_SIZE_PC).floor() as i32;
-            let iz0 = ((center.z - radius_pc) / CELL_SIZE_PC).floor() as i32;
-            let iz1 = ((center.z + radius_pc) / CELL_SIZE_PC).floor() as i32;
-            for ix in ix0..=ix1 {
-                for iy in iy0..=iy1 {
-                    for iz in iz0..=iz1 {
-                        candidates.insert(CellKey { ix, iy, iz });
-                    }
-                }
-            }
-        };
-
-        add_box(eye, r_eye + CELL_CIRCUMRADIUS_PC);
-        if pivot_weight > 0.001 {
-            add_box(pivot, r_pivot + CELL_CIRCUMRADIUS_PC);
-        }
 
         let (min_d, max_d) = if self.settings.use_dist_cutoff {
             (
@@ -2846,68 +2718,128 @@ impl Gaia3DState {
                 self.settings.max_dist_pc as f64,
             )
         } else {
-            (0.0, CELL_MAX_CENTER_DIST_PC + 500.0)
+            (0.0, CELL_MAX_CENTER_DIST_PC + 700.0)
         };
+        let use_focus = self.settings.use_focus_cutoff;
         let focus_r = self.settings.focus_radius_pc as f64;
 
-        let mut ranked: Vec<(f64, CellKey, bool)> = Vec::new();
-        for cell in candidates {
-            if self.cached_empty_cells.contains(&cell) {
-                continue;
-            }
-            let key = cell.dataset_key();
-            if self.datasets.contains_key(&key) {
-                continue;
-            }
-            let Some(q) = cell.tap_bounding_query() else {
-                continue;
+        let mut ranked: Vec<(f64, TieredCellKey, bool)> = Vec::new();
+
+        for tier in 0..NUM_TIERS {
+            let spec = tier_spec(tier);
+            let size = spec.size_pc;
+            let circum_r = size * 0.866_025_403_784_438_6;
+
+            // Exact physics visibility radius from camera eye for this tier's brightest star M_lo!
+            let phys_r = match spec.mg_lo {
+                Some(m_lo) => 10.0_f64.powf((vis_lim - m_lo + 5.0) / 5.0),
+                None => CELL_MAX_CENTER_DIST_PC,
             };
-            if q.d_far_pc < min_d || q.d_near_pc > max_d {
-                continue;
-            }
-            let center = cell.center_pc();
-            if self.settings.use_focus_cutoff
-                && center.sub(pivot).norm() > focus_r + CELL_CIRCUMRADIUS_PC
-            {
-                continue;
-            }
-            let d_eye = center.sub(eye).norm();
-            let d_pivot = center.sub(pivot).norm();
-            // Exact spherical enclosure check (no axis-aligned box pop!)
-            let in_eye_sphere = d_eye <= r_eye + CELL_CIRCUMRADIUS_PC;
-            let in_pivot_sphere = pivot_weight > 0.001 && d_pivot <= r_pivot + CELL_CIRCUMRADIUS_PC;
-            if !in_eye_sphere && !in_pivot_sphere {
-                continue;
-            }
-            if !view.sphere_in_frustum(center, CELL_CIRCUMRADIUS_PC) {
+            // Scale-invariant per-frame box cap (`12*L`, or `14*L` for Tier 0 = 8,960 pc past Sgr A*)
+            // keeps enumeration < 0.4 ms/frame even at extreme exposures (m_lim = 13.5).
+            let max_scan_r = if tier == 0 { 14.0 * size } else { 12.0 * size };
+            let r_eye_tier = phys_r.min(max_scan_r);
+            if r_eye_tier < 0.05 {
                 continue;
             }
 
-            let d_sun = center.norm().max(1.0);
-            let d_cam_min = (d_eye - CELL_CIRCUMRADIUS_PC).max(1.0);
-            let m_allsky_from_cam = 8.2 + 5.0 * (d_cam_min / d_sun).log10();
-            if m_allsky_from_cam >= vis_lim {
+            // Compute tight axis-aligned index bounds intersecting:
+            //   1) camera physics sphere (eye ± (r_eye_tier + size)),
+            //   2) tier valid Sun-distance sphere (±spec.max_sun_dist_pc),
+            //   3) optional Sun-distance cutoff (±max_d) & optional focus sphere (pivot ± focus_r).
+            let mut bx0 = (eye.x - r_eye_tier - size).max(-spec.max_sun_dist_pc);
+            let mut bx1 = (eye.x + r_eye_tier + size).min(spec.max_sun_dist_pc);
+            let mut by0 = (eye.y - r_eye_tier - size).max(-spec.max_sun_dist_pc);
+            let mut by1 = (eye.y + r_eye_tier + size).min(spec.max_sun_dist_pc);
+            let mut bz0 = (eye.z - r_eye_tier - size).max(-spec.max_sun_dist_pc);
+            let mut bz1 = (eye.z + r_eye_tier + size).min(spec.max_sun_dist_pc);
+            if self.settings.use_dist_cutoff {
+                bx0 = bx0.max(-max_d);
+                bx1 = bx1.min(max_d);
+                by0 = by0.max(-max_d);
+                by1 = by1.min(max_d);
+                bz0 = bz0.max(-max_d);
+                bz1 = bz1.min(max_d);
+            }
+            if use_focus {
+                bx0 = bx0.max(pivot.x - focus_r);
+                bx1 = bx1.min(pivot.x + focus_r);
+                by0 = by0.max(pivot.y - focus_r);
+                by1 = by1.min(pivot.y + focus_r);
+                bz0 = bz0.max(pivot.z - focus_r);
+                bz1 = bz1.min(pivot.z + focus_r);
+            }
+            if bx0 > bx1 || by0 > by1 || bz0 > bz1 {
                 continue;
             }
 
-            let in_flight = self.batches_in_flight.iter().any(|&b| b.contains_cell(cell));
-            let rel = center.sub(eye);
-            let fwd_cos = if d_eye > 1e-3 {
-                rel.dot(view.forward) / d_eye
-            } else {
-                1.0
-            };
-            let center_penalty = (1.0 - fwd_cos.clamp(0.0, 1.0)) * 80.0;
-            let score = d_pivot.min(d_eye) + center_penalty;
-            ranked.push((score, cell, in_flight));
+            let ix0 = (bx0 / size).floor() as i32;
+            let ix1 = (bx1 / size).floor() as i32;
+            let iy0 = (by0 / size).floor() as i32;
+            let iy1 = (by1 / size).floor() as i32;
+            let iz0 = (bz0 / size).floor() as i32;
+            let iz1 = (bz1 / size).floor() as i32;
+
+            for ix in ix0..=ix1 {
+                for iy in iy0..=iy1 {
+                    for iz in iz0..=iz1 {
+                        let cell = TieredCellKey { tier, ix, iy, iz };
+                        if self.cached_empty_cells.contains(&cell) {
+                            continue;
+                        }
+                        if self.datasets.contains_key(&cell.dataset_key()) {
+                            continue;
+                        }
+                        let Some(q) = cell.tap_bounding_query() else {
+                            continue;
+                        };
+                        if q.d_far_pc < min_d || q.d_near_pc > max_d {
+                            continue;
+                        }
+                        if use_focus && cell.min_dist_to_point(pivot) > focus_r {
+                            continue;
+                        }
+                        let d_cam_near = cell.min_dist_to_point(eye);
+                        if d_cam_near > r_eye_tier {
+                            continue;
+                        }
+                        let center = cell.center_pc();
+                        if !view.sphere_in_frustum(center, circum_r) {
+                            continue;
+                        }
+
+                        // Exact physics brightness gate combining M_lo(tier) AND G >= 8.2!
+                        let m_brightest = cell.brightest_possible_app_mag_from(eye);
+                        if m_brightest >= vis_lim {
+                            continue;
+                        }
+
+                        let in_flight = self
+                            .tiered_jobs_in_flight
+                            .iter()
+                            .any(|&j| j.contains_cell(cell));
+                        let rel = center.sub(eye);
+                        let d_eye = rel.norm();
+                        let fwd_cos = if d_eye > 1e-3 {
+                            rel.dot(view.forward) / d_eye
+                        } else {
+                            1.0
+                        };
+                        // Perceptual priority: brightest missing stars near screen center load first!
+                        let center_penalty = (1.0 - fwd_cos.clamp(0.0, 1.0)) * 1.2;
+                        let score = m_brightest + center_penalty;
+                        ranked.push((score, cell, in_flight));
+                    }
+                }
+            }
         }
 
         ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-        // 1) Immediately load any disk-cached visible cells (works offline too! zero syscalls via known_disk_cells)
+        // 1) Immediately load any disk-cached visible cubes (works offline too! zero syscalls via known_disk_cells)
         let mut disk_loaded = 0usize;
-        let mut net_needed: Vec<CellKey> = Vec::new();
-        let mut unloaded_vis: Vec<(CellKey, bool)> = Vec::new();
+        let mut net_needed: Vec<TieredCellKey> = Vec::new();
+        let mut unloaded_vis: Vec<(TieredCellKey, bool)> = Vec::new();
         for &(_, cell, in_flight) in &ranked {
             if self.known_disk_cells.contains(&cell) {
                 if disk_loaded < 32 {
@@ -2916,6 +2848,7 @@ impl Gaia3DState {
                         Ok(stars) => {
                             self.cells_disk_hits += 1;
                             self.cells_loaded_count += 1;
+                            self.tiered_loaded_per_tier[cell.tier as usize] += 1;
                             if stars.is_empty() {
                                 self.cached_empty_cells.insert(cell);
                             } else {
@@ -2932,7 +2865,6 @@ impl Gaia3DState {
                         }
                     }
                 } else {
-                    // Still waiting for next frame's disk-read batch; mark as in-flight cyan briefly
                     unloaded_vis.push((cell, true));
                 }
             } else {
@@ -2959,26 +2891,31 @@ impl Gaia3DState {
 
         self.cell_queue = net_needed;
 
-        // 2) Polite concurrent octree-batch TAP fetch: wait >= 0.35s idle, up to 4 in-flight batches, 0.30s stagger
-        const MAX_CONCURRENT_BATCHES: usize = 4;
-        if !self.cell_queue.is_empty() && self.batches_in_flight.len() < MAX_CONCURRENT_BATCHES {
+        // 2) Polite concurrent ESA TAP fetch: wait >= 0.35s idle, up to 4 in-flight jobs, 0.30s stagger
+        const MAX_CONCURRENT_JOBS: usize = 4;
+        if !self.cell_queue.is_empty() && self.tiered_jobs_in_flight.len() < MAX_CONCURRENT_JOBS {
             if idle_s >= 0.35 && (now - self.last_cell_launch_time) >= 0.30 {
-                let chosen = self
-                    .cell_queue
-                    .iter()
-                    .find_map(|&cell| self.choose_batch_for_cell(cell, now));
-                if let Some(batch) = chosen {
+                let chosen = self.cell_queue.iter().find_map(|&cell| {
+                    let job = TieredFetchJob::for_cell(cell);
+                    if self.tiered_jobs_in_flight.contains(&job) {
+                        return None;
+                    }
+                    if self.tiered_failed_until.get(&job).is_some_and(|&u| now < u) {
+                        return None;
+                    }
+                    Some(job)
+                });
+                if let Some(job) = chosen {
                     self.last_cell_launch_time = now;
-                    self.launch_spatial_batch(batch);
-                    self.cell_queue.retain(|&c| !batch.contains_cell(c));
-                    // Immediately tint covered placeholders cyan
+                    self.launch_tiered_job(job);
+                    self.cell_queue.retain(|&c| !job.contains_cell(c));
                     for (c, inf) in &mut self.unloaded_visible_cells {
-                        if batch.contains_cell(*c) {
+                        if job.contains_cell(*c) {
                             *inf = true;
                         }
                     }
                     if !self.cell_queue.is_empty()
-                        && self.batches_in_flight.len() < MAX_CONCURRENT_BATCHES
+                        && self.tiered_jobs_in_flight.len() < MAX_CONCURRENT_JOBS
                     {
                         if let Some(ctx) = &self.egui_ctx {
                             ctx.request_repaint_after(Duration::from_millis(320));
@@ -3047,38 +2984,26 @@ impl Gaia3DState {
                 }
             }
         }
-        while let Ok(msg) = self.batch_rx.try_recv() {
-            self.batches_in_flight.remove(&msg.batch);
-            let lbl = msg.batch.display_label();
+        while let Ok(msg) = self.tiered_rx.try_recv() {
+            self.tiered_jobs_in_flight.remove(&msg.job);
+            let lbl = msg.job.display_label();
             match msg.result {
-                Ok(BatchOutcome::TruncatedNeedsSplit) => {
-                    // Dense region hit TOP N: mark batch so next frame subdivides cleanly to span/2!
-                    self.truncated_batches.insert(msg.batch);
-                    self.failed_messages.remove(&lbl);
-                    if let Some(ctx) = &self.egui_ctx {
-                        ctx.request_repaint();
-                    }
-                }
-                Ok(BatchOutcome::PopulatedDiskCells(cells)) => {
+                Ok((cells, raw_rows, kept)) => {
                     self.failed_messages.remove(&lbl);
                     self.batches_net_fetched += 1;
-                    if msg.batch.is_inner_shell() {
-                        self.inner_shell_done = true;
-                    } else if msg.batch.is_mid_shell() {
-                        self.mid_shell_done = true;
-                    }
+                    self.tiered_raw_rows_downloaded += raw_rows;
+                    self.tiered_kept_rows += kept;
                     for cell in cells {
                         if self.known_disk_cells.insert(cell) {
                             self.cells_net_fetched += 1;
                         }
                     }
-                    // Immediately trigger next frame so visible cells from this batch load straight from disk!
                     if let Some(ctx) = &self.egui_ctx {
                         ctx.request_repaint();
                     }
                 }
                 Err(e) => {
-                    self.batch_failed_until.insert(msg.batch, now + 45.0);
+                    self.tiered_failed_until.insert(msg.job, now + 45.0);
                     self.failed_messages.insert(lbl.clone(), format!("{}: {}", lbl, e));
                 }
             }
@@ -3107,11 +3032,11 @@ impl Gaia3DState {
             }
         }
 
-        // 2. Lazily streamed 40 pc 3D spatial cells (`cell_*`, d > 66.7 pc, G >= 8.2)
+        // 2. Lazily streamed Tiered M_G Cartesian cubes (`tcell_*`) and any legacy `cell_*` test datasets
         let mut cell_keys: Vec<&String> = self
             .datasets
             .keys()
-            .filter(|k| k.starts_with("cell_"))
+            .filter(|k| k.starts_with("tcell_") || k.starts_with("cell_"))
             .collect();
         cell_keys.sort();
         for k in cell_keys {
@@ -4207,6 +4132,7 @@ fn hash_unit_f64(seed: u64) -> f64 {
     ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
+#[allow(dead_code)]
 #[inline]
 fn smoothstep_desc(outer: f64, inner: f64, x: f64) -> f64 {
     let t = ((outer - x) / (outer - inner).max(1e-6)).clamp(0.0, 1.0);
@@ -4238,27 +4164,27 @@ fn draw_unloaded_block_placeholders(
     }
 }
 
-/// Mode 1: Translucent 3D hatched/tinted cubes showing exact unloaded 40 pc voxel bounds.
+/// Mode 1: Translucent 3D hatched/tinted cubes showing exact unloaded tiered octree cube bounds
+/// (`640 / 320 / 160 / 80 / 40 / 20 pc` depending on the unloaded `M_G` tier!).
 fn draw_missing_translucent_cubes(
     painter: &egui::Painter,
     view: &View3D,
     state: &Gaia3DState,
-    pivot: Vec3,
+    _pivot: Vec3,
 ) {
-    const MAX_CUBES: usize = 140;
+    const MAX_CUBES: usize = 160;
     let settings = &state.settings;
     let opacity_mult = settings.missing_viz_opacity.clamp(0.1, 2.5);
-    let (r_eye, r_pivot, pivot_weight) = state.streaming_bubble_radii();
     let eye = view.eye;
     let realistic = settings.realistic_photometry;
     let vis_lim = if realistic {
-        settings.limiting_mag() + 0.35
+        settings.limiting_mag() as f64 + 0.35
     } else {
-        settings.viz_mag_limit + 0.6
+        settings.viz_mag_limit as f64 + 0.60
     };
 
     // Sort back-to-front so translucent faces alpha-blend cleanly
-    let mut ordered: Vec<(f64, CellKey, bool)> = state
+    let mut ordered: Vec<(f64, TieredCellKey, bool)> = state
         .unloaded_visible_cells
         .iter()
         .take(MAX_CUBES)
@@ -4282,22 +4208,10 @@ fn draw_missing_translucent_cubes(
         ([1, 3, 7, 5], [1.0, 0.0, 0.0]),  // +X
     ];
 
-    for (d_eye, cell, is_in_flight) in ordered {
-        let center = cell.center_pc();
-        let w_eye = smoothstep_desc(r_eye, r_eye * 0.58, d_eye);
-        let w_pivot = if pivot_weight > 0.001 {
-            pivot_weight * smoothstep_desc(r_pivot, r_pivot * 0.58, center.sub(pivot).norm())
-        } else {
-            0.0
-        };
-        let bubble_fade = w_eye.max(w_pivot) as f32;
-        if bubble_fade <= 0.01 {
-            continue;
-        }
-        let d_sun = center.norm().max(1.0) as f32;
-        let app_mag = 8.2 + 5.0 * ((d_eye as f32).max(1.0) / d_sun).log10();
-        let mag_fade = ((vis_lim - app_mag) / 2.4).clamp(0.0, 1.0);
-        let strength = (bubble_fade * mag_fade * opacity_mult).clamp(0.0, 1.4);
+    for (_d_eye, cell, is_in_flight) in ordered {
+        let m_brightest = cell.brightest_possible_app_mag_from(eye);
+        let mag_fade = ((vis_lim - m_brightest) / 2.2).clamp(0.0, 1.0) as f32;
+        let strength = (mag_fade * opacity_mult).clamp(0.0, 1.4);
         if strength <= 0.015 {
             continue;
         }
@@ -4382,9 +4296,9 @@ fn draw_missing_translucent_cubes(
     }
 }
 
-/// Modes 2 & 3: Deterministic 3D `?` glyphs (`only_visible_parts = false` fills the whole cube;
-/// `only_visible_parts = true` samples a finer 3×3×3 sub-grid and ONLY draws `?` at sub-voxels
-/// where a missing `G >= 8.2` star would actually exceed the active visibility limit!).
+/// Modes 2 & 3: Deterministic 3D `?` glyphs sampled in each unloaded tiered cube's TRUE `M_G` band!
+/// (`only_visible_parts = false` fills the cube broadly; `only_visible_parts = true` only draws `?`
+/// where a star from that tier's actual `[M_lo, M_hi)` band would exceed the active visibility limit!)
 fn draw_missing_question_marks(
     painter: &egui::Painter,
     view: &View3D,
@@ -4392,7 +4306,6 @@ fn draw_missing_question_marks(
     pivot: Vec3,
     only_visible_parts: bool,
 ) {
-    const WHOLE_DM_LEVELS: [f32; 6] = [0.15, 0.55, 0.95, 1.35, 1.80, 2.25];
     const MAX_GLYPHS: usize = 1800;
 
     let settings = &state.settings;
@@ -4405,8 +4318,6 @@ fn draw_missing_question_marks(
     let max_d = settings.max_dist_pc;
     let use_focus = settings.use_focus_cutoff;
     let focus_r2 = settings.focus_radius_pc * settings.focus_radius_pc;
-    let (r_eye, r_pivot, pivot_weight) = state.streaming_bubble_radii();
-    let eye = view.eye;
     let rect = view.rect.expand(12.0);
 
     let mut drawn = 0usize;
@@ -4414,16 +4325,19 @@ fn draw_missing_question_marks(
         if drawn >= MAX_GLYPHS {
             break;
         }
+        let spec = tier_spec(cell.tier);
+        let size = spec.size_pc;
         let ((x0, _), (y0, _), (z0, _)) = cell.bounds_pc();
         let base_seed = splitmix64(
             splitmix64(
-                splitmix64(cell.ix as i64 as u64)
-                    ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
+                splitmix64(
+                    splitmix64(cell.tier as u64)
+                        ^ (cell.ix as i64 as u64).wrapping_mul(0x517cc1b727220a95),
+                ) ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
             ) ^ (cell.iz as i64 as u64).wrapping_mul(0xbf58476d1ce4e5b9),
         );
 
-        // Pure uniform [0, 1)^3 Poisson points (no 3x3x3 lattice and no cube-edge dead-zone corridors!)
-        let sample_count = if only_visible_parts { 18usize } else { WHOLE_DM_LEVELS.len() };
+        let sample_count = if only_visible_parts { 14usize } else { 6usize };
         for k in 0..sample_count {
             if drawn >= MAX_GLYPHS {
                 break;
@@ -4432,22 +4346,18 @@ fn draw_missing_question_marks(
             let ux = hash_unit_f64(s.wrapping_add(0x9e3779b97f4a7c15));
             let uy = hash_unit_f64(s.wrapping_add(0xbf58476d1ce4e5b9));
             let uz = hash_unit_f64(s.wrapping_add(0x94d049bb133111eb));
-            let dm = if only_visible_parts {
-                // Sample missing-star offset past G=8.2 (skewed gently fainter like real star counts)
-                let u = hash_unit_f64(s.wrapping_add(0x2545f4914f6cdd1d)) as f32;
-                2.2 * u * u
-            } else {
-                WHOLE_DM_LEVELS[k]
-            };
-            let px64 = x0 + ux * CELL_SIZE_PC;
-            let py64 = y0 + uy * CELL_SIZE_PC;
-            let pz64 = z0 + uz * CELL_SIZE_PC;
+            let px64 = x0 + ux * size;
+            let py64 = y0 + uy * size;
+            let pz64 = z0 + uz * size;
             let px = px64 as f32;
             let py = py64 as f32;
             let pz = pz64 as f32;
 
             let d_sun = (px * px + py * py + pz * pz).sqrt();
-            if d_sun < 66.7 || (settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d)) {
+            if d_sun < spec.min_sun_dist_pc as f32
+                || d_sun > spec.max_sun_dist_pc as f32
+                || (settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d))
+            {
                 continue;
             }
             if use_focus {
@@ -4459,18 +4369,6 @@ fn draw_missing_question_marks(
                 }
             }
 
-            let p_vec = Vec3::new(px64, py64, pz64);
-            let w_eye = smoothstep_desc(r_eye, r_eye * 0.62, p_vec.sub(eye).norm());
-            let w_pivot = if pivot_weight > 0.001 {
-                pivot_weight * smoothstep_desc(r_pivot, r_pivot * 0.62, p_vec.sub(pivot).norm())
-            } else {
-                0.0
-            };
-            let bubble_fade = w_eye.max(w_pivot) as f32;
-            if bubble_fade <= 0.004 {
-                continue;
-            }
-
             let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
                 continue;
             };
@@ -4479,7 +4377,20 @@ fn draw_missing_question_marks(
                 continue;
             }
 
-            let app_mag = (8.2 + dm) + 5.0 * (cz.max(0.05) / d_sun).log10();
+            // Sample true absolute magnitude M_G inside this tier's valid band at `d_sun`!
+            let dm_sun = 5.0 * d_sun.max(0.1).log10() - 5.0;
+            let m_lo_from_g82 = TIERED_MIN_G - dm_sun;
+            let m_hi_from_g152 = TIERED_MAX_G - dm_sun;
+            let m_lo_eff = spec
+                .mg_lo
+                .map_or(m_lo_from_g82.max(-5.5), |lo| (lo as f32).max(m_lo_from_g82));
+            let m_hi_eff = (spec.mg_hi as f32).min(m_hi_from_g152);
+            if m_hi_eff <= m_lo_eff + 0.01 {
+                continue;
+            }
+            let u = hash_unit_f64(s.wrapping_add(0x2545f4914f6cdd1d)) as f32;
+            let sample_mg = m_lo_eff + (m_hi_eff - m_lo_eff) * u * u;
+            let app_mag = sample_mg + 5.0 * cz.max(0.05).log10() - 5.0;
 
             let (font_px, alpha_u8) = if only_visible_parts {
                 let cutoff = if realistic { m_lim } else { settings.viz_mag_limit };
@@ -4488,7 +4399,7 @@ fn draw_missing_question_marks(
                     continue;
                 }
                 let vis_ramp = (excess / 1.8).clamp(0.0, 1.0);
-                let a = ((1.0 - (-0.55 * excess).exp()) * vis_ramp * bubble_fade * opacity_mult * 195.0)
+                let a = ((1.0 - (-0.55 * excess).exp()) * vis_ramp * opacity_mult * 195.0)
                     .round()
                     .clamp(0.0, 225.0) as u8;
                 let px_sz = (6.8 + 1.15 * excess * size_mult.sqrt()).clamp(6.8, 15.0);
@@ -4498,7 +4409,7 @@ fn draw_missing_question_marks(
                 if excess <= 0.0 {
                     continue;
                 }
-                let a = ((1.0 - (-0.42 * excess).exp()) * bubble_fade * opacity_mult * 215.0)
+                let a = ((1.0 - (-0.42 * excess).exp()) * opacity_mult * 215.0)
                     .round()
                     .clamp(0.0, 225.0) as u8;
                 let px_sz = (7.5 + 1.35 * excess).clamp(7.5, 16.0);
@@ -4512,7 +4423,6 @@ fn draw_missing_question_marks(
                 let lum = ((viz_lim + 0.5) - app_mag).clamp(0.2, 13.5);
                 let a = (((0.18 + 0.085 * lum) * brightness).clamp(0.08, 0.85)
                     * vis_fade
-                    * bubble_fade
                     * opacity_mult
                     * 255.0)
                     .round()
@@ -4541,7 +4451,7 @@ fn draw_missing_question_marks(
     }
 }
 
-/// Mode 4: Soft volumetric "Fog of War" mist clouds (zero text clutter, single batched GPU mesh!).
+/// Mode 4: Soft volumetric "Fog of War" mist clouds scaled to each unloaded tier's cube size.
 fn draw_missing_fog_of_war(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -4556,27 +4466,35 @@ fn draw_missing_fog_of_war(
     let settings = &state.settings;
     let realistic = settings.realistic_photometry;
     let cutoff = if realistic {
-        settings.limiting_mag() + 0.35
+        settings.limiting_mag() as f64 + 0.35
     } else {
-        settings.viz_mag_limit + 0.6
+        settings.viz_mag_limit as f64 + 0.60
     };
     let opacity_mult = settings.missing_viz_opacity.clamp(0.1, 2.5);
     let min_d = settings.min_dist_pc;
     let max_d = settings.max_dist_pc;
     let use_focus = settings.use_focus_cutoff;
     let focus_r2 = settings.focus_radius_pc * settings.focus_radius_pc;
-    let (r_eye, r_pivot, pivot_weight) = state.streaming_bubble_radii();
     let eye = view.eye;
     let focal = view.focal_px as f32;
     let rect = view.rect.expand(160.0);
 
     let mut mesh = egui::Mesh::with_texture(sprite_id);
     for &(cell, is_in_flight) in state.unloaded_visible_cells.iter().take(MAX_CELLS) {
+        let spec = tier_spec(cell.tier);
+        let size = spec.size_pc;
+        let m_brightest = cell.brightest_possible_app_mag_from(eye);
+        let mag_fade = ((cutoff - m_brightest) / 2.4).clamp(0.0, 1.0) as f32;
+        if mag_fade <= 0.01 {
+            continue;
+        }
         let ((x0, _), (y0, _), (z0, _)) = cell.bounds_pc();
         let base_seed = splitmix64(
             splitmix64(
-                splitmix64(cell.ix as i64 as u64)
-                    ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
+                splitmix64(
+                    splitmix64(cell.tier as u64)
+                        ^ (cell.ix as i64 as u64).wrapping_mul(0x517cc1b727220a95),
+                ) ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
             ) ^ (cell.iz as i64 as u64).wrapping_mul(0xbf58476d1ce4e5b9),
         );
 
@@ -4585,15 +4503,18 @@ fn draw_missing_fog_of_war(
             let ux = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0x9e3779b97f4a7c15));
             let uy = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0xbf58476d1ce4e5b9));
             let uz = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0x94d049bb133111eb));
-            let px64 = x0 + ux * CELL_SIZE_PC;
-            let py64 = y0 + uy * CELL_SIZE_PC;
-            let pz64 = z0 + uz * CELL_SIZE_PC;
+            let px64 = x0 + ux * size;
+            let py64 = y0 + uy * size;
+            let pz64 = z0 + uz * size;
             let px = px64 as f32;
             let py = py64 as f32;
             let pz = pz64 as f32;
 
             let d_sun = (px * px + py * py + pz * pz).sqrt();
-            if d_sun < 66.7 || (settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d)) {
+            if d_sun < spec.min_sun_dist_pc as f32
+                || d_sun > spec.max_sun_dist_pc as f32
+                || (settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d))
+            {
                 continue;
             }
             if use_focus {
@@ -4605,18 +4526,6 @@ fn draw_missing_fog_of_war(
                 }
             }
 
-            let p_vec = Vec3::new(px64, py64, pz64);
-            let w_eye = smoothstep_desc(r_eye, r_eye * 0.58, p_vec.sub(eye).norm());
-            let w_pivot = if pivot_weight > 0.001 {
-                pivot_weight * smoothstep_desc(r_pivot, r_pivot * 0.58, p_vec.sub(pivot).norm())
-            } else {
-                0.0
-            };
-            let bubble_fade = w_eye.max(w_pivot) as f32;
-            if bubble_fade <= 0.005 {
-                continue;
-            }
-
             let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
                 continue;
             };
@@ -4624,16 +4533,10 @@ fn draw_missing_fog_of_war(
                 continue;
             }
 
-            let app_mag = 8.2 + 5.0 * (cz.max(0.05) / d_sun).log10();
-            let mag_fade = ((cutoff - app_mag) / 2.5).clamp(0.0, 1.0);
-            if mag_fade <= 0.01 {
-                continue;
-            }
-
-            let rad = (26.0 * focal / cz.max(5.0)).clamp(10.0, 150.0);
-            let alpha = (bubble_fade * mag_fade * opacity_mult * 36.0)
+            let rad = ((0.65 * size as f32) * focal / cz.max(5.0)).clamp(10.0, 150.0);
+            let alpha = (mag_fade * opacity_mult * 34.0)
                 .round()
-                .clamp(0.0, 90.0) as u8;
+                .clamp(0.0, 88.0) as u8;
             if alpha == 0 {
                 continue;
             }
@@ -5431,20 +5334,7 @@ mod tests {
             }
         }
 
-        let mut st = Gaia3DState::new(Path::new("__nonexistent_test_cache_dir__"), None);
-        let chosen8 = st.choose_batch_for_cell(far_cell, 10.0).unwrap();
-        assert_eq!(chosen8.span, 8);
-        st.truncated_batches.insert(chosen8);
-        let chosen4 = st.choose_batch_for_cell(far_cell, 10.0).unwrap();
-        assert_eq!(chosen4.span, 4);
-        st.truncated_batches.insert(chosen4);
-        let chosen2 = st.choose_batch_for_cell(far_cell, 10.0).unwrap();
-        assert_eq!(chosen2.span, 2);
-        st.truncated_batches.insert(chosen2);
-        let chosen1 = st.choose_batch_for_cell(far_cell, 10.0).unwrap();
-        assert_eq!(chosen1.span, 1);
-
-        // 4. Verify <220 pc all-sky spherical parallax shell triggers automatically for inner cells
+        // 4. Verify <220 pc all-sky spherical parallax shell & Shell 2 geometry invariants (legacy)
         let inner_cells = BatchKey::inner_shell_cells();
         assert!(
             inner_cells.len() > 250 && inner_cells.len() < 550,
@@ -5453,8 +5343,6 @@ mod tests {
         );
         let near_cell = CellKey::from_pos(Vec3::new(115.0, 20.0, -10.0));
         assert!(BatchKey::cell_fits_inner_shell(near_cell));
-        let chosen_shell = st.choose_batch_for_cell(near_cell, 10.0).unwrap();
-        assert!(chosen_shell.is_inner_shell());
 
         // 5. Exhaustive mathematical proof for Shell 2 (220 < d_far <= 295 pc):
         //    - Strictly disjoint from Shell 1 (zero duplicate cubes)
@@ -5494,10 +5382,8 @@ mod tests {
                 }
             }
         }
-        // M7's home cube (~280 pc) should be cleanly inside Shell 2 and select mid_shell automatically!
         let m7_home = CellKey::from_pos(Vec3::new(260.0, -10.0, -10.0));
         assert!(BatchKey::cell_fits_mid_shell(m7_home));
-        assert!(st.choose_batch_for_cell(m7_home, 10.0).unwrap().is_mid_shell());
     }
 
     #[test]
@@ -5517,19 +5403,22 @@ mod tests {
         st.set_offline_mode(true);
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
 
-        // 1. Flying near M7 (~280 pc) while offline: must flag unloaded blocks ('?') & launch ZERO batches
+        // 1. Flying near M7 (~280 pc) while offline: must flag unloaded tiered cubes & launch ZERO jobs
         st.camera.target = Vec3::new(278.4, -20.2, -21.9);
         st.camera.distance = 65.0;
         st.update_visible_cell_streaming(rect, 1.0);
         st.update_visible_cell_streaming(rect, 2.0);
         assert!(
             !st.unloaded_visible_cells.is_empty(),
-            "Unloaded 40 pc blocks around M7 must be flagged for '?' placeholders while offline"
+            "Unloaded tiered M_G cubes around M7 must be flagged while offline"
         );
         assert!(
-            st.batches_in_flight.is_empty(),
-            "Offline mode must never launch network TAP batches"
+            st.tiered_jobs_in_flight.is_empty(),
+            "Offline mode must never launch network TAP jobs"
         );
+        // Should include nearby fine dwarf tiers (T4/T5) AND coarser giant tiers (T1/T2)
+        assert!(st.unloaded_visible_cells.iter().any(|(c, _)| c.tier >= 4));
+        assert!(st.unloaded_visible_cells.iter().any(|(c, _)| c.tier <= 2));
 
         // 2. View from Earth at 0.0 EV (naked eye): allsky G < 8.2 already covers every visible star -> ZERO '?' blocks!
         st.apply_preset_view_from_earth(2.0);
@@ -5539,7 +5428,24 @@ mod tests {
         st.update_visible_cell_streaming(rect, 3.0);
         assert!(
             st.unloaded_visible_cells.is_empty(),
-            "View from Earth at 0.0 EV needs no unloaded blocks (allsky G<8.2 covers m_lim=6.5)"
+            "View from Earth at 0.0 EV needs no unloaded tiered cubes (allsky G<8.2 covers m_lim=6.5)"
+        );
+
+        // 3. Zoomed out 3,000 pc above the Galactic plane at m_lim=11.0:
+        //    must flag Tier 0 (640 pc) supergiant cubes and ZERO Tier 5 (20 pc) dwarf cubes!
+        st.settings.realistic_photometry = false;
+        st.settings.viz_mag_limit = 11.0;
+        st.camera.target = Vec3::new(0.0, 0.0, 0.0);
+        st.camera.distance = 3000.0;
+        st.camera.pitch = 1.2;
+        st.update_visible_cell_streaming(rect, 4.0);
+        assert!(
+            st.unloaded_visible_cells.iter().any(|(c, _)| c.tier == 0),
+            "Wide 3,000 pc view must surface Tier 0 (640 pc) bright supergiant cubes"
+        );
+        assert!(
+            !st.unloaded_visible_cells.iter().any(|(c, _)| c.tier == 5),
+            "Wide 3,000 pc view must NOT request Tier 5 (20 pc) faint dwarf cubes!"
         );
     }
 }
