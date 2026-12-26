@@ -235,7 +235,7 @@ impl StarMapApp {
             let c = &self.gaia3d.camera;
             let s = &self.gaia3d.settings;
             return format!(
-                "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} glare={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} cones={} clip={} miss={} offline={} size={}x{} dpi={:.2}",
+                "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} glare={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} offline={} size={}x{} dpi={:.2}",
                 c.target.x,
                 c.target.y,
                 c.target.z,
@@ -252,8 +252,6 @@ impl StarMapApp {
                 s.max_dist_pc,
                 if s.use_focus_cutoff { 1 } else { 0 },
                 s.focus_radius_pc,
-                if s.include_deep_cones { 1 } else { 0 },
-                if s.clip_cones_to_sphere { 1 } else { 0 },
                 s.missing_viz_mode.config_key(),
                 if self.offline_mode { 1 } else { 0 },
                 self.last_viewport_size.x.round() as u32,
@@ -316,8 +314,6 @@ impl StarMapApp {
                         "dmax" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.max_dist_pc = val; },
                         "focus" => self.gaia3d.settings.use_focus_cutoff = b,
                         "fr" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.focus_radius_pc = val; },
-                        "cones" => self.gaia3d.settings.include_deep_cones = b,
-                        "clip" => { self.gaia3d.settings.clip_cones_to_sphere = b; self.gaia3d.rebuild_flat_stars(); },
                         "miss" => {
                             if let Some(mode) = MissingDataVizMode::from_config_key(v) {
                                 self.gaia3d.settings.missing_viz_mode = mode;
@@ -1233,14 +1229,6 @@ impl StarMapApp {
                 ui.toggle_value(&mut self.gaia3d.settings.show_m7_guide, "M7 Guide");
                 ui.toggle_value(&mut self.gaia3d.settings.show_cutoff_rings, "Cutoff Rings");
                 ui.toggle_value(&mut self.gaia3d.settings.always_show_sun, "Pin Sun");
-                ui.toggle_value(&mut self.gaia3d.settings.include_deep_cones, "Deep Cones");
-                if ui
-                    .toggle_value(&mut self.gaia3d.settings.clip_cones_to_sphere, "Clip Cones")
-                    .on_hover_text("Clip cluster cones (M7, M6, etc.) to a 3D sphere around each cluster to hide radial searchlight beams")
-                    .changed()
-                {
-                    self.gaia3d.rebuild_flat_stars();
-                }
                 ui.toggle_value(&mut self.gaia3d.settings.stream_visible_cells, "Live 3D Stream")
                     .on_hover_text("Lazily stream & permanently cache 40 pc Gaia DR3 voxels in adaptive octree batches (<220 pc all-sky shell, 2×2×2 = 8, 4×4×4 = 64, or 8×8×8 = 512 cells per ESA query)");
             });
@@ -1341,14 +1329,9 @@ impl StarMapApp {
                     .color(rgb(COLOR_RUBIN)),
             );
             let mut fly_idx: Option<usize> = None;
-            let mut cone_idx: Option<usize> = None;
 
             for (idx, lm) in self.gaia3d.landmarks.iter().enumerate() {
                 let is_sel = self.gaia3d.selected_landmark == Some(idx);
-                let cone_key = format!("cone_{}", lm.id);
-                let has_cone_spec = lm.deep_cone.is_some();
-                let cone_loaded = self.gaia3d.datasets.contains_key(&cone_key);
-                let cone_loading = self.gaia3d.loading_keys.contains(&cone_key);
 
                 ui.horizontal(|ui| {
                     let dist_txt = if lm.kind == Landmark3DKind::SolarSystem {
@@ -1376,43 +1359,12 @@ impl StarMapApp {
                     {
                         fly_idx = Some(idx);
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if has_cone_spec {
-                            if cone_loaded {
-                                let n = self
-                                    .gaia3d
-                                    .datasets
-                                    .get(&cone_key)
-                                    .map(|v| v.len())
-                                    .unwrap_or(0);
-                                ui.label(
-                                    egui::RichText::new(format!("✓ {}", n))
-                                        .monospace()
-                                        .size(9.5)
-                                        .color(egui::Color32::from_rgb(115, 225, 165)),
-                                );
-                            } else if cone_loading {
-                                ui.label(
-                                    egui::RichText::new("⏳")
-                                        .size(10.0)
-                                        .color(egui::Color32::from_rgb(255, 205, 110)),
-                                );
-                            } else if ui
-                                .small_button("⬇ Deep")
-                                .on_hover_text("Stream deep Gaia DR3 star cone for this cluster")
-                                .clicked()
-                            {
-                                cone_idx = Some(idx);
-                            }
-                        }
-                    });
                 });
             }
 
             if let Some(idx) = fly_idx {
                 self.gaia3d.fly_to_landmark(idx, now);
-                // Gently ensure the target landmark isn't hidden by a tight cutoff
+                // Gently ensure the target landmark isn't hidden by a tight slice
                 if self.gaia3d.settings.use_dist_cutoff {
                     let d = self.gaia3d.landmarks[idx].dist_pc as f32;
                     if d > 0.0 && d > self.gaia3d.settings.max_dist_pc && d <= 11_500.0 {
@@ -1422,12 +1374,6 @@ impl StarMapApp {
                         self.gaia3d.settings.min_dist_pc = (d * 0.85).max(0.0);
                     }
                 }
-                if self.gaia3d.landmarks[idx].deep_cone.is_some() {
-                    self.gaia3d.request_cluster_cone(idx);
-                }
-            }
-            if let Some(idx) = cone_idx {
-                self.gaia3d.request_cluster_cone(idx);
             }
         });
 
@@ -1494,12 +1440,11 @@ impl StarMapApp {
             });
             let n_all = self.gaia3d.datasets.get("allsky").map(|v| v.len()).unwrap_or(0);
             let n_loc = self.gaia3d.datasets.get("local").map(|v| v.len()).unwrap_or(0);
-            let n_m7 = self.gaia3d.datasets.get("cone_m7").map(|v| v.len()).unwrap_or(0);
             let n_hip = self.gaia3d.hipparcos_patched_count;
             ui.label(
                 egui::RichText::new(format!(
-                    "All-Sky: {}  •  <67 pc: {}  •  M7: {}  •  Hipparcos: +{}",
-                    n_all, n_loc, n_m7, n_hip
+                    "All-Sky (G<8.2): {}  •  <67 pc: {}  •  Hipparcos: +{}",
+                    n_all, n_loc, n_hip
                 ))
                 .monospace()
                 .size(10.0)
@@ -3300,9 +3245,6 @@ impl eframe::App for StarMapApp {
                             for &(lm_idx, lm_rect) in &stats3d.clickable_landmarks {
                                 if lm_rect.contains(cp) {
                                     self.gaia3d.fly_to_landmark(lm_idx, now);
-                                    if self.gaia3d.landmarks[lm_idx].deep_cone.is_some() {
-                                        self.gaia3d.request_cluster_cone(lm_idx);
-                                    }
                                     hit_landmark = true;
                                     break;
                                 }

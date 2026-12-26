@@ -28,7 +28,6 @@ pub struct BrightStar2D {
 /// Source layer tag for a 3D star.
 pub const LAYER_ALLSKY: u8 = 0;
 pub const LAYER_LOCAL: u8 = 1;
-pub const LAYER_CONE: u8 = 2;
 pub const LAYER_CURATED: u8 = 3;
 pub const LAYER_CELL: u8 = 4;
 
@@ -870,16 +869,6 @@ impl Landmark3DKind {
     }
 }
 
-/// Optional deep Gaia DR3 cone-search specification for a 3D cluster/nebula landmark.
-#[derive(Debug, Clone, Copy)]
-pub struct DeepConeSpec {
-    pub radius_deg: f64,
-    pub min_plx: f64,
-    pub max_plx: f64,
-    pub max_g: f32,
-    pub max_rows: usize,
-}
-
 #[derive(Debug, Clone)]
 pub struct Landmark3D {
     pub id: &'static str,
@@ -894,7 +883,6 @@ pub struct Landmark3D {
     /// Higher priority wins when labels compete for screen space.
     pub priority: u8,
     pub note: &'static str,
-    pub deep_cone: Option<DeepConeSpec>,
 }
 
 impl Landmark3D {
@@ -931,7 +919,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 0.5,
             priority: 100,
             note: "Origin (0, 0, 0) of our heliocentric Galactic 3D map.",
-            deep_cone: None,
         },
         Landmark3D {
             id: "m7",
@@ -943,14 +930,7 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             dist_pc: 280.0,
             radius_pc: 11.0,
             priority: 99,
-            note: "Brilliant ~220-Myr open cluster in Scorpius (~280 pc / 913 ly), sitting right in front of the Milky Way bulge. Tighten the distance cutoff to ~245–315 pc to strip away background bulge stars!",
-            deep_cone: Some(DeepConeSpec {
-                radius_deg: 1.8,
-                min_plx: 1.5,
-                max_plx: 8.0,
-                max_g: 15.5,
-                max_rows: 15000,
-            }),
+            note: "Brilliant ~220-Myr open cluster in Scorpius (~280 pc / 913 ly), sitting right in front of the Milky Way bulge.",
         },
         Landmark3D {
             id: "pleiades",
@@ -963,13 +943,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 6.5,
             priority: 90,
             note: "Iconic Seven Sisters open cluster of hot blue B-type stars (~136 pc / 444 ly).",
-            deep_cone: Some(DeepConeSpec {
-                radius_deg: 2.5,
-                min_plx: 5.0,
-                max_plx: 11.0,
-                max_g: 15.0,
-                max_rows: 12000,
-            }),
         },
         Landmark3D {
             id: "hyades",
@@ -982,13 +955,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 5.5,
             priority: 87,
             note: "Nearest open star cluster to the Solar System (~47 pc / 153 ly) in Taurus.",
-            deep_cone: Some(DeepConeSpec {
-                radius_deg: 5.0,
-                min_plx: 15.0,
-                max_plx: 32.0,
-                max_g: 14.5,
-                max_rows: 10000,
-            }),
         },
         Landmark3D {
             id: "m6",
@@ -1001,13 +967,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 7.0,
             priority: 86,
             note: "M7's sky neighbor in Scorpius — looks right beside M7 in 2D, yet lies ~207 pc farther behind it in 3D!",
-            deep_cone: Some(DeepConeSpec {
-                radius_deg: 1.0,
-                min_plx: 1.4,
-                max_plx: 3.3,
-                max_g: 15.5,
-                max_rows: 10000,
-            }),
         },
         Landmark3D {
             id: "orion_m42",
@@ -1020,13 +979,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 12.0,
             priority: 88,
             note: "Nearest massive star-forming complex (~412 pc / 1,344 ly) in the Orion Arm.",
-            deep_cone: Some(DeepConeSpec {
-                radius_deg: 1.4,
-                min_plx: 1.7,
-                max_plx: 3.6,
-                max_g: 15.5,
-                max_rows: 12000,
-            }),
         },
         Landmark3D {
             id: "beehive_m44",
@@ -1039,13 +991,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 5.5,
             priority: 82,
             note: "Rich nearby open cluster in Cancer (~186 pc / 607 ly).",
-            deep_cone: Some(DeepConeSpec {
-                radius_deg: 2.0,
-                min_plx: 4.0,
-                max_plx: 7.5,
-                max_g: 15.0,
-                max_rows: 10000,
-            }),
         },
         Landmark3D {
             id: "antares",
@@ -1058,7 +1003,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 3.0,
             priority: 76,
             note: "Red supergiant heart of Scorpius (~170 pc / 554 ly), part of the Scorpius-Centaurus OB association on the way toward M7.",
-            deep_cone: None,
         },
         Landmark3D {
             id: "sirius",
@@ -1071,7 +1015,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 0.4,
             priority: 74,
             note: "Brightest star in Earth's night sky (~2.64 pc / 8.6 ly).",
-            deep_cone: None,
         },
         Landmark3D {
             id: "alpha_cen",
@@ -1084,7 +1027,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 0.3,
             priority: 72,
             note: "Closest star system to the Solar System (~1.34 pc / 4.37 ly).",
-            deep_cone: None,
         },
         Landmark3D {
             id: "vega",
@@ -1097,7 +1039,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 0.5,
             priority: 66,
             note: "Bright A0V standard star (~7.68 pc / 25.0 ly) in Lyra.",
-            deep_cone: None,
         },
         Landmark3D {
             id: "arcturus",
@@ -1110,7 +1051,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 0.6,
             priority: 64,
             note: "Brightest orange giant in the northern celestial hemisphere (~11.3 pc / 36.7 ly).",
-            deep_cone: None,
         },
         Landmark3D {
             id: "betelgeuse",
@@ -1123,7 +1063,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 3.0,
             priority: 69,
             note: "Red supergiant shoulder of Orion (~168 pc / 548 ly).",
-            deep_cone: None,
         },
         Landmark3D {
             id: "rigel",
@@ -1136,7 +1075,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 3.0,
             priority: 65,
             note: "Blue supergiant illuminating the Witch Head Nebula (~264 pc / 860 ly).",
-            deep_cone: None,
         },
         Landmark3D {
             id: "lagoon_m8",
@@ -1149,7 +1087,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 25.0,
             priority: 77,
             note: "Giant emission nebula in the Sagittarius Arm (~1,250 pc / 4,075 ly).",
-            deep_cone: None,
         },
         Landmark3D {
             id: "carina_ngc3372",
@@ -1162,7 +1099,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 35.0,
             priority: 75,
             note: "Colossal star-forming complex in the Carina-Sagittarius Arm (~2,350 pc / 7,660 ly).",
-            deep_cone: None,
         },
         Landmark3D {
             id: "coma_mel111",
@@ -1175,13 +1111,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 6.5,
             priority: 81,
             note: "Second-nearest naked-eye open cluster (~86 pc / 280 ly) high above the Galactic plane.",
-            deep_cone: Some(DeepConeSpec {
-                radius_deg: 3.5,
-                min_plx: 9.0,
-                max_plx: 15.0,
-                max_g: 14.5,
-                max_rows: 10000,
-            }),
         },
         Landmark3D {
             id: "ic2602",
@@ -1194,13 +1123,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 6.0,
             priority: 80,
             note: "Bright young open cluster in Carina (~152 pc / 496 ly) around Theta Carinae.",
-            deep_cone: Some(DeepConeSpec {
-                radius_deg: 2.0,
-                min_plx: 4.8,
-                max_plx: 9.0,
-                max_g: 15.0,
-                max_rows: 10000,
-            }),
         },
         Landmark3D {
             id: "alpha_persei",
@@ -1213,13 +1135,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 8.5,
             priority: 79,
             note: "Young moving open cluster surrounding supergiant Mirfak (~175 pc / 570 ly).",
-            deep_cone: Some(DeepConeSpec {
-                radius_deg: 2.5,
-                min_plx: 4.2,
-                max_plx: 7.5,
-                max_g: 15.0,
-                max_rows: 10000,
-            }),
         },
         Landmark3D {
             id: "ngc2516",
@@ -1232,13 +1147,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 8.0,
             priority: 76,
             note: "Rich southern open cluster (~409 pc / 1,334 ly) in Carina, often called the Diamond Cluster.",
-            deep_cone: Some(DeepConeSpec {
-                radius_deg: 1.2,
-                min_plx: 1.7,
-                max_plx: 3.5,
-                max_g: 15.5,
-                max_rows: 10000,
-            }),
         },
         Landmark3D {
             id: "double_cluster",
@@ -1251,7 +1159,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 22.0,
             priority: 74,
             note: "Famous twin supergiant-rich open clusters (~2,300 pc / 7,500 ly) in the Perseus Arm.",
-            deep_cone: None,
         },
         Landmark3D {
             id: "helix_nebula",
@@ -1264,7 +1171,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 1.5,
             priority: 73,
             note: "Nearest bright planetary nebula (~200 pc / 650 ly) — the 'Eye of God' in Aquarius.",
-            deep_cone: None,
         },
         Landmark3D {
             id: "ring_nebula",
@@ -1277,7 +1183,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 2.0,
             priority: 70,
             note: "Iconic glowing planetary nebula shell (~787 pc / 2,567 ly) in Lyra.",
-            deep_cone: None,
         },
         Landmark3D {
             id: "north_america_neb",
@@ -1290,7 +1195,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 22.0,
             priority: 72,
             note: "Vast glowing H II star-forming complex (~795 pc / 2,590 ly) next to Deneb in Cygnus.",
-            deep_cone: None,
         },
         Landmark3D {
             id: "rosette_nebula",
@@ -1303,7 +1207,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 20.0,
             priority: 71,
             note: "Sculpted emission nebula & young star cluster (~1,550 pc / 5,055 ly) in Monoceros.",
-            deep_cone: None,
         },
         Landmark3D {
             id: "barnards_star",
@@ -1316,7 +1219,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 0.25,
             priority: 62,
             note: "Second-closest star system to Earth (~1.83 pc / 5.96 ly) — fastest proper-motion star in the sky.",
-            deep_cone: None,
         },
         Landmark3D {
             id: "procyon",
@@ -1329,7 +1231,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 0.4,
             priority: 61,
             note: "Nearby bright F5 star + white dwarf binary (~3.51 pc / 11.4 ly).",
-            deep_cone: None,
         },
         Landmark3D {
             id: "altair",
@@ -1342,7 +1243,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 0.4,
             priority: 60,
             note: "Rapidly spinning bright vertex of the Summer Triangle (~5.13 pc / 16.7 ly).",
-            deep_cone: None,
         },
         Landmark3D {
             id: "aldebaran",
@@ -1355,7 +1255,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 0.8,
             priority: 63,
             note: "Orange giant (~20.4 pc / 66.5 ly) sitting halfway in front of the Hyades cluster.",
-            deep_cone: None,
         },
         Landmark3D {
             id: "canopus",
@@ -1368,7 +1267,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 2.0,
             priority: 67,
             note: "Second-brightest star in Earth's night sky (~95 pc / 310 ly), a luminous A9 bright giant.",
-            deep_cone: None,
         },
         Landmark3D {
             id: "polaris",
@@ -1381,7 +1279,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 2.5,
             priority: 68,
             note: "North Star & nearest Cepheid variable supergiant (~133 pc / 433 ly).",
-            deep_cone: None,
         },
         Landmark3D {
             id: "deneb",
@@ -1394,7 +1291,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 6.0,
             priority: 66,
             note: "Extraordinarily luminous blue-white supergiant (~802 pc / 2,615 ly) crowning Cygnus.",
-            deep_cone: None,
         },
         Landmark3D {
             id: "galactic_center",
@@ -1407,7 +1303,6 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             radius_pc: 120.0,
             priority: 83,
             note: "Dynamical center of the Milky Way (~8,178 pc / 26,670 ly along Galactic +X).",
-            deep_cone: None,
         },
     ]
 }
@@ -1909,13 +1804,6 @@ pub enum CatalogJobKind {
     AllSkyBright,
     SolarNeighborhood,
     HipparcosBright,
-    ClusterCone {
-        id: String,
-        label: String,
-        ra_deg: f64,
-        dec_deg: f64,
-        spec: DeepConeSpec,
-    },
 }
 
 impl CatalogJobKind {
@@ -1924,7 +1812,6 @@ impl CatalogJobKind {
             CatalogJobKind::AllSkyBright => "allsky_g82.bin".to_string(),
             CatalogJobKind::SolarNeighborhood => "local_65pc.bin".to_string(),
             CatalogJobKind::HipparcosBright => "hipparcos_bright.bin".to_string(),
-            CatalogJobKind::ClusterCone { id, .. } => format!("cone_{}.bin", id),
         }
     }
 
@@ -1933,7 +1820,6 @@ impl CatalogJobKind {
             CatalogJobKind::AllSkyBright => "All-Sky Gaia DR3 (G < 8.2)".to_string(),
             CatalogJobKind::SolarNeighborhood => "Solar Neighborhood (< 67 pc)".to_string(),
             CatalogJobKind::HipparcosBright => "Hipparcos Bright Stars (V < 5.0)".to_string(),
-            CatalogJobKind::ClusterCone { label, .. } => format!("Deep Cone: {}", label),
         }
     }
 
@@ -1942,7 +1828,6 @@ impl CatalogJobKind {
             CatalogJobKind::AllSkyBright => LAYER_ALLSKY,
             CatalogJobKind::SolarNeighborhood => LAYER_LOCAL,
             CatalogJobKind::HipparcosBright => LAYER_CURATED,
-            CatalogJobKind::ClusterCone { .. } => LAYER_CONE,
         }
     }
 }
@@ -1997,28 +1882,6 @@ pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Resul
             run_tap_query(&client, IRSA_TAP_URL, q_irsa)
                 .or_else(|_| run_tap_query(&client, ESA_TAP_URL, q_esa))?
         }
-        CatalogJobKind::ClusterCone {
-            ra_deg,
-            dec_deg,
-            spec,
-            ..
-        } => {
-            // ESA Gaia Q3C spatial index is super fast for cone searches (~5–12s); retry once on transient 503, then fallback to IRSA
-            let q_esa = format!(
-                "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3})) AND parallax BETWEEN {:.3} AND {:.3} AND parallax_over_error > 5 AND phot_g_mean_mag < {:.2}",
-                spec.max_rows, ra_deg, dec_deg, spec.radius_deg, spec.min_plx, spec.max_plx, spec.max_g
-            );
-            let q_irsa = format!(
-                "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3}))=1 AND parallax BETWEEN {:.3} AND {:.3} AND parallax_over_error > 5 AND phot_g_mean_mag < {:.2}",
-                spec.max_rows, ra_deg, dec_deg, spec.radius_deg, spec.min_plx, spec.max_plx, spec.max_g
-            );
-            run_tap_query(&client, ESA_TAP_URL, &q_esa)
-                .or_else(|_| {
-                    std::thread::sleep(Duration::from_millis(1200));
-                    run_tap_query(&client, ESA_TAP_URL, &q_esa)
-                })
-                .or_else(|_| run_tap_query(&client, IRSA_TAP_URL, &q_irsa))?
-        }
     };
 
     let stars = parse_gaia_csv(&csv, job.layer_tag());
@@ -2029,25 +1892,13 @@ pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Resul
     Ok(stars)
 }
 
-/// CLI helper to pre-download all default 3D Gaia DR3 catalogs (All-Sky, Solar Neighborhood, M7 Deep Cone).
+/// CLI helper to pre-download all default 3D Gaia DR3 base catalogs (All-Sky, Solar Neighborhood, Hipparcos).
 pub fn download_default_gaia3d_sync(data_root: &Path) -> Result<()> {
     let cache_dir = data_root.join("gaia3d");
-    let landmarks = all_3d_landmarks();
-    let m7 = landmarks
-        .iter()
-        .find(|l| l.id == "m7")
-        .expect("M7 landmark present");
     let jobs = vec![
         CatalogJobKind::AllSkyBright,
         CatalogJobKind::SolarNeighborhood,
         CatalogJobKind::HipparcosBright,
-        CatalogJobKind::ClusterCone {
-            id: m7.id.to_string(),
-            label: m7.short_name.to_string(),
-            ra_deg: m7.ra_deg,
-            dec_deg: m7.dec_deg,
-            spec: m7.deep_cone.unwrap(),
-        },
     ];
     for job in &jobs {
         println!("==> Fetching 3D Gaia DR3 dataset: {}...", job.display_label());
@@ -2478,10 +2329,6 @@ pub struct Gaia3DSettings {
     pub show_galactic_grid: bool,
     pub show_cutoff_rings: bool,
     pub show_m7_guide: bool,
-    pub include_deep_cones: bool,
-    /// Clip cluster cones (`cone_m7`, `cone_m6`, etc.) to a 3D sphere around each landmark so they
-    /// don't draw long radial flashlight beams across the Galactic plane.
-    pub clip_cones_to_sphere: bool,
     /// Lazily stream & permanently cache 40 pc Gaia DR3 3D voxels visible around the camera (up to 4 concurrent TAP workers).
     pub stream_visible_cells: bool,
     /// Visual style for marking unloaded visible 40 pc voxels where faint stars (`G >= 8.2`) are missing.
@@ -2518,8 +2365,6 @@ impl Default for Gaia3DSettings {
             show_galactic_grid: true,
             show_cutoff_rings: true,
             show_m7_guide: true,
-            include_deep_cones: true,
-            clip_cones_to_sphere: true,
             stream_visible_cells: true,
             missing_viz_mode: MissingDataVizMode::VisiblePartsQuestionMarks,
             missing_viz_opacity: 1.0,
@@ -2600,7 +2445,7 @@ pub struct Gaia3DState {
     /// Star pinned by clicking in 3D view (for easy inspection & clipboard copy).
     pub selected_star: Option<Star3D>,
 
-    /// Loaded star buckets keyed by dataset ID (`"curated"`, `"allsky"`, `"local"`, `"cone_m7"`, ...).
+    /// Loaded star buckets keyed by dataset ID (`"curated"`, `"allsky"`, `"local"`, `"cell_*"`, ...).
     pub datasets: HashMap<String, Vec<Star3D>>,
     /// Flattened array for blazing-fast inner-loop rendering.
     pub stars: Vec<Star3D>,
@@ -2732,7 +2577,7 @@ impl Gaia3DState {
         self.request_job("hipparcos", CatalogJobKind::HipparcosBright);
     }
 
-    /// Ensure the default real Gaia DR3 + Hipparcos 3D datasets are loaded from disk cache or streamed.
+    /// Ensure the default real Gaia DR3 + Hipparcos 3D base datasets are loaded from disk cache or streamed.
     pub fn ensure_default_loaded(&mut self) {
         if self.initialized {
             return;
@@ -2742,38 +2587,6 @@ impl Gaia3DState {
         self.request_job("allsky", CatalogJobKind::AllSkyBright);
         self.request_job("hipparcos", CatalogJobKind::HipparcosBright);
         self.request_job("local", CatalogJobKind::SolarNeighborhood);
-        if let Some(m7) = self.landmarks.iter().find(|l| l.id == "m7").cloned() {
-            if let Some(spec) = m7.deep_cone {
-                self.request_job(
-                    "cone_m7",
-                    CatalogJobKind::ClusterCone {
-                        id: m7.id.to_string(),
-                        label: m7.short_name.to_string(),
-                        ra_deg: m7.ra_deg,
-                        dec_deg: m7.dec_deg,
-                        spec,
-                    },
-                );
-            }
-        }
-    }
-
-    pub fn request_cluster_cone(&mut self, lm_idx: usize) {
-        if let Some(lm) = self.landmarks.get(lm_idx).cloned() {
-            if let Some(spec) = lm.deep_cone {
-                let key = format!("cone_{}", lm.id);
-                self.request_job(
-                    &key,
-                    CatalogJobKind::ClusterCone {
-                        id: lm.id.to_string(),
-                        label: lm.short_name.to_string(),
-                        ra_deg: lm.ra_deg,
-                        dec_deg: lm.dec_deg,
-                        spec,
-                    },
-                );
-            }
-        }
     }
 
     pub fn retry_failed(&mut self) {
@@ -3272,13 +3085,11 @@ impl Gaia3DState {
     pub fn rebuild_flat_stars(&mut self) {
         let total: usize = self.datasets.values().map(|v| v.len()).sum();
         let has_allsky = self.datasets.contains_key("allsky");
-        let clip_cones = self.settings.clip_cones_to_sphere;
         let mut flat = Vec::with_capacity(total);
-        // Track Gaia DR3 64-bit source_ids so overlapping layers (`allsky`, `local`, `cone_*`, `cell_*`)
-        // NEVER double-draw the same star!
+        // Safety-net Gaia DR3 source_id set (`allsky`, `local`, and `cell_*` are already disjoint by G/parallax/cube)
         let mut seen_gaia_ids: HashSet<u64> = HashSet::with_capacity(total.min(200_000));
 
-        // 1. All-Sky & Solar Neighborhood base layers
+        // 1. All-Sky (G < 8.2) & Solar Neighborhood Shell 0 (< 66.7 pc, 8.2 <= G < 12.5)
         for key in ["allsky", "local"] {
             if let Some(v) = self.datasets.get(key) {
                 for &s in v {
@@ -3289,44 +3100,7 @@ impl Gaia3DState {
             }
         }
 
-        // 2. Curated cluster cones (`cone_m7`, `cone_m6`, etc.) — optionally clipped to a 3D sphere
-        // around the landmark to eliminate long radial flashlight beams across the Galactic plane!
-        let mut cone_keys: Vec<&String> = self
-            .datasets
-            .keys()
-            .filter(|k| k.starts_with("cone_"))
-            .collect();
-        cone_keys.sort();
-        for k in cone_keys {
-            let v = &self.datasets[k];
-            let lm_id = k.strip_prefix("cone_").unwrap_or("");
-            let sphere_clip: Option<(Vec3, f64)> = if clip_cones {
-                self.landmarks
-                    .iter()
-                    .find(|l| l.id == lm_id)
-                    .map(|lm| (lm.pos_pc(), (lm.radius_pc * 3.5).max(34.0)))
-            } else {
-                None
-            };
-            for &s in v {
-                if has_allsky && s.g_mag < 8.2 {
-                    continue;
-                }
-                if let Some((c, r)) = sphere_clip {
-                    let dx = s.x as f64 - c.x;
-                    let dy = s.y as f64 - c.y;
-                    let dz = s.z as f64 - c.z;
-                    if dx * dx + dy * dy + dz * dz > r * r {
-                        continue;
-                    }
-                }
-                if s.catalog_id == 0 || seen_gaia_ids.insert(s.catalog_id) {
-                    flat.push(s);
-                }
-            }
-        }
-
-        // 3. Lazily streamed 40 pc 3D spatial cells (`cell_*`), exact-deduplicated by Gaia source_id
+        // 2. Lazily streamed 40 pc 3D spatial cells (`cell_*`, d > 66.7 pc, G >= 8.2)
         let mut cell_keys: Vec<&String> = self
             .datasets
             .keys()
@@ -3452,7 +3226,6 @@ impl Gaia3DState {
     /// minimal landmarks (only Solar System + M7 + Sun sightline), Data Viz mode so all cluster members shine.
     pub fn apply_preset_just_m7(&mut self, now: f64) {
         if let Some(idx) = self.landmarks.iter().position(|l| l.id == "m7") {
-            self.request_cluster_cone(idx);
             self.selected_landmark = Some(idx);
             let pos = self.landmarks[idx].pos_pc();
             // Frame M7 cleanly at ~65 pc with an angled view showing its 3D depth & Sunward sightline
@@ -3539,7 +3312,6 @@ impl Gaia3DState {
     /// One-click preset: fly straight to M7 (Ptolemy's Cluster) and set a clean distance shell around it.
     pub fn focus_and_isolate_m7(&mut self, now: f64, isolate_sphere: bool) {
         if let Some(idx) = self.landmarks.iter().position(|l| l.id == "m7") {
-            self.request_cluster_cone(idx);
             self.fly_to_landmark(idx, now);
             self.settings.show_m7_guide = true;
             if isolate_sphere {
@@ -3745,7 +3517,6 @@ fn render_realistic_hdr_stars(
     const EPS_LIN: f32 = 0.0004;
     const MAX_SPLAT_R: f32 = 96.0;
 
-    let include_cones = state.settings.include_deep_cones;
     let use_jitter =
         state.settings.transverse_jitter_experiment && state.settings.transverse_jitter_scale > 0.0;
     let jitter_scale = state.settings.transverse_jitter_scale;
@@ -3755,9 +3526,6 @@ fn render_realistic_hdr_stars(
     let mut best_hover: Option<(f32, Star3D, (f32, f32, f32))> = None;
 
     for (star_idx, star) in state.stars.iter().enumerate() {
-        if !include_cones && star.layer == LAYER_CONE {
-            continue;
-        }
         if !state.settings.star_passes_cutoff(star, pivot) {
             continue;
         }
@@ -3982,7 +3750,6 @@ pub fn render_gaia_3d_viewport(
     // 3. Render stars (Data-Viz batched PSF sprites) OR radial error bars (both modes when AllVisible)
     let brightness = state.settings.brightness;
     let size_mult = state.settings.star_size;
-    let include_cones = state.settings.include_deep_cones;
     let use_jitter =
         state.settings.transverse_jitter_experiment && state.settings.transverse_jitter_scale > 0.0;
     let jitter_scale = state.settings.transverse_jitter_scale;
@@ -4005,9 +3772,6 @@ pub fn render_gaia_3d_viewport(
         let mut flush_meshes: Vec<egui::Mesh> = Vec::new();
 
         for (star_idx, star) in state.stars.iter().enumerate() {
-            if !include_cones && star.layer == LAYER_CONE {
-                continue;
-            }
             if !state.settings.star_passes_cutoff(star, pivot) {
                 continue;
             }
@@ -4032,11 +3796,9 @@ pub fn render_gaia_3d_viewport(
             // Physical apparent magnitude as seen from the 3D camera's current eye position!
             let app_mag = star.abs_mag + 5.0 * cz.max(0.05).log10() - 5.0;
             let viz_lim = state.settings.viz_mag_limit;
-            // Smoothly fade faint stars past `viz_mag_limit` (streamed voxels & un-isolated cones fade earlier
-            // so loaded 40 pc cubes never show hard borders; Realistic HDR handles this physically).
-            let vis_fade = if star.layer == LAYER_CELL
-                || (star.layer == LAYER_CONE && !state.settings.use_focus_cutoff)
-            {
+            // Smoothly fade faint stars past `viz_mag_limit` (streamed voxels fade gently so loaded
+            // 40 pc cubes never show hard borders; Realistic HDR handles this physically).
+            let vis_fade = if star.layer == LAYER_CELL {
                 ((viz_lim + 0.6 - app_mag) / 2.2).clamp(0.0, 1.0)
             } else if app_mag > viz_lim + 0.2 {
                 (viz_lim + 1.2 - app_mag).clamp(0.0, 1.0)
@@ -4163,8 +3925,7 @@ pub fn render_gaia_3d_viewport(
             if err_bars_drawn >= MAX_ALL_ERROR_BARS {
                 break;
             }
-            if (!include_cones && star.layer == LAYER_CONE)
-                || !state.settings.star_passes_cutoff(star, pivot)
+            if !state.settings.star_passes_cutoff(star, pivot)
                 || star.plx_err_mas <= 1e-6
                 || star.dist_pc <= 0.05
             {
@@ -5353,7 +5114,7 @@ mod tests {
         assert!(pos.y > -30.0 && pos.y < -10.0, "M7 Y should be ~-20 pc, got {}", pos.y);
         assert!(pos.z > -30.0 && pos.z < -15.0, "M7 Z should be ~-22 pc, got {}", pos.z);
 
-        let m7_star = Star3D::from_icrs(4039978718000001, m7.ra_deg, m7.dec_deg, 280.0, 0.04, 6.0, 0.05, LAYER_CONE);
+        let m7_star = Star3D::from_icrs(4039978718000001, m7.ra_deg, m7.dec_deg, 280.0, 0.04, 6.0, 0.05, LAYER_CELL);
         let bg_bulge = Star3D::from_icrs(4039978718000002, m7.ra_deg, m7.dec_deg, 1800.0, 0.06, 9.0, 1.4, LAYER_ALLSKY);
         let fg_star = Star3D::from_icrs(4039978718000003, m7.ra_deg, m7.dec_deg, 80.0, 0.02, 7.0, 0.8, LAYER_ALLSKY);
 
@@ -5388,7 +5149,7 @@ mod tests {
         assert!(red[0] > red[2], "Cool M star should be red-dominant: {:?}", red);
 
         let sample = vec![
-            Star3D::from_icrs(4039978718123456, 268.463, -34.793, 280.0, 0.042, 6.2, 0.05, LAYER_CONE),
+            Star3D::from_icrs(4039978718123456, 268.463, -34.793, 280.0, 0.042, 6.2, 0.05, LAYER_CELL),
             Star3D::from_icrs(32349, 101.287, -16.716, 2.64, 1.34, -1.46, 0.0, LAYER_CURATED),
         ];
         let tmp_path = std::env::temp_dir().join("gaia3d_unit_test_cache.bin");
@@ -5401,7 +5162,7 @@ mod tests {
         assert_eq!(loaded[1].catalog_id, 32349);
         assert!((loaded[0].dist_pc - 280.0).abs() < 1e-3);
         assert!((loaded[0].plx_err_mas - 0.042).abs() < 1e-5);
-        assert_eq!(loaded[0].layer, LAYER_CONE);
+        assert_eq!(loaded[0].layer, LAYER_CELL);
         assert!((loaded[1].g_mag - (-1.46)).abs() < 1e-4);
 
         let (disp_gaia, copy_gaia) = loaded[0].identity_and_copy_text();
@@ -5415,7 +5176,7 @@ mod tests {
 
     #[test]
     fn test_transverse_jitter_orthogonal_and_matches_sigma_r() {
-        let star = Star3D::from_icrs(123456789, 268.463, -34.793, 280.0, 0.05, 11.0, 0.7, LAYER_CONE);
+        let star = Star3D::from_icrs(123456789, 268.463, -34.793, 280.0, 0.05, 11.0, 0.7, LAYER_CELL);
         let (dn, df) = star.dist_bounds_sigma(1.0);
         let sigma_r = 0.5 * (df - dn);
         let n = 4000usize;
@@ -5545,7 +5306,7 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_cell_cache_and_cone_sphere_clip_and_dedup() {
+    fn test_empty_cell_cache_and_source_id_dedup() {
         let tmp = std::env::temp_dir().join("roman_star_map_empty_cell_test.bin");
         save_stars_cache(&tmp, &[]).unwrap();
         let loaded = load_stars_cache(&tmp).unwrap();
@@ -5553,26 +5314,16 @@ mod tests {
         assert!(loaded.is_empty(), "Empty 0-star G3D3 cache must round-trip cleanly");
 
         let mut st = Gaia3DState::new(Path::new("data"), None);
-        // M7 is at ~280 pc; add one star right at M7 and one far background star along M7's cone (520 pc)
-        let m7_star = Star3D::from_icrs(900001, 268.463, -34.793, 280.0, 0.03, 10.5, 0.2, LAYER_CONE);
-        let bg_star = Star3D::from_icrs(900002, 268.463, -34.793, 520.0, 0.05, 13.0, 0.8, LAYER_CONE);
-        // Same M7 star also present in a streamed 3D cell -> must be deduplicated by source_id!
-        let dup_cell_star = Star3D::from_icrs(900001, 268.463, -34.793, 280.0, 0.03, 10.5, 0.2, LAYER_CELL);
+        let m7_star = Star3D::from_icrs(900001, 268.463, -34.793, 280.0, 0.03, 10.5, 0.2, LAYER_CELL);
+        let dup_star = Star3D::from_icrs(900001, 268.463, -34.793, 280.0, 0.03, 10.5, 0.2, LAYER_LOCAL);
         let cell_key = CellKey::from_pos(m7_star.pos()).dataset_key();
 
-        st.datasets.insert("cone_m7".to_string(), vec![m7_star, bg_star]);
-        st.datasets.insert(cell_key, vec![dup_cell_star]);
-        st.settings.clip_cones_to_sphere = true;
+        st.datasets.insert("local".to_string(), vec![dup_star]);
+        st.datasets.insert(cell_key, vec![m7_star]);
         st.rebuild_flat_stars();
 
         let count_m7 = st.stars.iter().filter(|s| s.catalog_id == 900001).count();
-        let count_bg = st.stars.iter().filter(|s| s.catalog_id == 900002).count();
-        assert_eq!(count_m7, 1, "Shared Gaia source_id across cone and cell must not double-draw");
-        assert_eq!(count_bg, 0, "Background cone star 240 pc behind M7 must be clipped when clip_cones_to_sphere=true");
-
-        st.settings.clip_cones_to_sphere = false;
-        st.rebuild_flat_stars();
-        assert_eq!(st.stars.iter().filter(|s| s.catalog_id == 900002).count(), 1);
+        assert_eq!(count_m7, 1, "Shared Gaia source_id across layers must not double-draw");
     }
 
     #[test]
