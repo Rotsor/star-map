@@ -1131,7 +1131,7 @@ impl StarMapApp {
                     self.gaia3d.rebuild_flat_stars();
                 }
                 ui.toggle_value(&mut self.gaia3d.settings.stream_visible_cells, "Live 3D Stream")
-                    .on_hover_text("Lazily stream & permanently cache 40 pc Gaia DR3 voxels in adaptive octree batches (1×1×1, 2×2×2 = 8 cells, or 4×4×4 = 64 cells per ESA TAP query)");
+                    .on_hover_text("Lazily stream & permanently cache 40 pc Gaia DR3 voxels in adaptive octree batches (<220 pc all-sky shell, 2×2×2 = 8, 4×4×4 = 64, or 8×8×8 = 512 cells per ESA query)");
                 ui.toggle_value(&mut self.gaia3d.settings.show_missing_placeholders, "Missing ?")
                     .on_hover_text("Fill unloaded visible 40 pc blocks with magnitude-calibrated '?' markers showing where faint star data (G >= 8.2) is missing");
             });
@@ -1266,6 +1266,19 @@ impl StarMapApp {
                     {
                         self.set_offline_mode(!self.offline_mode, now);
                     }
+                    if !self.gaia3d.inner_shell_done
+                        && !self.offline_mode
+                        && !self
+                            .gaia3d
+                            .batches_in_flight
+                            .contains(&crate::gaia3d::BatchKey::inner_shell())
+                        && ui
+                            .small_button("⬇ <220pc")
+                            .on_hover_text("Download the entire 67–220 pc all-sky spherical Gaia shell (~380 cells) in 1 single query")
+                            .clicked()
+                    {
+                        self.gaia3d.request_inner_shell();
+                    }
                 });
             });
             let n_all = self.gaia3d.datasets.get("allsky").map(|v| v.len()).unwrap_or(0);
@@ -1284,45 +1297,38 @@ impl StarMapApp {
             let active_batches = self.gaia3d.batches_in_flight.len();
             let active_leaves = self.gaia3d.in_flight_leaf_cells();
             let missing_vis = self.gaia3d.unloaded_visible_cells.len();
+            let disk_total = self.gaia3d.disk_cached_cells_count();
             let cell_status = if self.offline_mode {
                 format!(
-                    "⏸ OFFLINE • {} unloaded visible blocks ('?') • {} loaded ({} disk)",
-                    missing_vis,
-                    self.gaia3d.cells_loaded_count,
-                    self.gaia3d.cells_disk_hits,
+                    "⏸ OFFLINE • {} missing ('?') • {} on disk ({} in RAM)",
+                    missing_vis, disk_total, self.gaia3d.cells_loaded_count,
                 )
             } else if active_batches > 0 {
                 format!(
-                    "⏳ {}/4 batches ({} cells) • {} rem • {} loaded ({} disk / {} net in {} req)",
+                    "⏳ {}/4 batches ({} cells) • {} rem • {} on disk ({} in RAM)",
                     active_batches,
                     active_leaves,
                     self.gaia3d.cell_queue.len(),
+                    disk_total,
                     self.gaia3d.cells_loaded_count,
-                    self.gaia3d.cells_disk_hits,
-                    self.gaia3d.cells_net_fetched,
-                    self.gaia3d.batches_net_fetched,
                 )
             } else if !self.gaia3d.cell_queue.is_empty() {
                 format!(
-                    "⏳ {} visible cells rem • {} loaded ({} disk / {} net in {} req)",
+                    "⏳ {} visible rem • {} on disk ({} in RAM)",
                     self.gaia3d.cell_queue.len(),
+                    disk_total,
                     self.gaia3d.cells_loaded_count,
-                    self.gaia3d.cells_disk_hits,
-                    self.gaia3d.cells_net_fetched,
-                    self.gaia3d.batches_net_fetched,
                 )
             } else if missing_vis > 0 {
                 format!(
-                    "⚠ {} unloaded visible blocks ('?') • {} loaded ({} disk)",
-                    missing_vis,
-                    self.gaia3d.cells_loaded_count,
-                    self.gaia3d.cells_disk_hits,
+                    "⚠ {} missing ('?') • {} on disk ({} in RAM)",
+                    missing_vis, disk_total, self.gaia3d.cells_loaded_count,
                 )
             } else {
                 format!(
-                    "3D Octree Cache (40 pc): {} loaded ({} disk / {} net in {} req)",
+                    "3D Octree Cache (40 pc): {} on disk ({} in RAM • +{} net in {} req)",
+                    disk_total,
                     self.gaia3d.cells_loaded_count,
-                    self.gaia3d.cells_disk_hits,
                     self.gaia3d.cells_net_fetched,
                     self.gaia3d.batches_net_fetched,
                 )
@@ -2695,38 +2701,39 @@ impl eframe::App for StarMapApp {
                                 toggle_offline_3d = true;
                             }
 
-                            if self.offline_mode || active_batches > 0 || missing_vis > 0 || self.gaia3d.cells_loaded_count > 0 {
+                            let disk_total = self.gaia3d.disk_cached_cells_count();
+                            if self.offline_mode || active_batches > 0 || missing_vis > 0 || disk_total > 0 {
                                 ui.separator();
                                 let (txt, col) = if self.offline_mode {
                                     (
                                         format!(
-                                            "⚠ {} missing blocks ('?') • {} cached",
-                                            missing_vis, self.gaia3d.cells_loaded_count
+                                            "⚠ {} missing ('?') • {} on disk",
+                                            missing_vis, disk_total
                                         ),
                                         egui::Color32::from_rgb(255, 198, 102),
                                     )
                                 } else if active_batches > 0 {
                                     (
                                         format!(
-                                            "⏳ 3D Octree: {}/4 req ({} cells) / {} rem • {} cached",
+                                            "⏳ 3D Octree: {}/4 req ({} cells) / {} rem • {} on disk",
                                             active_batches,
                                             active_leaves,
                                             self.gaia3d.cell_queue.len(),
-                                            self.gaia3d.cells_loaded_count
+                                            disk_total
                                         ),
                                         egui::Color32::from_rgb(120, 225, 255),
                                     )
                                 } else if missing_vis > 0 {
                                     (
                                         format!(
-                                            "⚠ {} missing blocks ('?') • {} cached",
-                                            missing_vis, self.gaia3d.cells_loaded_count
+                                            "⚠ {} missing ('?') • {} on disk",
+                                            missing_vis, disk_total
                                         ),
                                         egui::Color32::from_rgb(255, 198, 102),
                                     )
                                 } else {
                                     (
-                                        format!("✓ {} 3D cells", self.gaia3d.cells_loaded_count),
+                                        format!("✓ {} cells on disk", disk_total),
                                         egui::Color32::from_rgb(125, 205, 160),
                                     )
                                 };

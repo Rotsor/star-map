@@ -38,6 +38,8 @@ pub const CELL_HALF_PC: f64 = CELL_SIZE_PC * 0.5;
 pub const CELL_CIRCUMRADIUS_PC: f64 = 34.64101615137755; // 20 * sqrt(3)
 pub const CELL_MIN_CENTER_DIST_PC: f64 = 68.0;
 pub const CELL_MAX_CENTER_DIST_PC: f64 = 1500.0;
+/// Outer radius of the one-shot all-sky spherical parallax shell (`66.7–220 pc`, zero sky-cone waste).
+pub const INNER_SHELL_MAX_PC: f64 = 220.0;
 
 /// Exact 3D Galactic Cartesian voxel `(ix, iy, iz)` of side `CELL_SIZE_PC` (40 pc).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -202,8 +204,9 @@ impl CellKey {
 }
 
 /// Power-of-two octree-aligned super-block of `span × span × span` leaf `CellKey` voxels
-/// (`span = 1` → 40 pc / 1 cell, `span = 2` → 80 pc / 8 cells, `span = 4` → 160 pc / 64 cells).
-/// Fetches an entire subtree in a single ESA Gaia Q3C TAP query and splits into leaf disk caches!
+/// (`span = 0` → all-sky 67–220 pc spherical parallax shell; `1` → 40 pc / 1 cell; `2` → 80 pc / 8 cells;
+/// `4` → 160 pc / 64 cells; `8` → 320 pc / 512 cells).
+/// Fetches an entire subtree in a single ESA Gaia TAP query and persists all leaf `c40_*.bin` files to disk!
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BatchKey {
     pub bx: i32,
@@ -213,9 +216,48 @@ pub struct BatchKey {
 }
 
 impl BatchKey {
+    /// Special sentinel batch representing the one-shot all-sky `66.7–220 pc` spherical parallax shell.
+    #[inline]
+    pub const fn inner_shell() -> Self {
+        Self {
+            bx: 0,
+            by: 0,
+            bz: 0,
+            span: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn is_inner_shell(self) -> bool {
+        self.span == 0
+    }
+
+    /// True iff this 40 pc leaf cube lies 100% inside the `66.7–220 pc` all-sky spherical parallax shell.
+    pub fn cell_fits_inner_shell(cell: CellKey) -> bool {
+        cell.tap_bounding_query()
+            .is_some_and(|q| q.d_far_pc <= INNER_SHELL_MAX_PC)
+    }
+
+    /// Every 40 pc leaf voxel completely enclosed inside the `66.7–220 pc` spherical parallax shell.
+    pub fn inner_shell_cells() -> Vec<CellKey> {
+        let r = (INNER_SHELL_MAX_PC / CELL_SIZE_PC).ceil() as i32;
+        let mut out = Vec::with_capacity(420);
+        for ix in -r..r {
+            for iy in -r..r {
+                for iz in -r..r {
+                    let c = CellKey { ix, iy, iz };
+                    if Self::cell_fits_inner_shell(c) {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     #[inline]
     pub fn enclosing(cell: CellKey, span: i32) -> Self {
-        debug_assert!(span == 1 || span == 2 || span == 4);
+        debug_assert!(span == 1 || span == 2 || span == 4 || span == 8);
         Self {
             bx: cell.ix.div_euclid(span) * span,
             by: cell.iy.div_euclid(span) * span,
@@ -226,6 +268,9 @@ impl BatchKey {
 
     #[inline]
     pub fn contains_cell(self, cell: CellKey) -> bool {
+        if self.is_inner_shell() {
+            return Self::cell_fits_inner_shell(cell);
+        }
         cell.ix >= self.bx
             && cell.ix < self.bx + self.span
             && cell.iy >= self.by
@@ -236,6 +281,21 @@ impl BatchKey {
 
     #[inline]
     pub fn overlaps(self, other: BatchKey) -> bool {
+        if self.is_inner_shell() && other.is_inner_shell() {
+            return true;
+        }
+        if self.is_inner_shell() {
+            return other
+                .child_cells()
+                .into_iter()
+                .any(Self::cell_fits_inner_shell);
+        }
+        if other.is_inner_shell() {
+            return self
+                .child_cells()
+                .into_iter()
+                .any(Self::cell_fits_inner_shell);
+        }
         self.bx < other.bx + other.span
             && other.bx < self.bx + self.span
             && self.by < other.by + other.span
@@ -263,7 +323,18 @@ impl BatchKey {
         )
     }
 
+    pub fn leaf_count(self) -> usize {
+        if self.is_inner_shell() {
+            Self::inner_shell_cells().len()
+        } else {
+            (self.span * self.span * self.span) as usize
+        }
+    }
+
     pub fn child_cells(self) -> Vec<CellKey> {
+        if self.is_inner_shell() {
+            return Self::inner_shell_cells();
+        }
         let mut out = Vec::with_capacity((self.span * self.span * self.span) as usize);
         for dx in 0..self.span {
             for dy in 0..self.span {
@@ -280,6 +351,9 @@ impl BatchKey {
     }
 
     pub fn display_label(self) -> String {
+        if self.is_inner_shell() {
+            return "All-Sky Shell (67–220 pc)".to_string();
+        }
         format!(
             "{}×{}×{} batch ({},{},{})",
             self.span, self.span, self.span, self.bx, self.by, self.bz
@@ -289,6 +363,9 @@ impl BatchKey {
     /// Exact bounding ICRS sky cone + parallax shell + adaptive G-mag ceiling enclosing
     /// all `span³` child 40 pc voxels, with geometric guardrails near the Solar System.
     pub fn tap_bounding_query(self) -> Option<CellTapQuery> {
+        if self.is_inner_shell() {
+            return None;
+        }
         if self.span == 1 {
             return CellKey {
                 ix: self.bx,
@@ -310,8 +387,9 @@ impl BatchKey {
 
         // Keep multi-cell super-blocks safely away from the Solar System origin so cones stay tight
         let (min_d_near, max_rad_deg, max_rows) = match self.span {
-            2 => (72.0, 28.0, 60_000),
-            4 => (180.0, 24.0, 180_000),
+            2 => (72.0, 28.0, 100_000),
+            4 => (170.0, 25.0, 400_000),
+            8 => (340.0, 25.0, 700_000),
             _ => return None,
         };
         if d_near_raw < min_d_near {
@@ -387,8 +465,9 @@ impl BatchKey {
 }
 
 enum BatchOutcome {
-    /// Successfully fetched and partitioned into all `span³` leaf `CellKey` buckets (and cached to disk).
-    Populated(Vec<(CellKey, Vec<Star3D>)>),
+    /// Successfully fetched, partitioned into all leaf `CellKey` buckets, and persisted to `cells/c40_*.bin`.
+    /// Main thread registers these keys in `known_disk_cells` and streams only visible leaves into RAM!
+    PopulatedDiskCells(Vec<CellKey>),
     /// Query hit the `TOP N` row ceiling on a multi-cell batch; split to `span / 2` without caching partial data.
     TruncatedNeedsSplit,
 }
@@ -398,14 +477,50 @@ struct BatchFetchMsg {
     result: Result<BatchOutcome, String>,
 }
 
-/// Fetch an octree super-block (`1×1×1`, `2×2×2`, or `4×4×4` of 40 pc voxels) in a SINGLE ESA Gaia TAP query,
+/// Fetch either the one-shot all-sky `66.7–220 pc` spherical parallax shell OR an octree super-block
+/// (`1×1×1`, `2×2×2`, `4×4×4`, or `8×8×8` of 40 pc voxels) in a SINGLE ESA Gaia TAP query,
 /// detect `TOP N` truncation losslessly, partition into exact 40 pc leaf cells, and persist all leaves to disk.
 fn fetch_spatial_batch(cache_dir: &Path, batch: BatchKey) -> Result<BatchOutcome> {
+    if batch.is_inner_shell() {
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(150))
+            .user_agent("RomanStarMapExplorer/0.2")
+            .build()?;
+
+        // All-sky spherical shell 66.7–220 pc (parallax 4.54..15.0 mas, M_G <= 6.5 -> G < 13.25)
+        // ZERO sky-cone waste! Covers all ~380 inner 40 pc voxels in one ESA query (~15–25 s).
+        let q_esa = "SELECT TOP 700000 source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE parallax >= 4.5400 AND parallax < 15.0000 AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.20 AND phot_g_mean_mag < 13.25";
+        let csv = run_tap_query(&client, ESA_TAP_URL, q_esa)
+            .or_else(|_| {
+                std::thread::sleep(Duration::from_millis(1500));
+                run_tap_query(&client, ESA_TAP_URL, q_esa)
+            })
+            .or_else(|_| {
+                std::thread::sleep(Duration::from_millis(3000));
+                run_tap_query(&client, ESA_TAP_URL, q_esa)
+            })?;
+
+        let stars = parse_gaia_csv(&csv, LAYER_CELL);
+        let partitioned = batch.partition_stars(stars);
+        let mut keys = Vec::with_capacity(partitioned.len());
+        for (cell, leaf_stars) in &partitioned {
+            let p = cache_dir.join(cell.cache_rel_path());
+            if !p.exists() {
+                let _ = save_stars_cache(&p, leaf_stars);
+            }
+            keys.push(*cell);
+        }
+        let _ = fs::write(cache_dir.join("cells").join(".inner_shell_220.done"), b"1");
+        return Ok(BatchOutcome::PopulatedDiskCells(keys));
+    }
+
     let Some(q) = batch.tap_bounding_query() else {
-        return Ok(BatchOutcome::Populated(Vec::new()));
+        return Ok(BatchOutcome::PopulatedDiskCells(Vec::new()));
     };
 
     let timeout_secs = match batch.span {
+        8 => 150,
         4 => 120,
         2 => 80,
         _ => 45,
@@ -442,13 +557,15 @@ fn fetch_spatial_batch(cache_dir: &Path, batch: BatchKey) -> Result<BatchOutcome
     let partitioned = batch.partition_stars(stars);
 
     // Persist every valid leaf cell to `data/gaia3d/cells/c40_{ix}_{iy}_{iz}.bin` (without clobbering existing files)
+    let mut keys = Vec::with_capacity(partitioned.len());
     for (cell, leaf_stars) in &partitioned {
         let p = cache_dir.join(cell.cache_rel_path());
         if !p.exists() {
             let _ = save_stars_cache(&p, leaf_stars);
         }
+        keys.push(*cell);
     }
-    Ok(BatchOutcome::Populated(partitioned))
+    Ok(BatchOutcome::PopulatedDiskCells(keys))
 }
 
 /// Single 3D star in heliocentric Galactic Cartesian coordinates (parsecs).
@@ -2329,6 +2446,7 @@ pub struct Gaia3DState {
     cached_empty_cells: HashSet<CellKey>,
     /// In-memory index of `data/gaia3d/cells/c40_*.bin` files on disk (O(1) lookup, zero per-frame syscalls).
     known_disk_cells: HashSet<CellKey>,
+    pub inner_shell_done: bool,
     pub cells_loaded_count: usize,
     pub cells_net_fetched: usize,
     pub cells_disk_hits: usize,
@@ -2369,6 +2487,8 @@ impl Gaia3DState {
             }
         }
 
+        let inner_shell_done = cache_dir.join("cells").join(".inner_shell_220.done").exists();
+
         let mut s = Self {
             cache_dir,
             camera: Camera3D::default(),
@@ -2397,6 +2517,7 @@ impl Gaia3DState {
             truncated_batches: HashSet::new(),
             cached_empty_cells: HashSet::new(),
             known_disk_cells,
+            inner_shell_done,
             cells_loaded_count: 0,
             cells_net_fetched: 0,
             cells_disk_hits: 0,
@@ -2478,18 +2599,54 @@ impl Gaia3DState {
         self.ensure_default_loaded();
     }
 
-    /// Total number of 40 pc leaf cells currently being fetched across all in-flight octree batches.
-    pub fn in_flight_leaf_cells(&self) -> usize {
-        self.batches_in_flight
-            .iter()
-            .map(|b| (b.span * b.span * b.span) as usize)
-            .sum()
+    /// Total 40 pc voxels permanently cached on disk in `data/gaia3d/cells/`.
+    pub fn disk_cached_cells_count(&self) -> usize {
+        self.known_disk_cells.len()
     }
 
-    /// Choose the largest valid octree super-block (`4×4×4` → `2×2×2` → `1×1×1`) enclosing `cell`
-    /// that fits ESA cone guardrails, doesn't overlap in-flight batches, and avoids redundant work.
+    /// Manually trigger the one-shot all-sky `66.7–220 pc` spherical parallax shell download.
+    pub fn request_inner_shell(&mut self) {
+        if self.offline_mode {
+            return;
+        }
+        let shell = BatchKey::inner_shell();
+        if !self.batches_in_flight.contains(&shell) {
+            self.launch_spatial_batch(shell);
+        }
+    }
+
+    /// Total number of 40 pc leaf cells currently being fetched across all in-flight octree batches.
+    pub fn in_flight_leaf_cells(&self) -> usize {
+        self.batches_in_flight.iter().map(|b| b.leaf_count()).sum()
+    }
+
+    /// Choose the largest valid batch enclosing `cell`:
+    /// 1) One-shot all-sky `66.7–220 pc` spherical parallax shell (zero sky-cone waste for inner space!)
+    /// 2) Octree super-blocks `8×8×8` (512 cells) → `4×4×4` (64) → `2×2×2` (8) → `1×1×1` (1).
     fn choose_batch_for_cell(&self, cell: CellKey, now: f64) -> Option<BatchKey> {
-        for &span in &[4_i32, 2, 1] {
+        // 1. Inner spherical shell (66.7–220 pc): fills all ~380 inner voxels in ONE cone-free ESA query!
+        if !self.inner_shell_done && BatchKey::cell_fits_inner_shell(cell) {
+            let shell = BatchKey::inner_shell();
+            let shell_ok = !self.batch_failed_until.get(&shell).is_some_and(|&u| now < u)
+                && !self.batches_in_flight.iter().any(|&inf| inf.overlaps(shell));
+            if shell_ok {
+                let mut uncached_inner = 0usize;
+                for c in BatchKey::inner_shell_cells() {
+                    if !self.cached_empty_cells.contains(&c)
+                        && !self.datasets.contains_key(&c.dataset_key())
+                        && !self.known_disk_cells.contains(&c)
+                    {
+                        uncached_inner += 1;
+                        if uncached_inner >= 4 {
+                            return Some(shell);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Outer octree super-blocks (8x8x8 = 512 cells down to 1x1x1)
+        for &span in &[8_i32, 4, 2, 1] {
             let b = BatchKey::enclosing(cell, span);
             if b.tap_bounding_query().is_none() {
                 continue;
@@ -2504,6 +2661,11 @@ impl Gaia3DState {
                 continue;
             }
             if span > 1 {
+                let min_uncached = match span {
+                    8 => 24,
+                    4 => 6,
+                    _ => 2,
+                };
                 let mut uncached = 0usize;
                 for child in b.child_cells() {
                     if self.cached_empty_cells.contains(&child)
@@ -2513,8 +2675,10 @@ impl Gaia3DState {
                         continue;
                     }
                     uncached += 1;
+                    if uncached >= min_uncached {
+                        break;
+                    }
                 }
-                let min_uncached = if span == 4 { 6 } else { 2 };
                 if uncached < min_uncached {
                     continue;
                 }
@@ -2681,7 +2845,7 @@ impl Gaia3DState {
         let mut unloaded_vis: Vec<(CellKey, bool)> = Vec::new();
         for &(_, cell, in_flight) in &ranked {
             if self.known_disk_cells.contains(&cell) {
-                if disk_loaded < 16 {
+                if disk_loaded < 32 {
                     let cache_path = self.cache_dir.join(cell.cache_rel_path());
                     match load_stars_cache(&cache_path) {
                         Ok(stars) => {
@@ -2830,25 +2994,20 @@ impl Gaia3DState {
                         ctx.request_repaint();
                     }
                 }
-                Ok(BatchOutcome::Populated(leaves)) => {
+                Ok(BatchOutcome::PopulatedDiskCells(cells)) => {
                     self.failed_messages.remove(&lbl);
                     self.batches_net_fetched += 1;
-                    for (cell, stars) in leaves {
-                        self.known_disk_cells.insert(cell);
-                        let key = cell.dataset_key();
-                        if self.datasets.contains_key(&key)
-                            || self.cached_empty_cells.contains(&cell)
-                        {
-                            continue;
+                    if msg.batch.is_inner_shell() {
+                        self.inner_shell_done = true;
+                    }
+                    for cell in cells {
+                        if self.known_disk_cells.insert(cell) {
+                            self.cells_net_fetched += 1;
                         }
-                        self.cells_net_fetched += 1;
-                        self.cells_loaded_count += 1;
-                        if stars.is_empty() {
-                            self.cached_empty_cells.insert(cell);
-                        } else {
-                            self.datasets.insert(key, stars);
-                            changed = true;
-                        }
+                    }
+                    // Immediately trigger next frame so visible cells from this batch load straight from disk!
+                    if let Some(ctx) = &self.egui_ctx {
+                        ctx.request_repaint();
                     }
                 }
                 Err(e) => {
@@ -4864,16 +5023,52 @@ mod tests {
         let kept_total: usize = partitioned.iter().map(|(_, v)| v.len()).sum();
         assert_eq!(kept_total, 8, "Each of the 8 child leaves should receive its exact 1 star; outside star discarded");
 
-        // 3. Verify truncation fallback automatically steps down 4x4x4 -> 2x2x2 -> 1x1x1
+        // 3. Verify 8x8x8 (512 cells) at d ~ 700 pc + truncation fallback 8 -> 4 -> 2 -> 1
+        let far_cell = CellKey::from_pos(Vec3::new(720.0, 120.0, -40.0));
+        let b8 = BatchKey::enclosing(far_cell, 8);
+        assert_eq!(b8.leaf_count(), 512);
+        let q8 = b8
+            .tap_bounding_query()
+            .expect("8x8x8 super-block at ~730 pc must produce valid bounding query");
+        let cone8 = radec_deg_to_vec(q8.ra_deg, q8.dec_deg);
+        let cos8 = q8.radius_deg.to_radians().cos();
+        let ((x0, x1), (y0, y1), (z0, z1)) = b8.bounds_pc();
+        for &x in &[x0, x1] {
+            for &y in &[y0, y1] {
+                for &z in &[z0, z1] {
+                    let v = Vec3::new(x, y, z);
+                    let u = galactic_to_icrs(v.normalize()).normalize();
+                    assert!(u.dot(cone8) >= cos8);
+                    let plx = 1000.0 / v.norm();
+                    assert!(plx >= q8.min_plx && plx <= q8.max_plx);
+                }
+            }
+        }
+
         let mut st = Gaia3DState::new(Path::new("__nonexistent_test_cache_dir__"), None);
-        let chosen4 = st.choose_batch_for_cell(m6_cell, 10.0).unwrap();
+        let chosen8 = st.choose_batch_for_cell(far_cell, 10.0).unwrap();
+        assert_eq!(chosen8.span, 8);
+        st.truncated_batches.insert(chosen8);
+        let chosen4 = st.choose_batch_for_cell(far_cell, 10.0).unwrap();
         assert_eq!(chosen4.span, 4);
         st.truncated_batches.insert(chosen4);
-        let chosen2 = st.choose_batch_for_cell(m6_cell, 10.0).unwrap();
+        let chosen2 = st.choose_batch_for_cell(far_cell, 10.0).unwrap();
         assert_eq!(chosen2.span, 2);
         st.truncated_batches.insert(chosen2);
-        let chosen1 = st.choose_batch_for_cell(m6_cell, 10.0).unwrap();
+        let chosen1 = st.choose_batch_for_cell(far_cell, 10.0).unwrap();
         assert_eq!(chosen1.span, 1);
+
+        // 4. Verify <220 pc all-sky spherical parallax shell triggers automatically for inner cells
+        let inner_cells = BatchKey::inner_shell_cells();
+        assert!(
+            inner_cells.len() > 250 && inner_cells.len() < 550,
+            "Inner 67–220 pc shell should cover ~300–450 leaf cubes, got {}",
+            inner_cells.len()
+        );
+        let near_cell = CellKey::from_pos(Vec3::new(115.0, 20.0, -10.0));
+        assert!(BatchKey::cell_fits_inner_shell(near_cell));
+        let chosen_shell = st.choose_batch_for_cell(near_cell, 10.0).unwrap();
+        assert!(chosen_shell.is_inner_shell());
     }
 
     #[test]
