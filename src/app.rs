@@ -1524,7 +1524,7 @@ impl StarMapApp {
                         cur_backend == crate::gaia3d::CacheBackend3D::DirectHpx,
                         egui::RichText::new("Direct HPX").size(10.0),
                     )
-                    .on_hover_text("Phase 3: Direct straight-to-HEALPix 3D frustum culling & streaming from data/gaia3d/hpx_tiered/ (zero Cartesian materialization, zero boundary over-fetch)")
+                    .on_hover_text("All Gaia stars that are bright enough from the camera and have good distances, in boxes from data/gaia3d/hpx_deep/")
                     .clicked()
                 {
                     self.gaia3d.set_cache_backend(crate::gaia3d::CacheBackend3D::DirectHpx);
@@ -1553,10 +1553,16 @@ impl StarMapApp {
             let n_all = self.gaia3d.datasets.get("allsky").map(|v| v.len()).unwrap_or(0);
             let n_loc = self.gaia3d.datasets.get("local").map(|v| v.len()).unwrap_or(0);
             let n_hip = self.gaia3d.hipparcos_patched_count;
+            // Only the older cache backends have a separate catalog there.
+            let nearby = if cur_backend == crate::gaia3d::CacheBackend3D::DirectHpx {
+                String::new()
+            } else {
+                format!("<67 pc: {}  •  ", n_loc)
+            };
             ui.label(
                 egui::RichText::new(format!(
-                    "All-Sky (G<8.2): {}  •  <67 pc: {}  •  Hipparcos: +{}",
-                    n_all, n_loc, n_hip
+                    "All-Sky (G<8.2): {}  •  {}Hipparcos: +{}",
+                    n_all, nearby, n_hip
                 ))
                 .monospace()
                 .size(10.0)
@@ -1570,7 +1576,7 @@ impl StarMapApp {
             let ram_loaded = self.gaia3d.active_ram_loaded_count();
             let disk_pending = self.gaia3d.disk_loads_pending;
             let (mode_tag, unit_lbl) = match self.gaia3d.cache_backend {
-                crate::gaia3d::CacheBackend3D::DirectHpx => ("Direct HPX (T0–T5)", "sky columns"),
+                crate::gaia3d::CacheBackend3D::DirectHpx => ("Direct HPX (T0–T8)", "sky patches"),
                 crate::gaia3d::CacheBackend3D::TieredMg => ("M_G Octree (T0–T5)", "sky columns"),
                 crate::gaia3d::CacheBackend3D::Legacy40pc => ("Legacy 40 pc Cache", "cubes"),
             };
@@ -1625,8 +1631,8 @@ impl StarMapApp {
                     let hpx_n = self.gaia3d.hpx_disk_cached_chunks_count();
                     ui.label(
                         egui::RichText::new(format!(
-                            "Direct HPX: {} bricks (0% over-fetch) • T0:{} T1:{} T2:{} T3:{} T4:{} T5:{}",
-                            hpx_n, t[0], t[1], t[2], t[3], t[4], t[5]
+                            "Direct HPX: {} boxes • T0:{} T1:{} T2:{} T3:{} T4:{} T5:{} T6:{} T7:{} T8:{}",
+                            hpx_n, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]
                         ))
                         .monospace()
                         .size(9.0)

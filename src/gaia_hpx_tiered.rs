@@ -208,6 +208,8 @@ pub fn hpx_dxdy_to_galactic(order: u8, ipix: u64, dx: f64, dy: f64) -> Vec3 {
 pub struct HpxFrustum3D {
     pub order: u8,
     pub ipix: u64,
+    /// The brick covers the whole sky instead of a single patch.
+    pub whole_sky: bool,
     /// Absolute magnitude of the brightest star the brick can hold, if that is known.
     pub mg_lo: Option<f64>,
     pub d_near: f64,
@@ -230,7 +232,13 @@ impl HpxFrustum3D {
     }
 
     pub fn from_box(key: BoxKey) -> Option<Self> {
-        Some(Self::new(key.order, key.ipix, key.radial_bounds()?, box_tier(key.tier).mg_lo))
+        let bounds = key.radial_bounds()?;
+        let patch = Self::new(key.order, key.ipix, bounds, box_tier(key.tier).mg_lo);
+        if !key.covers_whole_sky() {
+            return Some(patch);
+        }
+        let r = bounds.1;
+        Some(Self { whole_sky: true, theta_max: PI, aabb: ((-r, r), (-r, r), (-r, r)), ..patch })
     }
 
     fn new(order: u8, ipix: u64, (d_near, d_far): (f64, f64), mg_lo: Option<f64>) -> Self {
@@ -324,11 +332,25 @@ impl HpxFrustum3D {
         };
         let theta_max = (min_dot_center.acos() + ang_pad).min(PI);
 
-        Self { order, ipix, mg_lo, d_near, d_far, u_center, theta_max, corners_u, aabb }
+        Self {
+            order,
+            ipix,
+            whole_sky: false,
+            mg_lo,
+            d_near,
+            d_far,
+            u_center,
+            theta_max,
+            corners_u,
+            aabb,
+        }
     }
 
     #[inline]
     pub fn center_pc(&self) -> Vec3 {
+        if self.whole_sky {
+            return Vec3::new(0.0, 0.0, 0.0);
+        }
         self.u_center.scale(0.5 * (self.d_near + self.d_far))
     }
 
@@ -341,6 +363,9 @@ impl HpxFrustum3D {
     /// True iff Galactic unit direction `u` hashes into this HEALPix NESTED `(order, ipix)` diamond.
     #[inline]
     pub fn contains_galactic_dir(&self, u: Vec3) -> bool {
+        if self.whole_sky {
+            return true;
+        }
         let (ra, dec) = vec_to_radec_rad(galactic_to_icrs(u));
         cdshealpix::nested::get(self.order).hash(ra, dec) == self.ipix
     }
@@ -387,11 +412,6 @@ impl HpxFrustum3D {
     /// 2. `G >= 8.2`           -> `m_cam >= 8.2 + 5*log10(d_cam_near / min(d_far, d_cam_near + |eye|))`
     #[inline]
     pub fn brightest_possible_app_mag_from(&self, eye: Vec3) -> f64 {
-        self.brightest_app_mag_with_g_from(eye, TIERED_MIN_G)
-    }
-
-    /// The same for only those stars that have `G >= g_min` as seen from Earth.
-    pub fn brightest_app_mag_with_g_from(&self, eye: Vec3, g_min: f32) -> f64 {
         let r_eye = eye.norm();
         let d_cam_near = self.min_dist_to_point(eye).max(0.05);
 
@@ -401,9 +421,9 @@ impl HpxFrustum3D {
         };
 
         let max_d_sun = self.d_far.min(d_cam_near + r_eye).max(d_cam_near);
-        let m_from_g = g_min as f64 + 5.0 * (d_cam_near / max_d_sun).log10();
+        let m_from_g82 = (TIERED_MIN_G as f64) + 5.0 * (d_cam_near / max_d_sun).log10();
 
-        m_from_tier.max(m_from_g)
+        m_from_tier.max(m_from_g82)
     }
 }
 

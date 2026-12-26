@@ -12,18 +12,11 @@
 //! - Shells 0-5 (67-588 pc) are always fetched completely. They are small, and moving the camera
 //!   soon needs the rest of them anyway.
 //! - Shells 6-13 are limited to the tiers the view can show. The dwarfs there number in the millions.
-//!
-//! The same job can also fetch deep boxes ([`crate::gaia_boxes`]), which have no limit on `G`. Beyond
-//! 220 pc those have smaller patches of their own, because the camera sees faint stars only nearby.
 
 use crate::esa_tap::{parse_gaia_fits, GaiaRow, TapFormat};
 use crate::gaia3d::{
     init_esa_auth_from_env_or_disk, load_stars_cache, run_esa_tap_async_with_retries,
-    save_stars_cache, Star3D,
-};
-use crate::gaia_boxes::{
-    box_shell_plx, box_tier, cut_into_boxes, is_deep, query_order, star_from_row, tier_and_shell,
-    BoxKey, NUM_BOX_SHELLS, NUM_BOX_TIERS,
+    save_stars_cache, Star3D, LAYER_CELL,
 };
 use crate::gaia_hpx::{
     compare_star_sets_bit_exact, hpx_source_id_range, shell_plx_bounds, source_id_to_hpx_ipix,
@@ -33,7 +26,7 @@ use crate::gaia_hpx_tiered::{effective_radial_bounds, HpxTieredKey};
 use crate::gaia_tiered::{tier_spec, NUM_TIERS, TIERED_MAX_G, TIERED_MIN_G};
 use crate::star_bricks::sort_brightest_first;
 use anyhow::{anyhow, Result};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -46,11 +39,7 @@ const COLUMN_ORDER: u8 = 1;
 const NEAR_SHELLS: u8 = 6;
 /// The two order-1 pixels at the Galactic centre. The archive needs 25-50 s to scan either one in one
 /// query, but only 3-6 s for each of its quarters, so these are fetched as 4 parallel queries.
-const DENSE_PIXELS: [u64; 2] = [28, 41];
-/// Patches of this order take reasonable time even at the Galactic centre.
-const DENSE_QUERY_ORDER: u8 = 3;
-/// Deep boxes in this many leading shells are always fetched together.
-const NEARBY_DEEP_SHELLS: u8 = 3;
+pub const DENSE_PIXELS: [u64; 2] = [28, 41];
 
 /// HEALPix order of the chunk files cut from a column. Distant dwarf chunks hold the most stars, so
 /// they are kept smaller to stay cheap to load and cull.
@@ -63,29 +52,6 @@ pub const fn chunk_order(tier: u8, shell: u8) -> u8 {
     }
 }
 
-/// Tier range wanted from each shell.
-type ShellTiers<const N: usize> = [Option<(u8, u8)>; N];
-
-/// Runs of neighbouring shells with the same tier range: `(first shell, last shell, tiers)`.
-fn shell_runs<const N: usize>(tiers: ShellTiers<N>) -> Vec<(u8, u8, (u8, u8))> {
-    let mut runs: Vec<(u8, u8, (u8, u8))> = Vec::new();
-    for (shell, range) in (0u8..).zip(tiers) {
-        let Some(range) = range else {
-            continue;
-        };
-        match runs.last_mut() {
-            Some((_, last, r)) if *last + 1 == shell && *r == range => *last = shell,
-            _ => runs.push((shell, shell, range)),
-        }
-    }
-    runs
-}
-
-fn widen(range: &mut Option<(u8, u8)>, tier: u8) {
-    let (lo, hi) = range.unwrap_or((tier, tier));
-    *range = Some((lo.min(tier), hi.max(tier)));
-}
-
 /// Sky pixel `(order, ipix)` of a column, independent of how much of it is requested.
 pub type ColumnPixel = (u8, u64);
 
@@ -94,16 +60,13 @@ pub type ColumnPixel = (u8, u64);
 pub struct HpxColumnJob {
     pub order: u8,
     pub ipix: u64,
-    /// Inclusive tier range wanted from each shell, for the files that end at `G < 15.2`.
-    tiers: ShellTiers<{ NUM_SHELLS as usize }>,
-    /// The same for deep boxes.
-    deep: ShellTiers<{ NUM_BOX_SHELLS as usize }>,
+    /// Inclusive tier range wanted from each shell.
+    tiers: [Option<(u8, u8)>; NUM_SHELLS as usize],
 }
 
 impl HpxColumnJob {
     fn new((order, ipix): ColumnPixel) -> Self {
-        let (tiers, deep) = ([None; NUM_SHELLS as usize], [None; NUM_BOX_SHELLS as usize]);
-        Self { order, ipix, tiers, deep }
+        Self { order, ipix, tiers: [None; NUM_SHELLS as usize] }
     }
 
     fn whole(pixel: ColumnPixel) -> Self {
@@ -115,32 +78,39 @@ impl HpxColumnJob {
         if shell < NEAR_SHELLS {
             self.tiers[..NEAR_SHELLS as usize].fill(Some((0, NUM_TIERS - 1)));
         } else {
-            widen(&mut self.tiers[shell as usize], tier);
+            let range = &mut self.tiers[shell as usize];
+            let (lo, hi) = range.unwrap_or((tier, tier));
+            *range = Some((lo.min(tier), hi.max(tier)));
         }
     }
 
-    /// Widen the job so that it provides a box of the old or the new cache.
-    fn request_box(&mut self, key: BoxKey) {
-        if key.old_key().is_some() {
-            self.request(key.tier, key.shell);
-        } else if key.shell < NEARBY_DEEP_SHELLS {
-            self.deep[..NEARBY_DEEP_SHELLS as usize].fill(Some((NUM_TIERS, NUM_BOX_TIERS - 1)));
-        } else {
-            widen(&mut self.deep[key.shell as usize], key.tier);
-        }
-    }
-
-    #[inline]
+    #[cfg(test)]
     pub fn pixel(self) -> ColumnPixel {
         (self.order, self.ipix)
     }
 
+    /// Runs of neighbouring shells with the same tier range: `(first shell, last shell, tiers)`.
+    fn shell_runs(self) -> Vec<(u8, u8, (u8, u8))> {
+        let mut runs: Vec<(u8, u8, (u8, u8))> = Vec::new();
+        for (shell, range) in (0u8..).zip(self.tiers) {
+            let Some(range) = range else {
+                continue;
+            };
+            match runs.last_mut() {
+                Some((_, last, r)) if *last + 1 == shell && *r == range => *last = shell,
+                _ => runs.push((shell, shell, range)),
+            }
+        }
+        runs
+    }
+
     pub fn display_label(self) -> String {
-        let label = |(a, b, (lo, hi)): &(u8, u8, (u8, u8))| format!("s{a:02}-{b:02}:T{lo}-{hi}");
-        let runs: Vec<String> = shell_runs(self.tiers).iter().map(label).collect();
-        let deep: Vec<String> = shell_runs(self.deep).iter().map(label).collect();
-        let deep = if deep.is_empty() { deep } else { [vec!["deep".to_string()], deep].concat() };
-        format!("HPX o{} p{} {}", self.order, self.ipix, [runs, deep].concat().join(" "))
+        let runs: Vec<String> = self
+            .shell_runs()
+            .iter()
+            .map(|(a, b, (lo, hi))| format!("s{:02}-{:02}:T{}-{}", a, b, lo, hi))
+            .collect();
+        format!("HPX o{} p{} {}", self.order, self.ipix, runs.join(" "))
     }
 
     /// True if finishing this job provides (at least part of) chunk `key`.
@@ -148,25 +118,6 @@ impl HpxColumnJob {
         let common = self.order.min(key.order);
         self.tiers[key.shell as usize].is_some_and(|(lo, hi)| (lo..=hi).contains(&key.tier))
             && key.at_order(common).ipix == self.ipix >> (2 * (self.order - common) as u32)
-    }
-
-    /// Like [`Self::covers`], for a box of the old or the new cache.
-    pub fn covers_box(self, key: BoxKey) -> bool {
-        if let Some(old) = key.old_key() {
-            return self.covers(old);
-        }
-        let common = self.order.min(key.order);
-        self.deep[key.shell as usize].is_some_and(|(lo, hi)| (lo..=hi).contains(&key.tier))
-            && key.at_order(common).ipix == self.ipix >> (2 * (self.order - common) as u32)
-    }
-
-    /// The `(tier, shell)` pairs of deep boxes this job fetches.
-    fn deep_tier_shells(self) -> impl Iterator<Item = (u8, u8)> {
-        (0u8..)
-            .zip(self.deep)
-            .filter_map(|(shell, range)| Some((shell, range?)))
-            .flat_map(|(shell, (lo, hi))| (lo..=hi).map(move |tier| (tier, shell)))
-            .filter(|&(tier, shell)| is_deep(tier, shell))
     }
 
     /// The `(tier, shell)` pairs this job fetches, skipping those that cannot contain stars.
@@ -204,12 +155,7 @@ impl HpxColumnJob {
 
     /// The archive queries that together return this column's stars.
     fn queries(self) -> Vec<HpxColumnJob> {
-        let dense = |order: u8| {
-            order < DENSE_QUERY_ORDER
-                && order >= COLUMN_ORDER
-                && DENSE_PIXELS.contains(&(self.ipix >> (2 * (order - COLUMN_ORDER))))
-        };
-        if dense(self.order) {
+        if self.order == COLUMN_ORDER && DENSE_PIXELS.contains(&self.ipix) {
             self.children().to_vec()
         } else {
             vec![self]
@@ -219,7 +165,8 @@ impl HpxColumnJob {
     pub fn tap_sql(self, maxrec: usize) -> String {
         const K: &str = "parallax * POWER(10, 0.2 * phot_g_mean_mag)";
         let (id_min, id_max) = hpx_source_id_range(self.order, self.ipix);
-        let shells: Vec<String> = shell_runs(self.tiers)
+        let shells: Vec<String> = self
+            .shell_runs()
             .into_iter()
             .map(|(first, last, (tier_lo, tier_hi))| {
                 let p_lo = shell_plx_bounds(last).0;
@@ -234,69 +181,10 @@ impl HpxColumnJob {
                 )
             })
             .collect();
-        // Slightly more than needed, because `cut_into_boxes` decides what belongs to a box.
-        let deep = shell_runs(self.deep).into_iter().map(|(first, last, (tier_lo, tier_hi))| {
-            let p_lo = box_shell_plx(last).0 - 1e-6;
-            let p_hi = box_shell_plx(first).1 + 1e-6;
-            let (k_lo, k_hi) = (box_tier(tier_lo).k_lo, box_tier(tier_hi).k_hi);
-            let mut clause = format!("(parallax >= {p_lo:.6} AND parallax < {p_hi:.6}");
-            if k_lo > 0.0 {
-                clause += &format!(" AND {K} >= {:.6}", k_lo * (1.0 - 1e-7));
-            }
-            if k_hi.is_finite() {
-                clause += &format!(" AND {K} < {:.6}", k_hi * (1.0 + 1e-7));
-            }
-            clause + ")"
-        });
-        let limited = format!(
-            "phot_g_mean_mag < {:.2} AND ({})",
-            TIERED_MAX_G,
-            shells.join(" OR ")
-        );
-        let deep: Vec<String> = deep.collect();
-        let wanted = match (shells.is_empty(), deep.is_empty()) {
-            (_, true) => limited,
-            (true, false) => format!("({})", deep.join(" OR ")),
-            (false, false) => format!("(({}) OR {})", limited, deep.join(" OR ")),
-        };
         format!(
-            "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE source_id >= {} AND source_id <= {} AND parallax_over_error > 5 AND phot_g_mean_mag >= {:.2} AND {}",
-            maxrec, id_min, id_max, TIERED_MIN_G, wanted
+            "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE source_id >= {} AND source_id <= {} AND parallax_over_error > 5 AND phot_g_mean_mag >= {:.2} AND phot_g_mean_mag < {:.2} AND ({})",
+            maxrec, id_min, id_max, TIERED_MIN_G, TIERED_MAX_G, shells.join(" OR ")
         )
-    }
-}
-
-/// Sky pixels of the columns that together provide a chunk.
-fn column_pixels(
-    key: HpxTieredKey,
-    is_split: impl Fn(HpxTieredKey) -> bool,
-) -> Vec<ColumnPixel> {
-    if key.order < COLUMN_ORDER {
-        let shift = 2 * (COLUMN_ORDER - key.order) as u32;
-        (0..1u64 << shift).map(|sub| (COLUMN_ORDER, (key.ipix << shift) + sub)).collect()
-    } else {
-        let mut order = COLUMN_ORDER;
-        while order < key.order && is_split(key.at_order(order)) {
-            order += 1;
-        }
-        vec![(order, key.at_order(order).ipix)]
-    }
-}
-
-/// Collects wanted boxes into one job per sky pixel, in the order in which the pixels first occur.
-#[derive(Default)]
-struct Plan {
-    jobs: Vec<HpxColumnJob>,
-    by_pixel: HashMap<ColumnPixel, usize>,
-}
-
-impl Plan {
-    fn job(&mut self, pixel: ColumnPixel) -> &mut HpxColumnJob {
-        let slot = *self.by_pixel.entry(pixel).or_insert_with(|| {
-            self.jobs.push(HpxColumnJob::new(pixel));
-            self.jobs.len() - 1
-        });
-        &mut self.jobs[slot]
     }
 }
 
@@ -307,58 +195,35 @@ pub fn plan_column_jobs(
     missing: &[HpxTieredKey],
     is_split: impl Fn(HpxTieredKey) -> bool,
 ) -> Vec<HpxColumnJob> {
-    let mut plan = Plan::default();
+    let mut jobs: Vec<HpxColumnJob> = Vec::new();
+    let mut by_pixel: HashMap<ColumnPixel, usize> = HashMap::new();
+    let mut request = |pixel: ColumnPixel, key: HpxTieredKey| {
+        let slot = *by_pixel.entry(pixel).or_insert_with(|| {
+            jobs.push(HpxColumnJob::new(pixel));
+            jobs.len() - 1
+        });
+        jobs[slot].request(key.tier, key.shell);
+    };
     for &key in missing {
-        for pixel in column_pixels(key, &is_split) {
-            plan.job(pixel).request(key.tier, key.shell);
-        }
-    }
-    plan.jobs
-}
-
-/// The same for boxes of the old and the new cache.
-pub fn plan_box_jobs(
-    missing: &[BoxKey],
-    is_split: impl Fn(HpxTieredKey) -> bool,
-) -> Vec<HpxColumnJob> {
-    let mut plan = Plan::default();
-    for &key in missing {
-        let pixels = match key.old_key() {
-            Some(old) => column_pixels(old, &is_split),
-            None => {
-                let order = query_order(key.shell).min(key.order);
-                vec![(order, key.at_order(order).ipix)]
+        if key.order < COLUMN_ORDER {
+            let shift = 2 * (COLUMN_ORDER - key.order) as u32;
+            for sub in 0..1u64 << shift {
+                request((COLUMN_ORDER, (key.ipix << shift) + sub), key);
             }
-        };
-        for pixel in pixels {
-            plan.job(pixel).request_box(key);
+        } else {
+            let mut order = COLUMN_ORDER;
+            while order < key.order && is_split(key.at_order(order)) {
+                order += 1;
+            }
+            request((order, key.at_order(order).ipix), key);
         }
     }
-    plan.jobs
-}
-
-fn is_usable(r: &GaiaRow) -> bool {
-    r.parallax > 0.0 && r.ra.is_finite() && r.dec.is_finite() && r.g_mag.is_finite()
-}
-
-/// Cut downloaded rows into the job's deep boxes.
-fn cut_deep_boxes(job: HpxColumnJob, rows: &[GaiaRow]) -> Vec<(BoxKey, Vec<Star3D>)> {
-    let mut stars: BTreeMap<(u8, u8), Vec<Star3D>> =
-        job.deep_tier_shells().map(|tier_shell| (tier_shell, Vec::new())).collect();
-    for r in rows.iter().filter(|r| is_usable(r)) {
-        if let Some(list) = tier_and_shell(r).and_then(|tier_shell| stars.get_mut(&tier_shell)) {
-            list.push(star_from_row(r));
-        }
-    }
-    let pixel = job.pixel();
-    stars.into_iter().flat_map(|(key, stars)| cut_into_boxes(key, pixel, stars)).collect()
+    jobs
 }
 
 /// Split downloaded rows into the job's chunks. Uses the same 64-bit `parallax * 10^(0.2 G)` tier
 /// test and parallax shell edges as the SQL. Every chunk gets an entry, even when it is empty.
 fn split_into_chunks(job: HpxColumnJob, rows: &[GaiaRow]) -> Vec<(HpxTieredKey, Vec<Star3D>)> {
-    /// `TIERED_MAX_G` as the SQL compares it: in double precision.
-    const MAX_G: f64 = 15.20;
     let mut chunks: Vec<(HpxTieredKey, Vec<Star3D>)> =
         job.chunk_keys().into_iter().map(|k| (k, Vec::new())).collect();
     let slot_of: HashMap<HpxTieredKey, usize> =
@@ -366,7 +231,7 @@ fn split_into_chunks(job: HpxColumnJob, rows: &[GaiaRow]) -> Vec<(HpxTieredKey, 
     let k_hi: [f64; NUM_TIERS as usize] =
         std::array::from_fn(|t| tier_spec(t as u8).k_hi_sql.parse().unwrap());
     for r in rows {
-        if !is_usable(r) || r.g_mag as f64 >= MAX_G {
+        if !(r.parallax > 0.0 && r.ra.is_finite() && r.dec.is_finite() && r.g_mag.is_finite()) {
             continue;
         }
         let k = r.parallax * 10.0_f64.powf(0.2 * r.g_mag as f64);
@@ -383,7 +248,16 @@ fn split_into_chunks(job: HpxColumnJob, rows: &[GaiaRow]) -> Vec<(HpxTieredKey, 
         let order = chunk_order(tier, shell).max(job.order);
         let ipix = source_id_to_hpx_ipix(r.source_id, order);
         if let Some(&slot) = slot_of.get(&HpxTieredKey { tier, shell, order, ipix }) {
-            chunks[slot].1.push(star_from_row(r));
+            chunks[slot].1.push(Star3D::from_icrs(
+                r.source_id,
+                r.ra,
+                r.dec,
+                1000.0 / r.parallax,
+                r.parallax_error,
+                r.g_mag,
+                r.bp_rp,
+                LAYER_CELL,
+            ));
         }
     }
     for (_, stars) in &mut chunks {
@@ -397,17 +271,10 @@ fn split_into_chunks(job: HpxColumnJob, rows: &[GaiaRow]) -> Vec<(HpxTieredKey, 
 pub struct HpxColumnResult {
     /// Chunk files written to the cache.
     pub chunks: Vec<HpxTieredKey>,
-    /// Files with deep boxes written to the cache.
-    pub deep: Vec<BoxKey>,
     /// Chunks whose pixel exceeded the row ceiling and now live one order finer.
     pub split: Vec<HpxTieredKey>,
     pub rows: usize,
     pub error: Option<String>,
-}
-
-pub struct HpxColumnMsg {
-    pub job: HpxColumnJob,
-    pub result: HpxColumnResult,
 }
 
 /// Fetch one column from ESA and persist its chunks.
@@ -415,8 +282,7 @@ pub fn fetch_column(cache_dir: &Path, job: HpxColumnJob) -> HpxColumnResult {
     store_column(cache_dir, job, &fetch_rows)
 }
 
-/// Persist the chunks of one column. `fetch` returns the stars of a job and counts them, or `None` if
-/// they were too many.
+/// Like [`fetch_column`], but `fetch` provides the stars of a job. It returns `None` for too many.
 pub fn store_column(cache_dir: &Path, job: HpxColumnJob, fetch: &Fetch) -> HpxColumnResult {
     let mut out = HpxColumnResult::default();
     if let Err(e) = fetch_column_into(cache_dir, job, fetch, &mut out) {
@@ -425,21 +291,21 @@ pub fn store_column(cache_dir: &Path, job: HpxColumnJob, fetch: &Fetch) -> HpxCo
     out
 }
 
-/// Download the stars of a column. `None` if a query reached the row limit.
-fn fetch_rows(job: HpxColumnJob, row_count: &mut usize) -> Result<Option<Vec<GaiaRow>>> {
-    let fetch = |query: HpxColumnJob| {
-        let (body, count) = run_esa_tap_async_with_retries(
-            &query.display_label(),
-            &query.tap_sql(COLUMN_MAXREC),
-            COLUMN_MAXREC,
-            TapFormat::Fits,
-        )?;
+/// Run archive queries, each a label and its SQL with [`COLUMN_MAXREC`], at the same time. Returns their
+/// stars together, or `None` if a query reached the row limit.
+pub fn run_queries(
+    queries: Vec<(String, String)>,
+    row_count: &mut usize,
+) -> Result<Option<Vec<GaiaRow>>> {
+    let fetch = |(label, sql): (String, String)| {
+        let (body, count) =
+            run_esa_tap_async_with_retries(&label, &sql, COLUMN_MAXREC, TapFormat::Fits)?;
         let rows = if count < COLUMN_MAXREC { Some(parse_gaia_fits(&body)?) } else { None };
         Ok((rows, count))
     };
     let results: Vec<Result<(Option<Vec<GaiaRow>>, usize)>> = std::thread::scope(|scope| {
         let threads: Vec<_> =
-            job.queries().into_iter().map(|query| scope.spawn(move || fetch(query))).collect();
+            queries.into_iter().map(|query| scope.spawn(move || fetch(query))).collect();
         threads
             .into_iter()
             .map(|t| t.join().unwrap_or_else(|_| Err(anyhow!("Column download thread panicked"))))
@@ -455,6 +321,11 @@ fn fetch_rows(job: HpxColumnJob, row_count: &mut usize) -> Result<Option<Vec<Gai
         });
     }
     Ok(all)
+}
+
+fn fetch_rows(job: HpxColumnJob, row_count: &mut usize) -> Result<Option<Vec<GaiaRow>>> {
+    let queries = job.queries().into_iter().map(|q| (q.display_label(), q.tap_sql(COLUMN_MAXREC)));
+    run_queries(queries.collect(), row_count)
 }
 
 type Fetch<'a> = dyn Fn(HpxColumnJob, &mut usize) -> Result<Option<Vec<GaiaRow>>> + 'a;
@@ -486,10 +357,6 @@ fn fetch_column_into(
     for (key, stars) in split_into_chunks(job, &rows) {
         save_stars_cache(&key.bin_path(cache_dir), &stars)?;
         out.chunks.push(key);
-    }
-    for (key, stars) in cut_deep_boxes(job, &rows) {
-        save_stars_cache(&key.path(cache_dir), &stars)?;
-        out.deep.push(key);
     }
     Ok(())
 }
@@ -548,23 +415,9 @@ impl HpxChunkIndex {
         self.chunks.contains(&key)
     }
 
-    /// True if `key` is cached and no coarser cached chunk contains it.
-    pub fn is_coarsest_cached(&self, key: HpxTieredKey) -> bool {
-        (0..=key.order).map(|o| key.at_order(o)).find(|&k| self.is_cached(k)) == Some(key)
-    }
-
     #[inline]
     pub fn is_split(&self, key: HpxTieredKey) -> bool {
         self.split.contains(&key)
-    }
-
-    /// True if a traversal looking for `key`'s stars has to look at its 4 children: nothing is
-    /// cached at `key` itself, and it is either coarser than the chunks a column gives or already has
-    /// finer data below it.
-    #[inline]
-    pub fn must_descend(&self, key: HpxTieredKey) -> bool {
-        key.order < MAX_HPX_ORDER
-            && (key.order < chunk_order(key.tier, key.shell) || self.above.contains(&key))
     }
 
     /// Collect the cached chunks that together cover `key` into `found`, and the parts that are not
@@ -730,8 +583,8 @@ mod tests {
         // Most important first. The order-0 chunk covers pixels 4..8, of which 5 is already planned.
         let pixels: Vec<ColumnPixel> = jobs.iter().map(|j| j.pixel()).collect();
         assert_eq!(pixels, [(1, 22), (1, 5), (1, 4), (1, 6), (1, 7)]);
-        assert_eq!(shell_runs(jobs[0].tiers), [(7, 7, (3, 3)), (9, 9, (2, 2))]);
-        assert_eq!(shell_runs(jobs[1].tiers), [(0, 5, (0, 5))]);
+        assert_eq!(jobs[0].shell_runs(), [(7, 7, (3, 3)), (9, 9, (2, 2))]);
+        assert_eq!(jobs[1].shell_runs(), [(0, 5, (0, 5))]);
 
         let deep = plan_column_jobs(&[key(2, 9, 3, 361)], |k| k == key(2, 9, 1, 22));
         assert_eq!(deep[0].pixel(), (2, 90));
@@ -760,7 +613,7 @@ mod tests {
             job.request(tier, shell);
         }
         let sql = job.tap_sql(1000);
-        assert_eq!(shell_runs(job.tiers), [(0, 5, (0, 5)), (6, 6, (0, 3)), (7, 8, (2, 2))]);
+        assert_eq!(job.shell_runs(), [(0, 5, (0, 5)), (6, 6, (0, 3)), (7, 8, (2, 2))]);
         assert!(sql.contains("(parallax >= 1.7000 AND parallax < 15.0000 AND parallax * POWER"));
         assert_eq!(sql.matches(" OR ").count(), 2);
         // Only the last run starts at a tier with a bright limit.
@@ -824,69 +677,6 @@ mod tests {
         assert_eq!(kept, expected);
     }
 
-    fn dwarf(source_id: u64, parallax: f64, g_mag: f32) -> GaiaRow {
-        let (ra, dec, parallax_error) = (10.0, 5.0, 0.01);
-        GaiaRow { source_id, ra, dec, parallax, parallax_error, g_mag, bp_rp: 1.0 }
-    }
-
-    #[test]
-    fn test_nearby_dwarfs_come_with_the_columns_and_distant_ones_in_small_patches() {
-        let deep = |tier, shell, order, ipix| BoxKey { tier, shell, order, ipix, part: 0 };
-        let near = deep(6, 1, 3, 9 << 4);
-        let missing = [key(4, 1, 1, 9).into(), near, deep(5, 9, 4, 9 << 6), deep(3, 9, 3, 9 << 4)];
-        let jobs = plan_box_jobs(&missing, |_| false);
-        assert_eq!(jobs.len(), 2);
-        assert_eq!(jobs[0].pixel(), (1, 9));
-        assert_eq!(shell_runs(jobs[0].tiers), [(0, 5, (0, 5))]);
-        assert_eq!(shell_runs(jobs[0].deep), [(0, 2, (6, 8))]);
-        assert_eq!(jobs[1].pixel(), (3, 9 << 4));
-        assert_eq!(shell_runs(jobs[1].deep), [(9, 9, (3, 5))]);
-        for k in missing {
-            assert_eq!(jobs.iter().filter(|j| j.covers_box(k)).count(), 1, "{:?}", k);
-        }
-        // Only the old files have a limit on `G`.
-        let sql = jobs[0].tap_sql(1000);
-        assert!(sql.contains("AND ((phot_g_mean_mag < 15.20 AND ((parallax >= 1.7000"), "{}", sql);
-        assert!(sql.contains(")) OR (parallax >= 4.539999 AND parallax < 15.000001"), "{}", sql);
-        assert!(!jobs[1].tap_sql(1000).contains("phot_g_mean_mag <"));
-    }
-
-    #[test]
-    fn test_truncated_result_is_never_saved_as_complete() {
-        let dir = std::env::temp_dir().join(format!("truncated_{}", std::process::id()));
-        let pixel = 9u64 << 4;
-        let id = |sub: u64, i: u64| ((pixel << 2 | sub) << (59 - 8)) + i;
-        let archive: Vec<GaiaRow> = (0..40u64)
-            .map(|i| dwarf(id(i % 4, i), 0.5 + 0.001 * i as f64, 17.5))
-            .collect();
-        let mut job = HpxColumnJob::new((3, pixel));
-        job.request_box(BoxKey { tier: 5, shell: 9, order: 3, ipix: pixel, part: 0 });
-        // Patches of order 3 have too many stars, and one of the smaller ones cannot be downloaded.
-        let result = store_column(&dir, job, &|query: HpxColumnJob, _: &mut usize| {
-            if query.order == 3 {
-                return Ok(None);
-            }
-            if query.ipix == pixel << 2 | 2 {
-                return Err(anyhow!("offline"));
-            }
-            let (first, last) = hpx_source_id_range(query.order, query.ipix);
-            Ok(Some(
-                archive.iter().filter(|r| (first..=last).contains(&r.source_id)).copied().collect(),
-            ))
-        });
-        assert_eq!(result.error.as_deref(), Some("offline"));
-        assert!(result.deep.iter().all(|k| k.order == 4 && k.ipix >> 2 == pixel));
-        let stars: usize = result
-            .deep
-            .iter()
-            .map(|k| load_stars_cache(&k.path(&dir)).unwrap().len())
-            .sum();
-        assert_eq!(stars, 20, "only the two complete patches before the failure");
-        let index = crate::gaia_boxes::DeepIndex::scan(&dir);
-        assert_eq!(index.len(), result.deep.len());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
     #[test]
     fn test_index_resolves_across_mixed_orders() {
         let mut index = HpxChunkIndex::default();
@@ -898,17 +688,14 @@ mod tests {
         // Finer chunks answer for a coarser key, with only the gaps reported missing.
         index.insert(key(3, 1, 1, 8));
         index.insert(key(3, 1, 1, 9));
-        assert!(index.must_descend(key(3, 1, 0, 2)));
         let (found, missing) = resolve(&index, key(3, 1, 0, 2));
         assert_eq!(found, [key(3, 1, 1, 8), key(3, 1, 1, 9)]);
         assert_eq!(missing, [key(3, 1, 1, 10), key(3, 1, 1, 11)]);
         // A coarser chunk answers for a finer key.
         index.insert(key(2, 9, 2, 40));
         assert_eq!(resolve(&index, key(2, 9, 3, 163)), (vec![key(2, 9, 2, 40)], vec![]));
-        assert!(!index.must_descend(key(2, 9, 2, 41)));
         // An overflowed pixel is only ever answered by its children.
         index.insert_split(key(2, 9, 2, 41));
-        assert!(index.must_descend(key(2, 9, 2, 41)));
         assert_eq!(resolve(&index, key(2, 9, 2, 41)).1.len(), 4);
     }
 

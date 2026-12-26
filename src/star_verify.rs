@@ -12,6 +12,7 @@ use crate::wcs::Vec3;
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Channel difference (of 255) that rounding and blending order can explain for sprites.
 const SPRITE_TOLERANCE: u8 = 8;
@@ -92,6 +93,51 @@ fn cases() -> Vec<Case> {
     ]
 }
 
+/// Set up the camera and the settings of a view. With a folder for lists of stars, "the farthest star" is
+/// the one found in the first run with that folder, so that different versions show the same views.
+fn aim(state: &mut Gaia3DState, case: &Case, ids_dir: Option<&Path>) {
+    state.settings = Gaia3DSettings::default();
+    (case.adjust)(&mut state.settings);
+    (state.camera.yaw, state.camera.pitch) = (-0.78, 0.42);
+    let position = |s: &Star3D| Vec3::new(s.x as f64, s.y as f64, s.z as f64);
+    state.camera.target = match case.target {
+        Place::At(target) => target,
+        Place::FarthestStar => {
+            let file = ids_dir.map(|dir| dir.join("farthest_star.txt"));
+            let known = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
+            let known: Option<Vec<f64>> =
+                known.map(|text| text.split_whitespace().filter_map(|n| n.parse().ok()).collect());
+            if let Some([x, y, z]) = known.as_deref() {
+                Vec3::new(*x, *y, *z)
+            } else {
+                let bricks = state.bricks.bricks(state.cache_backend);
+                let place = bricks
+                    .flat_map(|b| b.stars.iter())
+                    .max_by(|a, b| a.dist_pc.total_cmp(&b.dist_pc))
+                    .map(position)
+                    .unwrap_or_default();
+                if let Some(file) = file {
+                    let _ = std::fs::write(file, format!("{} {} {}", place.x, place.y, place.z));
+                }
+                place
+            }
+        }
+        Place::BelowBrightestStar => {
+            let app_mag = |s: &Star3D| s.abs_mag + 5.0 * s.dist_pc.log10() - 5.0;
+            // Without the Sun itself.
+            let stars = state.stars.stars.iter().filter(|s| s.dist_pc > 0.1);
+            if let Some(star) = stars.min_by(|a, b| app_mag(a).total_cmp(&app_mag(b))) {
+                let to = position(star).normalize();
+                let outside = (state.camera.fov_deg * 0.5 + 1.5).to_radians();
+                state.camera.yaw = to.y.atan2(to.x);
+                state.camera.pitch = outside - to.z.asin();
+            }
+            Vec3::default()
+        }
+    };
+    state.camera.distance = case.distance;
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     /// Draw on the GPU until every visible star is loaded and uploaded.
@@ -122,33 +168,7 @@ impl Verify {
         let case = &self.cases[self.index];
         let state = &mut self.state;
         if self.phase == Phase::Load && self.frames_in_phase == 0 {
-            state.settings = Gaia3DSettings::default();
-            (case.adjust)(&mut state.settings);
-            (state.camera.yaw, state.camera.pitch) = (-0.78, 0.42);
-            let position = |s: &Star3D| Vec3::new(s.x as f64, s.y as f64, s.z as f64);
-            state.camera.target = match case.target {
-                Place::At(target) => target,
-                Place::FarthestStar => state
-                    .bricks
-                    .bricks(state.cache_backend)
-                    .flat_map(|b| b.stars.iter())
-                    .max_by(|a, b| a.dist_pc.total_cmp(&b.dist_pc))
-                    .map(position)
-                    .unwrap_or_default(),
-                Place::BelowBrightestStar => {
-                    let app_mag = |s: &Star3D| s.abs_mag + 5.0 * s.dist_pc.log10() - 5.0;
-                    // Without the Sun itself.
-                    let stars = state.stars.stars.iter().filter(|s| s.dist_pc > 0.1);
-                    if let Some(star) = stars.min_by(|a, b| app_mag(a).total_cmp(&app_mag(b))) {
-                        let to = position(star).normalize();
-                        let outside = (state.camera.fov_deg * 0.5 + 1.5).to_radians();
-                        state.camera.yaw = to.y.atan2(to.x);
-                        state.camera.pitch = outside - to.z.asin();
-                    }
-                    Vec3::default()
-                }
-            };
-            state.camera.distance = case.distance;
+            aim(state, case, self.ids_dir.as_deref());
         }
         state.settings.project_stars_on_gpu = self.phase != Phase::Cpu;
     }
@@ -255,6 +275,45 @@ impl eframe::App for Verify {
     }
 }
 
+/// `--ids <folder>`: where to write the IDs of the stars drawn in each view.
+fn ids_dir() -> Option<PathBuf> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter().position(|a| a == "--ids").and_then(|i| args.get(i + 1)).map(PathBuf::from)
+}
+
+/// `--download-views`: download everything that [`run`] shows, without opening a window.
+pub fn download_views(data_root: &Path) -> Result<()> {
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+    let mut state = Gaia3DState::new(data_root, None);
+    state.ensure_default_loaded();
+    let clock = Instant::now();
+    for case in cases() {
+        aim(&mut state, &case, ids_dir().as_deref());
+        let start = Instant::now();
+        let mut most_missing = 0;
+        loop {
+            let now = clock.elapsed().as_secs_f64();
+            state.poll_background(now);
+            state.update_visible_cell_streaming(rect, now);
+            let missing = state.active_unloaded_count();
+            most_missing = most_missing.max(missing);
+            if missing + state.disk_loads_pending + state.loading_keys.len() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!(
+            "{:<24} {:>5} boxes missing | {:>6.1} s | {:>9} stars in RAM, {} files",
+            case.label,
+            most_missing,
+            start.elapsed().as_secs_f64(),
+            state.loaded_star_count(),
+            state.hpx_disk_cached_chunks_count()
+        );
+    }
+    Ok(())
+}
+
 pub fn run(data_root: &Path) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
@@ -262,9 +321,7 @@ pub fn run(data_root: &Path) -> Result<()> {
         ..Default::default()
     };
     let data_root = data_root.to_path_buf();
-    let args: Vec<String> = std::env::args().collect();
-    let ids_dir = args.iter().position(|a| a == "--ids").and_then(|i| args.get(i + 1));
-    let ids_dir = ids_dir.map(PathBuf::from);
+    let ids_dir = ids_dir();
     let failures: Arc<Mutex<Vec<String>>> = Arc::default();
     let found = failures.clone();
     eframe::run_native(

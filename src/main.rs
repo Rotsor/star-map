@@ -4,6 +4,7 @@ mod catalog;
 mod constellations;
 mod esa_tap;
 mod gaia3d;
+mod gaia_box_jobs;
 mod gaia_boxes;
 mod gaia_hpx;
 mod gaia_hpx_columns;
@@ -101,6 +102,10 @@ fn main() -> Result<()> {
     if let Some(pos) = args.iter().position(|a| a == "--probe-esa") {
         let file = args.get(pos + 1).ok_or_else(|| anyhow::anyhow!("--probe-esa needs a file"))?;
         return tap_probe::run(std::path::Path::new(file));
+    }
+
+    if args.iter().any(|a| a == "--download-views") {
+        return star_verify::download_views(&data_root);
     }
 
     if args.iter().any(|a| a == "--verify-gpu-stars") {
