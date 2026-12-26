@@ -16,7 +16,8 @@
 //!   Galactic Bulge chunk ever reaches `HPX_TIERED_MAXREC`.
 
 use crate::gaia3d::{
-    load_stars_cache, parse_gaia_csv, run_esa_tap_resilient, save_stars_cache, Star3D, LAYER_CELL,
+    load_stars_cache, parse_gaia_csv, run_esa_tap_async_with_label, run_esa_tap_resilient,
+    save_stars_cache, Star3D, LAYER_CELL,
 };
 use crate::gaia_hpx::{
     compare_star_sets_bit_exact, hpx_source_id_range, shell_plx_bounds, source_id_to_hpx_ipix,
@@ -489,7 +490,7 @@ fn fetch_hpx_band_recursive(
     total_raw_rows: &mut usize,
 ) -> Result<()> {
     let sql = format_hpx_band_tap_sql(job, HPX_TIERED_MAXREC);
-    let csv = run_esa_tap_with_retries(client, &sql, HPX_TIERED_MAXREC)?;
+    let csv = run_esa_tap_async_with_label(&job.display_label(), &sql, HPX_TIERED_MAXREC)?;
     let raw_rows = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
     *total_raw_rows += raw_rows;
 

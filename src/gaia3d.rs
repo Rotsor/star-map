@@ -12,10 +12,11 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const PC_TO_LY: f64 = 3.261563777;
 const CACHE_MAGIC: &[u8; 4] = b"G3D3";
@@ -1856,13 +1857,85 @@ fn get_esa_session_cookie(force_relogin: bool) -> Option<String> {
     None
 }
 
+static TAP_LOG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn tap_log_lock() -> &'static Mutex<Option<PathBuf>> {
+    TAP_LOG_PATH.get_or_init(|| Mutex::new(None))
+}
+
+pub fn init_tap_query_log(cache_dir: &Path) {
+    let mut g = tap_log_lock().lock().unwrap();
+    *g = Some(cache_dir.join("tap_query.log"));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_tap_query_log(
+    label: &str,
+    status: &str,
+    auth: &str,
+    total_s: f64,
+    submit_s: f64,
+    queued_s: f64,
+    exec_s: f64,
+    dl_s: f64,
+    polls: usize,
+    rows: usize,
+    bytes: usize,
+    adql: &str,
+) {
+    let path_opt = tap_log_lock().lock().unwrap().clone();
+    let Some(path) = path_opt else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let secs_today = epoch % 86_400;
+    let hh = secs_today / 3600;
+    let mm = (secs_today % 3600) / 60;
+    let ss = secs_today % 60;
+    let clean_status = status.replace('\n', " ").replace('\r', " ");
+    let clean_sql = adql.replace('\n', " ").replace('\r', " ");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(
+            f,
+            "{:02}:{:02}:{:02}Z (t={}) | label=\"{}\" | status={} | auth={} | total={:.2}s (submit={:.2}s queued={:.2}s exec={:.2}s dl={:.2}s polls={}) | rows={} | bytes={} | sql=\"{}\"",
+            hh,
+            mm,
+            ss,
+            epoch,
+            label,
+            clean_status,
+            auth,
+            total_s,
+            submit_s,
+            queued_s,
+            exec_s,
+            dl_s,
+            polls,
+            rows,
+            bytes,
+            clean_sql
+        );
+    }
+}
+
 /// Execute an ESA Gaia DR3 query unconditionally via IVOA UWS `TAP/async` (attaching `JSESSIONID`
-/// when signed into an ESA Gaia Archive account, and cleanly deleting the job after download).
-pub(crate) fn run_esa_tap_async_maxrec(
+/// when signed into an ESA Gaia Archive account, logging per-phase timings to `tap_query.log`,
+/// and cleanly deleting the job after download).
+pub(crate) fn run_esa_tap_async_labeled(
+    label: &str,
     adql: &str,
     maxrec: usize,
     max_wait_secs: u64,
 ) -> Result<String> {
+    let t_start = std::time::Instant::now();
+    let auth_tag = esa_signed_in_user().unwrap_or_else(|| "anon".to_string());
+
     let no_redir = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
@@ -1893,8 +1966,14 @@ pub(crate) fn run_esa_tap_async_maxrec(
         req.send()
     };
 
-    let mut resp = submit(&cookie)?;
-    // If an authenticated session expired, re-authenticate once cleanly
+    let mut resp = match submit(&cookie) {
+        Ok(r) => r,
+        Err(e) => {
+            let tot = t_start.elapsed().as_secs_f64();
+            append_tap_query_log(label, &format!("ERR(submit:{})", e), &auth_tag, tot, tot, 0.0, 0.0, 0.0, 0, 0, 0, adql);
+            return Err(e.into());
+        }
+    };
     if (resp.status() == reqwest::StatusCode::UNAUTHORIZED
         || resp.status() == reqwest::StatusCode::FORBIDDEN)
         && cookie.is_some()
@@ -1903,8 +1982,13 @@ pub(crate) fn run_esa_tap_async_maxrec(
         resp = submit(&cookie)?;
     }
 
+    let t_submitted = std::time::Instant::now();
+    let submit_s = (t_submitted - t_start).as_secs_f64();
+
     let status = resp.status();
     if status != reqwest::StatusCode::SEE_OTHER && !status.is_success() {
+        let err = format!("HTTP_{}", status.as_u16());
+        append_tap_query_log(label, &err, &auth_tag, submit_s, submit_s, 0.0, 0.0, 0.0, 0, 0, 0, adql);
         return Err(anyhow!("ESA TAP/async submit returned HTTP {}", status));
     }
     let job_url = resp
@@ -1926,13 +2010,40 @@ pub(crate) fn run_esa_tap_async_maxrec(
     };
 
     let mut poll_ms = 800u64;
+    let mut polls = 0usize;
+    let mut t_first_exec: Option<std::time::Instant> = None;
+    let mut saw_queued = false;
     loop {
         std::thread::sleep(Duration::from_millis(poll_ms));
         poll_ms = (poll_ms + 250).min(2_000);
         if std::time::Instant::now() > deadline {
             let _ = with_cookie(dl_client.delete(&job_url), &cookie).send();
+            let now_i = std::time::Instant::now();
+            let queued_s = match t_first_exec {
+                Some(te) => (te - t_submitted).as_secs_f64(),
+                None => (now_i - t_submitted).as_secs_f64(),
+            };
+            let exec_s = match t_first_exec {
+                Some(te) => (now_i - te).as_secs_f64(),
+                None => 0.0,
+            };
+            append_tap_query_log(
+                label,
+                &format!("TIMEOUT({}s)", max_wait_secs),
+                &auth_tag,
+                (now_i - t_start).as_secs_f64(),
+                submit_s,
+                queued_s,
+                exec_s,
+                0.0,
+                polls,
+                0,
+                0,
+                adql,
+            );
             return Err(anyhow!("ESA TAP/async timed out after {}s", max_wait_secs));
         }
+        polls += 1;
         let phase_resp = match with_cookie(dl_client.get(&phase_url), &cookie).send() {
             Ok(r) => r,
             Err(_) => continue,
@@ -1942,6 +2053,14 @@ pub(crate) fn run_esa_tap_async_maxrec(
         }
         let phase = phase_resp.text().unwrap_or_default();
         match phase.trim() {
+            "QUEUED" | "PENDING" => {
+                saw_queued = true;
+            }
+            "EXECUTING" => {
+                if t_first_exec.is_none() {
+                    t_first_exec = Some(std::time::Instant::now());
+                }
+            }
             "COMPLETED" => break,
             "ERROR" | "ABORTED" => {
                 let err_detail = with_cookie(
@@ -1953,11 +2072,33 @@ pub(crate) fn run_esa_tap_async_maxrec(
                 .unwrap_or_default();
                 let _ = with_cookie(dl_client.delete(&job_url), &cookie).send();
                 let snippet: String = err_detail.chars().take(180).collect();
+                let now_i = std::time::Instant::now();
+                append_tap_query_log(
+                    label,
+                    &format!("{}:{}", phase.trim(), snippet),
+                    &auth_tag,
+                    (now_i - t_start).as_secs_f64(),
+                    submit_s,
+                    0.0,
+                    (now_i - t_submitted).as_secs_f64(),
+                    0.0,
+                    polls,
+                    0,
+                    0,
+                    adql,
+                );
                 return Err(anyhow!("ESA TAP/async {}: {}", phase.trim(), snippet));
             }
             _ => {}
         }
     }
+
+    let t_completed = std::time::Instant::now();
+    let (queued_s, exec_s) = match t_first_exec {
+        Some(te) => ((te - t_submitted).as_secs_f64(), (t_completed - te).as_secs_f64()),
+        None if saw_queued => ((t_completed - t_submitted).as_secs_f64(), 0.0),
+        None => (0.0, (t_completed - t_submitted).as_secs_f64()),
+    };
 
     let res = with_cookie(dl_client.get(&result_url), &cookie).send()?;
     let dl_status = res.status();
@@ -1965,37 +2106,69 @@ pub(crate) fn run_esa_tap_async_maxrec(
         res.text()?
     } else {
         let _ = with_cookie(dl_client.delete(&job_url), &cookie).send();
+        let now_i = std::time::Instant::now();
+        append_tap_query_log(
+            label,
+            &format!("DL_HTTP_{}", dl_status.as_u16()),
+            &auth_tag,
+            (now_i - t_start).as_secs_f64(),
+            submit_s,
+            queued_s,
+            exec_s,
+            (now_i - t_completed).as_secs_f64(),
+            polls,
+            0,
+            0,
+            adql,
+        );
         return Err(anyhow!("ESA TAP/async result returned HTTP {}", dl_status));
     };
+    let t_downloaded = std::time::Instant::now();
     let _ = with_cookie(dl_client.delete(&job_url), &cookie).send();
+
+    let dl_s = (t_downloaded - t_completed).as_secs_f64();
+    let total_s = (t_downloaded - t_start).as_secs_f64();
+    let bytes = body.len();
+    let rows = body.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
 
     let head = body.lines().next().unwrap_or("").to_ascii_lowercase();
     if !head.contains("ra") || !head.contains("dec") {
         let snippet: String = body.chars().take(160).collect();
+        append_tap_query_log(label, "BAD_CSV", &auth_tag, total_s, submit_s, queued_s, exec_s, dl_s, polls, rows, bytes, adql);
         return Err(anyhow!("Unexpected ESA TAP/async CSV: {}", snippet));
     }
+
+    append_tap_query_log(label, "OK", &auth_tag, total_s, submit_s, queued_s, exec_s, dl_s, polls, rows, bytes, adql);
     Ok(body)
 }
 
-/// Unconditional ESA Gaia DR3 `TAP/async` query runner (no slow `TAP/sync` fallback; polite retries
-/// on transient network errors; automatically uses signed-in ESA session cookie when configured).
-pub(crate) fn run_esa_tap_resilient(
-    _client: &reqwest::blocking::Client,
+/// Unconditional ESA Gaia DR3 `TAP/async` query runner with labeled timing logs and polite retries.
+pub(crate) fn run_esa_tap_async_with_label(
+    label: &str,
     adql: &str,
     maxrec: usize,
 ) -> Result<String> {
-    let mut last_err = match run_esa_tap_async_maxrec(adql, maxrec, 240) {
+    let mut last_err = match run_esa_tap_async_labeled(label, adql, maxrec, 240) {
         Ok(csv) => return Ok(csv),
         Err(e) => e,
     };
     for &wait_ms in &[2_500u64, 6_000] {
         std::thread::sleep(Duration::from_millis(wait_ms));
-        match run_esa_tap_async_maxrec(adql, maxrec, 240) {
+        match run_esa_tap_async_labeled(label, adql, maxrec, 240) {
             Ok(csv) => return Ok(csv),
             Err(e) => last_err = e,
         }
     }
     Err(last_err)
+}
+
+/// Unconditional ESA Gaia DR3 `TAP/async` query runner (compatibility wrapper).
+pub(crate) fn run_esa_tap_resilient(
+    _client: &reqwest::blocking::Client,
+    adql: &str,
+    maxrec: usize,
+) -> Result<String> {
+    run_esa_tap_async_with_label("esa_tap", adql, maxrec)
 }
 
 /// Map an MK spectral type string (e.g. `"B8Ia"`, `"A0Vvar"`, `"G2V"`, `"K2IIIp"`, `"M1-2Ia-ab"`)
@@ -2940,6 +3113,7 @@ impl Gaia3DState {
 
         let cache_dir = data_root.join("gaia3d");
         init_esa_auth_from_env_or_disk(&cache_dir);
+        init_tap_query_log(&cache_dir);
         let mut known_disk_cells = HashSet::new();
         if let Ok(entries) = fs::read_dir(cache_dir.join("tiered_cells")) {
             for entry in entries.flatten() {
