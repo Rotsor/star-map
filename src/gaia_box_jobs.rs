@@ -8,15 +8,18 @@
 //!   the rest anyway. Up to 220 pc that also goes for the tiers of the dwarfs.
 //! - Beyond, queries are limited to the shells and tiers the view can show.
 
-use crate::esa_tap::GaiaRow;
-use crate::gaia3d::{save_stars_cache, Star3D};
+use crate::esa_tap::{Aborted, GaiaRow};
+use crate::gaia3d::{
+    init_esa_auth_from_env_or_disk, init_tap_query_log, load_stars_cache, save_stars_cache, Star3D,
+};
 use crate::gaia_boxes::{
     box_shell_plx, box_tier, can_hold_stars, cut_into_boxes, query_order, star_from_row,
     tier_and_shell, BoxKey, NEARBY_SHELLS, NUM_BOX_SHELLS, NUM_BOX_TIERS,
 };
 use crate::gaia_hpx::{hpx_source_id_range, MAX_HPX_ORDER};
-use crate::gaia_hpx_columns::{run_queries, COLUMN_MAXREC, DENSE_PIXELS};
+use crate::gaia_hpx_columns::{run_queries, COLUMN_MAXREC};
 use crate::gaia_tiered::TIERED_MIN_G;
+use crate::wcs::{galactic_to_icrs, vec_to_radec_deg, Vec3};
 use anyhow::{anyhow, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
@@ -26,6 +29,9 @@ use std::path::Path;
 const COLUMN_SHELLS: RangeInclusive<u8> = 3..=8;
 const DWARF_SHELLS: RangeInclusive<u8> = 3..=5;
 const LAST_COLUMN_TIER: u8 = 5;
+/// Patches at the Galactic centre, as order and number. As a single query, ESA needs up to a minute for
+/// each of them and sometimes gives up.
+const SLOW_PATCHES: [(u8, u64); 4] = [(1, 28), (1, 40), (1, 41), (2, 112)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Patch {
@@ -136,13 +142,9 @@ impl BoxJob {
     /// The archive queries that together return this job's stars. ESA takes long for wide patches at the
     /// Galactic centre, and sometimes gives up on them.
     fn queries(self) -> Vec<BoxJob> {
-        let dense = match self.patch {
-            Patch::Pixel(1, ipix) => DENSE_PIXELS.contains(&ipix),
-            Patch::Pixel(2, ipix) => DENSE_PIXELS.contains(&(ipix >> 2)),
-            _ => false,
-        };
-        match self.quarters().filter(|_| dense) {
-            Some(quarters) => quarters.to_vec(),
+        let slow = |patch| matches!(patch, Patch::Pixel(o, p) if SLOW_PATCHES.contains(&(o, p)));
+        match self.quarters().filter(|_| slow(self.patch)) {
+            Some(quarters) => quarters.into_iter().flat_map(Self::queries).collect(),
             None => vec![self],
         }
     }
@@ -226,7 +228,7 @@ pub struct BoxResult {
     pub error: Option<String>,
 }
 
-/// Returns the stars of a job and counts them, or `None` if they were too many.
+/// Returns the stars of a job and counts them, or `None` if it has to be split into smaller ones.
 type Fetch<'a> = dyn Fn(BoxJob, &mut usize) -> Result<Option<Vec<GaiaRow>>> + 'a;
 
 /// Fetch the boxes of a job from ESA and write them to the cache.
@@ -234,7 +236,12 @@ pub fn fetch_boxes(cache_dir: &Path, job: BoxJob) -> BoxResult {
     store_boxes(cache_dir, job, &|job, row_count| {
         let queries = job.queries().into_iter();
         let queries = queries.map(|q| (q.display_label(), q.tap_sql(COLUMN_MAXREC)));
-        run_queries(queries.collect(), row_count)
+        let result = run_queries(queries.collect(), |e| e.is::<Aborted>(), row_count);
+        match result {
+            // Too slow. Trying the same again would only take another minute.
+            Err(e) if e.is::<Aborted>() && job.quarters().is_some() => Ok(None),
+            result => result,
+        }
     })
 }
 
@@ -249,7 +256,7 @@ pub fn store_boxes(cache_dir: &Path, job: BoxJob, fetch: &Fetch) -> BoxResult {
 
 fn store_into(cache_dir: &Path, job: BoxJob, fetch: &Fetch, out: &mut BoxResult) -> Result<()> {
     let Some(rows) = fetch(job, &mut out.rows)? else {
-        // Nothing of a truncated result is saved.
+        // Nothing of an incomplete result is saved.
         let quarters = job.quarters();
         for quarter in quarters.ok_or_else(|| anyhow!("{}: too many stars", job.display_label()))? {
             store_into(cache_dir, quarter, fetch, out)?;
@@ -263,10 +270,159 @@ fn store_into(cache_dir: &Path, job: BoxJob, fetch: &Fetch, out: &mut BoxResult)
     Ok(())
 }
 
+/// Part of space to compare with a direct query, in Galactic degrees and parsecs from the Sun.
+struct Place {
+    label: &'static str,
+    l_b_radius: (f64, f64, f64),
+    distances: (f64, f64),
+    abs_mags: (f64, f64),
+}
+
+/// `--verify-boxes`: download boxes at a few places into a scratch folder. Compare them star by star with
+/// one direct query for each place, which knows nothing about boxes, patches or tiers. With `only`, check
+/// just the places with that text in their name.
+pub fn run_live_check(data_root: &Path, only: Option<&str>) -> Result<()> {
+    init_esa_auth_from_env_or_disk(&data_root.join("gaia3d"));
+    init_tap_query_log(&data_root.join("gaia3d"));
+    let scratch = std::env::temp_dir().join(format!("verify_boxes_{}", std::process::id()));
+    let place = |label, l_b_radius, distances, abs_mags| {
+        Place { label, l_b_radius, distances, abs_mags }
+    };
+    let places = [
+        place("2,000 pc away in the plane", (53.8, 0.6, 1.5), (1_850.0, 2_150.0), (3.7, 7.6)),
+        place("towards the centre", (2.0, -3.0, 0.8), (1_000.0, 1_300.0), (1.5, 6.5)),
+        place("near the pole", (30.0, 80.0, 5.0), (250.0, 750.0), (5.2, 11.0)),
+        place("around the Sun", (180.0, -20.0, 180.0), (3.0, 66.0), (5.0, 17.0)),
+        place("beyond 6,000 pc", (290.0, -2.0, 1.5), (6_000.0, 14_000.0), (-7.0, 0.5)),
+    ];
+    let wanted = |p: &Place| only.is_none_or(|text| p.label.contains(text));
+    let places: Vec<Place> = places.into_iter().filter(wanted).collect();
+    let results: Vec<Result<String>> = std::thread::scope(|scope| {
+        let run = |i: usize, place| {
+            let dir = scratch.join(i.to_string());
+            scope.spawn(move || check_place(&dir, place))
+        };
+        let threads: Vec<_> = places.iter().enumerate().map(|(i, p)| run(i, p)).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let _ = std::fs::remove_dir_all(&scratch);
+    let mut failed = 0;
+    for (place, result) in places.iter().zip(results) {
+        failed += result.is_err() as usize;
+        println!("{:<28} {}", place.label, result.unwrap_or_else(|e| format!("FAILED: {}", e)));
+    }
+    if failed > 0 {
+        return Err(anyhow!("{} of {} places failed", failed, places.len()));
+    }
+    println!("The boxes hold exactly the stars that direct queries return.");
+    Ok(())
+}
+
+fn check_place(dir: &Path, place: &Place) -> Result<String> {
+    let (l, b, radius) = place.l_b_radius;
+    let ((d_lo, d_hi), (m_lo, m_hi)) = (place.distances, place.abs_mags);
+    let direction = |l: f64, b: f64| {
+        let (l, b) = (l.to_radians(), b.to_radians());
+        Vec3::new(b.cos() * l.cos(), b.cos() * l.sin(), b.sin())
+    };
+    let axis = direction(l, b);
+    let (ra, dec) = vec_to_radec_deg(galactic_to_icrs(axis));
+    // ESA takes very long to test positions in a large part of the sky.
+    let circle = if radius < 180.0 {
+        format!("1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {radius})) AND ")
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT TOP {COLUMN_MAXREC} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE {circle}parallax > {} AND parallax < {} AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.2 AND phot_g_mean_mag < {} AND parallax * POWER(10, 0.2 * phot_g_mean_mag) > {} AND parallax * POWER(10, 0.2 * phot_g_mean_mag) < {}",
+        1000.0 / d_hi,
+        1000.0 / d_lo,
+        // Follows from the other limits, but ESA is much faster with it.
+        m_hi + 5.0 * d_hi.log10() - 5.0 + 0.01,
+        10f64.powf(0.2 * (m_lo + 10.0)),
+        10f64.powf(0.2 * (m_hi + 10.0)),
+    );
+    let direct = run_queries(vec![(format!("Direct: {}", place.label), sql)], |_| false, &mut 0)?
+        .ok_or_else(|| anyhow!("the direct query is truncated"))?;
+
+    // The boxes at a dense grid of points, and a little around the place.
+    let (right, up) = {
+        let right = axis.cross(Vec3::new(0.3, 0.5, 0.8)).normalize();
+        (right, right.cross(axis))
+    };
+    let mut missing = Vec::new();
+    for tier in 0..NUM_BOX_TIERS {
+        let t = box_tier(tier);
+        if t.mg_hi.is_some_and(|hi| hi <= m_lo) || t.mg_lo.is_some_and(|lo| lo >= m_hi) {
+            continue;
+        }
+        for i in 0..41 * 41 * 41 {
+            let grid = |i: i32| (i % 41) as f64 / 20.0 - 1.0;
+            let u = if radius < 180.0 {
+                let reach = (radius * 1.02).to_radians().tan();
+                let (x, y) = (grid(i) * reach, grid(i / 41) * reach);
+                axis.add(right.scale(x)).add(up.scale(y)).normalize()
+            } else {
+                direction(180.0 * grid(i), 90.0 * grid(i / 41))
+            };
+            let r = d_lo + (d_hi - d_lo) * (grid(i / 1681) * 0.5 + 0.5);
+            missing.extend(BoxKey::at(tier, u, r));
+        }
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    let jobs = plan_box_jobs(&missing);
+    let mut in_boxes: HashMap<u64, Star3D> = HashMap::new();
+    for &job in &jobs {
+        let result = fetch_boxes(dir, job);
+        if let Some(e) = result.error {
+            return Err(anyhow!("{}: {}", job.display_label(), e));
+        }
+        for key in result.boxes {
+            for star in load_stars_cache(&key.path(dir))? {
+                if in_boxes.insert(star.catalog_id, star).is_some() {
+                    return Err(anyhow!("star {} is in two boxes", star.catalog_id));
+                }
+            }
+        }
+    }
+
+    for row in &direct {
+        let expected = star_from_row(row);
+        let Some(star) = in_boxes.get(&row.source_id) else {
+            return Err(anyhow!("star {} is in no box: {:?}", row.source_id, expected));
+        };
+        if format!("{:?}", star) != format!("{:?}", expected) {
+            return Err(anyhow!("star {} differs: {:?}, not {:?}", row.source_id, star, expected));
+        }
+    }
+    // Leave out stars so close to the edge that single precision cannot tell on which side they are.
+    const EDGE: f64 = 1e-5;
+    let clearly_inside = |s: &&Star3D| {
+        let (r, mag) = (s.dist_pc as f64, s.abs_mag as f64);
+        r > d_lo * (1.0 + EDGE)
+            && r < d_hi * (1.0 - EDGE)
+            && mag > m_lo + EDGE
+            && mag < m_hi - EDGE
+            && (radius >= 180.0
+                || s.pos().normalize().dot(axis).acos().to_degrees() < radius - 1e-4)
+    };
+    let inside = in_boxes.values().filter(clearly_inside).count();
+    if inside > direct.len() || inside + 10 < direct.len() {
+        return Err(anyhow!("boxes have {} stars there, not {}", inside, direct.len()));
+    }
+    let faint = direct.iter().filter(|r| r.g_mag >= 15.2).count();
+    Ok(format!(
+        "{:>7} stars are the same, {:>6} of them with G >= 15.2 ({} queries for the boxes)",
+        direct.len(),
+        faint,
+        jobs.len()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gaia3d::load_stars_cache;
     use crate::gaia_boxes::{box_order, BoxIndex};
 
     fn key(tier: u8, shell: u8, order: u8, ipix: u64) -> BoxKey {
@@ -354,8 +510,10 @@ mod tests {
     #[test]
     fn test_centre_of_the_galaxy_is_fetched_in_quarters() {
         for (patch, count) in [
-            (Patch::Pixel(1, 28), 4),
-            (Patch::Pixel(2, 41 << 2), 4),
+            (Patch::Pixel(1, 28), 7),
+            (Patch::Pixel(1, 40), 4),
+            (Patch::Pixel(2, 112), 4),
+            (Patch::Pixel(2, 41 << 2), 1),
             (Patch::Pixel(3, 28 << 4), 1),
             (Patch::Pixel(1, 7), 1),
             (Patch::AllSky, 1),

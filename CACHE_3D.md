@@ -1,80 +1,100 @@
 # The 3D star cache
 
-How Gaia stars are stored for the 3D map: what a box is, which stars it holds, and how the app picks boxes for a view. This describes the default backend, `CacheBackend3D::DirectHpx`, as of 2026-12-26. [HANDOFF_DEEP_CACHE.md](HANDOFF_DEEP_CACHE.md) plans changes to it.
+How Gaia stars are stored for the 3D map: what a box is, which stars it holds, and how the app picks boxes for a view. This describes the default backend, `CacheBackend3D::DirectHpx`, as of 2026-12-26. [HANDOFF_DEEP_CACHE.md](HANDOFF_DEEP_CACHE.md) has the measurements and the reasons behind this layout.
+
+**The rule:** wherever the camera is, the map shows every Gaia star that is bright enough *from there* and has a known distance (`parallax_over_error > 5`). Where such stars are not downloaded yet, it shows `?`. Brightness from Earth plays no part.
 
 ## Box key
 
-Each box is one file, `data/gaia3d/hpx_tiered/t{tier}_s{shell}_o{order}_p{ipix}.bin`. The name is the key, `HpxTieredKey` in [src/gaia_hpx_tiered.rs](src/gaia_hpx_tiered.rs).
+Each box is one file, `data/gaia3d/hpx_deep/t{tier}_s{shell}_o{order}_p{ipix}_r{part}.bin`. The name is the key, `BoxKey` in [src/gaia_boxes.rs](src/gaia_boxes.rs).
 
 | Part | Meaning | Values |
 |---|---|---|
-| `tier` | Range of absolute magnitude | 0–5 |
-| `shell` | Range of distance from the Sun | 0–13 |
-| `order` | Size of the sky patch: each step halves its width | 1 or 2 for current downloads |
-| `ipix` | Which patch of that size (HEALPix, nested, ICRS) | 0 to 12·4^`order` − 1 |
+| `tier` | Range of absolute magnitude | 0–8 |
+| `shell` | Range of distance from the Sun | 0–17 |
+| `order` | Size of the box: each step halves its width | 0 to 8 |
+| `ipix` | Which patch of sky of that size (HEALPix, nested, ICRS) | 0 to 12·4^`order` − 1 |
+| `part` | Which part of the shell's depth, from the Sun outwards | 0 to 2^(`order` − 1) − 1 |
 
-A box is therefore a piece of a spherical shell around the Sun, holding one brightness class. Example: `t4_s08_o2_p113` holds stars of absolute magnitude 4 to 5.5, at 1,176 to 1,667 pc, in one patch of sky about 15° wide.
+A box is therefore a piece of a spherical shell around the Sun, holding one brightness class. Example: `t5_s13_o5_p5000_r3` holds stars of absolute magnitude 5.5 to 7 in a patch of sky about 1.8° wide, between 2,560 and 2,619 pc.
+
+Shell 0 is different: it is a ball of 20 pc around the Sun, with one box per tier.
 
 ## Which stars a box holds
 
 Star values come straight from Gaia DR3: distance is 1000 / parallax (mas), and absolute magnitude is `G + 5·log10(parallax) − 10`. Dust is not corrected for.
 
-| Tier | Absolute magnitude | Can hold stars at |
-|---|---|---|
-| 0 | brighter than −0.5 | 550–12,500 pc |
-| 1 | −0.5 to 1 | 275–12,500 pc |
-| 2 | 1 to 2.5 | 138–6,918 pc |
-| 3 | 2.5 to 4 | 69–3,467 pc |
-| 4 | 4 to 5.5 | 67–1,738 pc |
-| 5 | 5.5 to 7 | 67–871 pc |
+| Tier | Absolute magnitude | Can hold stars at | Size to aim for |
+|---|---|---|---:|
+| 0 | brighter than −0.5 | 550–25,000 pc | 2,800 pc |
+| 1 | −0.5 to 1 | 275–12,400 pc | 1,400 pc |
+| 2 | 1 to 2.5 | 138–12,400 pc | 690 pc |
+| 3 | 2.5 to 4 | 69–10,000 pc | 350 pc |
+| 4 | 4 to 5.5 | 35–6,400 pc | 175 pc |
+| 5 | 5.5 to 7 | 17–6,400 pc | 90 pc |
+| 6 | 7 to 8.5 | 9–6,400 pc | 80 pc |
+| 7 | 8.5 to 10 | 4–4,400 pc | 50 pc |
+| 8 | 10 and fainter | 0–2,200 pc | 50 pc |
 
-Three more filters apply to every box:
+Two more filters apply to every box:
 
-- **`parallax_over_error > 5`**: the distance is known to better than 20%.
-- **`G ≥ 8.2`**: brighter stars are in the base catalog `allsky_g82.bin`, which is always loaded. This gives the near end of the ranges above.
-- **`G < 15.2`**: a limit on brightness *as seen from Earth*. It gives the far end of the ranges, and it is why distant regions lack faint stars. A box can only be complete where even its faintest stars pass this limit.
+- **`parallax_over_error > 5`**: the distance is known to better than 20%. This is the only real edge of the data. It also gives the far end of the ranges above: beyond it, Gaia's errors are too large for any star of that tier. The ranges have a safety factor of 2.
+- **`G ≥ 8.2`**: brighter stars are in the base catalog `allsky_g82.bin`, which is always loaded. This gives the near end of the ranges.
 
-Stars closer than 67 pc are not in boxes. They are in `local_65pc.bin`, which has an Earth-based limit of its own, `G < 12.5`.
+`hipparcos_bright.bin` adds bright stars that Gaia does not have.
 
-## Shape of the boxes
+## Size and shape of the boxes
 
-Boxes are kept roughly as deep as they are wide by making shells thicker with distance. A patch of fixed angular size gets wider in proportion to distance. The shell edges grow by a similar factor each step, about 1.3 to 1.6, so the shape stays nearly the same everywhere.
+**The size follows the tier.** It is about half the distance from which the tier's stars can be seen, so faint stars, which are only visible nearby, come in small boxes. The faintest tiers get somewhat larger ones, which would otherwise be nearly empty.
 
-| Shell | Distance (pc) | Depth (pc) | Width at order 1 / 2 (pc) | Order used |
-|---|---|---:|---:|---|
-| 0 | 67–100 | 33 | 43 / 21 | 1 |
-| 3 | 220–295 | 75 | 132 / 66 | 1 |
-| 5 | 417–588 | 172 | 257 / 129 | 1 |
-| 6 | 588–833 | 245 | 364 / 182 | 1 for tiers 0–1, else 2 |
-| 8 | 1,176–1,667 | 490 | 727 / 364 | 1 for tiers 0–1, else 2 |
-| 10 | 2,381–3,333 | 952 | 1,462 / 731 | 1 for tiers 0–1, else 2 |
-| 13 | 7,692–12,500 | 4,808 | 5,166 / 2,583 | 1 |
+Boxes are about as deep as they are wide. Shells get thicker with distance just as patches of a fixed angle get wider, and each `order` halves both.
 
-At order 1, depth is 0.57 to 0.93 of the width. At order 2, it is 1.3 to 1.7 of the width for the shells that use it. Other shell edges are in `SHELL_PLX_EDGES` in [src/gaia_hpx.rs](src/gaia_hpx.rs).
+Two things limit the size:
 
-**The size is not constant.** Boxes grow with distance from the *Sun*, although the distance at which a star can be seen depends only on its absolute magnitude. Tier 5 stars are visible up to about 170 pc from the camera at the default limit, but tier 5 boxes grow from 33 pc deep near the Sun to 245 pc deep at 700 pc. The older Cartesian backend (`TieredMg`) has cubes of constant size per tier, 640 pc for tier 0 down to 20 pc for tier 5.
+- **Near the Sun** all boxes are smaller, because shells and patches narrow towards it.
+- **A box is never larger than the patch it is downloaded in.** This matters for tier 3 beyond 1,667 pc, whose boxes are 265 pc wide there instead of 350.
+
+**Boxes are only split where there are many stars.** A box is cut into 8 while it has more than 16,000 stars and is larger than the size to aim for. So sparse and empty regions stay one file, and boxes of different sizes lie side by side. `BoxIndex` finds whichever covers a place. Boxes without stars are saved as empty files, so they are known to be empty.
+
+The distances between shells are in `SHELL_EDGES` in [src/gaia_boxes.rs](src/gaia_boxes.rs): 20, 35, 67, 100, 150, 220, 295, 417, 588, 833, 1,176, 1,667, 2,381, 3,333, 5,000, 7,692, 12,500 and 25,000 pc.
 
 ## Which boxes a view needs
 
-`rank_visible_direct_hpx_bricks` in [src/gaia3d.rs](src/gaia3d.rs) goes through all tiers and shells, starting from the 12 patches of order 0 and descending. It keeps a box if:
+`rank_visible_boxes` in [src/gaia3d.rs](src/gaia3d.rs) goes through all tiers and shells, starting from the largest boxes and descending. It keeps a box if:
 
 1. its bounding box touches the view, and it passes the user's distance and focus cutoffs, and
 2. the brightest star it *could* hold, at the box's nearest point to the camera, is brighter than the limit (`Mag Limit` + 0.7 in Data Viz mode).
 
-Rule 2 is what makes this a hierarchy: luminous tiers are loaded from far away, faint ones only near the camera. Boxes that are kept but not on disk are shown as `?` and queued for download. Stars that the filters above exclude are never shown as missing.
+The view includes a margin of 28 pixels, because sprites of stars just outside the picture reach into it. Within 67 pc, the limit is 0.6 mag fainter in Data Viz mode, because stars there fade out later, like those of the base catalogs.
+
+Rule 2 is what makes this a hierarchy: luminous tiers are loaded from far away, faint ones only near the camera. Boxes that are kept but not on disk are shown as `?` and queued for download.
 
 ## Download
 
-`source_id` starts with the HEALPix pixel, so one patch of sky is one contiguous range of Gaia's primary key. ESA has to scan all sources in it whatever the other filters are, which takes 2–3 s or more, plus about 15 ms per 1,000 stars returned.
+[src/gaia_box_jobs.rs](src/gaia_box_jobs.rs) plans the queries and cuts the results into boxes.
 
-One query therefore fetches a *column*: an order 1 patch (29° wide) with all shells and tiers the view needs. If it needs any of shells 0–5, it gets all of them completely. [src/gaia_hpx_columns.rs](src/gaia_hpx_columns.rs) cuts the result into boxes. 48 columns cover the sky. Boxes without stars are saved as empty files, so they are known to be empty.
+`source_id` starts with the HEALPix pixel, so one patch of sky is one contiguous range of Gaia's primary key. ESA has to scan all sources in it whatever the other filters are. No query takes much less than 4 s, so one query fetches many boxes, with patches as wide as the camera is likely to need:
 
-If a query reaches 2 million rows, nothing is saved from it. `.split` markers are written, and the 4 smaller patches are fetched instead. Boxes of different orders can exist side by side, and `HpxChunkIndex` finds whichever covers a place.
+| Patch | Used for |
+|---|---|
+| Whole sky | everything within 67 pc, in a single query |
+| 29° (order 1) | tiers 0–2 at all distances, tier 3 to 1,667 pc, tier 4 to 833 pc, tier 5 to 588 pc, tiers 6–8 to 220 pc |
+| 15° (order 2) | tiers 6–8 from 220 to 588 pc |
+| 7° (order 3) | everything else |
+
+From 67 to 588 pc a patch gets tiers 0–5 at all distances at once, and from 67 to 220 pc also tiers 6–8 if any of them is needed. Farther out, only the shells and tiers that the view shows are fetched.
+
+Two things can make a query fail:
+
+- **Too many stars** (2 million rows). Nothing is saved, and the four smaller patches are fetched instead.
+- **Too slow.** ESA aborts queries after about a minute. The four smaller patches are fetched then too. The patches at the Galactic centre are always fetched in smaller pieces.
 
 ## On disk and in memory
 
 - **File:** the magic bytes `G3D3`, a 32-bit star count, then 41 bytes per star: ID, position, distance, parallax error, absolute and apparent magnitude, color, layer. Positions are Galactic Cartesian parsecs with the Sun at 0.
-- **RAM:** a box becomes a `StarBrick` with stars sorted by absolute magnitude, so drawing can stop at the first star too faint to be seen. Above 12 million stars, the boxes not seen for longest are dropped.
+- **RAM:** a box becomes a `StarBrick` with stars sorted by absolute magnitude, so drawing can stop at the first star too faint to be seen. Above 12 million stars, the boxes not seen for longest are dropped. Boxes in view are never dropped, so the densest views need more: a view of the whole sky down to `G` 14.7 has 20 million stars in RAM.
 - **Video memory:** 24 bytes per star, uploaded once ([src/star_vram.rs](src/star_vram.rs)).
 
-On 2026-12-26 the cache of the main checkout had 6,274 box files with 1.5 GB. Boxes with stars usually hold hundreds to tens of thousands of them. The largest one checked has 205,000.
+## Older layouts
+
+The backends `TieredMg` and `Legacy40pc`, and the `--verify-hpx-*` commands, use `hpx_tiered/` and other folders with the old limit `G < 15.2`. Within 67 pc they use `local_65pc.bin` (`G < 12.5`). Their `?` marks stop at the same limits, so far from the Sun they do not say what is missing. The default backend reads none of these files, and it does not delete them.

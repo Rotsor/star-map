@@ -9,7 +9,7 @@
 
 use crate::gaia3d::{
     transverse_jitter_offset, ErrorBarMode, Gaia3DFrameStats, Gaia3DSettings, Gaia3DState, Star3D,
-    View3D, LAYER_CELL,
+    View3D, LAYER_CELL, NEARBY_EXTRA_MAG,
 };
 use crate::night_gpu::NightImage;
 use crate::night_sky::{self, exposed_flux, unit_luminance_color, GlowQuad, Optics, PointLight};
@@ -88,6 +88,7 @@ fn visible_bricks(
 ) -> Vec<(Arc<StarBrick>, usize)> {
     let settings = &state.settings;
     let pivot = state.camera.target;
+    let shown = view.frustum_of(area);
     // Jitter moves stars out of their brick's box by an unbounded amount.
     let jittered = Jitter::from_settings(settings).is_some();
     state.bricks.visible_bricks(state.cache_backend, |b| {
@@ -95,7 +96,7 @@ fn visible_bricks(
             0
         } else if jittered {
             b.stars.len()
-        } else if !view.aabb_in_rect(b.aabb, area) {
+        } else if !shown.touches(b.aabb) {
             0
         } else {
             count_visible(view, b, mag_limit)
@@ -106,7 +107,9 @@ fn visible_bricks(
 /// Number of leading stars of a brick that can appear brighter than `mag_limit`.
 fn count_visible(view: &View3D, brick: &StarBrick, mag_limit: f32) -> usize {
     let nearest = min_distance(view, brick.aabb).max(0.05) as f32;
-    brick.count_brighter_than(mag_limit + 5.0 - 5.0 * nearest.log10() + 0.01)
+    let fades_late = brick.stars.first().is_some_and(|s| s.layer != LAYER_CELL);
+    let extra = if fades_late { NEARBY_EXTRA_MAG } else { 0.0 };
+    brick.count_brighter_than(mag_limit + extra + 5.0 - 5.0 * nearest.log10() + 0.01)
 }
 
 /// Base catalog stars and visible brick stars, cut into batches.
@@ -160,7 +163,7 @@ fn sprite_look(star: &Star3D, app_mag: f32, settings: &Gaia3DSettings) -> Option
     let vis_fade = if star.layer == LAYER_CELL {
         ((viz_lim + 0.6 - app_mag) / 2.2).clamp(0.0, 1.0)
     } else if app_mag > viz_lim + 0.2 {
-        (viz_lim + 1.2 - app_mag).clamp(0.0, 1.0)
+        (viz_lim + 0.6 + NEARBY_EXTRA_MAG - app_mag).clamp(0.0, 1.0)
     } else {
         1.0
     };

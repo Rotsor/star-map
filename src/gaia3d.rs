@@ -1,7 +1,9 @@
 use crate::constellations::{all_constellations, Constellation};
 use crate::esa_tap::{execution_slots, run_async_query, TapFormat};
 use crate::gaia_box_jobs::{fetch_boxes, plan_box_jobs, BoxJob, BoxResult, Patch};
-use crate::gaia_boxes::{box_tier, BoxIndex, BoxKey, NUM_BOX_SHELLS, NUM_BOX_TIERS};
+use crate::gaia_boxes::{
+    box_tier, BoxIndex, BoxKey, BoxMap, NEARBY_SHELLS, NUM_BOX_SHELLS, NUM_BOX_TIERS,
+};
 use crate::gaia_hpx_columns::{
     fetch_column, plan_column_jobs, HpxChunkIndex, HpxColumnJob, HpxColumnResult,
 };
@@ -12,6 +14,7 @@ use crate::gaia_tiered::{
     tier_spec, TieredCellKey, NUM_TIERS, TIERED_MAX_G, TIERED_MIN_G,
 };
 use crate::night_sky::StarGlow;
+use crate::star_render::SPRITE_PAD;
 use crate::star_bricks::{
     BaseStars, BrickKey, BrickLoader, BrickSource, BrickStore, LoadRequest, StarBrick,
     MAX_STARS_IN_RAM,
@@ -57,6 +60,9 @@ pub const LAYER_ALLSKY: u8 = 0;
 pub const LAYER_LOCAL: u8 = 1;
 pub const LAYER_CURATED: u8 = 3;
 pub const LAYER_CELL: u8 = 4;
+/// How much longer than those of [`LAYER_CELL`] stars of the other layers stay visible in Data Viz mode, in
+/// magnitudes.
+pub const NEARBY_EXTRA_MAG: f32 = 0.6;
 
 /// 3D spatial voxel grid constants for lazy on-demand Gaia DR3 streaming.
 pub const CELL_SIZE_PC: f64 = 40.0;
@@ -1959,10 +1965,21 @@ pub(crate) fn run_esa_tap_async_with_retries(
     maxrec: usize,
     format: TapFormat,
 ) -> Result<(Vec<u8>, usize)> {
+    run_esa_tap_async_with_retries_unless(label, adql, maxrec, format, |_| false)
+}
+
+/// The same, but errors for which `is_final` holds are returned at once.
+pub(crate) fn run_esa_tap_async_with_retries_unless(
+    label: &str,
+    adql: &str,
+    maxrec: usize,
+    format: TapFormat,
+    is_final: fn(&anyhow::Error) -> bool,
+) -> Result<(Vec<u8>, usize)> {
     let run = || run_async_query(label, adql, maxrec, format, Duration::from_secs(240));
     let mut last = run();
     for wait_ms in [2_500u64, 6_000] {
-        if last.is_ok() {
+        if last.as_ref().map_or_else(is_final, |_| true) {
             break;
         }
         std::thread::sleep(Duration::from_millis(wait_ms));
@@ -2318,6 +2335,25 @@ pub struct View3D {
     pub rect: egui::Rect,
 }
 
+/// The near, left, right, top and bottom planes of a view, as normals that point inwards and their offsets.
+pub struct ViewFrustum {
+    planes: [(Vec3, f64); 5],
+}
+
+impl ViewFrustum {
+    /// False only if the box lies entirely behind one of the planes.
+    #[inline]
+    pub fn touches(&self, bounds: ((f64, f64), (f64, f64), (f64, f64))) -> bool {
+        let ((x0, x1), (y0, y1), (z0, z1)) = bounds;
+        self.planes.iter().all(|(n, offset)| {
+            let px = if n.x >= 0.0 { x1 } else { x0 };
+            let py = if n.y >= 0.0 { y1 } else { y0 };
+            let pz = if n.z >= 0.0 { z1 } else { z0 };
+            px * n.x + py * n.y + pz * n.z >= *offset
+        })
+    }
+}
+
 impl View3D {
     /// Project a Galactic Cartesian 3D point (parsecs) into screen coordinates and camera depth (pc).
     #[inline]
@@ -2369,60 +2405,26 @@ impl View3D {
     /// of the camera even when the entire cube sat behind the camera!
     #[inline]
     pub fn aabb_in_frustum(&self, bounds: ((f64, f64), (f64, f64), (f64, f64))) -> bool {
-        self.aabb_in_rect(bounds, self.rect)
+        self.frustum_of(self.rect).touches(bounds)
     }
 
-    /// Like [`Self::aabb_in_frustum`], for the part of the view that `area` on screen shows.
-    #[inline]
-    pub fn aabb_in_rect(
-        &self,
-        bounds: ((f64, f64), (f64, f64), (f64, f64)),
-        area: egui::Rect,
-    ) -> bool {
-        let ((x0, x1), (y0, y1), (z0, z1)) = bounds;
+    /// The part of space that `area` on screen shows.
+    pub fn frustum_of(&self, area: egui::Rect) -> ViewFrustum {
         let slope = |px: f32| px as f64 / self.focal_px;
         let (left, right) = (slope(area.left() - self.center.x), slope(area.right() - self.center.x));
         let (bottom, top) = (slope(self.center.y - area.bottom()), slope(self.center.y - area.top()));
-        let f = self.forward;
-        let r = self.right;
-        let u = self.up;
-        let e = self.eye;
-
-        let planes: [(Vec3, f64); 5] = [
-            // Near plane: (p - e) · f >= 0.05
-            (f, f.dot(e) + 0.05),
-            // Right plane: (p - e) · (f * right - r) >= 0
-            (
-                Vec3::new(f.x * right - r.x, f.y * right - r.y, f.z * right - r.z),
-                0.0,
-            ),
-            // Left plane: (p - e) · (r - f * left) >= 0
-            (
-                Vec3::new(r.x - f.x * left, r.y - f.y * left, r.z - f.z * left),
-                0.0,
-            ),
-            // Top plane: (p - e) · (f * top - u) >= 0
-            (
-                Vec3::new(f.x * top - u.x, f.y * top - u.y, f.z * top - u.z),
-                0.0,
-            ),
-            // Bottom plane: (p - e) · (u - f * bottom) >= 0
-            (
-                Vec3::new(u.x - f.x * bottom, u.y - f.y * bottom, u.z - f.z * bottom),
-                0.0,
-            ),
-        ];
-
-        for (i, (n, near_rhs)) in planes.into_iter().enumerate() {
-            let rhs = if i == 0 { near_rhs } else { n.dot(e) };
-            let px = if n.x >= 0.0 { x1 } else { x0 };
-            let py = if n.y >= 0.0 { y1 } else { y0 };
-            let pz = if n.z >= 0.0 { z1 } else { z0 };
-            if px * n.x + py * n.y + pz * n.z < rhs {
-                return false;
-            }
+        let (f, r, u) = (self.forward, self.right, self.up);
+        let through_eye = |n: Vec3| (n, n.dot(self.eye));
+        ViewFrustum {
+            planes: [
+                // Near plane: (p - eye) · f >= 0.05
+                (f, f.dot(self.eye) + 0.05),
+                through_eye(f.scale(right).sub(r)),
+                through_eye(r.sub(f.scale(left))),
+                through_eye(f.scale(top).sub(u)),
+                through_eye(u.sub(f.scale(bottom))),
+            ],
         }
-        true
     }
 
     /// Conservative 3D frustum-vs-sphere intersection test for spatial cell visibility culling.
@@ -2958,6 +2960,7 @@ struct StreamSignature {
     online: bool,
     camera: [f64; 7],
     viewport: egui::Vec2,
+    night: bool,
     mag_limit: f64,
     dist_cutoff: Option<(f32, f32)>,
     focus_radius: Option<f32>,
@@ -3028,7 +3031,7 @@ pub struct Gaia3DState {
     stream_epoch: u64,
     stream_sig: Option<StreamSignature>,
     /// Chunk geometry is a pure function of its key and costly to derive.
-    frustums: HashMap<BoxKey, Option<HpxFrustum3D>>,
+    frustums: BoxMap<Option<HpxFrustum3D>>,
     cube_covers: HashMap<TieredCellKey, Arc<[HpxTieredKey]>>,
     cutoff_count: Option<(CutoffSignature, usize)>,
 
@@ -3134,7 +3137,7 @@ impl Gaia3DState {
             disk_loads_pending: 0,
             stream_epoch: 0,
             stream_sig: None,
-            frustums: HashMap::new(),
+            frustums: BoxMap::default(),
             cube_covers: HashMap::new(),
             cutoff_count: None,
             legacy_cell_queue: Vec::new(),
@@ -3560,6 +3563,7 @@ impl Gaia3DState {
             online,
             camera: [c.target.x, c.target.y, c.target.z, c.distance, c.yaw, c.pitch, c.fov_deg],
             viewport: rect.size(),
+            night: s.realistic_photometry,
             mag_limit: s.streaming_mag_limit(),
             dist_cutoff: s.use_dist_cutoff.then_some((s.min_dist_pc, s.max_dist_pc)),
             focus_radius: s.use_focus_cutoff.then_some(s.focus_radius_pc),
@@ -3729,17 +3733,26 @@ impl Gaia3DState {
         let use_focus = self.settings.use_focus_cutoff;
         let focus_r = self.settings.focus_radius_pc as f64;
 
+        // Sprites of stars just outside the picture reach into it.
+        let shown = view.frustum_of(view.rect.expand(SPRITE_PAD));
+        let nearby_lim = if self.settings.realistic_photometry {
+            vis_lim
+        } else {
+            vis_lim + NEARBY_EXTRA_MAG as f64
+        };
+
         let mut ranked: Vec<(f64, BoxKey)> = Vec::new();
         let mut stack: Vec<BoxKey> = Vec::with_capacity(64);
         for tier in 0..NUM_BOX_TIERS {
-            let phys_r = match box_tier(tier).mg_lo {
-                Some(m_lo) => 10.0_f64.powf((vis_lim - m_lo + 5.0) / 5.0),
-                None => f64::INFINITY,
-            };
-            if phys_r < 0.05 {
-                continue;
-            }
             for shell in 0..NUM_BOX_SHELLS {
+                let vis_lim = if shell < NEARBY_SHELLS { nearby_lim } else { vis_lim };
+                let phys_r = match box_tier(tier).mg_lo {
+                    Some(m_lo) => 10.0_f64.powf((vis_lim - m_lo + 5.0) / 5.0),
+                    None => f64::INFINITY,
+                };
+                if phys_r < 0.05 {
+                    continue;
+                }
                 let root = BoxKey { tier, shell, order: 0, ipix: 0, part: 0 };
                 let Some((d_near, d_far)) = root.radial_bounds() else {
                     continue;
@@ -3773,7 +3786,7 @@ impl Gaia3DState {
                     let Some(frustum) = frustum else {
                         continue;
                     };
-                    if !view.aabb_in_frustum(frustum.aabb)
+                    if !shown.touches(frustum.aabb)
                         || (use_focus && frustum.min_dist_to_point(pivot) > focus_r)
                     {
                         continue;
@@ -6729,9 +6742,9 @@ mod tests {
         assert_eq!(CellKey::from_cache_filename("other.bin"), None);
 
         let mut st = Gaia3DState::new(Path::new("__nonexistent_offline_test__"), None);
+        st.set_offline_mode(true);
         st.initialized = true;
         st.set_cache_backend(CacheBackend3D::TieredMg);
-        st.set_offline_mode(true);
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
 
         // 1. Flying near M7 (~280 pc) while offline: must flag unloaded tiered cubes & launch ZERO jobs

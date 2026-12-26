@@ -15,7 +15,7 @@
 
 use crate::esa_tap::{parse_gaia_fits, GaiaRow, TapFormat};
 use crate::gaia3d::{
-    init_esa_auth_from_env_or_disk, load_stars_cache, run_esa_tap_async_with_retries,
+    init_esa_auth_from_env_or_disk, load_stars_cache, run_esa_tap_async_with_retries_unless,
     save_stars_cache, Star3D, LAYER_CELL,
 };
 use crate::gaia_hpx::{
@@ -39,7 +39,7 @@ const COLUMN_ORDER: u8 = 1;
 const NEAR_SHELLS: u8 = 6;
 /// The two order-1 pixels at the Galactic centre. The archive needs 25-50 s to scan either one in one
 /// query, but only 3-6 s for each of its quarters, so these are fetched as 4 parallel queries.
-pub const DENSE_PIXELS: [u64; 2] = [28, 41];
+const DENSE_PIXELS: [u64; 2] = [28, 41];
 
 /// HEALPix order of the chunk files cut from a column. Distant dwarf chunks hold the most stars, so
 /// they are kept smaller to stay cheap to load and cull.
@@ -295,11 +295,17 @@ pub fn store_column(cache_dir: &Path, job: HpxColumnJob, fetch: &Fetch) -> HpxCo
 /// stars together, or `None` if a query reached the row limit.
 pub fn run_queries(
     queries: Vec<(String, String)>,
+    is_final: fn(&anyhow::Error) -> bool,
     row_count: &mut usize,
 ) -> Result<Option<Vec<GaiaRow>>> {
     let fetch = |(label, sql): (String, String)| {
-        let (body, count) =
-            run_esa_tap_async_with_retries(&label, &sql, COLUMN_MAXREC, TapFormat::Fits)?;
+        let (body, count) = run_esa_tap_async_with_retries_unless(
+            &label,
+            &sql,
+            COLUMN_MAXREC,
+            TapFormat::Fits,
+            is_final,
+        )?;
         let rows = if count < COLUMN_MAXREC { Some(parse_gaia_fits(&body)?) } else { None };
         Ok((rows, count))
     };
@@ -325,7 +331,7 @@ pub fn run_queries(
 
 fn fetch_rows(job: HpxColumnJob, row_count: &mut usize) -> Result<Option<Vec<GaiaRow>>> {
     let queries = job.queries().into_iter().map(|q| (q.display_label(), q.tap_sql(COLUMN_MAXREC)));
-    run_queries(queries.collect(), row_count)
+    run_queries(queries.collect(), |_| false, row_count)
 }
 
 type Fetch<'a> = dyn Fn(HpxColumnJob, &mut usize) -> Result<Option<Vec<GaiaRow>>> + 'a;

@@ -104,6 +104,10 @@ fn main() -> Result<()> {
         return tap_probe::run(std::path::Path::new(file));
     }
 
+    if let Some(i) = args.iter().position(|a| a == "--verify-boxes") {
+        let only = args.get(i + 1).filter(|a| !a.starts_with("--"));
+        return gaia_box_jobs::run_live_check(&data_root, only.map(String::as_str));
+    }
     if args.iter().any(|a| a == "--download-views") {
         return star_verify::download_views(&data_root);
     }
@@ -180,16 +184,19 @@ USAGE:
     roman-star-map                                Launch interactive GPU Star Map Explorer
     roman-star-map --3d                           Launch directly into 3D Gaia Star Map mode
     roman-star-map --cpu-stars                    Project 3D stars on the CPU: slower, for graphics driver trouble
-    roman-star-map --download-gaia3d              Pre-download real Gaia DR3 3D catalogs (All-Sky, Local, M7)
+    roman-star-map --download-gaia3d              Pre-download real Gaia DR3 3D base catalogs (All-Sky, Hipparcos)
     roman-star-map --verify-hpx-cartesian         Verify Step 1+2 HEALPix L1 cache vs legacy Cartesian bit-exactness
     roman-star-map --probe-tiered-cartesian       Live ESA probe of Option-A tiered M_G Cartesian octree (T0..T5)
     roman-star-map --verify-hpx-tiered            Large-scale live ESA Phase-2 bit-exact verification (HEALPix -> T0..T5)
     roman-star-map --verify-hpx-columns           Live check: a few ESA sky-column queries vs. the local cache, bit for bit
     roman-star-map --verify-hpx-tiered-local      Fast 1M+ star local dual-pipeline bit-exact proof (zero network)
+    roman-star-map --verify-boxes [place]         Live check: downloaded boxes vs. direct ESA queries, star by star
+    roman-star-map --download-views               Download all stars that --verify-gpu-stars shows, or with --tour those of --bench-3d
     roman-star-map --bench-3d [hpx|tiered|legacy] Headless 3D frame-time benchmark over the local cache (zero network)
     roman-star-map --bench-3d-window [hpx|...]    The same benchmark in a real window, including the GPU
     roman-star-map --verify-gpu-stars             Check that stars look the same projected on the GPU and on the CPU
-    roman-star-map --bench-populate [hpx|tiered]  Time to fill an empty cache from the live ESA archive for two views
+    roman-star-map --probe-esa <file>             Time ESA queries for patches of sky (format: src/tap_probe.rs)
+    roman-star-map --bench-populate [hpx|tiered]  Time to fill an empty cache from the live ESA archive for three views
     roman-star-map --download [all|pillars|hubble|<id>] [--tier preview|highres|ultrares]
                                                   Download official STScI/ESA JPEGs & build local tile pyramids
     roman-star-map --verify-alignment [<id>]      Render an offscreen WCS alignment verification composite PNG

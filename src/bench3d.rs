@@ -74,6 +74,31 @@ fn stages() -> Vec<Stage> {
     ]
 }
 
+impl Stage {
+    fn aim(&self, state: &mut Gaia3DState) {
+        state.camera.target = self.target;
+        state.camera.distance = self.dist;
+        state.camera.pitch = 0.42;
+        state.camera.yaw = -0.78;
+        state.settings.realistic_photometry = self.exposure_ev.is_some();
+        state.settings.exposure_ev = self.exposure_ev.unwrap_or(0.0);
+        state.settings.night_mag_limit = self.night_mag_limit;
+        state.settings.viz_mag_limit = self.mag_limit;
+    }
+}
+
+/// Point the camera at places along the whole tour of the benchmark, one after the other.
+pub fn for_each_tour_view(state: &mut Gaia3DState, mut visit: impl FnMut(&mut Gaia3DState, &str)) {
+    const STEP: usize = 5;
+    for stage in stages() {
+        stage.aim(state);
+        for i in 0..=FRAMES_PER_STAGE / STEP {
+            state.camera.yaw = -0.78 + stage.yaw_step * (i * STEP) as f64;
+            visit(state, &format!("{} {}", stage.label, i));
+        }
+    }
+}
+
 fn quantile(values: &mut [f64], q: f64) -> f64 {
     values.sort_by(|a, b| a.total_cmp(b));
     if values.is_empty() {
@@ -96,10 +121,16 @@ impl Tour {
     fn new(data_root: &Path, backend: &str, ctx: Option<egui::Context>) -> Result<Self> {
         let backend = CacheBackend3D::from_cli_name(backend)
             .ok_or_else(|| anyhow!("Unknown cache backend '{}'", backend))?;
+        let start = Instant::now();
         let mut state = Gaia3DState::new(data_root, ctx);
         state.set_offline_mode(true);
         state.set_cache_backend(backend);
         state.ensure_default_loaded();
+        println!(
+            "Startup: {:.0} ms with {} files",
+            start.elapsed().as_secs_f64() * 1e3,
+            state.disk_cached_cells_count()
+        );
         println!("3D bench: backend={} frames/stage={}", backend.cli_name(), FRAMES_PER_STAGE);
         println!(
             "{:<20} {:>9} {:>8} | {:>8} {:>8} | {:>8} {:>8} | {:>8} {:>8} {:>8}",
@@ -124,14 +155,7 @@ impl Tour {
     fn start_stage(&mut self) {
         let st = &self.stages[self.frame / FRAMES_PER_STAGE];
         let state = &mut self.state;
-        state.camera.target = st.target;
-        state.camera.distance = st.dist;
-        state.camera.pitch = 0.42;
-        state.camera.yaw = -0.78;
-        state.settings.realistic_photometry = st.exposure_ev.is_some();
-        state.settings.exposure_ev = st.exposure_ev.unwrap_or(0.0);
-        state.settings.night_mag_limit = st.night_mag_limit;
-        state.settings.viz_mag_limit = st.mag_limit;
+        st.aim(state);
         if st.preload {
             let yaw = state.camera.yaw;
             for _ in 0..FRAMES_PER_STAGE {

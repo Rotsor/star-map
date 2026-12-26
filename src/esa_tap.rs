@@ -257,6 +257,30 @@ fn run_phases(
     result
 }
 
+/// ESA stopped a query, usually because it ran for longer than about a minute.
+#[derive(Debug)]
+pub struct Aborted(String);
+
+impl std::fmt::Display for Aborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "ESA TAP/async ABORTED: {}", self.0)
+    }
+}
+
+impl std::error::Error for Aborted {}
+
+/// What an error document says, without its XML tags.
+fn error_text(xml: &str) -> String {
+    let text = xml.split('<').filter_map(|part| part.split_once('>')).map(|(_, text)| text.trim());
+    let text: Vec<&str> = text.filter(|text| !text.is_empty()).collect();
+    let text = match text.is_empty() {
+        true if xml.contains('<') || xml.trim().is_empty() => "no reason given".to_string(),
+        true => xml.trim().to_string(),
+        false => text.join(" "),
+    };
+    text.chars().take(180).collect()
+}
+
 fn run_created_job(
     job_url: &str,
     format: TapFormat,
@@ -318,8 +342,11 @@ fn run_created_job(
                 let detail = get(&format!("{}/error", job_url), SHORT_TIMEOUT)
                     .and_then(|r| Ok(r.text()?))
                     .unwrap_or_default();
-                let snippet: String = detail.chars().take(180).collect();
-                return Err(anyhow!("ESA TAP/async {}: {}", failed, snippet));
+                let detail = error_text(&detail);
+                if failed == "ABORTED" {
+                    return Err(Aborted(detail).into());
+                }
+                return Err(anyhow!("ESA TAP/async {}: {}", failed, detail));
             }
             _ => {}
         }
@@ -558,6 +585,14 @@ mod tests {
             g_mag: 11.25,
             bp_rp: 0.7,
         }
+    }
+
+    #[test]
+    fn test_error_text_leaves_out_xml() {
+        let xml = "<?xml version=\"1.0\"?>\n<uws:errorSummary a=\"b\"><uws:message>Too slow</uws:message>";
+        assert_eq!(error_text(xml), "Too slow");
+        assert_eq!(error_text("<uws:errorSummary/>"), "no reason given");
+        assert_eq!(error_text(" plain "), "plain");
     }
 
     #[test]

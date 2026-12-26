@@ -5,12 +5,14 @@
 //! where there are many stars. [`crate::gaia_box_jobs`] downloads them.
 
 use crate::esa_tap::GaiaRow;
-use crate::gaia3d::{Star3D, LAYER_CELL};
+use crate::gaia3d::{Star3D, LAYER_CELL, LAYER_LOCAL};
 use crate::gaia_hpx::{source_id_to_hpx_ipix, MAX_HPX_ORDER};
 use crate::gaia_tiered::{tier_spec, NUM_TIERS, TIERED_MIN_G};
 use crate::star_bricks::sort_brightest_first;
-use std::collections::HashSet;
+use crate::wcs::{galactic_to_icrs, vec_to_radec_rad, Vec3};
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -39,10 +41,11 @@ const SHELL_EDGES: [f64; 19] = [
     0.08,  // 12,500 pc
     0.04,  // 25,000 pc. The least parallax with `parallax_over_error > 5` in Gaia DR3 is 0.0428.
 ];
-/// The shells up to 67 pc hold few stars and are downloaded all at once.
+/// The shells up to 67 pc hold few stars and are downloaded all at once. In Data Viz mode their stars stay
+/// visible a little beyond the magnitude limit, like those of the base catalogs.
 pub const NEARBY_SHELLS: u8 = 3;
 /// Boxes with more stars than this are halved, unless they are small already.
-const MAX_STARS_PER_BOX: usize = 4_000;
+const MAX_STARS_PER_BOX: usize = 16_000;
 
 pub struct BoxTier {
     pub mg_lo: Option<f64>,
@@ -158,7 +161,7 @@ const fn halvings(order: u8) -> u32 {
     order.saturating_sub(1) as u32
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BoxKey {
     pub tier: u8,
     pub shell: u8,
@@ -169,7 +172,60 @@ pub struct BoxKey {
     pub part: u32,
 }
 
+impl Hash for BoxKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let small = [self.tier, self.shell, self.order].map(u64::from);
+        // Less than 2^20 patches and 2^8 parts at `MAX_HPX_ORDER`.
+        state.write_u64(
+            small[0] << 40 | small[1] << 34 | small[2] << 28 | self.ipix << 8 | self.part as u64,
+        );
+    }
+}
+
+/// Hashes a [`BoxKey`] much faster than the standard hasher. Every frame looks up thousands of them.
+#[derive(Default)]
+pub struct BoxHasher(u64);
+
+impl Hasher for BoxHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(byte as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        let mixed = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+}
+
+type BoxSet = HashSet<BoxKey, BuildHasherDefault<BoxHasher>>;
+pub type BoxMap<V> = HashMap<BoxKey, V, BuildHasherDefault<BoxHasher>>;
+
 impl BoxKey {
+    /// The box with stars of this tier at a place, given by its direction from the Sun (Galactic) and
+    /// distance, in the size in which boxes are requested.
+    pub fn at(tier: u8, direction: Vec3, distance: f64) -> Option<Self> {
+        let parallax = 1000.0 / distance;
+        let shell = (0..NUM_BOX_SHELLS).find(|&s| parallax >= box_shell_plx(s).0)?;
+        let (order, ipix, part) = if shell == 0 {
+            (0, 0, 0)
+        } else {
+            let order = box_order(tier, shell);
+            let (ra, dec) = vec_to_radec_rad(galactic_to_icrs(direction));
+            let ipix = cdshealpix::nested::get(order).hash(ra, dec);
+            (order, ipix, part_at(distance, shell, halvings(order)))
+        };
+        let key = Self { tier, shell, order, ipix, part };
+        key.radial_bounds().map(|_| key)
+    }
+
     pub fn covers_whole_sky(self) -> bool {
         self.shell == 0
     }
@@ -260,11 +316,15 @@ impl BoxKey {
 }
 
 fn part_of(star: &Star3D, shell: u8, halvings: u32) -> u32 {
+    part_at(star.dist_pc as f64, shell, halvings)
+}
+
+fn part_at(distance: f64, shell: u8, halvings: u32) -> u32 {
     let (p_lo, p_hi) = box_shell_plx(shell);
     let (near, far) = (1000.0 / p_hi, 1000.0 / p_lo);
     let parts = 1u32 << halvings;
     // Exact doubling for each halving, so that the parts of all orders are nested.
-    let part = (star.dist_pc as f64 - near) / (far - near) * parts as f64;
+    let part = (distance - near) / (far - near) * parts as f64;
     (part.max(0.0) as u32).min(parts - 1)
 }
 
@@ -284,8 +344,10 @@ pub fn tier_and_shell(r: &GaiaRow) -> Option<(u8, u8)> {
 
 pub fn star_from_row(r: &GaiaRow) -> Star3D {
     let distance = 1000.0 / r.parallax;
+    let nearby = r.parallax >= box_shell_plx(NEARBY_SHELLS - 1).0;
+    let layer = if nearby { LAYER_LOCAL } else { LAYER_CELL };
     Star3D::from_icrs(
-        r.source_id, r.ra, r.dec, distance, r.parallax_error, r.g_mag, r.bp_rp, LAYER_CELL,
+        r.source_id, r.ra, r.dec, distance, r.parallax_error, r.g_mag, r.bp_rp, layer,
     )
 }
 
@@ -340,9 +402,9 @@ fn distribute(
 /// In-memory index of the boxes on disk, which have different sizes.
 #[derive(Default)]
 pub struct BoxIndex {
-    boxes: HashSet<BoxKey>,
+    boxes: BoxSet,
     /// Every box that contains a smaller one of `boxes`.
-    above: HashSet<BoxKey>,
+    above: BoxSet,
 }
 
 impl BoxIndex {
@@ -396,7 +458,6 @@ impl BoxIndex {
 mod tests {
     use super::*;
     use crate::gaia_hpx_tiered::{hpx_dxdy_to_galactic, HpxFrustum3D};
-    use crate::wcs::Vec3;
 
     fn all_tier_shells() -> impl Iterator<Item = (u8, u8)> {
         (0..NUM_BOX_TIERS).flat_map(|t| (0..NUM_BOX_SHELLS).map(move |s| (t, s)))
@@ -565,9 +626,9 @@ mod tests {
     fn test_every_star_is_cut_into_exactly_one_box() {
         let (tier, shell, order, ipix) = (5, 12, 3, 300u64);
         let (p_lo, p_hi) = box_shell_plx(shell);
-        let rows: Vec<GaiaRow> = (0..60_000u64)
+        let rows: Vec<GaiaRow> = (0..240_000u64)
             .map(|i| {
-                let spread = |n: u64| (i.wrapping_mul(n) % 60_013) as f64 / 60_013.0;
+                let spread = |n: u64| (i.wrapping_mul(n) % 240_007) as f64 / 240_007.0;
                 // Nine of ten stars are in one corner of the patch. The first one is right on the edge.
                 let corner = if i % 10 == 0 { 0 } else { 6 };
                 let position = (spread(48_271) * (1u64 << (53 - corner)) as f64) as u64;

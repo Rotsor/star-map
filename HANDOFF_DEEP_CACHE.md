@@ -2,13 +2,13 @@
 
 **Goal:** wherever the camera is, the map shows all stars Gaia knows well enough that are bright enough *from there*, and shows `?` where they are not downloaded yet.
 
-**Read first:** [CACHE_3D.md](CACHE_3D.md) explains the cache as it is.
+**Status (2026-12-26):** built, on the branch `claude/deep-star-cache-bfacde`. Only step 7 is open, a proposal for the user. [CACHE_3D.md](CACHE_3D.md) explains the cache as it is now. This file keeps the measurements, the decisions and the results of the checks.
 
 ## The problem
 
-Boxes are chosen by brightness from the camera, but filled by queries with `G < 15.2`, a limit on brightness from Earth. Far from the Sun, stars that would be easy to see are never requested and not marked as missing either.
+*As it was before the change.* Boxes were chosen by brightness from the camera, but filled by queries with `G < 15.2`, a limit on brightness from Earth. Far from the Sun, stars that would be easy to see were never requested and not marked as missing either.
 
-Millions of stars with `parallax_over_error > 5`, scaled up from a random 0.1% sample of Gaia DR3, so small numbers are rough. Each cell is *included now / available*:
+Millions of stars with `parallax_over_error > 5`, scaled up from a random 0.1% sample of Gaia DR3, so small numbers are rough. Each cell is *included before / available*:
 
 | Distance (pc) | M < 4 | 4 to 5.5 | 5.5 to 7 | 7 to 8.5 | fainter |
 |---|---:|---:|---:|---:|---:|
@@ -20,7 +20,7 @@ Millions of stars with `parallax_over_error > 5`, scaled up from a random 0.1% s
 | 2,000–3,000 | 5.1 / 11.1 | 0 / 21.3 | 0 / 4.5 | 0 / 0 | 0 / 0 |
 | 3,000–5,000 | 4.7 / 13.7 | 0 / 2.7 | 0 / 0 | 0 / 0 | 0 / 0 |
 
-In total the map can load 38 of 193 million stars. All of them would take about 8 GB on disk at 41 bytes each.
+In total the map could load 38 of 193 million stars. All of them would take about 8 GB on disk at 41 bytes each.
 
 ## Decided with the user
 
@@ -32,7 +32,7 @@ In total the map can load 38 of 193 million stars. All of them would take about 
 
 ## Proposed design
 
-Everything in this section is a starting point. Change it if step 1 shows something better, and write down why.
+This was the starting point. "Design after measuring" below says what was built instead.
 
 **Box size follows the tier, not the distance from the Sun.** The visible range of a tier is `10^((limit − brightest M + 5) / 5)` pc, with limit 11.7 at the default setting. Boxes of about half that range fit the view well. For the faintest tiers they would be too many and nearly empty, so those get larger ones. Estimated from the sample, assuming stars spread evenly in a sphere (in reality many boxes are far fuller, and many are empty):
 
@@ -90,17 +90,16 @@ What follows from this:
 
 ## Design after measuring
 
-**Not built yet.** The code in commit `5401525` still follows the first plan: it reuses old boxes, shows them as placeholders, and has a separate file for stars within 67 pc. All of that is to be removed.
-
 - **Shells**: a ball around the Sun out to 20 pc, which is one box per tier, then 20 to 35 pc and 35 to 67 pc. From there on the edges are those of the old cache, because their boxes are about as deep as they are wide. One more shell reaches from 12.5 to 25 kpc.
 - **The key is `(tier, shell, order, ipix, part)`.** The subdivision level follows from the order: `2^(order − 1)` parts per shell.
-- **Boxes adapt to the number of stars.** The proposal fixed the box size per tier. Instead, a query's result is halved in all three directions only while a box has more than 4,000 stars and is larger than the size to aim for. Sparse and empty regions stay one file, dense ones get small boxes, and no separate list of empty regions is needed.
+- **Boxes adapt to the number of stars.** The proposal fixed the box size per tier. Instead, a query's result is halved in all three directions only while a box has more than 16,000 stars and is larger than the size to aim for. (With 4,000, which I tried first, there were 55% more files and frames took up to 20% longer.) Sparse and empty regions stay one file, dense ones get small boxes, and no separate list of empty regions is needed.
 - **Size to aim for**, in pc for tiers 0 to 8: 2,800, 1,400, 690, 350, 175, 90, 80, 50, 50. `?` marks and requests use it wherever nothing is downloaded.
 - **Query size depends on tier and shell**, since a box cannot be larger than its download patch:
   - Up to 67 pc: one query for the whole sky and all tiers.
   - Patches of 29° (order 1): tiers 0 to 2 at all distances, tier 3 up to 1,667 pc, tier 4 up to 833 pc, tier 5 up to 588 pc, and the dwarf tiers up to 220 pc.
   - Patches of 15° (order 2): dwarf tiers from 220 to 588 pc.
   - Patches of 7° (order 3): everything else.
+  - ESA aborts queries after about a minute. The patches at the Galactic centre that come close to that are fetched in smaller pieces from the start: 28, 40 and 41 at order 1 and 112 at order 2. Any other query that is aborted is repeated as four smaller ones.
 - **What this means for tiers 0 to 3**: they reach the size to aim for far from the Sun. Near the Sun their boxes stay smaller, because shells and patches narrow towards it. Tier 3 beyond 1,667 pc gets boxes of about 265 pc instead of 350 pc.
 - **Tiers end where Gaia cannot have good distances**, from the errors above with a safety factor of 2. Beyond that there are no queries, files or `?`.
 - **`local_65pc.bin`** is not loaded for the new boxes. The older Cartesian backends have no stars of their own within 67 pc, so they should keep loading it.

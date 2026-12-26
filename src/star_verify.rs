@@ -3,6 +3,9 @@
 //!
 //! This needs a real window, because the two paths share nothing below the OpenGL driver's level.
 
+use crate::bench3d::for_each_tour_view;
+use crate::gaia_boxes::BoxKey;
+use crate::gaia_box_jobs::plan_box_jobs;
 use crate::gaia3d::{
     render_gaia_3d_viewport, ErrorBarMode, Gaia3DSettings, Gaia3DState, Star3D,
     NIGHT_MAG_LIMITS,
@@ -11,6 +14,7 @@ use crate::night_sky::StarGlow;
 use crate::wcs::Vec3;
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -281,37 +285,64 @@ fn ids_dir() -> Option<PathBuf> {
     args.iter().position(|a| a == "--ids").and_then(|i| args.get(i + 1)).map(PathBuf::from)
 }
 
-/// `--download-views`: download everything that [`run`] shows, without opening a window.
+/// `--download-views`: download everything that [`run`] shows, without opening a window. With `--tour`,
+/// download what the benchmark shows instead. With `--count-only`, only say how many queries are needed.
 pub fn download_views(data_root: &Path) -> Result<()> {
-    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+    let flag = |name: &str| std::env::args().any(|a| a == name);
+    let count_only = flag("--count-only");
     let mut state = Gaia3DState::new(data_root, None);
+    state.set_offline_mode(count_only);
     state.ensure_default_loaded();
     let clock = Instant::now();
-    for case in cases() {
-        aim(&mut state, &case, ids_dir().as_deref());
-        let start = Instant::now();
-        let mut most_missing = 0;
-        loop {
-            let now = clock.elapsed().as_secs_f64();
-            state.poll_background(now);
-            state.update_visible_cell_streaming(rect, now);
-            let missing = state.active_unloaded_count();
-            most_missing = most_missing.max(missing);
-            if missing + state.disk_loads_pending + state.loading_keys.len() == 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+    let mut all_missing = BTreeSet::new();
+    let mut visit = |state: &mut Gaia3DState, label: &str| {
+        if count_only {
+            state.update_visible_cell_streaming(VIEWPORT, clock.elapsed().as_secs_f64());
+            all_missing.extend(state.direct_hpx_unloaded_visible.iter().map(|m| m.0));
+        } else {
+            download_view(state, label, clock);
         }
-        println!(
-            "{:<24} {:>5} boxes missing | {:>6.1} s | {:>9} stars in RAM, {} files",
-            case.label,
-            most_missing,
-            start.elapsed().as_secs_f64(),
-            state.loaded_star_count(),
-            state.hpx_disk_cached_chunks_count()
-        );
+    };
+    if flag("--tour") {
+        for_each_tour_view(&mut state, visit);
+    } else {
+        for case in cases() {
+            aim(&mut state, &case, ids_dir().as_deref());
+            visit(&mut state, case.label);
+        }
+    }
+    if count_only {
+        let boxes: Vec<BoxKey> = all_missing.into_iter().collect();
+        println!("{} boxes are missing: {} queries", boxes.len(), plan_box_jobs(&boxes).len());
     }
     Ok(())
+}
+
+const VIEWPORT: egui::Rect =
+    egui::Rect { min: egui::Pos2::ZERO, max: egui::Pos2 { x: 1440.0, y: 900.0 } };
+
+fn download_view(state: &mut Gaia3DState, label: &str, clock: Instant) {
+    let start = Instant::now();
+    let mut most_missing = 0;
+    loop {
+        let now = clock.elapsed().as_secs_f64();
+        state.poll_background(now);
+        state.update_visible_cell_streaming(VIEWPORT, now);
+        let missing = state.active_unloaded_count();
+        most_missing = most_missing.max(missing);
+        if missing + state.disk_loads_pending + state.loading_keys.len() == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!(
+        "{:<24} {:>5} boxes missing | {:>6.1} s | {:>9} stars in RAM, {} files",
+        label,
+        most_missing,
+        start.elapsed().as_secs_f64(),
+        state.loaded_star_count(),
+        state.hpx_disk_cached_chunks_count()
+    );
 }
 
 pub fn run(data_root: &Path) -> Result<()> {
