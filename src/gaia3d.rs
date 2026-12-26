@@ -490,15 +490,16 @@ fn fetch_spatial_batch(cache_dir: &Path, batch: BatchKey) -> Result<BatchOutcome
 
         // All-sky spherical shell 66.7–220 pc (parallax 4.54..15.0 mas, M_G <= 6.5 -> G < 13.25)
         // ZERO sky-cone waste! Covers all ~380 inner 40 pc voxels in one ESA query (~15–25 s).
+        // CRITICAL: Must pass MAXREC in TAP POST form or ESA silently truncates anonymous sync queries at 50,000 rows!
         let q_esa = "SELECT TOP 700000 source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE parallax >= 4.5400 AND parallax < 15.0000 AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.20 AND phot_g_mean_mag < 13.25";
-        let csv = run_tap_query(&client, ESA_TAP_URL, q_esa)
+        let csv = run_tap_query_maxrec(&client, ESA_TAP_URL, q_esa, 700_000)
             .or_else(|_| {
                 std::thread::sleep(Duration::from_millis(1500));
-                run_tap_query(&client, ESA_TAP_URL, q_esa)
+                run_tap_query_maxrec(&client, ESA_TAP_URL, q_esa, 700_000)
             })
             .or_else(|_| {
                 std::thread::sleep(Duration::from_millis(3000));
-                run_tap_query(&client, ESA_TAP_URL, q_esa)
+                run_tap_query_maxrec(&client, ESA_TAP_URL, q_esa, 700_000)
             })?;
 
         let stars = parse_gaia_csv(&csv, LAYER_CELL);
@@ -537,15 +538,15 @@ fn fetch_spatial_batch(cache_dir: &Path, batch: BatchKey) -> Result<BatchOutcome
     );
 
     // ESA Q3C spatial index ONLY (IRSA times out on spatial CONTAINS cones, stalling worker slots for 75s!).
-    // Retry twice with polite backoff on transient ESA 503s.
-    let csv = run_tap_query(&client, ESA_TAP_URL, &q_esa)
+    // Pass MAXREC explicitly so ESA does NOT silently truncate responses at its 50,000-row default!
+    let csv = run_tap_query_maxrec(&client, ESA_TAP_URL, &q_esa, q.max_rows)
         .or_else(|_| {
             std::thread::sleep(Duration::from_millis(1500));
-            run_tap_query(&client, ESA_TAP_URL, &q_esa)
+            run_tap_query_maxrec(&client, ESA_TAP_URL, &q_esa, q.max_rows)
         })
         .or_else(|_| {
             std::thread::sleep(Duration::from_millis(3000));
-            run_tap_query(&client, ESA_TAP_URL, &q_esa)
+            run_tap_query_maxrec(&client, ESA_TAP_URL, &q_esa, q.max_rows)
         })?;
 
     let raw_rows = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
@@ -1616,12 +1617,23 @@ fn parse_gaia_csv(csv: &str, layer: u8) -> Vec<Star3D> {
 }
 
 fn run_tap_query(client: &reqwest::blocking::Client, url: &str, adql: &str) -> Result<String> {
+    run_tap_query_maxrec(client, url, adql, 100_000)
+}
+
+fn run_tap_query_maxrec(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    adql: &str,
+    maxrec: usize,
+) -> Result<String> {
+    let maxrec_s = maxrec.to_string();
     let resp = client
         .post(url)
         .form(&[
             ("REQUEST", "doQuery"),
             ("LANG", "ADQL"),
             ("FORMAT", "csv"),
+            ("MAXREC", maxrec_s.as_str()),
             ("QUERY", adql),
         ])
         .send()?;
