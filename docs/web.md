@@ -40,7 +40,7 @@ On starmapexplorer.com, `/var/www/starmap/gaia-dr4` is a link to the folder with
 2. **Blocks.** For other views, the page picks the same cubes as the desktop app and reads their blocks from `render.bin` as HTTP ranges. Web workers download and unpack them. The browser keeps them (up to 25,000 parts, about 2 GB), so a place seen before needs no download.
 3. **Drawing.** Stars stay in video memory, 16 bytes each, up to 24 million. For each frame, one compute shader drops groups of 256 stars that are too faint or outside the view, and a second one looks at each star that is left. The processor never touches single stars. A still view is not drawn again.
 
-A star can be in a start file and in a cube. The shader then hides the one in the cube.
+A star can be in a start file and in a cube. The shader then hides the one in the cube. [A better format](dr4/compact-chunks.md) would make the start files unnecessary.
 
 The shaders repeat calculations of the desktop app: [draw.wgsl](../src/web/draw.wgsl) those of [night_sky.rs](../src/night_sky.rs), and [stars.wgsl](../src/web/stars.wgsl) the brightness of stars. **Changes there have to be made in both places.**
 
@@ -52,6 +52,8 @@ Chrome on an RTX 4070 Ti SUPER, from starmapexplorer.com with an empty cache:
 |---|---:|---:|
 | First view: night sky at +2 EV | 1.6 s | 4.5 MB |
 | Night sky at +6 EV, 330,000 stars | 0.6 s more | 20 MB |
+| Night sky at +7 EV, 700,000 stars | 3.9 s more | 168 MB |
+| Night sky at +8 EV, 1.5 million stars | 0.8 s more | 37 MB |
 | Solar neighborhood, 390,000 stars | 1.7 s more | 64 MB |
 
 The connection decides how long blocks take. For the solar neighborhood, 21 loads with an empty cache took 1.4 to 7.4 s, half of them under 3 s. From a server on the same computer it is always 1.2 s.

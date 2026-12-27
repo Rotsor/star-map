@@ -7,6 +7,7 @@ macro_rules! desktop {
 // Shared with the web version, which does not need all of it.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod constellations;
+mod controls;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod data_end;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

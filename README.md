@@ -110,12 +110,15 @@ cargo run --release -- --download-views
 | **`C`** / **`Tab`** / **`V`** | Copy viewport config / Toggle sidebar / Switch to **3D Gaia** |
 
 ### 3D Gaia Star Map
+The app lists these too: press `?` or `H`, or click `? Controls` at the bottom.
+
 | Input | Action |
 |---|---|
 | **Left-Drag** | Orbit around current 3D pivot |
 | **Right / Middle / Shift-Drag** | Pan pivot point in 3D |
 | **Scroll Wheel / Pinch** | Zoom closer / farther from pivot |
-| **`W A S D` + `Q E`** | Free-fly pivot through 3D space |
+| **`W A S D` + `Q E`** | Free-fly pivot through 3D space, with **Shift** ten times faster |
+| **Touch screen** | One finger orbits, two pan and zoom. The circle on the left flies like `W A S D`, faster the farther it is pushed, and the bar on the right like `Q E` |
 | **`M`** | Fly to **M7 (Ptolemy's Cluster)** and isolate its distance shell |
 | **`N`** | Toggle **Realistic Night-Sky** linear HDR mode (`Exposure EV`, `Faintest Star` for the haze of the Milky Way, rays as seen by an eye, a round halo or Hubble/Webb-style spikes on bright stars, `Resolution`) |
 | **`C`** / **Click Star** | Copy hovered/pinned star name & Gaia / HIP ID to clipboard / Pin star |

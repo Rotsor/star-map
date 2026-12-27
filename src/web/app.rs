@@ -124,6 +124,8 @@ impl App {
         let search = location().and_then(|l| l.search().ok()).unwrap_or_default();
         // egui does not know the size of the window before the first frame.
         let width = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|w| w.as_f64());
+        let touch = web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten());
+        gaia3d.controls.is_touch = touch.is_some_and(|m| m.matches());
         Ok(Self {
             gaia3d,
             sidebar_open: width.is_none_or(|w| w as f32 >= NARROW),
@@ -351,9 +353,6 @@ impl eframe::App for App {
         }
         let mut copy_view = false;
         if !ctx.wants_keyboard_input() {
-            if ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
-                self.fly_to_overview(now);
-            }
             copy_view =
                 gaia3d_ui::hotkeys(ctx, &mut self.gaia3d, &mut self.sidebar_open, &mut self.toast, now);
         }

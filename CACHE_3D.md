@@ -132,7 +132,7 @@ Two things can make a query fail:
 | Around the Sun to magnitude 13.5 | 218 MB | 157 MB | 19.2 million | 16.0 million |
 | Night sky at +3 EV | 123 MB | 108 MB | 12.7 million | 4.8 million |
 
-Views towards the Galactic centre read many rough guesses that are not shown. `detail.bin` is not needed to draw, but the app always loads both.
+Views towards the Galactic centre read many rough guesses that are not shown. `detail.bin` is not needed to draw, but the app always loads both. [docs/dr4/compact-chunks.md](docs/dr4/compact-chunks.md) proposes a format that needs much less.
 
 Code: [src/dr4_packed.rs](src/dr4_packed.rs) for the files, [src/dr4_server.rs](src/dr4_server.rs) for downloads, [src/dr4_source.rs](src/dr4_source.rs) for the setting, and [src/dr4_store.rs](src/dr4_store.rs) for cells, the octree and the SQLite store.
 
