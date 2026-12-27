@@ -107,11 +107,11 @@ Two things can make a query fail:
 
 | Choice | Adds stars whose distance comes from |
 |---|---|
-| `Parallax` (default) | a parallax with `parallax_over_error ≥ 5`, the same rule as for DR3 |
-| `+ Spectrum` | Gaia's own estimate from spectrum and brightness, `distance_gspphot` |
+| `Parallax` | a parallax with `parallax_over_error ≥ 5`, the same rule as for DR3 |
+| `+ Spectrum` (default) | Gaia's own estimate from spectrum and brightness, `distance_gspphot` |
 | `+ Guesses` | an uncertain parallax. These are stand-ins, not good enough for science. |
 
-The complete store has 257 million, 1,011 million and 1,856 million stars for these choices. Stars without a good parallax get no error bar, the line for a star says where its distance comes from, and any limit on the parallax error hides them.
+The complete store has 257 million, 1,011 million and 1,856 million stars for these choices. `Parallax` is the fair comparison with DR3. `+ Guesses` adds less than 1% to the stars drawn in the views of the benchmark, but the view of M7 took 10 s to load instead of 2.4 s. Stars without a good parallax get no error bar, the line for a star says where its distance comes from, and any limit on the parallax error hides them.
 
 **Differences from the DR3 mode:** the stars brighter than `G` 8.2 come from the store as well, so `allsky_g82.bin` is not drawn. Hipparcos stars are added where DR4 has none. Parts of the sky that are not imported yet are empty, without `?`. The panel says how much is imported.
 

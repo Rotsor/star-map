@@ -1,6 +1,6 @@
 # Handoff: read Gaia DR4 from the packed files
 
-Written 2026-12-27. State of the code: `main` at `9f428ae`.
+Written 2026-12-27. State of the code: `main` at `9f428ae`, plus the new default below.
 
 ## The task
 
@@ -14,6 +14,8 @@ So the `Gaia DR4` layout of the 3D map, which reads a SQLite store today, should
 **The wait is over:** the files were finished on 2026-12-27 at 01:21, and `verify.log` says "packed files match the store".
 
 From earlier in the work: DR3 (`CacheBackend3D::DirectHpx`) stays the default and stays side by side "until we know that cache is good". The long-term goal is all DR4 stars, without a limit on magnitude, hosted on a server.
+
+**Decided by the user on 2026-12-27:** `+ Spectrum` is the default choice of distances, because "showing stars with estimated distances is probably better than not showing them". `Parallax` and `+ Guesses` stay as choices in the panel. This is a commit on branch `claude/deep-star-cache-bfacde` after `9f428ae`; check whether it is in `main` yet.
 
 ## What is there
 
@@ -77,7 +79,7 @@ Drawing only needs loaded stars, so it should not have to change. [CACHE_3D.md](
 
 **1. `index.bin` is not enough to choose what to load.** This is the main point.
 
-- The brightest star of a block is over *all* kinds of distances, and there is no count by kind. But only 14% of the stars (257 million of 1,856 million) have a good parallax, which is the default choice.
+- The brightest star of a block is over *all* kinds of distances, and there is no count by kind. But only 54% of the stars (1,011 million of 1,856 million) belong to the default choice, `+ Spectrum`, and 14% to `Parallax`. A block whose brightest star is a guess looks worth loading when it is not.
 - The first cell of a block and that of the next one do not give a useful box in the bright tiers. The smallest cube around a block has a median edge of 20,480 pc in tier 0 and 10,240 pc in tier 1. From tier 5 on it is 320 pc or less.
 
 I would keep `Dr4Index` and make it from the packed files: one scan over the blocks instead of the SQL queries, with `Content` and `grow` unchanged. A cube's blocks then follow from a binary search in `index.bin`. Note that the first star of a cube is often in the block *before* the first one whose key is inside the cube.
@@ -86,7 +88,7 @@ For a server, that scan would mean downloading 20 GB. So the finished index (9.4
 
 Tie the index to the packed files by the checksum in `manifest.json`. Today it is tied to the number of files, the last file and the number of sources, which the packed files do not have. The panel's "N% of Gaia DR4 imported" uses these numbers too.
 
-**2. How much a view has to download.** Measure this before building the server part. A cube with few good parallaxes is loaded whole today, up to 128,000 stars or about 16 blocks. That is about 1.4 MB of render data, plus the detail data, to show at most 16,000 stars. If this is too slow over a network, the real fix is in the packing: sort or split by kind of distance, so that good parallaxes can be read alone. Tell the user before anyone packs again.
+**2. How much a view has to download.** Measure this before building the server part. Blocks mix all kinds of distances. With `+ Spectrum`, about half of the stars read on average are shown, so packing again should not be necessary. A cube with few stars of the chosen kinds is loaded whole, up to 128,000 stars or about 16 blocks: about 1.4 MB of render data, plus the detail data, to show at most 16,000 stars. That limit (`MAX_STARS_TO_READ`) may be too high for a network. If it is still too slow, the files could be sorted or split by kind of distance. Tell the user before anyone packs again.
 
 **3. Load `detail.bin` only when needed.** It is 42% of the bytes. Drawing does not need it. These do:
 

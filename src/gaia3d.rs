@@ -3038,7 +3038,8 @@ pub struct Dr4State {
 impl Dr4State {
     fn new(store: PathBuf) -> Self {
         let (tx, rx) = unbounded();
-        let distances = Dr4Distances::Parallax;
+        // Rough guesses add hardly any stars to most views, but take long to load and can mislead.
+        let distances = Dr4Distances::Spectrum;
         Self { store: Arc::new(store), index: None, distances, error: None, opening: None, tx, rx }
     }
 }
