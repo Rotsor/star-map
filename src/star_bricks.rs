@@ -142,8 +142,21 @@ impl StarBrick {
 }
 
 struct Slot {
-    parts: Vec<Arc<StarBrick>>,
+    /// Kept apart from the others, because nearly all slots have just one brick, and one more pointer to
+    /// follow for each of thousands of slots takes noticeable time in every frame.
+    first: Arc<StarBrick>,
+    others: Vec<Arc<StarBrick>>,
     last_seen: u64,
+}
+
+impl Slot {
+    fn bricks(&self) -> impl Iterator<Item = &Arc<StarBrick>> {
+        std::iter::once(&self.first).chain(&self.others)
+    }
+
+    fn num_stars(&self) -> usize {
+        self.bricks().map(|b| b.stars.len()).sum()
+    }
 }
 
 #[derive(Default)]
@@ -181,20 +194,20 @@ impl BrickStore {
     /// `bricks` together hold all stars of `key`.
     pub fn insert(&mut self, key: BrickKey, bricks: Vec<StarBrick>) {
         self.remove(&key);
-        let parts: Vec<_> =
-            bricks.into_iter().filter(|b| !b.stars.is_empty()).map(Arc::new).collect();
-        if parts.is_empty() {
-            self.empty.insert(key);
+        let mut bricks = bricks.into_iter().filter(|b| !b.stars.is_empty()).map(Arc::new);
+        if let Some(first) = bricks.next() {
+            let slot = Slot { first, others: bricks.collect(), last_seen: self.frame };
+            self.stars_total += slot.num_stars();
+            self.slots.insert(key, slot);
         } else {
-            self.stars_total += parts.iter().map(|b| b.stars.len()).sum::<usize>();
-            self.slots.insert(key, Slot { parts, last_seen: self.frame });
+            self.empty.insert(key);
         }
     }
 
     fn remove(&mut self, key: &BrickKey) {
         self.empty.remove(key);
         if let Some(slot) = self.slots.remove(key) {
-            self.stars_total -= slot.parts.iter().map(|b| b.stars.len()).sum::<usize>();
+            self.stars_total -= slot.num_stars();
         }
     }
 
@@ -227,19 +240,22 @@ impl BrickStore {
         let frame = self.frame;
         let mut out = Vec::new();
         for (_, slot) in self.slots.iter_mut().filter(|(k, _)| k.backend() == backend) {
-            for brick in &slot.parts {
+            let found = out.len();
+            for brick in slot.bricks() {
                 let n = visible_prefix(brick);
                 if n > 0 {
-                    slot.last_seen = frame;
                     out.push((brick.clone(), n));
                 }
+            }
+            if out.len() > found {
+                slot.last_seen = frame;
             }
         }
         out
     }
 
     pub fn bricks(&self, backend: CacheBackend3D) -> impl Iterator<Item = &Arc<StarBrick>> {
-        self.slots.iter().filter(move |(k, _)| k.backend() == backend).flat_map(|(_, s)| &s.parts)
+        self.slots.iter().filter(move |(k, _)| k.backend() == backend).flat_map(|(_, s)| s.bricks())
     }
 
     pub fn star_count(&self, backend: CacheBackend3D) -> usize {
@@ -565,7 +581,7 @@ mod tests {
         for _ in 0..=KEEP_FRAMES {
             store.begin_frame();
         }
-        let keep = store.slots[&hpx(2, 1)].parts[0].stars[0].catalog_id;
+        let keep = store.slots[&hpx(2, 1)].first.stars[0].catalog_id;
         let seen = store.visible_bricks(CacheBackend3D::DirectHpx, |b| {
             b.stars.iter().filter(|s| s.catalog_id == keep).count()
         });

@@ -186,4 +186,7 @@ The user asked for drawing from the new DR4 store as well, with DR3 kept until D
 - `--verify-gpu-stars dr4`: all 23 views ok. The same check for DR3 still passes.
 - Speed with everything loaded: Data Viz views as fast as DR3 or faster, night sky about the same. Loading a view the first time is slower than for DR3, about 1 to 3 s (up to 10 s near M7 with `+ Guesses`).
 
-Not done: nothing compares the DR4 stars with ESA inside the app. Parts that are not imported get no `?`, only the percentage in the panel. A sign for places where Gaia's data ends is still open, the user has not chosen one.
+- The variant `stars-dust.db` (14 bytes per star), which `dr4-store` was filling at that time, is read too: 826 files of it passed `--check-dr4`. The dust values are not used.
+- DR3 draws about 4% slower than before this change (median of 5 runs, sum over all views), because the code now allows several bricks per box.
+
+Not done: the packed files (`render.bin`, `index.bin`) that `dr4-store` can make are not read. Nothing compares the DR4 stars with ESA inside the app. Parts that are not imported get no `?`, only the percentage in the panel. A sign for places where Gaia's data ends is still open, the user has not chosen one.
