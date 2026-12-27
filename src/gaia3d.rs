@@ -2069,6 +2069,16 @@ pub struct Gaia3DSettings {
     pub night_eye_seed: u32,
     /// Multiplier for the light in that glow (`0.0` = bare dots).
     pub night_glow_strength: f32,
+    /// Distance from the star in points where its glow starts to fall off. Closer to the star, the glow
+    /// is brighter there, and equally bright further out. See [`crate::night_sky::GLOW_STARTS`].
+    pub night_glow_start: f32,
+    /// Draw stars as large as on a screen with pixels of this many points, or `0.0` for as sharp as this
+    /// screen can. Only their dots: glow and spikes stay sharp. See [`crate::night_sky::STAR_BLURS`].
+    pub night_star_blur: f32,
+    /// Show the color of a star all over its glow. Otherwise the dim parts are gray, like all dim light.
+    pub night_star_colors: bool,
+    /// How the finished image of the night sky gets its shades on the screen.
+    pub night_tone: crate::night_sky::Tone,
     /// Night-Sky image pixels per screen pixel in each direction. Below 1 is faster but blurred.
     pub night_resolution: f32,
     pub brightness: f32,
@@ -2116,6 +2126,10 @@ impl Default for Gaia3DSettings {
             night_glow: StarGlow::Eye,
             night_eye_seed: 1,
             night_glow_strength: 1.0,
+            night_glow_start: crate::night_sky::GLOW_STARTS.1,
+            night_star_blur: 0.0,
+            night_star_colors: true,
+            night_tone: crate::night_sky::Tone::VIVID,
             night_resolution: 1.0,
             brightness: 1.05,
             star_size: 1.0,
@@ -3544,7 +3558,7 @@ impl Gaia3DState {
     }
 
     /// Preset 3: View from Earth — placed at the Solar System (0.02 pc) with Realistic Night-Sky
-    /// linear HDR photometry (+2 EV) and a clean unobstructed sky (toggle constellations with `[K]`).
+    /// linear HDR photometry (+3 EV) and a clean unobstructed sky (toggle constellations with `[K]`).
     pub fn apply_preset_view_from_earth(&mut self, now: f64) {
         self.selected_landmark = None;
         self.animation = Some(Camera3DAnimation::new(
@@ -3557,7 +3571,7 @@ impl Gaia3DState {
             1.0,
         ));
         self.settings.realistic_photometry = true;
-        self.settings.exposure_ev = 2.0;
+        self.settings.exposure_ev = 3.0;
         self.settings.night_glow_strength = 1.0;
         self.settings.show_constellations = false;
         self.settings.show_galactic_grid = false;

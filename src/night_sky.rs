@@ -3,11 +3,17 @@
 //! 1. Exposure comes first: [`exposed_flux`] gives the light of a star after EV and the limiting
 //!    magnitude, and nothing after it knows about either. A star one EV fainter at one EV more
 //!    exposure is therefore the same dot, down to the last pixel.
-//! 2. Every star is a dot as sharp as the pixel grid allows. All of its light goes there, so the
-//!    brightness of dots stays proportional to flux.
-//! 3. The [`StarGlow`] is added on top. It is the same for every star too, but so faint compared to
-//!    the dot that only very bright stars show it. It starts wide enough not to look like blur.
-//! 4. All light adds up linearly, and only the sum is compressed to what a screen can show.
+//! 2. Every star is a dot as sharp as the pixel grid allows, unless [`Gaia3DSettings::night_star_blur`]
+//!    asks for the larger ones of a coarser screen.
+//! 3. The [`StarGlow`] is the same for every star too, but so faint compared to the dot that only very
+//!    bright stars show it. The dot gives up exactly the light that is drawn in the glow
+//!    ([`Optics::glow_share`]).
+//! 4. All light adds up linearly, and only the sum is compressed to what a screen can show. That step is
+//!    [`Tone`], and it may change brightness and color in any way.
+//!
+//! **Dot and glow together always add exactly the flux of the star to the image**, whatever the settings
+//! for its looks. Otherwise the haze of many faint stars would have the wrong brightness. An option that
+//! cannot keep this does not belong here.
 //!
 //! [`render`] does this on the CPU. [`crate::night_gpu`] does the same on the GPU, and `src/web/draw.wgsl` in a
 //! browser. Every change here has to be made in both.
@@ -19,21 +25,34 @@ use crate::gaia3d::Gaia3DSettings;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use std::f32::consts::PI;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Apparent magnitude of a star with flux 1 at 0 EV.
 pub const FLUX_ONE_MAG: f32 = 2.5;
 /// Pixel value that is too dark to matter: about 1/255 in sRGB.
 pub const INVISIBLE: f32 = 0.0004;
 
-/// Dot size, as the standard deviation in pixels of the image. The light is integrated over each
-/// pixel, so dots neither flicker nor change brightness as they move across the pixel grid.
+/// Size of the sharpest dot, as the standard deviation in pixels of the image. The light is integrated
+/// over each pixel, so dots neither flicker nor change brightness as they move across the pixel grid.
 const DOT_SIGMA_PX: f32 = 0.5;
-/// The dot is drawn up to this many pixels from the one it is centered in.
-pub const DOT_REACH: usize = 4;
-/// Pixels across that square.
-pub const DOT_KERNEL: usize = 2 * DOT_REACH + 1;
+/// Larger dots would take too long to draw.
+const MAX_DOT_SIGMA_PX: f32 = 8.0;
 pub const SUBPIXELS: usize = 64;
+
+/// Glow that ends within this many pixels of the star is hidden by the dot and not drawn.
+const HIDDEN_GLOW_PX: f32 = 2.0;
+/// The dot keeps at least the rest.
+const MAX_GLOW_SHARE: f32 = 0.9;
+/// Range of [`Gaia3DSettings::night_glow_start`] in points.
+pub const GLOW_STARTS: (f32, f32) = (1.25, 3.0);
+/// The same for halos and spikes in pixels, at least. Pixels take the light at their centers, and the sum
+/// of narrower shapes would depend on where between them the star is.
+const MIN_HALO_SCALE_PX: f32 = 1.25;
+const MIN_SPIKE_SCALE_PX: f32 = 2.5;
+/// Range of [`Gaia3DSettings::night_star_blur`] in points.
+pub const STAR_BLURS: (f32, f32) = (0.0, 4.0);
+/// Largest [`Gaia3DSettings::night_glow_strength`].
+pub const MAX_GLOW_STRENGTH: f32 = 3.0;
 
 pub const MAX_HALO_POINTS: f32 = 200.0;
 pub const MAX_SPIKE_POINTS: f32 = 600.0;
@@ -45,6 +64,295 @@ pub const SPIKE_HALF_WIDTH_PX: f32 = 3.0 * SPIKE_SIGMA_PX;
 pub const SKY: [f32; 3] = [0.00055, 0.00085, 0.00210];
 /// Luminance from which on colors are seen in full.
 pub const FULL_COLOR_LUM: f32 = 0.045;
+
+/// How the finished sum of the light becomes colors of the screen. This is the only step that is not linear.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tone {
+    /// Exponent for the light. Above 1, light brighter than [`CONTRAST_PIVOT`] gets brighter and dimmer
+    /// light gets dimmer.
+    pub contrast: f32,
+    /// How soon light becomes full white: from 0 for never quite to 1 for as soon as it is as bright as
+    /// the screen, without any compression before.
+    pub hard_whites: f32,
+    /// How much of its color very bright light keeps, from 0 for white to 1 for all.
+    pub colored_whites: f32,
+    /// How much of its color dim light loses, from 0 for nothing to 1 for as much as in the eye.
+    pub gray_dark: f32,
+    /// Brightness of the sky between the stars, relative to [`SKY`].
+    pub sky_glow: f32,
+    /// How much of the light that is too bright for its pixel goes to the pixels around it, from 0 to 1.
+    /// So stars too bright for the screen become larger instead, and nothing else gets blurred.
+    pub spill: f32,
+    /// How the area of such a star grows with its light: with this power of it. At 1, nearly all the
+    /// light is shown somewhere, but the brightest stars are huge.
+    pub spill_growth: f32,
+    /// Hide the steps between dark shades with a fine pattern.
+    pub dither: bool,
+}
+
+/// Light that [`Tone::contrast`] leaves as it is.
+pub const CONTRAST_PIVOT: f32 = 0.1;
+/// Range of [`Tone::contrast`]. Lower ones would make the invisible light at the end of glows visible, or
+/// need far more of them.
+pub const CONTRASTS: (f32, f32) = (0.8, 2.0);
+pub const MAX_SKY_GLOW: f32 = 5.0;
+/// Range of [`Tone::spill_growth`].
+pub const SPILL_GROWTHS: (f32, f32) = (0.3, 1.0);
+/// Images that light spills in, each with half the resolution of the one before.
+pub const SPILL_LEVELS: usize = 7;
+/// Light that is left has to stay below infinity in half floats.
+pub const MAX_SPILL: f32 = 60_000.0;
+/// Less room than this in a pixel counts as this much, because half floats are not exact enough.
+pub const MIN_ROOM: f32 = 1e-3;
+
+/// Shares of light for a pixel and its neighbors at 1, 2 and 3 pixels: a normal distribution.
+pub fn spill_weights() -> [f32; 4] {
+    let weights = [0, 1, 2, 3].map(|i| (-0.5 * (i as f32 / 1.2).powi(2)).exp());
+    let sum = weights[0] + 2.0 * (weights[1] + weights[2] + weights[3]);
+    weights.map(|w| w / sum)
+}
+
+impl Tone {
+    /// As the eye does it: bright light is compressed smoothly, and dim light has little color.
+    pub const SOFT: Self = Self {
+        contrast: 1.0,
+        hard_whites: 0.0,
+        colored_whites: 0.0,
+        gray_dark: 1.0,
+        sky_glow: 1.0,
+        spill: 0.0,
+        spill_growth: 0.55,
+        dither: false,
+    };
+    /// Clear constellations: bright stars are crisp white discs, and faint ones stay in the background.
+    pub const CRISP: Self =
+        Self { contrast: 1.35, hard_whites: 0.5, gray_dark: 0.5, dither: true, ..Self::SOFT };
+
+    /// What the map starts with: bright stars grow and keep a colored rim, so that constellations stand out,
+    /// but the haze of the Milky Way remains.
+    pub const VIVID: Self = Self { contrast: 1.2, spill: 0.7, spill_growth: 0.5, ..Self::CRISP };
+
+    /// Pixel value that is too dark to matter once this has been applied.
+    fn invisible(&self) -> f32 {
+        // High contrast hides more, but glows that end sooner would add their light less exactly.
+        let contrast = self.contrast.clamp(CONTRASTS.0, 1.0);
+        CONTRAST_PIVOT * (INVISIBLE / CONTRAST_PIVOT).powf(1.0 / contrast)
+    }
+
+    /// From light to what the screen shows, both linear. At `hard_whites` 0, this is the Naka-Rushton
+    /// compression of the retina.
+    #[inline]
+    fn compress(&self, light: f32) -> f32 {
+        (light * (1.0 + light * self.hard_whites * self.hard_whites) / (1.0 + light)).min(1.0)
+    }
+
+    /// The light with contrast, colors and the sky, but still without any limit. The light has its color in the first three channels. The
+    /// fourth one is the light of which the color is seen in any case.
+    #[inline]
+    pub fn expose(&self, [r, g, b, colored]: [f32; 4]) -> [f32; 3] {
+        let lum = luminance([r, g, b]);
+        let mut rgb = SKY.map(|c| c * self.sky_glow);
+        if lum > 0.0 {
+            let color = color_vision(lum).max((colored / lum).min(1.0));
+            let color = 1.0 + (color - 1.0) * self.gray_dark;
+            let gain =
+                if self.contrast == 1.0 { 1.0 } else { (lum / CONTRAST_PIVOT).powf(self.contrast - 1.0) };
+            for (sum, c) in rgb.iter_mut().zip([r, g, b]) {
+                *sum += (lum + (c - lum) * color).max(0.0) * gain;
+            }
+        }
+        rgb
+    }
+
+    /// Linear color on the screen from 0 to 1 for light from [`Self::expose`].
+    #[inline]
+    fn show(&self, rgb: [f32; 3]) -> [f32; 3] {
+        // Each channel by itself, so that very bright cores turn white.
+        let white = rgb.map(|c| self.compress(c));
+        if self.colored_whites <= 0.0 {
+            return white;
+        }
+        let lum = luminance(rgb);
+        let gain = self.compress(lum) / lum.max(1e-9);
+        std::array::from_fn(|i| white[i] + ((rgb[i] * gain).min(1.0) - white[i]) * self.colored_whites)
+    }
+
+    /// Both steps, without light from other pixels.
+    #[inline]
+    pub fn apply(&self, light: [f32; 4]) -> [f32; 3] {
+        self.show(self.expose(light))
+    }
+
+    /// What to multiply the light with that is too bright: first of all, then on the way to each next
+    /// level of [`Self::spill_over`].
+    ///
+    /// To fill an area four times as large, light has to reach one more level. If a share `q` of it
+    /// arrives, this takes `4 / q` times as much light, so the area grows with the power
+    /// `ln 4 / ln(4 / q)` of the light. Unlike with a power of the light in each pixel, it does not matter
+    /// how a star is spread over the pixels, so its disc does not pulse while it moves.
+    pub fn spill_factors(&self, px_per_point: f32) -> [f32; SPILL_LEVELS] {
+        let growth = self.spill_growth.clamp(SPILL_GROWTHS.0, SPILL_GROWTHS.1);
+        let share = 4.0_f32.powf(1.0 - 1.0 / growth);
+        // Counted from the level whose pixels are as large as a point, for the same discs on every screen.
+        let first = px_per_point.log2();
+        let arrived = |level: usize| share.powf((level as f32 - first).max(0.0));
+        std::array::from_fn(|level| match level {
+            0 => self.spill.clamp(0.0, 1.0).powi(2) * arrived(0),
+            _ => arrived(level) / arrived(level - 1),
+        })
+    }
+
+    /// The part of the light that is too bright for a pixel.
+    #[inline]
+    fn too_bright(&self, exposed: [f32; 3]) -> [f32; 3] {
+        // Whites with a color keep the color of the light.
+        let part = 1.0 - 1.0 / exposed[0].max(exposed[1]).max(exposed[2]).max(1.0);
+        exposed.map(|c| {
+            let own = (c - 1.0).max(0.0);
+            own + (c * part - own) * self.colored_whites
+        })
+    }
+
+    /// How much more light than this the screen can show.
+    #[inline]
+    fn room(&self, shown: [f32; 3]) -> [f32; 3] {
+        // Each channel by itself, as in `Self::show`. Whites with a color need the same room for all.
+        let same = 1.0 - shown[0].max(shown[1]).max(shown[2]);
+        shown.map(|c| (1.0 - c) + (same - (1.0 - c)) * self.colored_whites)
+    }
+
+    /// The share of the room that light fills, and the share that is left, from 0 to 1.
+    #[inline]
+    fn fill(&self, light: [f32; 3], room: [f32; 3]) -> [[f32; 3]; 2] {
+        let share: [f32; 3] = std::array::from_fn(|c| light[c] / room[c].max(MIN_ROOM));
+        let largest = share[0].max(share[1]).max(share[2]);
+        let mix = |own: f32, same: f32| own + (same - own) * self.colored_whites;
+        [
+            share.map(|c| mix(c.min(1.0), c / largest.max(1.0))),
+            share.map(|c| 1.0 - mix(c.min(1.0), largest.min(1.0))),
+        ]
+    }
+
+    /// Light to add to each pixel of the screen, because it was too bright for the pixels around it.
+    ///
+    /// This is about how light on a screen looks, so stars outside the image do not matter, and light that
+    /// spreads beyond its edge is gone.
+    ///
+    /// On each level, the light spreads by about a pixel. What does not fit there either goes on to the
+    /// next level, which has half the resolution. So it always goes just as far as it has to.
+    ///
+    /// The way back uses shares of the room that is left, not light. Otherwise pixels next to a full one
+    /// would get as little as it, and discs would have dark rings. Pixels with more room count more, so
+    /// that the light still adds up.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spill_over(&self, exposed: &[[f32; 3]], [width, height]: [usize; 2], px_per_point: f32) -> Vec<[f32; 3]> {
+        struct Level<T> {
+            size: [usize; 2],
+            px: Vec<T>,
+        }
+        impl<T: Copy + Send + Sync> Level<T> {
+            fn new(size: [usize; 2], px: impl Fn(isize, isize) -> T + Sync) -> Self {
+                let at = |i: usize| px((i % size[0]) as isize, (i / size[0]) as isize);
+                Self { size, px: (0..size[0] * size[1]).into_par_iter().map(at).collect() }
+            }
+            /// The nearest pixel.
+            fn at(&self, x: isize, y: isize) -> T {
+                let [x, y] = [(x, self.size[0]), (y, self.size[1])].map(|(v, n)| v.clamp(0, n as isize - 1) as usize);
+                self.px[y * self.size[0] + x]
+            }
+        }
+        let weights = spill_weights();
+        let light_at = |light: &Level<[f32; 3]>, x: isize, y: isize| {
+            let inside = x >= 0 && y >= 0 && x < light.size[0] as isize && y < light.size[1] as isize;
+            if inside { light.at(x, y) } else { [0.0; 3] }
+        };
+        let blur = |from: &Level<[f32; 3]>, dx: isize, dy: isize| {
+            Level::new(from.size, |x, y| {
+                let mut sum = from.at(x, y).map(|c| c * weights[0]);
+                for (i, weight) in (1..).zip(&weights[1..]) {
+                    let a = light_at(from, x - i * dx, y - i * dy);
+                    let b = light_at(from, x + i * dx, y + i * dy);
+                    (0..3).for_each(|c| sum[c] += weight * (a[c] + b[c]));
+                }
+                sum
+            })
+        };
+        // Mean of the four pixels that make up one of the next level.
+        let halved = |size: [usize; 2], px: &(dyn Fn(isize, isize) -> [f32; 3] + Sync)| {
+            Level::new(size.map(|n| n.div_ceil(2)), |x, y| {
+                let mut sum = [0.0; 3];
+                for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let near = px(2 * x + i, 2 * y + j);
+                    (0..3).for_each(|c| sum[c] += 0.25 * near[c]);
+                }
+                sum
+            })
+        };
+        let size = [width, height];
+        let exposed = |x: isize, y: isize| exposed[y as usize * width + x as usize];
+        // The light that has come to each level, and the room for it.
+        let mut levels: Vec<[Level<[f32; 3]>; 2]> = Vec::new();
+        for factor in self.spill_factors(px_per_point) {
+            let limited = |c: f32| (c.max(0.0) * factor).min(MAX_SPILL);
+            let [spread, room] = match levels.last() {
+                None => [
+                    Level::new(size, |x, y| self.too_bright(exposed(x, y)).map(limited)),
+                    Level::new(size, |x, y| self.room(self.show(exposed(x, y)))),
+                ],
+                Some([light, room]) => [
+                    halved(light.size, &|x, y| {
+                        let (light, room) = (light_at(light, x, y), room.at(x, y));
+                        let [share, _] = self.fill(light, room);
+                        std::array::from_fn(|c| limited(light[c] - share[c] * room[c]))
+                    }),
+                    halved(light.size, &|x, y| {
+                        let (light, room) = (light_at(light, x, y), room.at(x, y));
+                        let [_, left] = self.fill(light, room);
+                        std::array::from_fn(|c| left[c] * room[c])
+                    }),
+                ],
+            };
+            levels.push([blur(&blur(&spread, 1, 0), 0, 1), room]);
+        }
+        // Back to the full resolution, smoothly from level to level.
+        let mut coarser: Option<[Level<[f32; 3]>; 2]> = None;
+        while let Some([light, room]) = levels.pop() {
+            let sum = Level::new(light.size, |x, y| {
+                let room = room.at(x, y);
+                let [mut share, left] = self.fill(light.at(x, y), room);
+                if let Some([filled, rooms]) = &coarser {
+                    // The middle of the pixel is a quarter of a coarser one away from the middle of that.
+                    let (x0, y0) = ((x - 1).div_euclid(2), (y - 1).div_euclid(2));
+                    let [fx, fy] = [x, y].map(|v| if v.rem_euclid(2) == 0 { 0.75 } else { 0.25 });
+                    let (mut more, mut of) = ([0.0; 3], [0.0; 3]);
+                    for (i, j, part) in [
+                        (0, 0, (1.0 - fx) * (1.0 - fy)),
+                        (1, 0, fx * (1.0 - fy)),
+                        (0, 1, (1.0 - fx) * fy),
+                        (1, 1, fx * fy),
+                    ] {
+                        let (light, room) = (filled.at(x0 + i, y0 + j), rooms.at(x0 + i, y0 + j));
+                        (0..3).for_each(|c| more[c] += part * light[c]);
+                        (0..3).for_each(|c| of[c] += part * room[c]);
+                    }
+                    (0..3).for_each(|c| share[c] += left[c] * more[c] / of[c].max(MIN_ROOM));
+                }
+                std::array::from_fn(|c| share[c] * room[c])
+            });
+            coarser = Some([sum, room]);
+        }
+        coarser.map_or(Vec::new(), |[sum, _]| sum.px)
+    }
+
+    /// Shade of the screen from 0 to 1 for white light, as numbers in an sRGB image have it.
+    pub fn shade(&self, light: f32) -> f32 {
+        linear_to_srgb(luminance(self.apply([light; 4]))) / 255.0
+    }
+}
+
+fn luminance([r, g, b]: [f32; 3]) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
 
 /// What very bright stars show around them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,10 +369,9 @@ pub enum StarGlow {
 
 /// Halo falling off as `r^-3`, like the CIE glare formula below about one degree.
 struct Halo {
-    /// Light in the halo, relative to the dot.
+    /// Share of the star's light in the halo if the falloff starts at [`GLOW_STARTS`]`.1` points. If it
+    /// starts closer to the star, there is more light near the star and the same far from it.
     share: f32,
-    /// Where the falloff starts, in points.
-    scale: f32,
 }
 
 /// Diffraction spikes falling off as `r^-2`.
@@ -104,10 +411,10 @@ impl StarGlow {
         const CROSS: &[(f32, f32)] = &[(0.0, 1.0), (90.0, 1.0)];
         const HEXAGON: &[(f32, f32)] = &[(90.0, 1.0), (30.0, 1.0), (150.0, 1.0), (0.0, 0.25)];
         let telescope = |share, lines| {
-            (Halo { share: 0.03, scale: 3.0 }, Some(Spikes { share, scale: 2.5, lines }))
+            (Halo { share: 0.03 }, Some(Spikes { share, scale: 2.5, lines }))
         };
         match self {
-            Self::Eye | Self::Round => (Halo { share: 0.08, scale: 3.0 }, None),
+            Self::Eye | Self::Round => (Halo { share: 0.08 }, None),
             Self::Hubble => telescope(0.05, CROSS),
             Self::Webb => telescope(0.06, HEXAGON),
         }
@@ -133,87 +440,185 @@ pub struct PointLight {
     pub rgb: [f32; 3],
 }
 
+impl PointLight {
+    /// What a light of 1 from this star adds to the image: its color, and how much of that color is seen.
+    fn rgba(&self, optics: &Optics) -> [f32; 4] {
+        let [r, g, b] = self.rgb;
+        [r, g, b, optics.color_seen(self.flux)]
+    }
+}
+
+/// How much of the color of light is seen. Dim light is seen by the color-blind rods of the eye
+/// (Ferwerda 1996).
+fn color_vision(lum: f32) -> f32 {
+    if lum < FULL_COLOR_LUM { (lum / FULL_COLOR_LUM).powf(0.65) * 0.75 + 0.25 } else { 1.0 }
+}
+/// Brightest pixel of a sharp dot at one pixel per point, for a flux of 1.
+pub const DOT_PEAK: f32 = 0.4;
+
 /// A halo or one line of spikes, for drawing on the GPU: center `x, y` in pixels, then the direction of
 /// the line as `cos, sin` or zeros for a halo, the radius in pixels, the falloff at that radius, and the
-/// linear color at the center.
-pub type GlowQuad = [f32; 9];
+/// light at the center as in [`PointLight::rgba`].
+pub type GlowQuad = [f32; 10];
 
 pub struct SpikeLine {
     pub cos: f32,
     pub sin: f32,
     /// Pixel value at the center for a flux of 1.
     pub peak: f32,
+    /// Share of the star's light, if none of it were cut off.
+    pub share: f32,
 }
 
 /// Everything about drawing a star that is the same for all of them.
 pub struct Optics {
     pub px_per_point: f32,
-    /// Share of the light in the pixels around the central one, by subpixel position.
-    pub dot: Vec<[f32; DOT_KERNEL]>,
-    /// Largest entry of `dot` at each distance from the central pixel.
-    pub dot_max: [f32; DOT_REACH + 1],
+    /// [`Tone::invisible`]
+    pub invisible: f32,
+    /// Whether a star keeps its color all over its glow, see [`Gaia3DSettings::night_star_colors`].
+    pub star_colors: bool,
+    pub dot: Arc<Dot>,
     /// Pixel value at the center of the halo for a flux of 1.
     pub halo_peak: f32,
     pub halo_scale_px: f32,
     /// How the light of the halo is spread around the star, if not evenly.
     pub eye: Option<Arc<EyePattern>>,
-    /// The most that `eye` adds to the light anywhere, and at the brightest place of the halo.
+    /// The largest factor in `eye`.
     pub eye_max: f32,
-    pub eye_brightest: f32,
+    /// Square of the radius up to which the halo of a star is not worth drawing. Subtracting it from the
+    /// square of all radii lets halos grow from nothing, so that no light jumps between dot and halo.
+    pub hidden_radius2: f32,
     pub spike_lines: Vec<SpikeLine>,
     pub spike_scale_px: f32,
 }
 
-impl Optics {
-    /// `eye_seed` chooses the eye for [`StarGlow::Eye`].
-    pub fn new(glow: StarGlow, eye_seed: u32, strength: f32, px_per_point: f32) -> Self {
-        let dot: Vec<[f32; DOT_KERNEL]> = (0..SUBPIXELS)
-            .map(|sub| {
-                let center = (sub as f64 + 0.5) / SUBPIXELS as f64;
-                let below = |edge: f64| normal_cdf((edge - center) / DOT_SIGMA_PX as f64);
-                std::array::from_fn(|i| {
-                    let left = i as f64 - DOT_REACH as f64;
-                    (below(left + 1.0) - below(left)) as f32
-                })
-            })
-            .collect();
-        let dot_max = std::array::from_fn(|d| {
-            dot.iter().map(|k| k[DOT_REACH - d].max(k[DOT_REACH + d])).fold(0.0, f32::max)
-        });
+/// The shape of dots of one size.
+pub struct Dot {
+    pub sigma_px: f32,
+    /// The dot is drawn at most this many pixels from the one it is centered in.
+    pub max_reach: usize,
+    /// Rows of `2 * max_reach + 1` numbers, for the shaders as well:
+    /// - for each subpixel position, the share of the light in the pixels around the central one,
+    /// - for each subpixel position, what to multiply that with if only so many pixels to both sides are
+    ///   drawn, so that they still get all of the light,
+    /// - the largest share at each distance from the central pixel.
+    pub table: Vec<f32>,
+}
 
+impl Dot {
+    fn new(sigma_px: f32) -> Self {
+        // Far enough for the brightest stars.
+        let max_reach = (8.0 * sigma_px).ceil() as usize;
+        let width = 2 * max_reach + 1;
+        let mut table = Vec::with_capacity((2 * SUBPIXELS + 1) * width);
+        for sub in 0..SUBPIXELS {
+            let center = (sub as f64 + 0.5) / SUBPIXELS as f64 + max_reach as f64;
+            let below: Vec<f64> =
+                (0..=width).map(|edge| normal_cdf((edge as f64 - center) / sigma_px as f64)).collect();
+            table.extend(below.windows(2).map(|w| (w[1] - w[0]) as f32));
+        }
+        for sub in 0..SUBPIXELS {
+            for reach in 0..width {
+                let reach = reach.min(max_reach);
+                let row = &table[sub * width..][..width];
+                table.push(1.0 / row[max_reach - reach..=max_reach + reach].iter().sum::<f32>());
+            }
+        }
+        for d in 0..width {
+            let d = d.min(max_reach);
+            let shares = (0..SUBPIXELS).map(|sub| &table[sub * width..][..width]);
+            let largest = shares.map(|row| row[max_reach - d].max(row[max_reach + d])).fold(0.0, f32::max);
+            table.push(largest);
+        }
+        Self { sigma_px, max_reach, table }
+    }
+
+    /// The dot of this size. The last one is kept, because every frame asks for it.
+    fn of(sigma_px: f32) -> Arc<Self> {
+        static LAST: Mutex<Option<Arc<Dot>>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        match &*last {
+            Some(dot) if dot.sigma_px == sigma_px => dot.clone(),
+            _ => last.insert(Arc::new(Self::new(sigma_px))).clone(),
+        }
+    }
+
+    pub fn width(&self) -> usize {
+        2 * self.max_reach + 1
+    }
+
+    /// Shares of the pixels along one axis for a star at this subpixel position, and their factor.
+    fn shares(&self, position: f32, reach: usize) -> (&[f32], f32) {
+        let sub = ((position * SUBPIXELS as f32) as usize).min(SUBPIXELS - 1);
+        let width = self.width();
+        (&self.table[sub * width..][..width], self.table[(SUBPIXELS + sub) * width + reach])
+    }
+
+    /// Pixels to draw on each side of the central one.
+    fn reach(&self, light: f32, invisible: f32) -> usize {
+        let largest = &self.table[2 * SUBPIXELS * self.width()..];
+        // `(2.0 * sigma_px).ceil()`. Narrower ones would be brighter in the middle.
+        let first = self.max_reach.div_ceil(4);
+        (first..self.max_reach).find(|&d| light * largest[d + 1] < invisible).unwrap_or(self.max_reach)
+    }
+}
+
+impl Optics {
+    pub fn new(settings: &Gaia3DSettings, px_per_point: f32) -> Self {
+        let glow = settings.night_glow;
         let (halo, spikes) = glow.parts();
-        let strength = strength.clamp(0.0, 2.5);
+        let strength = settings.night_glow_strength.clamp(0.0, MAX_GLOW_STRENGTH);
         let per_px = px_per_point * px_per_point;
-        let halo_scale_px = halo.scale * px_per_point;
+
+        // A star on a screen with pixels of `blur` points is `DOT_SIGMA_PX` wide plus one such pixel, whose
+        // variance is 1/12. The smaller pixels of this image contribute their own.
+        let blur_px = settings.night_star_blur.clamp(STAR_BLURS.0, STAR_BLURS.1) * px_per_point;
+        let variance = blur_px * blur_px * (DOT_SIGMA_PX * DOT_SIGMA_PX + 1.0 / 12.0) - 1.0 / 12.0;
+        let sigma_px = variance.max(DOT_SIGMA_PX * DOT_SIGMA_PX).sqrt().min(MAX_DOT_SIGMA_PX);
+
+        let start = settings.night_glow_start.clamp(GLOW_STARTS.0, GLOW_STARTS.1);
+        let start = start.max(MIN_HALO_SCALE_PX / px_per_point);
+        let halo_share = strength * halo.share * GLOW_STARTS.1 / start;
+        let spike_scale_px =
+            spikes.as_ref().map_or(1.0, |s| (s.scale * px_per_point).max(MIN_SPIKE_SCALE_PX));
+        // With another scale, the light far from the star stays the same.
+        let spike_share =
+            spikes.as_ref().map_or(0.0, |s| strength * s.share * s.scale * px_per_point / spike_scale_px);
+        let limit = (MAX_GLOW_SHARE / (halo_share + spike_share).max(1e-6)).min(1.0);
+        let halo_scale_px = start * px_per_point;
         // The integral of (1 + r²/s²)^-1.5 over the plane is 2πs².
-        let halo_peak = per_px * strength * halo.share / (2.0 * PI * halo_scale_px.powi(2));
-        let eye = (glow == StarGlow::Eye).then(|| EyePattern::of(eye_seed));
+        let halo_peak = per_px * limit * halo_share / (2.0 * PI * halo_scale_px.powi(2));
+        let eye = (glow == StarGlow::Eye).then(|| EyePattern::of(settings.night_eye_seed));
         let eye_max = eye.as_ref().map_or(1.0, |eye| eye.max);
         let eye_brightest = eye.as_ref().map_or(1.0, |eye| {
-            eye.brightest(|r| (1.0 + (r / halo.scale).powi(2)).powf(-1.5))
+            let is_hidden = |r: f32| r * px_per_point < HIDDEN_GLOW_PX;
+            eye.brightest(|r| if is_hidden(r) { 0.0 } else { (1.0 + (r / start).powi(2)).powf(-1.5) })
         });
-        let mut spike_scale_px = 1.0;
+        // The radius for the longest ray when the brightest place outside the dot starts to be visible. Without
+        // this, thousands of stars would get halos that nobody can see.
+        let too_faint = (eye_max / eye_brightest).max(1.0).powf(2.0 / 3.0) - 1.0;
+        let hidden_radius2 = (halo_scale_px.powi(2) * too_faint).max(HIDDEN_GLOW_PX * HIDDEN_GLOW_PX);
         let mut spike_lines = Vec::new();
         if let Some(spikes) = spikes {
-            spike_scale_px = spikes.scale * px_per_point;
             let total: f32 = spikes.lines.iter().map(|(_, weight)| weight).sum();
             // The integral of (1 + |r|/s)^-2 along the line is 2s.
             let area = 2.0 * spike_scale_px * SPIKE_SIGMA_PX * (2.0 * PI).sqrt();
             for &(degrees, weight) in spikes.lines {
                 let (sin, cos) = degrees.to_radians().sin_cos();
-                let peak = per_px * strength * spikes.share * weight / total / area;
-                spike_lines.push(SpikeLine { cos, sin, peak });
+                let share = limit * spike_share * weight / total;
+                spike_lines.push(SpikeLine { cos, sin, peak: per_px * share / area, share });
             }
         }
         Self {
             px_per_point,
-            dot,
-            dot_max,
+            invisible: settings.night_tone.invisible(),
+            star_colors: settings.night_star_colors,
+            dot: Dot::of(sigma_px),
             halo_peak,
             halo_scale_px,
             eye,
             eye_max,
-            eye_brightest,
+            hidden_radius2,
             spike_lines,
             spike_scale_px,
         }
@@ -221,8 +626,10 @@ impl Optics {
 
     /// Smallest flux with a visible glow.
     fn glow_flux(&self) -> f32 {
-        let peak = self.spike_lines.iter().map(|l| l.peak).fold(self.halo_peak * self.eye_brightest, f32::max);
-        INVISIBLE / peak.max(1e-12)
+        let hidden = (1.0 + self.hidden_radius2 / self.halo_scale_px.powi(2)).powf(1.5);
+        let halo = hidden / (self.halo_peak * self.eye_max).max(1e-12);
+        let spikes = self.spike_lines.iter().map(|l| 1.0 / l.peak.max(1e-12));
+        self.invisible * spikes.fold(halo, f32::min)
     }
 
     /// Faintest apparent magnitude of stars with a visible glow.
@@ -236,18 +643,15 @@ impl Optics {
     }
 
     fn halo_radius_px(&self, flux: f32) -> f32 {
-        let above = flux * self.halo_peak / INVISIBLE;
-        if above * self.eye_brightest <= 1.0 {
-            return 0.0;
-        }
         // Up to the end of the longest ray.
-        let above = above * self.eye_max;
-        let radius = self.halo_scale_px * (above.powf(2.0 / 3.0) - 1.0).max(0.0).sqrt();
+        let above = flux * self.halo_peak * self.eye_max / self.invisible;
+        let radius2 = self.halo_scale_px.powi(2) * (above.powf(2.0 / 3.0) - 1.0);
+        let radius = (radius2 - self.hidden_radius2).max(0.0).sqrt();
         radius.min(MAX_HALO_POINTS * self.px_per_point)
     }
 
     fn spike_radius_px(&self, line: &SpikeLine, flux: f32) -> f32 {
-        let radius = self.spike_scale_px * ((flux * line.peak / INVISIBLE).sqrt() - 1.0).max(0.0);
+        let radius = self.spike_scale_px * ((flux * line.peak / self.invisible).sqrt() - 1.0).max(0.0);
         radius.min(MAX_SPIKE_POINTS * self.px_per_point)
     }
 
@@ -257,14 +661,33 @@ impl Optics {
         spikes.fold(self.halo_radius_px(flux), f32::max)
     }
 
+    /// Share of the star's light that is drawn in its glow, and so missing from its dot. This is the
+    /// integral of what [`Band::add_halo`] and [`Band::add_spikes`] draw, with the falloff that is
+    /// subtracted at the edge.
+    pub fn glow_share(&self, flux: f32) -> f32 {
+        let per_px = self.px_per_point * self.px_per_point;
+        let halo = self.halo_peak * 2.0 * PI * self.halo_scale_px.powi(2) / per_px;
+        let t = (1.0 + (self.halo_radius_px(flux) / self.halo_scale_px).powi(2)).sqrt().recip();
+        let spikes = self.spike_lines.iter().map(|line| {
+            let radius = self.spike_radius_px(line, flux);
+            line.share * (radius / (radius + self.spike_scale_px)).powi(2)
+        });
+        halo * (1.0 - 1.5 * t + 0.5 * t * t * t) + spikes.sum::<f32>()
+    }
+
+    /// How much color is seen of a star with this flux anywhere in its glow, at least.
+    fn color_seen(&self, flux: f32) -> f32 {
+        if self.star_colors { color_vision(flux * DOT_PEAK) } else { 0.0 }
+    }
+
     /// Everything that [`render`] draws of a star apart from its dot.
     pub fn glow_quads<'a>(&'a self, star: &'a PointLight) -> impl Iterator<Item = GlowQuad> + 'a {
         let quad = |cos, sin, radius: f32, edge, peak: f32| -> Option<GlowQuad> {
-            let [r, g, b] = star.rgb.map(|c| c * star.flux * peak);
-            (radius > 0.0).then_some([star.x, star.y, cos, sin, radius, edge, r, g, b])
+            let [r, g, b, a] = star.rgba(self).map(|c| c * star.flux * peak);
+            (radius > 0.0).then_some([star.x, star.y, cos, sin, radius, edge, r, g, b, a])
         };
         let radius = self.halo_radius_px(star.flux);
-        let edge = self.eye_max * (1.0 + (radius / self.halo_scale_px).powi(2)).powf(-1.5);
+        let edge = (1.0 + (radius / self.halo_scale_px).powi(2)).powf(-1.5);
         let halo = quad(0.0, 0.0, radius, edge, self.halo_peak);
         let spikes = self.spike_lines.iter().filter_map(move |line| {
             let radius = self.spike_radius_px(line, star.flux);
@@ -272,11 +695,6 @@ impl Optics {
             quad(line.cos, line.sin, radius, edge, line.peak)
         });
         halo.into_iter().chain(spikes)
-    }
-
-    /// Pixels to draw on each side of the central one.
-    fn dot_reach(&self, light: f32) -> usize {
-        (1..DOT_REACH).find(|&d| light * self.dot_max[d + 1] < INVISIBLE).unwrap_or(DOT_REACH)
     }
 }
 
@@ -298,7 +716,7 @@ struct Band<'a> {
 
 impl Band<'_> {
     fn height(&self) -> isize {
-        (self.rows.len() / (3 * self.width)) as isize
+        (self.rows.len() / (4 * self.width)) as isize
     }
 
     /// Rows of the band among the image rows `from..=to`.
@@ -311,7 +729,7 @@ impl Band<'_> {
         &mut self,
         y: isize,
         (from, to): (f32, f32),
-        rgb: [f32; 3],
+        rgba: [f32; 4],
         value: impl Fn(f32) -> f32,
     ) {
         let first = from.floor().max(0.0) as usize;
@@ -320,30 +738,32 @@ impl Band<'_> {
             return;
         }
         let row = (y - self.top) as usize * self.width;
-        let pixels = &mut self.rows[3 * (row + first)..3 * (row + last as usize + 1)];
-        for (x, px) in (first..).zip(pixels.chunks_exact_mut(3)) {
+        let pixels = &mut self.rows[4 * (row + first)..4 * (row + last as usize + 1)];
+        for (x, px) in (first..).zip(pixels.chunks_exact_mut(4)) {
             let v = value(x as f32 + 0.5);
-            px[0] += rgb[0] * v;
-            px[1] += rgb[1] * v;
-            px[2] += rgb[2] * v;
+            px.iter_mut().zip(rgba).for_each(|(px, c)| *px += c * v);
         }
     }
 
     fn add_dot(&mut self, optics: &Optics, star: &PointLight) {
         let light = star.flux * optics.px_per_point * optics.px_per_point;
-        let reach = optics.dot_reach(light) as isize;
+        let light = light * (1.0 - optics.glow_share(star.flux));
+        let (dot, rgba) = (&optics.dot, star.rgba(optics));
+        let reach = dot.reach(light, optics.invisible);
         let (cx, cy) = (star.x.floor(), star.y.floor());
-        let shares = |v: f32| &optics.dot[((v * SUBPIXELS as f32) as usize).min(SUBPIXELS - 1)];
-        let (across, down) = (shares(star.x - cx), shares(star.y - cy));
+        let (across, across_factor) = dot.shares(star.x - cx, reach);
+        let (down, down_factor) = dot.shares(star.y - cy, reach);
+        let light = light * across_factor * down_factor;
         let (cx, cy) = (cx as isize, cy as isize);
+        let (reach, middle) = (reach as isize, dot.max_reach as isize);
         let columns = (cx - reach).max(0)..(cx + reach + 1).min(self.width as isize);
         for y in self.clip_rows(cy - reach, cy + reach) {
-            let light = light * down[(y - cy + DOT_REACH as isize) as usize];
+            let light = light * down[(y - cy + middle) as usize];
             let row = (y - self.top) * self.width as isize;
             for x in columns.clone() {
-                let v = light * across[(x - cx + DOT_REACH as isize) as usize];
-                let at = 3 * (row + x) as usize;
-                for (px, c) in self.rows[at..at + 3].iter_mut().zip(star.rgb) {
+                let v = light * across[(x - cx + middle) as usize];
+                let at = 4 * (row + x) as usize;
+                for (px, c) in self.rows[at..at + 4].iter_mut().zip(rgba) {
                     *px += c * v;
                 }
             }
@@ -362,7 +782,8 @@ impl Band<'_> {
             peak * t * t.sqrt()
         };
         // Reach exactly zero at the edge, which would otherwise show as a faint disk.
-        let edge = optics.eye_max * falloff(radius * radius);
+        let edge = falloff(radius * radius);
+        let rgba = star.rgba(optics);
         let around = |dx: f32, dy: f32| match &optics.eye {
             Some(eye) => eye.at(dx / optics.px_per_point, dy / optics.px_per_point),
             None => 1.0,
@@ -372,14 +793,15 @@ impl Band<'_> {
             let dy = y as f32 + 0.5 - star.y;
             let dy2 = dy * dy;
             let half = (radius * radius - dy2).max(0.0).sqrt();
-            self.add(y, (star.x - half, star.x + half), star.rgb, |x| {
+            self.add(y, (star.x - half, star.x + half), rgba, |x| {
                 let dx = x - star.x;
-                (falloff(dx * dx + dy2) * around(dx, dy) - edge).max(0.0)
+                (falloff(dx * dx + dy2) - edge).max(0.0) * around(dx, dy)
             });
         }
     }
 
     fn add_spikes(&mut self, optics: &Optics, star: &PointLight) {
+        let rgba = star.rgba(optics);
         let across = -0.5 / (SPIKE_SIGMA_PX * SPIKE_SIGMA_PX);
         for line in &optics.spike_lines {
             let radius = optics.spike_radius_px(line, star.flux);
@@ -401,7 +823,7 @@ impl Band<'_> {
                     let half = SPIKE_HALF_WIDTH_PX / line.sin.abs();
                     (x0, x1) = (x0.max(middle - half), x1.min(middle + half));
                 }
-                self.add(y, (x0, x1), star.rgb, |x| {
+                self.add(y, (x0, x1), rgba, |x| {
                     let dx = x - star.x;
                     let along = (dx * line.cos - dy * line.sin).abs();
                     let off = dx * line.sin + dy * line.cos;
@@ -418,6 +840,7 @@ pub fn render(
     stars: &[PointLight],
     [width, height]: [usize; 2],
     optics: &Optics,
+    tone: &Tone,
 ) -> Vec<egui::Color32> {
     // Few enough rows for a band to stay in one core's cache.
     const BAND_ROWS: usize = 16;
@@ -431,7 +854,7 @@ pub fn render(
     let mut dots: Vec<Vec<u32>> = vec![Vec::new(); bands];
     let mut glows: Vec<Vec<u32>> = vec![Vec::new(); bands];
     let glow_flux = optics.glow_flux();
-    let reach = DOT_REACH as f32;
+    let reach = optics.dot.max_reach as f32;
     for (i, star) in stars.iter().enumerate() {
         if star.x >= -reach && star.x < width as f32 + reach {
             for band in bands_between(star.y - reach, star.y + reach) {
@@ -446,84 +869,102 @@ pub fn render(
         }
     }
 
-    let tone = ToneMap::new();
+    let bands = dots.into_iter().zip(glows).collect::<Vec<_>>();
+    let add_up = |rows: &mut [f32], top: usize, (dots, glows): &(Vec<u32>, Vec<u32>)| {
+        rows.fill(0.0);
+        let mut band = Band { rows, width, top: top as isize };
+        for i in dots {
+            band.add_dot(optics, &stars[*i as usize]);
+        }
+        for i in glows {
+            band.add_halo(optics, &stars[*i as usize]);
+            band.add_spikes(optics, &stars[*i as usize]);
+        }
+    };
+    let screen = ScreenColors::new();
+    let color = |rgb: [f32; 3], x: usize, y: usize| {
+        screen.color(rgb, if tone.dither { dither_step(x, y) } else { 0.0 })
+    };
+    let light_of = |px: &[f32]| tone.expose([px[0], px[1], px[2], px[3]]);
+
+    if tone.spill > 0.0 {
+        // Light goes from everywhere to everywhere, so it has to be complete first.
+        let mut exposed = vec![[0.0_f32; 3]; width * height];
+        exposed.par_chunks_mut(BAND_ROWS * width).zip(&bands).enumerate().for_each_init(
+            || vec![0.0_f32; BAND_ROWS * width * 4],
+            |light, (band, (out, stars))| {
+                let rows = &mut light[..out.len() * 4];
+                add_up(rows, band * BAND_ROWS, stars);
+                out.iter_mut().zip(rows.chunks_exact(4)).for_each(|(px, light)| *px = light_of(light));
+            },
+        );
+        let spilled = tone.spill_over(&exposed, [width, height], optics.px_per_point);
+        let pixels = exposed.par_iter().zip(spilled).enumerate();
+        return pixels
+            .map(|(i, (light, more))| {
+                let shown = tone.show(*light);
+                let rgb = std::array::from_fn(|c| (shown[c] + more[c]).min(1.0));
+                color(rgb, i % width, i / width)
+            })
+            .collect();
+    }
+
     let mut image = vec![egui::Color32::BLACK; width * height];
-    image.par_chunks_mut(BAND_ROWS * width).zip(dots).zip(glows).enumerate().for_each_init(
-        || vec![0.0_f32; BAND_ROWS * width * 3],
-        |light, (band, ((out, dots), glows))| {
-            let rows = &mut light[..out.len() * 3];
-            rows.fill(0.0);
-            let top = (band * BAND_ROWS) as isize;
-            let mut band = Band { rows, width, top };
-            for i in dots {
-                band.add_dot(optics, &stars[i as usize]);
-            }
-            for i in glows {
-                band.add_halo(optics, &stars[i as usize]);
-                band.add_spikes(optics, &stars[i as usize]);
-            }
-            for (px, rgb) in out.iter_mut().zip(band.rows.chunks_exact(3)) {
-                *px = tone.map([rgb[0], rgb[1], rgb[2]]);
+    image.par_chunks_mut(BAND_ROWS * width).zip(&bands).enumerate().for_each_init(
+        || vec![0.0_f32; BAND_ROWS * width * 4],
+        |light, (band, (out, stars))| {
+            let rows = &mut light[..out.len() * 4];
+            let top = band * BAND_ROWS;
+            add_up(rows, top, stars);
+            for (i, (px, light)) in out.iter_mut().zip(rows.chunks_exact(4)).enumerate() {
+                *px = color(tone.show(light_of(light)), i % width, top + i / width);
             }
         },
     );
     image
 }
 
-/// Turns linear light into screen colors the way eyes adapted to the dark see it.
-struct ToneMap {
-    /// sRGB of the compressed value, by its square root.
-    srgb: Vec<u8>,
-    empty: egui::Color32,
+/// Ordered dithering: what to add to a color of 0 to 255 at this pixel before rounding, from -0.5 to 0.5.
+/// The mean over 8 x 8 pixels is 0. Only the shown image gets this, never the light.
+fn dither_step(x: usize, y: usize) -> f32 {
+    // The Bayer matrix, whose entries are the interleaved bits of `x ^ y` and `y`.
+    let rank = (0..3).fold(0, |rank, bit| rank << 2 | ((x ^ y) >> bit & 1) << 1 | (y >> bit & 1));
+    (rank as f32 + 0.5) / 64.0 - 0.5
 }
 
-impl ToneMap {
+/// Turns linear colors into those of the screen.
+struct ScreenColors {
+    /// sRGB from 0 to 255 of a linear value, by its square root.
+    srgb: Vec<f32>,
+}
+
+impl ScreenColors {
     const STEPS: usize = 4096;
 
     fn new() -> Self {
         let srgb = (0..=Self::STEPS)
             .map(|i| linear_to_srgb((i as f32 / Self::STEPS as f32).powi(2)))
             .collect();
-        let mut tone = Self { srgb, empty: egui::Color32::BLACK };
-        tone.empty = tone.compress(SKY);
-        tone
-    }
-
-    /// Naka-Rushton retinal compression `c / (1 + c)` per channel. It keeps the hue of dim light and
-    /// lets very bright cores turn white.
-    fn compress(&self, rgb: [f32; 3]) -> egui::Color32 {
-        let [r, g, b] = rgb.map(|c| {
-            let root = (c / (1.0 + c)).sqrt();
-            self.srgb[(root * Self::STEPS as f32 + 0.5) as usize]
-        });
-        egui::Color32::from_rgb(r, g, b)
+        Self { srgb }
     }
 
     #[inline]
-    fn map(&self, [r, g, b]: [f32; 3]) -> egui::Color32 {
-        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        if lum <= 0.0 {
-            return self.empty;
-        }
-        // Dim light is seen by the color-blind rods of the eye (Ferwerda 1996).
-        let color = if lum < FULL_COLOR_LUM {
-            (lum / FULL_COLOR_LUM).powf(0.65) * 0.75 + 0.25
-        } else {
-            1.0
-        };
-        let [sky_r, sky_g, sky_b] = SKY;
-        self.compress([
-            (lum + (r - lum) * color).max(0.0) + sky_r,
-            (lum + (g - lum) * color).max(0.0) + sky_g,
-            (lum + (b - lum) * color).max(0.0) + sky_b,
-        ])
+    fn color(&self, rgb: [f32; 3], dither_step: f32) -> egui::Color32 {
+        let [r, g, b] = rgb.map(|c| {
+            let at = c.sqrt() * Self::STEPS as f32;
+            let below = (at as usize).min(Self::STEPS - 1);
+            let (a, b) = (self.srgb[below], self.srgb[below + 1]);
+            // Conversion to `u8` stops at 0 and 255.
+            (a + (b - a) * (at - below as f32) + dither_step + 0.5) as u8
+        });
+        egui::Color32::from_rgb(r, g, b)
     }
 }
 
-/// IEC 61966-2-1 transfer function.
-fn linear_to_srgb(v: f32) -> u8 {
+/// IEC 61966-2-1 transfer function, from 0 to 255.
+fn linear_to_srgb(v: f32) -> f32 {
     let s = if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
-    (s * 255.0).round().clamp(0.0, 255.0) as u8
+    s * 255.0
 }
 
 /// Convert an sRGB star color to linear light with a luminance of 1, so that a star's magnitude alone
@@ -547,16 +988,21 @@ mod tests {
         Gaia3DSettings { realistic_photometry: true, exposure_ev, ..Default::default() }
     }
 
+    fn optics(night_glow: StarGlow, night_eye_seed: u32, night_glow_strength: f32, ppp: f32) -> Optics {
+        let looks = Gaia3DSettings { night_glow, night_eye_seed, night_glow_strength, ..settings(0.0) };
+        Optics::new(&looks, ppp)
+    }
+
     /// All light in the image before tone mapping.
     fn light(stars: &[PointLight], size: usize, optics: &Optics) -> Vec<f32> {
-        let mut rows = vec![0.0; size * size * 3];
+        let mut rows = vec![0.0; size * size * 4];
         let mut band = Band { rows: &mut rows, width: size, top: 0 };
         for star in stars {
             band.add_dot(optics, star);
             band.add_halo(optics, star);
             band.add_spikes(optics, star);
         }
-        rows.chunks_exact(3).map(|px| px[0]).collect()
+        rows.chunks_exact(4).map(|px| px[0]).collect()
     }
 
     #[test]
@@ -564,7 +1010,7 @@ mod tests {
         // Stars from super-bright to the limit, exposed by 6 EV or brighter by as much themselves.
         let shift = 2.5 * 2.0_f32.log10() * 6.0;
         for glow in StarGlow::ALL {
-            let optics = Optics::new(glow, 1, 1.0, 1.5);
+            let optics = optics(glow, 1, 1.0, 1.5);
             let image = |ev: f32, fainter: f32| {
                 let stars: Vec<PointLight> = (0..60)
                     .map(|i| PointLight {
@@ -574,7 +1020,7 @@ mod tests {
                         rgb: unit_luminance_color([255, 200, 150]),
                     })
                     .collect();
-                render(&stars, [400, 360], &optics)
+                render(&stars, [400, 360], &optics, &Tone::SOFT)
             };
             let (low, high) = (image(0.0, 0.0), image(6.0, shift));
             assert!(low.iter().any(|px| px.r() > 250), "{:?}", glow);
@@ -608,7 +1054,7 @@ mod tests {
     #[test]
     fn test_dot_keeps_its_light_at_every_position_and_resolution() {
         for px_per_point in [0.5, 1.0, 1.5, 2.0] {
-            let optics = Optics::new(StarGlow::Eye, 1, 0.0, px_per_point);
+            let optics = optics(StarGlow::Eye, 1, 0.0, px_per_point);
             for (x, y) in [(10.0, 10.0), (10.5, 10.5), (10.25, 10.9), (10.99, 10.01)] {
                 let star = PointLight { x, y, flux: 1.0, rgb: WHITE };
                 let total: f32 = light(&[star], 21, &optics).iter().sum();
@@ -621,7 +1067,7 @@ mod tests {
     #[test]
     fn test_only_bright_stars_glow_and_glows_end_smoothly() {
         for glow in StarGlow::ALL {
-            let optics = Optics::new(glow, 1, 1.0, 1.0);
+            let optics = optics(glow, 1, 1.0, 1.0);
             assert_eq!(optics.glow_radius_px(0.05), 0.0, "{:?}", glow);
             let radii = [1.0, 10.0, 100.0, 1000.0].map(|flux| optics.glow_radius_px(flux));
             assert!(radii.windows(2).all(|r| r[1] > 1.5 * r[0]), "{:?}: {:?}", glow, radii);
@@ -641,7 +1087,7 @@ mod tests {
             // To the right along a spike, if there is one: outside the dot, never a steeper step than
             // the `r^-3` of the halo, apart from invisible ones. That includes the edge of the glow.
             let row = &px[150 * 301 + 150..151 * 301];
-            for r in DOT_REACH + 1..row.len() - 1 {
+            for r in optics.dot.max_reach + 1..row.len() - 1 {
                 let (here, next) = (row[r], row[r + 1]);
                 let allowed = 3.0 / r as f32 * here + INVISIBLE;
                 assert!(next <= here && here - next <= allowed, "{:?} at {}", glow, r);
@@ -653,7 +1099,7 @@ mod tests {
     fn test_eye_spreads_the_light_of_the_round_halo_unevenly() {
         let image = |glow, seed| {
             let star = PointLight { x: 150.5, y: 150.5, flux: 3_000.0, rgb: WHITE };
-            light(&[star], 301, &Optics::new(glow, seed, 1.0, 1.0))
+            light(&[star], 301, &optics(glow, seed, 1.0, 1.0))
         };
         let (round, eye) = (image(StarGlow::Round, 1), image(StarGlow::Eye, 1));
         let sum = |px: &[f32]| px.iter().sum::<f32>();
@@ -672,11 +1118,326 @@ mod tests {
     #[test]
     fn test_image_does_not_depend_on_bands() {
         // The same star drawn across a band border and moved down by one whole band.
-        let optics = Optics::new(StarGlow::Webb, 1, 1.0, 1.5);
+        let optics = optics(StarGlow::Webb, 1, 1.0, 1.5);
         let image = |y: f32| {
-            render(&[PointLight { x: 40.2, y, flux: 200.0, rgb: WHITE }], [80, 160], &optics)
+            render(&[PointLight { x: 40.2, y, flux: 200.0, rgb: WHITE }], [80, 160], &optics, &Tone::SOFT)
         };
         let (a, b) = (image(63.7), image(79.7));
         assert_eq!(a[80 * 30..80 * 100], b[80 * 46..80 * 116]);
+    }
+
+    /// Every look, from the sharpest to the most blurred and from no glow to the strongest.
+    fn all_looks() -> Vec<Gaia3DSettings> {
+        let mut looks = Vec::new();
+        for night_glow in StarGlow::ALL {
+            for night_glow_start in [GLOW_STARTS.0, 1.8, GLOW_STARTS.1] {
+                for night_glow_strength in [0.0, 1.0, MAX_GLOW_STRENGTH] {
+                    for night_star_blur in [STAR_BLURS.0, 1.0, STAR_BLURS.1] {
+                        looks.push(Gaia3DSettings {
+                            night_glow,
+                            night_glow_start,
+                            night_glow_strength,
+                            night_star_blur,
+                            night_star_colors: true,
+                            ..settings(0.0)
+                        });
+                    }
+                }
+            }
+        }
+        looks
+    }
+
+    #[test]
+    fn test_every_star_adds_exactly_its_light_whatever_it_looks_like() {
+        for looks in all_looks() {
+            for ppp in [0.5, 1.0, 2.0] {
+                let optics = Optics::new(&looks, ppp);
+                for flux in [1e-5, 0.004, 0.1, 0.5, 3.0, 40.0, 1000.0] {
+                    let size = 2 * optics.glow_radius_px(flux).ceil() as usize + 160;
+                    if size > 700 {
+                        continue;
+                    }
+                    for (dx, dy) in [(0.0, 0.0), (0.5, 0.5), (0.98, 0.3)] {
+                        let middle = (size / 2) as f32;
+                        let star = PointLight { x: middle + dx, y: middle + dy, flux, rgb: WHITE };
+                        // Sums of many small numbers need double precision.
+                        let sum: f64 = light(&[star], size, &optics).iter().map(|&v| v as f64).sum();
+                        let error = sum / (ppp * ppp * flux) as f64 - 1.0;
+                        let error = error.abs();
+                        assert!(error < 0.005, "{error:.4} for flux {flux} at {ppp} px per point: {looks:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_brighter_stars_have_brighter_dots() {
+        for looks in all_looks() {
+            let optics = Optics::new(&looks, 1.0);
+            let dots = (0..400).map(|i| 1e-3 * 1.05_f32.powi(i)).map(|f| f * (1.0 - optics.glow_share(f)));
+            let dots: Vec<f32> = dots.collect();
+            assert!(dots.windows(2).all(|d| d[1] > d[0]), "{:?} from {}", looks.night_glow, looks.night_glow_start);
+        }
+    }
+
+    #[test]
+    fn test_blurred_dots_have_the_same_size_at_every_resolution() {
+        // Standard deviation of the light in points, with the glow off.
+        let width = |blur: f32, ppp: f32| {
+            let looks = Gaia3DSettings {
+                night_star_blur: blur,
+                night_glow_strength: 0.0,
+                ..settings(0.0)
+            };
+            let star = PointLight { x: 80.5, y: 80.5, flux: 100.0, rgb: WHITE };
+            let px = light(&[star], 161, &Optics::new(&looks, ppp));
+            let spread = |(i, v): (usize, &f32)| v * ((i % 161) as f32 - 80.0).powi(2);
+            let sum: f32 = px.iter().sum();
+            (px.iter().enumerate().map(spread).sum::<f32>() / sum).sqrt() / ppp
+        };
+        for blur in [1.0, 2.0, 4.0] {
+            let sizes = [1.0, 1.5, 2.0].map(|ppp| width(blur, ppp));
+            // As wide as a sharp dot on a screen with pixels of `blur` points.
+            let wanted = blur * width(0.0, 1.0);
+            assert!(sizes.iter().all(|s| (s / wanted - 1.0).abs() < 0.015), "{sizes:?} for {wanted}");
+        }
+        // Without blur, dots are as sharp as the pixels.
+        assert!((width(0.0, 2.0) / width(0.0, 1.0) - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_star_colors_only_change_what_is_seen() {
+        let looks = |night_star_colors| Gaia3DSettings { night_star_colors, ..settings(0.0) };
+        let star = || PointLight { x: 60.5, y: 60.5, flux: 40.0, rgb: unit_luminance_color([255, 158, 96]) };
+        let (plain, colored) = (Optics::new(&looks(false), 1.0), Optics::new(&looks(true), 1.0));
+        assert_eq!(light(&[star()], 121, &plain), light(&[star()], 121, &colored));
+        // Somewhere in the halo, red minus blue.
+        let tint = |optics| {
+            let px = render(&[star()], [121, 121], optics, &Tone::SOFT)[60 * 121 + 66];
+            px.r() as i32 - px.b() as i32
+        };
+        assert!(tint(&colored) > tint(&plain) + 5, "{} {}", tint(&colored), tint(&plain));
+    }
+
+    #[test]
+    fn test_dithering_keeps_the_mean() {
+        let sum: f32 = (0..64).map(|i| dither_step(i % 8, i / 8)).sum();
+        assert!(sum.abs() < 1e-5);
+        let mut steps: Vec<f32> = (0..64).map(|i| dither_step(i % 8, i / 8)).collect();
+        steps.sort_by(f32::total_cmp);
+        assert!(steps.windows(2).all(|s| (s[1] - s[0] - 1.0 / 64.0).abs() < 1e-6));
+    }
+
+    /// Every setting at both ends and in the middle.
+    fn all_tones() -> Vec<Tone> {
+        let mut tones = vec![Tone::SOFT, Tone::CRISP, Tone::VIVID];
+        for contrast in [CONTRASTS.0, 1.0, CONTRASTS.1] {
+            for part in [0.0, 0.5, 1.0] {
+                for sky_glow in [0.0, MAX_SKY_GLOW] {
+                    let (hard_whites, colored_whites, gray_dark) = (part, 1.0 - part, part);
+                    tones.push(Tone {
+                        contrast,
+                        hard_whites,
+                        colored_whites,
+                        gray_dark,
+                        sky_glow,
+                        ..Tone::SOFT
+                    });
+                }
+            }
+        }
+        tones
+    }
+
+    #[test]
+    fn test_more_light_is_never_darker_on_the_screen() {
+        for tone in all_tones() {
+            for color in [[255, 255, 255], [255, 112, 72], [145, 188, 255]] {
+                let [r, g, b] = unit_luminance_color(color);
+                let shown = |i: i32| {
+                    let light = 2.0_f32.powf(i as f32 / 8.0);
+                    tone.apply([r * light, g * light, b * light, 0.0])
+                };
+                for i in -160..160 {
+                    let (dim, bright) = (shown(i), shown(i + 1));
+                    assert!(bright.iter().all(|c| (0.0..=1.0).contains(c)), "{tone:?}");
+                    // The blue of the sky matters less next to more light. That is far less than one shade.
+                    assert!(luminance(bright) >= luminance(dim) - 1e-4, "{tone:?} at 2^{}", i as f32 / 8.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_glows_end_where_the_tone_makes_them_invisible() {
+        for tone in all_tones() {
+            let dark = Tone { sky_glow: 0.0, ..tone };
+            let shade = 255.0 * dark.shade(tone.invisible());
+            assert!(shade < 2.0 && (shade > 0.5 || tone.contrast > 1.0), "{shade} for {tone:?}");
+        }
+    }
+
+    #[test]
+    fn test_tone_controls_do_what_they_say() {
+        let soft = Tone::SOFT;
+        // Without hard whites, the compression of the retina. With all of them, none up to white.
+        assert!((soft.compress(1.0) - 0.5).abs() < 1e-6 && soft.compress(1e6) > 0.999);
+        let hard = Tone { hard_whites: 1.0, ..soft };
+        assert!((hard.compress(0.7) - 0.7).abs() < 1e-6 && hard.compress(1.5) == 1.0);
+        // Contrast leaves its pivot alone.
+        let strong = Tone { contrast: 1.6, ..soft };
+        assert!((strong.shade(CONTRAST_PIVOT) - soft.shade(CONTRAST_PIVOT)).abs() < 1e-4);
+        assert!(strong.shade(0.5) > soft.shade(0.5) && strong.shade(0.02) < soft.shade(0.02));
+        // A very bright orange star: white, or still orange.
+        let [r, g, b] = unit_luminance_color([255, 158, 96]).map(|c| 500.0 * c);
+        let spread = |tone: Tone| {
+            let [r, _, b] = tone.apply([r, g, b, 0.0]);
+            r - b
+        };
+        assert!(spread(soft) < 0.02 && spread(Tone { colored_whites: 1.0, ..soft }) > 0.4);
+        // Dim orange light: nearly gray, or orange.
+        let soft = Tone { sky_glow: 0.0, ..soft };
+        let [r, _, b] = Tone { gray_dark: 0.0, ..soft }.apply([0.0016, 0.0008, 0.0003, 0.0]);
+        let [gray_r, _, gray_b] = soft.apply([0.0016, 0.0008, 0.0003, 0.0]);
+        assert!(r - b > 2.0 * (gray_r - gray_b).abs());
+    }
+
+    /// All that a sharp white star with this light adds to the screen, in points of full brightness. The
+    /// tone shows what it can as it is.
+    fn shown_area(light: f32, tone: &Tone, ppp: f32, (dx, dy): (f32, f32)) -> f32 {
+        const SIZE: usize = 256;
+        let optics = optics(StarGlow::Round, 1, 0.0, ppp);
+        let star = PointLight { x: 128.0 + dx, y: 128.0 + dy, flux: light, rgb: WHITE };
+        let mut rows = vec![0.0; SIZE * SIZE * 4];
+        Band { rows: &mut rows, width: SIZE, top: 0 }.add_dot(&optics, &star);
+        let exposed: Vec<_> = rows.chunks_exact(4).map(|l| tone.expose([l[0], l[1], l[2], l[3]])).collect();
+        let spilled = tone.spill_over(&exposed, [SIZE; 2], ppp);
+        let total: f64 =
+            exposed.iter().zip(&spilled).map(|(l, more)| (tone.show(*l)[1] + more[1]) as f64).sum();
+        total as f32 / (ppp * ppp)
+    }
+
+    const ALL_SPILLS: Tone =
+        Tone { hard_whites: 1.0, sky_glow: 0.0, spill: 1.0, spill_growth: 1.0, ..Tone::SOFT };
+
+    #[test]
+    fn test_spilling_everything_shows_nearly_all_the_light() {
+        for ppp in [1.0, 2.0] {
+            for light in [0.5, 3.0, 30.0, 300.0, 1500.0] {
+                let shown = shown_area(light, &ALL_SPILLS, ppp, (0.3, 0.6));
+                assert!((shown / light - 1.0).abs() < 0.08, "{shown} of {light} at {ppp}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_spilled_stars_grow_with_the_chosen_power() {
+        for spill_growth in [0.4, 0.55, 0.8] {
+            let tone = Tone { spill_growth, ..ALL_SPILLS };
+            let area = |light: f32| shown_area(light, &tone, 1.0, (0.3, 0.6));
+            let power = (area(20_000.0) / area(100.0)).ln() / 200.0_f32.ln();
+            assert!((power - spill_growth).abs() < 0.06, "{power} instead of {spill_growth}");
+        }
+    }
+
+    #[test]
+    fn test_spilled_stars_look_the_same_everywhere_and_on_every_screen() {
+        let tone = Tone { spill_growth: 0.55, ..ALL_SPILLS };
+        for light in [3.0, 10.0, 100.0, 1000.0] {
+            let areas = |ppp: f32| {
+                (0..25).map(move |i| ((i % 5) as f32 * 0.8, (i / 5) as f32 * 0.8, ppp))
+            };
+            let areas: Vec<f32> = [1.0, 1.5, 2.0]
+                .into_iter()
+                .flat_map(areas)
+                .map(|(x, y, ppp)| shown_area(light, &tone, ppp, (x, y)))
+                .collect();
+            let mean = areas.iter().sum::<f32>() / areas.len() as f32;
+            for area in areas {
+                assert!((area / mean - 1.0).abs() < 0.08, "{area} instead of {mean} for {light}");
+            }
+            // The same screen, where a moving star would flicker.
+            let at = |i: usize| shown_area(light, &tone, 1.0, ((i % 5) as f32 * 0.8, (i / 5) as f32 * 0.8));
+            let (least, most) = (0..25).map(at).fold((f32::MAX, 0.0_f32), |(a, b), v| (a.min(v), b.max(v)));
+            assert!(most / least < 1.05, "from {least} to {most} for {light}");
+        }
+    }
+
+    #[test]
+    fn test_spilled_stars_have_no_rings() {
+        const SIZE: usize = 256;
+        let mut tones = Vec::new();
+        for spill_growth in [0.55, 1.0] {
+            for hard_whites in [0.0, 0.5, 1.0] {
+                for colored_whites in [0.0, 1.0] {
+                    tones.push(Tone { spill_growth, hard_whites, colored_whites, ..ALL_SPILLS });
+                }
+            }
+        }
+        let optics = optics(StarGlow::Round, 1, 1.0, 1.0);
+        for rgb in [WHITE, [0.7, 0.95, 1.6], [1.9, 0.8, 0.25]] {
+            for (light, at) in [(30.0, 0.5), (300.0, 0.1), (3000.0, 0.5), (3000.0, 0.9)] {
+                let star = PointLight { x: 128.0 + at, y: 128.0 + at, flux: light, rgb };
+                let mut rows = vec![0.0; SIZE * SIZE * 4];
+                let mut band = Band { rows: &mut rows, width: SIZE, top: 0 };
+                band.add_dot(&optics, &star);
+                band.add_halo(&optics, &star);
+                for tone in &tones {
+                    let exposed: Vec<_> =
+                        rows.chunks_exact(4).map(|l| tone.expose([l[0], l[1], l[2], l[3]])).collect();
+                    let spilled = tone.spill_over(&exposed, [SIZE; 2], 1.0);
+                    for (dx, dy, c) in [(1, 0, 0), (0, 1, 1), (1, 1, 2), (1, 1, 0), (1, 0, 2)] {
+                        let mut darkest = 1.0_f32;
+                        for i in 0..100 {
+                            let px = (128 + i * dy) * SIZE + 128 + i * dx;
+                            let shade = tone.show(exposed[px])[c] + spilled[px][c];
+                            assert!(
+                                shade < darkest + 0.01,
+                                "{shade} after {darkest}, {i} px from {light} at {at}, {rgb:?}, {tone:?}"
+                            );
+                            darkest = darkest.min(shade);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_stars_at_the_edge_get_no_extra_light() {
+        const SIZE: usize = 256;
+        let optics = optics(StarGlow::Round, 1, 1.0, 1.0);
+        let shown = |x: f32| {
+            let star = PointLight { x, y: 128.5, flux: 1000.0, rgb: WHITE };
+            let mut rows = vec![0.0; SIZE * SIZE * 4];
+            Band { rows: &mut rows, width: SIZE, top: 0 }.add_dot(&optics, &star);
+            let exposed: Vec<_> =
+                rows.chunks_exact(4).map(|l| ALL_SPILLS.expose([l[0], l[1], l[2], l[3]])).collect();
+            let spilled = ALL_SPILLS.spill_over(&exposed, [SIZE; 2], 1.0);
+            let all = exposed.iter().zip(spilled).map(|(l, more)| ALL_SPILLS.show(*l)[1] + more[1]);
+            all.collect::<Vec<f32>>()
+        };
+        let (middle, left, right) = (shown(128.5), shown(0.5), shown(255.5));
+        let sum = |shades: &[f32]| shades.iter().sum::<f32>() / middle.iter().sum::<f32>();
+        let parts = [sum(&left), sum(&right)];
+        // Half of the disc, without the light that has left and cannot come back.
+        assert!(parts.iter().all(|part| (0.2..0.5).contains(part)), "{parts:?}");
+        for y in 0..SIZE {
+            for i in 0..SIZE / 2 {
+                assert!(left[y * SIZE + i] < middle[y * SIZE + 128 + i] + 0.02, "{i} px from the left edge");
+            }
+        }
+    }
+
+    #[test]
+    fn test_nothing_spills_that_the_screen_can_show() {
+        // Many shades up to white, and one pixel that is too bright.
+        let mut exposed: Vec<[f32; 3]> = (0..64 * 64).map(|i| [(i % 64) as f32 / 63.0; 3]).collect();
+        assert!(ALL_SPILLS.spill_over(&exposed, [64; 2], 1.0).iter().flatten().all(|&more| more == 0.0));
+        exposed[32 * 64 + 10] = [5.0; 3];
+        let spilled = ALL_SPILLS.spill_over(&exposed, [64; 2], 1.0);
+        assert!(spilled[32 * 64 + 12][0] > 0.01 && spilled[32 * 64 + 40][0] < 1e-4);
     }
 }

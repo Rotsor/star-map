@@ -179,7 +179,7 @@ impl EyePattern {
     pub fn brightest(&self, falloff: impl Fn(f32) -> f32) -> f32 {
         // Between two rows, no more than the larger factor with the light at the nearer one.
         let rows = self.row_max.windows(2).enumerate();
-        rows.map(|(i, pair)| pair[0].max(pair[1]) * falloff(row_radius(i))).fold(1.0, f32::max)
+        rows.map(|(i, pair)| pair[0].max(pair[1]) * falloff(row_radius(i))).fold(0.0, f32::max)
     }
 }
 

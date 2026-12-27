@@ -1,36 +1,18 @@
 // Compresses the light of the night sky to screen colors, like `SHOW_FRAGMENT_SHADER` in `src/night_gpu.rs`.
+// `other` is the light to add from pixels that are too bright, or black.
 
-struct Show {
-    // Of the image on screen, in pixels.
-    origin_px: vec2f,
-    // Image pixels per screen pixel.
-    scale: f32,
-    filtered: u32,
-    sky: vec3f,
-    full_color_lum: f32,
-}
-@group(0) @binding(0) var<uniform> show: Show;
-@group(0) @binding(1) var light: texture_2d<f32>;
-
-@vertex
-fn everywhere(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
-    // One triangle around the whole viewport.
-    return vec4f(vec2f(f32(v & 1u), f32(v >> 1u)) * 4.0 - 1.0, 0.0, 1.0);
-}
-
-// ToneMap::map() up to the conversion to sRGB.
 fn tone_map(at: vec2i) -> vec3f {
-    let last = vec2i(textureDimensions(light)) - 1;
-    // Half floats can overflow to infinity.
-    let sum = min(textureLoad(light, clamp(at, vec2i(0), last), 0).rgb, vec3f(1e6));
-    let lum = dot(sum, vec3f(0.2126, 0.7152, 0.0722));
-    var c = show.sky;
-    if (lum > 0.0) {
-        var color = 1.0;
-        if (lum < show.full_color_lum) { color = pow(lum / show.full_color_lum, 0.65) * 0.75 + 0.25; }
-        c += max(lum + (sum - lum) * color, vec3f(0.0));
+    let last = vec2i(textureDimensions(other)) - 1;
+    return min(tone_show(expose(at)) + textureLoad(other, clamp(at, vec2i(0), last), 0).rgb, vec3f(1.0));
+}
+
+// `dither_step` in `src/night_sky.rs`
+fn dither_step(px: vec2u) -> f32 {
+    var rank = 0u;
+    for (var bit = 0u; bit < 3u; bit++) {
+        rank = (rank << 2u) | ((((px.x ^ px.y) >> bit) & 1u) << 1u) | ((px.y >> bit) & 1u);
     }
-    return c / (1.0 + c);
+    return (f32(rank) + 0.5) / 64.0 - 0.5;
 }
 
 @fragment
@@ -50,5 +32,7 @@ fn show_fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     } else {
         c = tone_map(vec2i(floor(px)));
     }
-    return vec4f(select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c < vec3f(0.0031308)), 1.0);
+    c = select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c < vec3f(0.0031308));
+    if (show.dither != 0u) { c += dither_step(vec2u(position.xy - show.origin_px)) / 255.0; }
+    return vec4f(c, 1.0);
 }

@@ -36,7 +36,7 @@ On starmapexplorer.com, `/var/www/starmap/gaia-dr4` is a link to `/mnt/HC_Volume
 
 ## How it works
 
-1. **Index.** The page reads `root.bin` (0.3 MB), which lists the pages of the index, and then only those pages that the view touches: 48 of 3,197 for the view from Earth that it opens with.
+1. **Index.** The page reads `root.bin` (0.3 MB), which lists the pages of the index, and then only those pages that the view touches: 48 of 3,197 for the night sky from Earth at +2 EV.
 2. **Chunks.** It picks the same chunks as the desktop app, with the same code, and reads them from `render.bin` as HTTP ranges, the brightest first. Web workers download and unpack them. A job of a worker goes on with chunks from other places in the file until it has 24, because waiting for one request after the other takes longer than the downloads. The browser keeps them, so a place seen before needs no download. `detail.bin` is only read when star IDs or parallax errors are needed.
 3. **Drawing.** Stars stay in video memory, 16 bytes each, up to 24 million. For each frame, one compute shader drops groups of 256 stars that are too faint or outside the view, and a second one looks at each star that is left. The processor never touches single stars. A still view is not drawn again.
 

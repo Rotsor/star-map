@@ -21,11 +21,10 @@ struct Frame {
     // Realistic Night-Sky mode
     faintest_mag: f32, flux_one_mag: f32, exposure_ev: f32, invisible: f32,
     glow_mag: f32, halo_peak: f32, halo_scale_px: f32, max_halo_px: f32,
-    eye_max: f32, eye_brightest: f32, spike_scale_px: f32, max_spike_px: f32,
-    num_spikes: u32, has_eye: u32, unused_0: u32, unused_1: u32,
-    // Cosine and sine of the angle, light at the center
+    eye_max: f32, hidden_radius2: f32, spike_scale_px: f32, max_spike_px: f32,
+    num_spikes: u32, has_eye: u32, dot_reach: u32, star_colors: u32,
+    // Cosine and sine of the angle, light at the center, share of the star's light
     spikes: array<vec4f, 4>,
-    dot_max: array<vec4f, 2>,
 }
 const MODE_SPRITES = 0u;
 const MODE_NIGHT = 1u;
@@ -171,10 +170,9 @@ fn exposed_flux(app_mag: f32) -> f32 {
 
 // `Optics::halo_radius_px`
 fn halo_radius(flux: f32) -> f32 {
-    let above = flux * frame.halo_peak / frame.invisible;
-    if (above * frame.eye_brightest <= 1.0) { return 0.0; }
-    let radius = frame.halo_scale_px * sqrt(max(pow(above * frame.eye_max, 2.0 / 3.0) - 1.0, 0.0));
-    return min(radius, frame.max_halo_px);
+    let above = flux * frame.halo_peak * frame.eye_max / frame.invisible;
+    let radius2 = frame.halo_scale_px * frame.halo_scale_px * (pow(above, 2.0 / 3.0) - 1.0);
+    return min(sqrt(max(radius2 - frame.hidden_radius2, 0.0)), frame.max_halo_px);
 }
 
 // `Optics::spike_radius_px`
@@ -190,6 +188,28 @@ fn glow_radius(flux: f32) -> f32 {
         radius = max(radius, spike_radius(frame.spikes[i].z, flux));
     }
     return radius;
+}
+
+// `Optics::glow_share`
+fn glow_share(flux: f32) -> f32 {
+    let scale = frame.halo_scale_px / frame.px_per_point;
+    let r = halo_radius(flux) / frame.halo_scale_px;
+    let t = 1.0 / sqrt(1.0 + r * r);
+    var share = frame.halo_peak * 6.28318530718 * scale * scale * (1.0 - 1.5 * t + 0.5 * t * t * t);
+    for (var i = 0u; i < frame.num_spikes; i++) {
+        let radius = spike_radius(frame.spikes[i].z, flux);
+        let part = radius / (radius + frame.spike_scale_px);
+        share += frame.spikes[i].w * part * part;
+    }
+    return share;
+}
+
+// `Optics::color_seen`
+fn color_seen(flux: f32) -> f32 {
+    if (frame.star_colors == 0u) { return 0.0; }
+    let lum = flux * DOT_PEAK;
+    if (lum >= FULL_COLOR_LUM) { return 1.0; }
+    return pow(lum / FULL_COLOR_LUM, 0.65) * 0.75 + 0.25;
 }
 
 fn linear_from_srgb(c: vec3f) -> vec3f {

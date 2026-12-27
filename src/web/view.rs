@@ -12,7 +12,7 @@ use crate::gaia3d::{
     bp_rp_to_rgb, ErrorBarMode, Gaia3DFrameStats, Gaia3DSettings, Star3D, View3D, DISTANCE_FROM_SPECTRUM,
     DISTANCE_GUESSED, LAYER_CURATED, LAYER_DR4, LAYER_DR4_NEARBY, NEARBY_EXTRA_MAG, SPRITE_PAD,
 };
-use crate::night_sky::{Optics, FLUX_ONE_MAG, INVISIBLE, MAX_HALO_POINTS, MAX_SPIKE_POINTS};
+use crate::night_sky::{Optics, FLUX_ONE_MAG, MAX_HALO_POINTS, MAX_SPIKE_POINTS};
 use crate::wcs::Vec3;
 use bytemuck::Zeroable;
 use std::collections::{HashMap, VecDeque};
@@ -239,7 +239,6 @@ impl Gaia3DState {
         if let Some(pointer) = pointer {
             frame.pointer_px = px(pointer);
         }
-        let night = night.map(|(image, optics)| (image, optics.eye.as_deref()));
         let number = self.frames.next;
         if self.gpu.draw(frame, bricks.1, night, number) {
             self.frames.next += 1;
@@ -418,11 +417,11 @@ pub fn render_night_sky(
     let resolution = s.night_resolution.clamp(0.1, 1.0);
     let ppp = (screen_ppp * resolution).min((max_side - 1.0) / extent.max_elem().max(1.0));
     let size = [extent.x, extent.y].map(|v| ((v * ppp).ceil() as u32).max(1));
-    let image = NightImage { origin_px: origin_px.into(), size, scale: ppp / screen_ppp };
+    let image = NightImage { origin_px: origin_px.into(), size, scale: ppp / screen_ppp, tone: s.night_tone };
 
-    let optics = Optics::new(s.night_glow, s.night_eye_seed, s.night_glow_strength, ppp);
+    let optics = Optics::new(s, ppp);
     let faintest_mag = s.faintest_night_mag();
-    let near = view.rect.expand(5.0 / ppp);
+    let near = view.rect.expand((optics.dot.max_reach + 1) as f32 / ppp);
     // Stars further out only matter if their glow reaches into the view.
     let far = view.rect.expand(optics.max_glow_points());
     let glow_mag = optics.glow_mag(s).min(faintest_mag);
@@ -441,23 +440,24 @@ pub fn render_night_sky(
         faintest_mag,
         flux_one_mag: FLUX_ONE_MAG,
         exposure_ev: s.exposure_ev,
-        invisible: INVISIBLE,
+        invisible: optics.invisible,
         glow_mag,
         halo_peak: optics.halo_peak,
         halo_scale_px: optics.halo_scale_px,
         max_halo_px: MAX_HALO_POINTS * ppp,
         eye_max: optics.eye_max,
-        eye_brightest: optics.eye_brightest,
+        hidden_radius2: optics.hidden_radius2,
         spike_scale_px: optics.spike_scale_px,
         max_spike_px: MAX_SPIKE_POINTS * ppp,
         num_spikes: optics.spike_lines.len() as u32,
         has_eye: optics.eye.is_some() as u32,
+        dot_reach: optics.dot.max_reach as u32,
+        star_colors: optics.star_colors as u32,
         ..state.frame(MODE_NIGHT)
     };
     for (to, line) in frame.spikes.iter_mut().zip(&optics.spike_lines) {
-        *to = [line.cos, line.sin, line.peak, 0.0];
+        *to = [line.cos, line.sin, line.peak, line.share];
     }
-    frame.dot_max[..optics.dot_max.len()].copy_from_slice(&optics.dot_max);
     let size = size.map(|v| v as f32);
     let night = Some((image, &optics));
     state.draw(frame, view, bricks, origin, size, ppp, [near, far], hover_pos, night);

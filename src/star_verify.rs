@@ -10,7 +10,7 @@ use crate::gaia3d::{
     render_gaia_3d_viewport, CacheBackend3D, ErrorBarMode, Gaia3DSettings, Gaia3DState, Star3D,
     NIGHT_MAG_LIMITS,
 };
-use crate::night_sky::StarGlow;
+use crate::night_sky::{StarGlow, Tone, GLOW_STARTS, MAX_GLOW_STRENGTH};
 use crate::wcs::Vec3;
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
@@ -92,6 +92,47 @@ fn cases() -> Vec<Case> {
             night(s, 3.0, None, Webb);
             s.night_glow_strength = 2.2;
         }),
+        case("night, tight strong glow", sun, 0.02, |s| {
+            night(s, 3.0, None, Round);
+            (s.night_glow_start, s.night_glow_strength) = (GLOW_STARTS.0, MAX_GLOW_STRENGTH);
+            (s.night_star_colors, s.night_tone.dither) = (true, true);
+        }),
+        case("night, tight glow, Eye", sun, 0.02, |s| {
+            night(s, 6.0, None, Eye);
+            (s.night_glow_start, s.night_star_colors) = (GLOW_STARTS.0, true);
+        }),
+        case("night, blurred, Webb", sun, 0.02, |s| {
+            night(s, 5.0, None, Webb);
+            (s.night_star_blur, s.night_star_colors, s.night_tone.dither) = (2.5, true, true);
+        }),
+        case("night, crisp tone", sun, 0.02, |s| {
+            night(s, 4.0, None, Eye);
+            s.night_tone = Tone::CRISP;
+        }),
+        case("night, other tone", sun, 0.02, |s| {
+            night(s, 6.0, None, Round);
+            s.night_tone = Tone {
+                contrast: 0.8,
+                hard_whites: 0.2,
+                colored_whites: 0.8,
+                gray_dark: 0.3,
+                sky_glow: 3.0,
+                ..Tone::SOFT
+            };
+        }),
+        case("night, usual look", sun, 0.02, |s| {
+            night(s, 3.0, None, Eye);
+            (s.night_star_colors, s.night_tone) = (true, Tone::VIVID);
+        }),
+        case("night, spilled light", sun, 0.02, |s| {
+            night(s, 6.0, None, Eye);
+            s.night_tone = Tone { spill: 1.0, ..Tone::CRISP };
+        }),
+        case("night, spill at 75%", sun, 0.02, |s| {
+            night(s, 5.0, None, Round);
+            s.night_resolution = 0.75;
+            s.night_tone = Tone { spill: 0.8, spill_growth: 0.9, colored_whites: 0.6, ..Tone::SOFT };
+        }),
         case("night distance slice", sun, 0.02, |s| {
             night(s, 6.0, None, Hubble);
             (s.use_dist_cutoff, s.min_dist_pc, s.max_dist_pc) = (true, 200.0, 400.0);
@@ -114,6 +155,8 @@ fn cases() -> Vec<Case> {
 /// the one found in the first run with that folder, so that different versions show the same views.
 fn aim(state: &mut Gaia3DState, case: &Case, ids_dir: Option<&Path>) {
     state.settings = Gaia3DSettings::default();
+    // Most cases are about the light itself, where a plain tone hides less.
+    (state.settings.night_star_colors, state.settings.night_tone) = (false, Tone::SOFT);
     (case.adjust)(&mut state.settings);
     (state.camera.yaw, state.camera.pitch) = (-0.78, 0.42);
     let position = |s: &Star3D| Vec3::new(s.x as f64, s.y as f64, s.z as f64);

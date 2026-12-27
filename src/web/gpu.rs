@@ -8,7 +8,8 @@ use super::decode::GPU_STAR;
 use crate::eye_pattern::{self, EyePattern};
 use crate::gaia3d::star_sprite_image;
 use crate::night_sky::{
-    Optics, DOT_KERNEL, DOT_REACH, FULL_COLOR_LUM, SKY, SPIKE_HALF_WIDTH_PX, SPIKE_SIGMA_PX, SUBPIXELS,
+    spill_weights, Dot, Optics, Tone, CONTRAST_PIVOT, DOT_PEAK, FULL_COLOR_LUM, MAX_SPILL, MIN_ROOM, SKY,
+    SPIKE_HALF_WIDTH_PX, SPIKE_SIGMA_PX, SPILL_LEVELS, SUBPIXELS,
 };
 use bytemuck::{Pod, Zeroable};
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, RenderState};
@@ -73,14 +74,14 @@ pub struct Frame {
     pub halo_scale_px: f32,
     pub max_halo_px: f32,
     pub eye_max: f32,
-    pub eye_brightest: f32,
+    pub hidden_radius2: f32,
     pub spike_scale_px: f32,
     pub max_spike_px: f32,
     pub num_spikes: u32,
     pub has_eye: u32,
-    pub unused: [u32; 2],
+    pub dot_reach: u32,
+    pub star_colors: u32,
     pub spikes: [[f32; 4]; 4],
-    pub dot_max: [f32; 8],
 }
 
 /// `Brick` in `stars.wgsl`.
@@ -272,6 +273,14 @@ struct Show {
     filtered: u32,
     sky: [f32; 3],
     full_color_lum: f32,
+    dither: u32,
+    contrast: f32,
+    contrast_pivot: f32,
+    hard_whites: f32,
+    colored_whites: f32,
+    gray_dark: f32,
+    unused: [u32; 2],
+    spill_factors: [f32; 8],
 }
 
 /// Where the image of the night sky is on screen.
@@ -283,6 +292,7 @@ pub struct NightImage {
     pub size: [u32; 2],
     /// Image pixels per screen pixel.
     pub scale: f32,
+    pub tone: Tone,
 }
 
 pub struct StarGpu {
@@ -317,11 +327,20 @@ pub struct StarGpu {
 
     sprite_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
+    /// Size of the dot in `dot_view`.
+    dot: Option<f32>,
     dot_view: wgpu::TextureView,
     /// The seed of the pattern in it.
     eye: Option<u32>,
     eye_view: wgpu::TextureView,
     light: Option<Light>,
+    /// The steps of `spill.wgsl`: too bright, coarser, blur across, blur down, fill, room, coarser room.
+    spill_steps: [wgpu::RenderPipeline; 7],
+    spill_layout: wgpu::BindGroupLayout,
+    /// Images for each level, or none while no light spills: the light that has come there, the sum with
+    /// all coarser levels, and the room for light.
+    spill: Vec<[wgpu::TextureView; 3]>,
+    black_view: wgpu::TextureView,
     show_uniform: wgpu::Buffer,
     shown: Option<Show>,
 
@@ -395,8 +414,7 @@ impl StarGpu {
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source })
         };
         let constants = format!(
-            "const DOT_REACH = {DOT_REACH}u;\nconst SUBPIXELS = {SUBPIXELS};\n\
-             const SPIKE_HALF_WIDTH = {SPIKE_HALF_WIDTH_PX:?};\nconst SPIKE_SIGMA = {SPIKE_SIGMA_PX:?};\n\
+            "const SUBPIXELS = {SUBPIXELS}u;\nconst SPIKE_HALF_WIDTH = {SPIKE_HALF_WIDTH_PX:?};\nconst SPIKE_SIGMA = {SPIKE_SIGMA_PX:?};\n\
              const EYE_ANGLES = {};\nconst EYE_RADII = {};\nconst EYE_ROW_SCALE = {:?};\n\
              const EYE_ROW_STEP = {:?};\n",
             eye_pattern::ANGLES,
@@ -404,9 +422,22 @@ impl StarGpu {
             eye_pattern::ROW_SCALE,
             eye_pattern::row_step(),
         );
+        let stars_constants = format!(
+            "const FULL_COLOR_LUM = {FULL_COLOR_LUM:?};\n\
+             const DOT_PEAK = {DOT_PEAK:?};\n",
+        );
+        let shared = &[&stars_constants, shared].concat();
         let cull_shader = shader([shared, include_str!("cull.wgsl")].concat());
         let draw_shader = shader([&constants, shared, include_str!("draw.wgsl")].concat());
-        let show_shader = shader(include_str!("show.wgsl").to_string());
+        let tone = include_str!("tone.wgsl");
+        let show_shader = shader([tone, include_str!("show.wgsl")].concat());
+        let [w0, w1, w2, w3] = spill_weights();
+        let spill_constants = format!(
+            "const MAX_SPILL = {MAX_SPILL:?};\n\
+             const MIN_ROOM = {MIN_ROOM:?};\n\
+             const SPILL_WEIGHTS = array<f32, 4>({w0:?}, {w1:?}, {w2:?}, {w3:?});\n",
+        );
+        let spill_shader = shader([&spill_constants, tone, include_str!("spill.wgsl")].concat());
 
         let layout = |entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries })
@@ -456,10 +487,22 @@ impl StarGpu {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
-            texture(2, false),
+            // The size of a dot depends on this one too.
+            wgpu::BindGroupLayoutEntry { visibility: S::VERTEX_FRAGMENT, ..texture(2, false) },
             texture(3, false),
         ]);
-        let show_layout = layout(&[buffer(0, S::FRAGMENT, uniform), texture(1, false)]);
+        let show_layout = layout(&[
+            buffer(0, S::VERTEX_FRAGMENT, uniform),
+            texture(1, false),
+            texture(2, false),
+        ]);
+        let spill_layout = layout(&[
+            buffer(0, S::VERTEX_FRAGMENT, uniform),
+            texture(1, false),
+            texture(2, false),
+            texture(3, false),
+            texture(4, false),
+        ]);
 
         let pipeline_layout = |bind_group_layouts: &[&wgpu::BindGroupLayout]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -525,7 +568,13 @@ impl StarGpu {
             .map(|vertex| stars_with([vertex, "sprite_fragment"], screen, over, strip));
         let bars = stars_with(["bar", "bar_fragment"], screen, over, strip);
         let names = ["everywhere", "show_fragment"];
-        let show = render(&show_shader, &pipeline_layout(&[&show_layout]), names, screen, None, list);
+        let show_only = pipeline_layout(&[&show_layout]);
+        let spill_only = pipeline_layout(&[&spill_layout]);
+        let show = render(&show_shader, &show_only, names, screen, None, list);
+        let steps =
+            ["too_bright", "coarser", "blur_across", "blur_down", "fill_level", "room", "coarser_room"];
+        let spill_steps = steps
+            .map(|step| render(&spill_shader, &spill_only, ["spill_vertex", step], LIGHT_FORMAT, None, list));
 
         let image = star_sprite_image();
         let sprite = device.create_texture_with_data(
@@ -552,9 +601,9 @@ impl StarGpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let dot = &Optics::new(crate::night_sky::StarGlow::Round, 0, 1.0, 1.0).dot;
-        let dot_view = table_texture(&device, &queue, DOT_KERNEL, bytemuck::cast_slice(dot));
+        let dot_view = table_texture(&device, &queue, 1, &[1.0]);
         let eye_view = table_texture(&device, &queue, 1, &[1.0]);
+        let black_view = table_texture(&device, &queue, 1, &[0.0]);
 
         let capacity = (1u32 << 20).min(max_stars);
         let palette = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -589,10 +638,15 @@ impl StarGpu {
             show,
             sprite_view: sprite.create_view(&Default::default()),
             sampler,
+            dot: None,
             dot_view,
             eye: None,
             eye_view,
             light: None,
+            spill_steps,
+            spill_layout,
+            spill: Vec::new(),
+            black_view,
             shown: None,
             painter: None,
             last: None,
@@ -788,20 +842,34 @@ impl StarGpu {
         &mut self,
         mut frame: Frame,
         mut bricks: Vec<GpuBrick>,
-        night: Option<(NightImage, Option<&EyePattern>)>,
+        night: Option<(NightImage, &Optics)>,
         number: u64,
     ) -> bool {
+        let mut spill_factors = [0.0; 8];
+        if let Some((image, optics)) = night {
+            spill_factors[..SPILL_LEVELS].copy_from_slice(&image.tone.spill_factors(optics.px_per_point));
+        }
         let show = night.map(|(image, _)| Show {
             origin_px: image.origin_px,
             scale: image.scale,
             filtered: (image.scale != 1.0) as u32,
-            sky: SKY,
+            sky: SKY.map(|c| c * image.tone.sky_glow),
             full_color_lum: FULL_COLOR_LUM,
+            dither: image.tone.dither as u32,
+            contrast: image.tone.contrast,
+            contrast_pivot: CONTRAST_PIVOT,
+            hard_whites: image.tone.hard_whites,
+            colored_whites: image.tone.colored_whites,
+            gray_dark: image.tone.gray_dark,
+            unused: [0; 2],
+            spill_factors,
         });
-        if let Some((image, eye)) = night {
-            self.prepare_night(image, eye);
+        if let Some((image, optics)) = night {
+            self.prepare_night(image, &optics.dot, optics.eye.as_deref());
         }
-        if let Some(show) = show.filter(|show| self.shown != Some(*show)) {
+        let spills = night.is_some_and(|(image, _)| image.tone.spill > 0.0);
+        let new_look = show.filter(|show| self.shown != Some(*show));
+        if let Some(show) = new_look {
             self.shown = Some(show);
             self.queue.write_buffer(&self.show_uniform, 0, bytemuck::bytes_of(&show));
         }
@@ -810,7 +878,8 @@ impl StarGpu {
             self.painter.is_some() && same_pointer == frame && *b == bricks
         });
         let is_same = last.is_some();
-        if last.is_some_and(|(last, _)| last.pointer_px == frame.pointer_px) {
+        let spill_changed = spills && (!is_same || new_look.is_some());
+        if !spill_changed && last.is_some_and(|(last, _)| last.pointer_px == frame.pointer_px) {
             return false;
         }
         let asked = (frame, bricks.clone());
@@ -837,6 +906,9 @@ impl StarGpu {
                 pass.draw_indirect(&self.drawing.result, arguments);
             }
         }
+        if spill_changed {
+            self.spill_over(&mut encoder);
+        }
         let buffer = self.fetch(&mut encoder, frame.mode);
         self.queue.submit([encoder.finish()]);
         self.wait_for(buffer, frame.mode, number);
@@ -846,14 +918,18 @@ impl StarGpu {
     }
 
     /// Make the textures that Night-Sky mode needs.
-    fn prepare_night(&mut self, image: NightImage, eye: Option<&EyePattern>) {
+    fn prepare_night(&mut self, image: NightImage, dot: &Dot, eye: Option<&EyePattern>) {
+        if self.dot != Some(dot.sigma_px) {
+            self.dot_view = table_texture(&self.device, &self.queue, dot.width(), &dot.table);
+            self.dot = Some(dot.sigma_px);
+            self.painter = None;
+        }
         if let Some(eye) = eye.filter(|eye| self.eye != Some(eye.seed)) {
             self.eye_view = table_texture(&self.device, &self.queue, eye_pattern::ANGLES, &eye.table);
             self.eye = Some(eye.seed);
             self.painter = None;
         }
-        if self.light.as_ref().is_none_or(|light| light.size != image.size) {
-            let [width, height] = image.size;
+        let float_image = |[width, height]: [u32; 2]| {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("starlight"),
                 size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -864,8 +940,70 @@ impl StarGpu {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
-            self.light = Some(Light { size: image.size, view: texture.create_view(&Default::default()) });
+            texture.create_view(&Default::default())
+        };
+        let is_new = self.light.as_ref().is_none_or(|light| light.size != image.size);
+        if is_new {
+            self.light = Some(Light { size: image.size, view: float_image(image.size) });
             self.painter = None;
+        }
+        let spills = image.tone.spill > 0.0;
+        if is_new || spills == self.spill.is_empty() {
+            let halves = std::iter::successors(Some(image.size), |s| Some(s.map(|n| n.div_ceil(2))));
+            let levels = if spills { SPILL_LEVELS } else { 0 };
+            self.spill = halves.take(levels).map(|size| [size; 3].map(float_image)).collect();
+            self.painter = None;
+        }
+    }
+
+    /// Record the steps that spread light which is too bright for its pixel, as `Tone::spill_over` does.
+    fn spill_over(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(light) = &self.light else { return };
+        let black = &self.black_view;
+        let mut step = |number: usize, level: usize, from: [&wgpu::TextureView; 4], to: &wgpu::TextureView| {
+            let mut entries =
+                vec![wgpu::BindGroupEntry { binding: 0, resource: self.show_uniform.as_entire_binding() }];
+            // Light, sum of the next level, room, room of the next level.
+            entries.extend((1..).zip(from).map(|(binding, view)| wgpu::BindGroupEntry {
+                binding,
+                resource: wgpu::BindingResource::TextureView(view),
+            }));
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.spill_layout,
+                entries: &entries,
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("too bright light"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: to,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.spill_steps[number]);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, level as u32..level as u32 + 1);
+        };
+        for (level, [bright, sum, room]) in self.spill.iter().enumerate() {
+            if level == 0 {
+                step(0, level, [&light.view, black, black, black], bright);
+                step(5, level, [&light.view, black, black, black], room);
+            } else {
+                let [finer, _, finer_room] = &self.spill[level - 1];
+                step(1, level, [finer, black, finer_room, black], bright);
+                step(6, level, [finer, black, finer_room, black], room);
+            }
+            step(2, level, [bright, black, black, black], sum);
+            step(3, level, [sum, black, black, black], bright);
+        }
+        for (level, [bright, sum, room]) in self.spill.iter().enumerate().rev() {
+            let [more, of] = self.spill.get(level + 1).map_or([black; 2], |[_, sum, room]| [sum, room]);
+            step(4, level, [bright, more, room, of], sum);
         }
     }
 
@@ -914,6 +1052,7 @@ impl StarGpu {
                 group(&self.show_layout, &[
                     (0, self.show_uniform.as_entire_binding()),
                     (1, texture(&light.view)),
+                    (2, texture(self.spill.first().map_or(&self.black_view, |[_, sum, _]| sum))),
                 ])
             }),
         });

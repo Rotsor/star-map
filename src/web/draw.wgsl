@@ -1,5 +1,5 @@
 // Draws the stars that `cull.wgsl` has listed. See `src/star_vram.rs` and `src/night_gpu.rs` for the same
-// in OpenGL. `DOT_REACH` and the other missing constants come from `gpu.rs`.
+// in OpenGL. Missing constants come from `gpu.rs`.
 
 @group(0) @binding(4) var<storage, read> chunks: array<Chunk>;
 @group(0) @binding(6) var<storage, read> refs: array<u32>;
@@ -118,7 +118,7 @@ fn bar_fragment(in: Bar) -> @location(0) vec4f {
 
 struct Dot {
     @builtin(position) position: vec4f,
-    @location(0) @interpolate(flat) light: vec3f,
+    @location(0) @interpolate(flat) light: vec4f,
     @location(1) @interpolate(flat) middle: vec2i,
     @location(2) @interpolate(flat) subpixel: vec2i,
 }
@@ -133,18 +133,24 @@ fn unit_luminance_color(star: vec4u) -> vec3f {
 fn star_dot(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Dot {
     let found = listed(i);
     let s = read_star(found.star, found.brick);
-    // Per pixel instead of per square point.
-    let light = exposed_flux(s.app_mag) * frame.px_per_point * frame.px_per_point;
-    // `Optics::dot_reach`
-    var reach = 1u;
-    while (reach < DOT_REACH
-        && light * frame.dot_max[(reach + 1u) >> 2u][(reach + 1u) & 3u] >= frame.invisible) { reach++; }
+    let flux = exposed_flux(s.app_mag);
+    // What the glow leaves, per pixel instead of per square point.
+    let light = flux * frame.px_per_point * frame.px_per_point * (1.0 - glow_share(flux));
+    // `Dot::reach`
+    var reach = (frame.dot_reach + 3u) / 4u;
+    while (reach < frame.dot_reach
+        && light * textureLoad(dot_table, vec2u(reach + 1u, 2u * SUBPIXELS), 0).r >= frame.invisible) { reach++; }
     let px = on_screen(s.rel);
     let whole = floor(px);
     var out: Dot;
-    out.light = light * unit_luminance_color(found.star);
     out.middle = vec2i(whole);
-    out.subpixel = min(vec2i((px - whole) * f32(SUBPIXELS)), vec2i(SUBPIXELS - 1));
+    out.subpixel = min(vec2i((px - whole) * f32(SUBPIXELS)), vec2i(i32(SUBPIXELS) - 1));
+    // `Dot::shares`
+    let factors = vec2f(
+        textureLoad(dot_table, vec2i(i32(reach), i32(SUBPIXELS) + out.subpixel.x), 0).r,
+        textureLoad(dot_table, vec2i(i32(reach), i32(SUBPIXELS) + out.subpixel.y), 0).r,
+    );
+    out.light = light * factors.x * factors.y * vec4f(unit_luminance_color(found.star), color_seen(flux));
     // Around the middle of the central pixel, so that it covers whole pixels.
     out.position = clip(whole + 0.5 + corner(v) * (f32(reach) + 0.5));
     return out;
@@ -152,11 +158,11 @@ fn star_dot(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> D
 
 @fragment
 fn dot_fragment(in: Dot) -> @location(0) vec4f {
-    let reach = i32(DOT_REACH);
+    let reach = i32(frame.dot_reach);
     let at = clamp(vec2i(floor(in.position.xy)) - in.middle + reach, vec2i(0), vec2i(2 * reach));
     let across = textureLoad(dot_table, vec2i(at.x, in.subpixel.x), 0).r;
     let down = textureLoad(dot_table, vec2i(at.y, in.subpixel.y), 0).r;
-    return vec4f(in.light * across * down, 0.0);
+    return in.light * across * down;
 }
 
 // ---------------------------------------------------------------------- Night sky: halos and spikes
@@ -168,7 +174,7 @@ struct Glow {
     @location(1) @interpolate(flat) direction: vec2f,
     @location(2) @interpolate(flat) radius: f32,
     @location(3) @interpolate(flat) edge: f32,
-    @location(4) @interpolate(flat) light: vec3f,
+    @location(4) @interpolate(flat) light: vec4f,
 }
 
 @vertex
@@ -187,7 +193,7 @@ fn glow(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Glow 
     if (part == 0u) {
         out.radius = halo_radius(flux);
         let r = out.radius / frame.halo_scale_px;
-        out.edge = frame.eye_max * pow(1.0 + r * r, -1.5);
+        out.edge = pow(1.0 + r * r, -1.5);
         offset = around * (out.radius + 1.0);
     } else {
         let spike = frame.spikes[part - 1u];
@@ -201,7 +207,7 @@ fn glow(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Glow 
         offset = along * vec2f(spike.x, -spike.y) + off * spike.yx;
     }
     if (out.radius <= 0.0) { return out; }
-    out.light = unit_luminance_color(found.star) * flux * peak;
+    out.light = vec4f(unit_luminance_color(found.star), color_seen(flux)) * flux * peak;
     out.position = clip(out.middle + offset);
     return out;
 }
@@ -229,7 +235,7 @@ fn glow_fragment(in: Glow) -> @location(0) vec4f {
         let t = 1.0 / (1.0 + dot(d, d) / (frame.halo_scale_px * frame.halo_scale_px));
         var pattern = 1.0;
         if (frame.has_eye != 0u) { pattern = eye_pattern(d / frame.px_per_point); }
-        value = t * sqrt(t) * pattern - in.edge;
+        value = max(t * sqrt(t) - in.edge, 0.0) * pattern;
     } else {
         // Band::add_spikes(), which draws the pixels that this parallelogram touches in their row.
         let px = floor(in.position.xy);
@@ -249,5 +255,5 @@ fn glow_fragment(in: Glow) -> @location(0) vec4f {
         let falloff = 1.0 / (1.0 + along / frame.spike_scale_px);
         value = (falloff * falloff - in.edge) * exp(-0.5 * off * off / (SPIKE_SIGMA * SPIKE_SIGMA));
     }
-    return vec4f(in.light * max(value, 0.0), 0.0);
+    return in.light * max(value, 0.0);
 }

@@ -665,9 +665,9 @@ pub fn render_night_sky(
     let image = NightImage::new(ctx, view.rect, &state.settings);
     let ppp = image.px_per_point;
     let s = &state.settings;
-    let optics = Optics::new(s.night_glow, s.night_eye_seed, s.night_glow_strength, ppp);
+    let optics = Optics::new(s, ppp);
     let faintest_mag = state.settings.faintest_night_mag();
-    let near = view.rect.expand(5.0 / ppp);
+    let near = view.rect.expand((optics.dot.max_reach + 1) as f32 / ppp);
     let near_bricks = visible_bricks(state, view, near, faintest_mag);
     // Stars further out only matter if their glow reaches into the view.
     let far = view.rect.expand(optics.max_glow_points());
@@ -724,7 +724,7 @@ fn show_night_sky_from_cpu(
     optics: &Optics,
     lights: &[PointLight],
 ) {
-    let pixels = night_sky::render(lights, image.size, optics);
+    let pixels = night_sky::render(lights, image.size, optics, &state.settings.night_tone);
     let color_image = egui::ColorImage { size: image.size, pixels };
     let filter = if image.is_full_resolution {
         egui::TextureOptions::NEAREST

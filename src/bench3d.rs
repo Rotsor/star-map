@@ -15,7 +15,8 @@
 use crate::dr4_packed::{Block, Part};
 use crate::dr4_source::Dr4Reader;
 use crate::dr4_store::Dr4Distances;
-use crate::gaia3d::{render_gaia_3d_viewport, CacheBackend3D, Gaia3DState};
+use crate::gaia3d::{render_gaia_3d_viewport, CacheBackend3D, Gaia3DSettings, Gaia3DState};
+use crate::night_sky::{CONTRASTS, GLOW_STARTS, MAX_GLOW_STRENGTH, STAR_BLURS, Tone};
 use crate::wcs::Vec3;
 use anyhow::{anyhow, Context, Result};
 use std::collections::BTreeSet;
@@ -37,6 +38,8 @@ struct Stage {
     yaw_step: f64,
     /// Load everything the stage shows before it starts, to measure drawing alone.
     preload: bool,
+    /// Changes to the usual looks of stars in the night sky.
+    looks: fn(&mut Gaia3DSettings),
 }
 
 fn stages() -> Vec<Stage> {
@@ -54,6 +57,7 @@ fn stages() -> Vec<Stage> {
         mag_limit,
         yaw_step,
         preload: false,
+        looks: |_| {},
     };
     let night = |label, exposure_ev, night_mag_limit| Stage {
         exposure_ev: Some(exposure_ev),
@@ -76,6 +80,16 @@ fn stages() -> Vec<Stage> {
         night("night sky +6 EV", 6.0, None),
         night("+6 EV to mag 13", 6.0, Some(13.0)),
         Stage { target: m7, dist: 1244.0, ..night("night overview", 5.7, None) },
+        Stage {
+            looks: |s| {
+                (s.night_glow_start, s.night_glow_strength) = (GLOW_STARTS.0, MAX_GLOW_STRENGTH);
+            },
+            ..night("+6 EV, tight glow", 6.0, None)
+        },
+        Stage { looks: |s| s.night_star_blur = 1.0, ..night("+6 EV, 1 pt blur", 6.0, None) },
+        Stage { looks: |s| s.night_star_blur = STAR_BLURS.1, ..night("+6 EV, 4 pt blur", 6.0, None) },
+        Stage { looks: |s| s.night_tone.contrast = CONTRASTS.0, ..night("+6 EV, low contrast", 6.0, None) },
+        Stage { looks: |s| s.night_tone = Tone::SOFT, ..night("+6 EV, soft tone", 6.0, None) },
     ]
 }
 
@@ -85,6 +99,11 @@ impl Stage {
         state.camera.distance = self.dist;
         state.camera.pitch = 0.42;
         state.camera.yaw = -0.78;
+        let usual = Gaia3DSettings::default();
+        let s = &mut state.settings;
+        (s.night_glow_start, s.night_glow_strength) = (usual.night_glow_start, usual.night_glow_strength);
+        (s.night_star_blur, s.night_tone) = (usual.night_star_blur, usual.night_tone);
+        (self.looks)(s);
         state.settings.realistic_photometry = self.exposure_ev.is_some();
         state.settings.exposure_ev = self.exposure_ev.unwrap_or(0.0);
         state.settings.night_mag_limit = self.night_mag_limit;
@@ -481,9 +500,10 @@ pub fn measure_dr4(data_root: &Path) -> Result<()> {
                 mag_limit: 11.0,
                 yaw_step: 0.05,
                 preload: true,
+                looks: |_| {},
             }
         };
-        let nights = [night("first view, +2 EV", 2.0), night("night sky +8 EV", 8.0)];
+        let nights = [night("first view, +3 EV", 3.0), night("night sky +8 EV", 8.0)];
         for stage in nights.into_iter().chain(stages()) {
             stage.aim(&mut state);
             let mut turn = BTreeSet::new();

@@ -12,8 +12,8 @@
 //! If anything fails, [`StarVram::failure`] says why and the caller goes back to the CPU path.
 
 use crate::gaia3d::{Star3D, SPRITE_PAD};
-use crate::night_gpu::{NightGpu, NightImage, MAX_DOT_PX};
-use crate::night_sky::{GlowQuad, Optics, DOT_REACH};
+use crate::night_gpu::{NightGpu, NightImage};
+use crate::night_sky::{GlowQuad, Optics};
 use crate::star_bricks::StarBrick;
 use crate::star_gpu::FRAGMENT_SHADER;
 use crate::star_render::{Jitter, StarScene, VisibleBrick, BRIGHT_LUM};
@@ -610,12 +610,12 @@ impl Memory {
     ) -> Result<()> {
         // Errors from before are not ours.
         let _ = check_errors(gl, "");
-        self.check_points(gl, MAX_DOT_PX)?;
+        self.check_points(gl, frame.optics.dot.width() as f32)?;
         self.upload_missing(gl, scene)?;
         self.update_offsets(gl, scene)?;
         let mut night = match self.night.take() {
             Some(night) => night,
-            None => NightGpu::new(gl, &frame.optics)?,
+            None => NightGpu::new(gl)?,
         };
 
         // SAFETY: plain OpenGL calls on the current context. What egui does not restore by itself after
@@ -628,7 +628,7 @@ impl Memory {
             gl.viewport(0, 0, width as i32, height as i32);
             gl.enable(glow::SCISSOR_TEST);
             if added.is_ok() {
-                night.show(gl, &frame.image, info.pixels_per_point, height);
+                night.show(gl, &frame.image, info.pixels_per_point, height, &scene.settings.night_tone);
             }
             // Kept in any case, so that `release` finds it.
             self.night = Some(night);
@@ -645,17 +645,18 @@ impl Memory {
         NightFrame { image, optics, glows }: &NightFrame,
     ) -> Result<()> {
         night.start_image(gl, image.size)?;
-        let program = night.start_dots(gl, optics, &scene.settings);
+        let program = night.start_dots(gl, optics, &scene.settings)?;
         let center = (scene.view.center - image.origin) * image.px_per_point;
         set_star_uniforms(gl, program, scene, &PointTarget {
             size_px: image.size.map(|v| v as f32),
             center_px: [center.x, center.y],
             px_per_point: image.px_per_point,
             // Stars whose dot reaches into the image.
-            margin_px: (DOT_REACH + 1) as f32,
+            margin_px: (optics.dot.max_reach + 1) as f32,
         });
         self.draw_points(gl, scene, |visible| visible.len);
         night.add_glows(gl, optics, glows)?;
+        night.spill_over(gl, &scene.settings.night_tone, image.px_per_point)?;
         // Some drivers only report now that they cannot blend floats.
         check_errors(gl, "drawing the night sky")
     }

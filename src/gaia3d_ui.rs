@@ -7,7 +7,9 @@ use crate::gaia3d::{
     render_gaia_3d_viewport, CacheBackend3D, Camera3D, Camera3DAnimation, ErrorBarMode, Gaia3DState,
     Landmark3DKind, MissingDataVizMode, NIGHT_MAG_LIMITS,
 };
-use crate::night_sky::StarGlow;
+use crate::night_sky::{
+    StarGlow, Tone, CONTRASTS, DOT_PEAK, FLUX_ONE_MAG, GLOW_STARTS, MAX_GLOW_STRENGTH, MAX_SKY_GLOW, SPILL_GROWTHS, STAR_BLURS,
+};
 
 /// Where the stars are that need no download.
 const KEPT: &str = if cfg!(target_arch = "wasm32") { "loaded" } else { "on disk" };
@@ -103,7 +105,7 @@ pub fn view_cards(
                 ),
             )
             .on_hover_text(
-                "Stands inside the Solar System (0.02 pc) in Realistic Night-Sky linear HDR mode (+2 EV) — press [K] to toggle constellations",
+                "Stands inside the Solar System (0.02 pc) in Realistic Night-Sky linear HDR mode (+3 EV) — press [K] to toggle constellations",
             )
             .clicked()
         {
@@ -356,13 +358,37 @@ pub fn view_cards(
                 "True linear photographic exposure (2^EV flux): +1 EV = 2× photons = +0.75 mag deeper. 0.0 EV ≈ dark-sky naked eye",
             );
             ui.add(
-                egui::Slider::new(&mut gaia3d.settings.night_glow_strength, 0.0..=2.2)
+                egui::Slider::new(&mut gaia3d.settings.night_glow_strength, 0.0..=MAX_GLOW_STRENGTH)
                     .text("Bright-Star Glow")
                     .fixed_decimals(2),
             )
             .on_hover_text(
-                "Light around very bright stars. Every star has the same glow in proportion to its brightness, but only bright ones have enough for it to show. 0.0 = bare dots",
+                "Light around very bright stars. Every star has the same glow in proportion to its brightness, but only bright ones have enough for it to show. The light is taken from the star itself, so its total stays right. 0.0 = bare dots",
             );
+            ui.add(
+                egui::Slider::new(
+                    &mut gaia3d.settings.night_glow_start,
+                    GLOW_STARTS.0..=GLOW_STARTS.1,
+                )
+                .text("Glow Starts At (pt)")
+                .fixed_decimals(2),
+            )
+            .on_hover_text(
+                "How far from the star its glow begins to fade. At 1.25, the glow is bright right next to the star, so brighter stars look larger. At 3.0, stars are small sharp dots in a faint haze",
+            );
+            ui.add(
+                egui::Slider::new(&mut gaia3d.settings.night_star_blur, STAR_BLURS.0..=STAR_BLURS.1)
+                    .text("Star Blur (pt)")
+                    .fixed_decimals(1),
+            )
+            .on_hover_text(
+                "Stars as large as on a coarser screen, with pixels of this many points. They look the same on every screen then. Rays and spikes stay as sharp as this screen can show them. 0.0 = the sharpest stars",
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut gaia3d.settings.night_star_colors, "Colored Glow").on_hover_text(
+                    "Show the color of a bright star all over its glow. Otherwise the dim parts are gray, as dim light is for the eye",
+                );
+            });
             let small_label = |text: &str| {
                 egui::RichText::new(text)
                     .size(10.0)
@@ -419,7 +445,7 @@ pub fn view_cards(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("👁 From Earth")
-                        .on_hover_text("Apply View from Earth preset (0.02 pc, +2 EV Night-Sky)")
+                        .on_hover_text("Apply View from Earth preset (0.02 pc, +3 EV Night-Sky)")
                         .clicked()
                     {
                         gaia3d.apply_preset_view_from_earth(now);
@@ -462,6 +488,12 @@ pub fn view_cards(
                 .on_hover_text("Download the stars that are visible from the camera, and keep them for next time");
         });
     });
+
+    // Only the night sky has this step.
+    if gaia3d.settings.realistic_photometry {
+        let exposure_ev = gaia3d.settings.exposure_ev;
+        tone_card(ui, &mut gaia3d.settings.night_tone, exposure_ev);
+    }
 
     // 3b. Missing Data Visualization Card
     let miss_enabled = gaia3d.settings.missing_viz_mode != MissingDataVizMode::Off;
@@ -673,12 +705,106 @@ pub fn dust_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     }
 }
 
+/// [`Tone`] in the text of a view: all its settings in their order.
+fn format_tone(t: &Tone) -> String {
+    let parts = [t.contrast, t.hard_whites, t.colored_whites, t.gray_dark, t.sky_glow, t.spill, t.spill_growth];
+    parts.map(|v| format!("{v:.2}")).join(":") + if t.dither { ":1" } else { ":0" }
+}
+
+fn parse_tone(text: &str) -> Option<Tone> {
+    let parts: Vec<f32> = text.split(':').map(|v| v.parse().ok()).collect::<Option<_>>()?;
+    let &[contrast, hard_whites, colored_whites, gray_dark, sky_glow, spill, spill_growth, dither] = parts.as_slice()
+    else {
+        return None;
+    };
+    Some(Tone {
+        contrast: contrast.clamp(CONTRASTS.0, CONTRASTS.1),
+        hard_whites: hard_whites.clamp(0.0, 1.0),
+        colored_whites: colored_whites.clamp(0.0, 1.0),
+        gray_dark: gray_dark.clamp(0.0, 1.0),
+        sky_glow: sky_glow.clamp(0.0, MAX_SKY_GLOW),
+        spill: spill.clamp(0.0, 1.0),
+        spill_growth: spill_growth.clamp(SPILL_GROWTHS.0, SPILL_GROWTHS.1),
+        dither: dither != 0.0,
+    })
+}
+
+/// The card for how light becomes shades of the screen in the night sky.
+fn tone_card(ui: &mut egui::Ui, tone: &mut Tone, exposure_ev: f32) {
+    let color = egui::Color32::from_rgb(200, 170, 255);
+    layer_card(ui, true, color, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("TONE MAPPING").strong().size(11.0).color(color))
+                .on_hover_text("How the light of the stars becomes shades of your screen. The light itself stays the same");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // From right to left.
+                for (preset, label, tip) in [
+                    (Tone::VIVID, "Vivid", "Bright stars grow into discs with a colored rim, so constellations stand out"),
+                    (Tone::CRISP, "Crisp", "Clear constellations: bright stars are crisp, and faint ones stay in the background"),
+                    (Tone::SOFT, "Soft", "As the eye does it: bright light is compressed smoothly, and dim light has little color"),
+                ] {
+                    let text = egui::RichText::new(label).size(10.0);
+                    ui.selectable_value(tone, preset, text).on_hover_text(tip);
+                }
+            });
+        });
+        tone_curve(ui, tone, exposure_ev, color);
+        let mut slider = |value: &mut f32, range: std::ops::RangeInclusive<f32>, label: &str, tip: &str| {
+            ui.add(egui::Slider::new(value, range).text(label).fixed_decimals(2)).on_hover_text(tip);
+        };
+        slider(&mut tone.contrast, CONTRASTS.0..=CONTRASTS.1, "Contrast", "Above 1, bright stars stand out more from faint ones. Below 1, faint ones come forward. With high contrast, sharp stars can flicker a little as they move. Star Blur helps against that");
+        slider(&mut tone.hard_whites, 0.0..=1.0, "Hard Whites", "How soon bright light is fully white. At 0, there is always a brighter shade left. At 1, everything as bright as the screen is white, so bright stars become discs with a clear edge");
+        slider(&mut tone.colored_whites, 0.0..=1.0, "Colored Whites", "Let the brightest stars keep their color in the middle, instead of turning white");
+        slider(&mut tone.gray_dark, 0.0..=1.0, "Gray Dark", "How much color dim light loses. At 1, as much as in the eye, which sees no color in the dark. At 0, faint stars are as colorful as bright ones");
+        slider(&mut tone.sky_glow, 0.0..=MAX_SKY_GLOW, "Sky Glow", "Brightness of the sky between the stars. At 0, it is black");
+        slider(&mut tone.spill, 0.0..=1.0, "Spill Over", "Light that is too bright for its pixel goes to the pixels around it. So the brightest stars become larger instead of all being equally white. Everything that the screen can show stays sharp");
+        slider(&mut tone.spill_growth, SPILL_GROWTHS.0..=SPILL_GROWTHS.1, "Spill Growth", "How much larger stars get with more light. At 1, nearly all of their light is shown, and the brightest ones are huge. At 0.5, a star with 16 times the light has 4 times the area");
+        ui.checkbox(&mut tone.dither, "Smooth Shades").on_hover_text(
+            "Hide the rings in dark glows, which come from the few dark shades that a screen has, with a very fine pattern",
+        );
+    });
+}
+
+/// Draw how bright the screen is for how much light, compared to [`Tone::SOFT`].
+fn tone_curve(ui: &mut egui::Ui, tone: &Tone, exposure_ev: f32, color: egui::Color32) {
+    // Powers of two of the light.
+    const LIGHTS: std::ops::RangeInclusive<f32> = -11.0..=7.0;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 84.0), egui::Sense::hover());
+    response.on_hover_text(
+        "Light from left to right, doubling at each step, and shade on the screen from bottom to top. The thin line is Soft. The marks are sharp stars of these magnitudes at this exposure",
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, egui::Color32::from_black_alpha(90));
+    let plot = rect.shrink2(egui::vec2(4.0, 6.0));
+    let place = |light: f32, shade: f32| {
+        egui::pos2(egui::remap(light, LIGHTS, plot.x_range()), egui::lerp(plot.bottom()..=plot.top(), shade))
+    };
+    let faint = egui::Color32::from_white_alpha(70);
+    for mag in [0, 2, 4, 6, 8, 10] {
+        let light = DOT_PEAK.log2() + exposure_ev - 0.4 * 10.0_f32.log2() * (mag as f32 - FLUX_ONE_MAG);
+        if LIGHTS.contains(&light) {
+            let line = [place(light, 0.0), place(light, 1.0)];
+            painter.line_segment(line, egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(18)));
+            let text = egui::FontId::proportional(9.0);
+            painter.text(line[1], egui::Align2::CENTER_TOP, mag.to_string(), text, faint);
+        }
+    }
+    let curve = |tone: &Tone, stroke: egui::Stroke| {
+        let steps = 0..=90;
+        let points = steps.map(|i| egui::lerp(LIGHTS, i as f32 / 90.0)).map(|x| place(x, tone.shade(x.exp2())));
+        painter.add(egui::Shape::line(points.collect(), stroke));
+    };
+    curve(&Tone::SOFT, egui::Stroke::new(1.0_f32, faint));
+    curve(tone, egui::Stroke::new(1.8_f32, color));
+}
+
 /// The current view as text, see [`apply_view`].
 pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec2, dpi: f32) -> String {
     let c = &gaia3d.camera;
     let s = &gaia3d.settings;
     format!(
-        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} res={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
+        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} gstart={:.2} blur={:.2} gcolor={} tone={} res={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
         c.target.x,
         c.target.y,
         c.target.z,
@@ -694,6 +820,10 @@ pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec
             glow => glow.config_key().to_string(),
         },
         s.night_glow_strength,
+        s.night_glow_start,
+        s.night_star_blur,
+        s.night_star_colors as u8,
+        format_tone(&s.night_tone),
         s.night_resolution,
         s.viz_mag_limit,
         if s.use_dist_cutoff { 1 } else { 0 },
@@ -755,6 +885,10 @@ pub fn apply_view(gaia3d: &mut Gaia3DState, cfg: &str) -> (bool, Option<bool>) {
                     }
                 }
                 "glare" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_glow_strength = val; },
+                "gstart" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_glow_start = val.clamp(GLOW_STARTS.0, GLOW_STARTS.1); },
+                "blur" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_star_blur = val.clamp(STAR_BLURS.0, STAR_BLURS.1); },
+                "gcolor" => gaia3d.settings.night_star_colors = b,
+                "tone" => if let Some(tone) = parse_tone(v) { gaia3d.settings.night_tone = tone; },
                 "res" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_resolution = val.clamp(0.25, 1.0); },
                 "mlim" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.viz_mag_limit = val; },
                 "slice" => gaia3d.settings.use_dist_cutoff = b,
@@ -1131,4 +1265,19 @@ pub fn layer_card(
         .inner_margin(7.0);
     frame.show(ui, add_contents);
     ui.add_space(4.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tone_survives_being_copied_with_a_view() {
+        let other = Tone { contrast: 1.25, colored_whites: 0.4, sky_glow: 3.5, spill: 0.35, ..Tone::CRISP };
+        for tone in [Tone::SOFT, Tone::CRISP, Tone::VIVID, other] {
+            assert_eq!(parse_tone(&format_tone(&tone)), Some(tone));
+        }
+        assert_eq!(parse_tone("9:-1:2:0:0:0:1:1").map(|t| (t.contrast, t.hard_whites)), Some((CONTRASTS.1, 0.0)));
+        assert_eq!(parse_tone("1:0:0"), None);
+    }
 }
