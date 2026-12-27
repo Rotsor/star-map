@@ -1,3 +1,7 @@
+[workspace]
+members = ["xtask"]
+exclude = ["prototypes"]
+
 [package]
 name = "roman-star-map"
 version = "0.1.0"
@@ -5,22 +9,47 @@ edition = "2021"
 description = "Vastly zoomable Star Map Explorer in Rust overlaying Nancy Grace Roman Space Telescope imagery on all-sky telescope surveys"
 
 [dependencies]
-eframe = "0.31"
 egui = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+bytemuck = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = "0.31"
 cdshealpix = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 rayon = "1.10"
-anyhow = "1"
 crossbeam-channel = "0.5"
-bytemuck = "1"
 # Reads the packed Gaia DR4 files. The same version as in prototypes/dr4-store.
 zstd = "0.14.6"
 # Reads the Gaia DR4 star store. The same version as in prototypes/dr4-store.
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 
+# The web version, see docs/web.md.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
+wgpu = { version = "24", default-features = false, features = ["webgpu", "wgsl"] }
+# Reads zstd too, but needs no C compiler.
+ruzstd = "0.9.1"
+console_error_panic_hook = "0.1"
+js-sys = "0.3"
+# The same version as in xtask/Cargo.toml.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Document", "Element", "Event", "EventTarget", "History", "HtmlCanvasElement", "HtmlElement", "Location",
+    "MessageEvent", "Navigator", "Window", "Worker",
+] }
+
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+# For `cargo xtask web`: slower to compile, but a smaller download.
+[profile.web]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

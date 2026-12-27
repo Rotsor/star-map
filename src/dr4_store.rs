@@ -14,15 +14,20 @@ use crate::gaia3d::{
     bp_rp_to_rgb, Star3D, ViewFrustum, DISTANCE_FROM_SPECTRUM, DISTANCE_GUESSED, LAYER_DR4,
     LAYER_DR4_NEARBY,
 };
-use crate::star_bricks::Aabb;
 use crate::wcs::Vec3;
 use anyhow::{ensure, Context, Result};
+
+desktop! {
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+}
+
+/// `(min, max)` of the coordinates along each axis, in parsecs.
+pub type Aabb = ((f64, f64), (f64, f64), (f64, f64));
 
 pub const NUM_DR4_TIERS: u8 = 11;
 /// Rows in ESA's table `gaiadr4.gaia_source`.
@@ -40,7 +45,7 @@ const MAX_STARS_TO_READ: u64 = 8 * MAX_STARS_PER_LEAF;
 /// Stars at least this bright are compared with the Hipparcos catalog, which fills in what Gaia lacks.
 const BRIGHT_G: f64 = 6.8;
 /// Like in the DR3 boxes, stars this close to the Sun fade out later in Data Viz mode.
-const NEARBY_PC: f64 = 1000.0 / 15.0;
+pub const NEARBY_PC: f64 = 1000.0 / 15.0;
 
 /// Which stars to show, by where their distance comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,7 +80,7 @@ impl Dr4Distances {
 
 /// 0 for a good parallax, 1 for `distance_gspphot`, 2 for a guess.
 #[inline]
-fn kind_of(quality: u8) -> usize {
+pub fn kind_of(quality: u8) -> usize {
     ((quality >> 6) as usize).clamp(1, NUM_DISTANCE_KINDS) - 1
 }
 
@@ -85,6 +90,32 @@ fn cell_size(tier: u8) -> f64 {
 
 pub fn is_valid_cell(key: u64) -> bool {
     Dr4Cube { first: key, level: 0 }.tier() < NUM_DR4_TIERS
+}
+
+/// Keys of the cells that may have a star with this magnitude, as stored, whose position is known to
+/// `tolerance` parsecs along each axis. Mostly it is one.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub fn cells_near(mag: u16, position: Vec3, tolerance: f64) -> Vec<u64> {
+    // Tiers go by a magnitude that was not rounded yet.
+    let tier = |m: u16| (((abs_mag(m) + 0.5) / 1.5).floor() + 1.0).clamp(0.0, (NUM_DR4_TIERS - 1) as f64) as u8;
+    let mut found = Vec::new();
+    for tier in tier(mag.saturating_sub(1))..=tier(mag.saturating_add(1)) {
+        let half = 1i64 << (AXIS_BITS - 1);
+        let at = |v: f64| ((v / cell_size(tier)).floor() as i64 + half).clamp(0, 2 * half - 1) as u64;
+        let along = |v: f64| at(v - tolerance)..=at(v + tolerance);
+        for x in along(position.x) {
+            for y in along(position.y) {
+                for z in along(position.z) {
+                    let spread = |v: u64, axis: u32| {
+                        (0..AXIS_BITS).fold(0, |k, b| k | (v >> b & 1) << (3 * b + axis))
+                    };
+                    let place = spread(x, 0) | spread(y, 1) | spread(z, 2);
+                    found.push((tier as u64) << (3 * AXIS_BITS) | place);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Every third bit of a Morton code.
@@ -101,7 +132,7 @@ pub struct Dr4Cube {
 }
 
 impl Dr4Cube {
-    fn whole_tier(tier: u8) -> Self {
+    pub fn whole_tier(tier: u8) -> Self {
         Self { first: (tier as u64) << (3 * AXIS_BITS), level: AXIS_BITS as u8 }
     }
 
@@ -113,7 +144,7 @@ impl Dr4Cube {
         self.first + ((1u64 << (3 * self.level)) - 1)
     }
 
-    fn children(self) -> impl Iterator<Item = Self> {
+    pub fn children(self) -> impl Iterator<Item = Self> {
         let level = self.level - 1;
         (0..8u64).map(move |i| Self { first: self.first + (i << (3 * level)), level })
     }
@@ -141,16 +172,16 @@ impl Dr4Cube {
 /// Number of stars and brightest absolute magnitude in a cube, for each choice of [`Dr4Distances`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Content {
-    stars: [u32; NUM_DISTANCE_KINDS],
+    pub stars: [u32; NUM_DISTANCE_KINDS],
     /// As stored: thousandths of a magnitude above -20.
-    brightest: [u16; NUM_DISTANCE_KINDS],
+    pub brightest: [u16; NUM_DISTANCE_KINDS],
 }
 
 impl Content {
-    const EMPTY: Self =
+    pub const EMPTY: Self =
         Self { stars: [0; NUM_DISTANCE_KINDS], brightest: [u16::MAX; NUM_DISTANCE_KINDS] };
 
-    fn add(&mut self, other: &Self) {
+    pub fn add(&mut self, other: &Self) {
         for i in 0..NUM_DISTANCE_KINDS {
             self.stars[i] += other.stars[i];
             self.brightest[i] = self.brightest[i].min(other.brightest[i]);
@@ -163,12 +194,12 @@ impl Content {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Node {
-    cube: Dr4Cube,
-    content: Content,
+pub struct Node {
+    pub cube: Dr4Cube,
+    pub content: Content,
     /// Where the children start in the list of nodes. There are none for a leaf.
-    children: u32,
-    num_children: u8,
+    pub children: u32,
+    pub num_children: u8,
 }
 
 /// A star as bright as those in the Hipparcos catalog.
@@ -219,11 +250,12 @@ impl Dr4Version {
 pub struct Dr4Index {
     pub version: Dr4Version,
     /// The first ones are the roots of the tiers that have stars.
-    nodes: Vec<Node>,
-    roots: u32,
+    pub nodes: Vec<Node>,
+    pub roots: u32,
     pub bright: Vec<BrightStar>,
 }
 
+desktop! {
 /// `path` can also be a URI of SQLite. `file:C:/stars.db?immutable=1` creates no temporary files next to a
 /// store that nobody writes to.
 fn open(path: &Path) -> Result<Connection> {
@@ -264,10 +296,11 @@ fn contents(db: &Connection) -> Result<Dr4Version> {
         })
     })?)
 }
+} // desktop!
 
 /// Position within a cell from a render record.
 #[inline]
-fn position(record: &[u8], origin: Vec3, size: f64) -> Vec3 {
+pub fn position(record: &[u8], origin: Vec3, size: f64) -> Vec3 {
     let bits = u64::from_le_bytes(record[..8].try_into().unwrap());
     let along = |axis: u32| {
         let step = bits >> (POS_BITS * axis) & ((1 << POS_BITS) - 1);
@@ -287,6 +320,7 @@ fn stored_mag(record: &[u8]) -> u16 {
 }
 
 /// Stars of a cube in the SQLite store with the chosen kinds of distances, up to file `last_batch`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_cube(
     path: &Path,
     cube: Dr4Cube,
@@ -323,12 +357,17 @@ pub fn load_cube(
     })
 }
 
+/// `BP - RP` from a render record.
+pub fn bp_rp(stored: u8) -> f32 {
+    // 0 means that the color is unknown. The average star is shown like in the DR3 map.
+    if stored == 0 { 0.82 } else { (stored as f32 + 0.5) / 36.0 - 1.0 }
+}
+
 pub fn star(render: &[u8], detail: &[u8], origin: Vec3, size: f64) -> Star3D {
     let p = position(render, origin, size);
     let distance = p.norm();
     let number = |i: usize| u16::from_le_bytes([detail[i], detail[i + 1]]);
-    // 0 means that the color is unknown. The average star is shown like in the DR3 map.
-    let bp_rp = if render[10] == 0 { 0.82 } else { (render[10] as f32 + 0.5) / 36.0 - 1.0 };
+    let bp_rp = bp_rp(render[10]);
     Star3D {
         catalog_id: u64::from_le_bytes(detail[..8].try_into().unwrap()),
         x: p.x as f32,
@@ -349,6 +388,7 @@ pub fn star(render: &[u8], detail: &[u8], origin: Vec3, size: f64) -> Star3D {
 }
 
 impl Dr4Index {
+    #[cfg(not(target_arch = "wasm32"))]
     /// Read the index of a SQLite store from `file`, or make it if there is none or files were added since.
     /// `progress` counts the stars looked at.
     pub fn open_sqlite(store: &Path, file: &Path, progress: &AtomicU64) -> Result<Self> {
@@ -370,12 +410,14 @@ impl Dr4Index {
         Ok(index)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// The index in `file`, if it was made from this version.
     pub fn read(file: &Path, version: Dr4Version) -> Option<Self> {
         let index = Self::from_bytes(&std::fs::read(file).ok()?).ok()?;
         (index.version == version).then_some(index)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self, file: &Path) -> Result<()> {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
@@ -479,6 +521,14 @@ impl Dr4Index {
             bright
         };
         self.nodes == other.nodes && self.roots == other.roots && sorted(self) == sorted(other)
+    }
+
+    /// Calls `found` with all leaves that have stars, and the absolute magnitude of the brightest one.
+    pub fn each_cube(&self, distances: Dr4Distances, mut found: impl FnMut(Dr4Cube, f64)) {
+        let i = distances as usize;
+        for n in self.nodes.iter().filter(|n| n.num_children == 0 && n.content.stars[i] > 0) {
+            found(n.cube, abs_mag(n.content.brightest[i]));
+        }
     }
 
     pub fn num_leaves(&self) -> usize {
@@ -657,6 +707,7 @@ fn grow(nodes: &mut Vec<Node>, at: usize, cells: &[(u64, Content)]) {
 
 /// Threads to look at every star with. They are not those shared by the whole program, because drawing uses
 /// them and would have to wait. Half of the processor is left for that.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn scan_threads() -> Result<rayon::ThreadPool> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().div_ceil(2));
     Ok(rayon::ThreadPoolBuilder::new().num_threads(threads).build()?)
@@ -717,6 +768,9 @@ pub fn push_cell(cells: &mut Cells, (key, content): (u64, Content)) {
     }
 }
 
+pub type Cells = Vec<(u64, Content)>;
+
+desktop! {
 /// Reads all render records of a SQLite store once, on all threads.
 struct Scan<'a> {
     store: &'a Path,
@@ -724,8 +778,6 @@ struct Scan<'a> {
     record: usize,
     progress: &'a AtomicU64,
 }
-
-pub type Cells = Vec<(u64, Content)>;
 
 impl Scan<'_> {
     /// All cells of a cube in order, and the stars in them that are bright as seen from Earth.
@@ -774,6 +826,7 @@ impl Scan<'_> {
         })
     }
 }
+} // desktop!
 
 /// Render and detail records by cell and imported file.
 #[cfg(test)]

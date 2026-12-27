@@ -9,13 +9,14 @@
 //!    the dot that only very bright stars show it. It starts wide enough not to look like blur.
 //! 4. All light adds up linearly, and only the sum is compressed to what a screen can show.
 //!
-//! [`render`] does this on the CPU. [`crate::night_gpu`] does the same on the GPU, and every change here
-//! has to be made there too.
+//! [`render`] does this on the CPU. [`crate::night_gpu`] does the same on the GPU, and `src/web/draw.wgsl` in a
+//! browser. Every change here has to be made in both.
 //!
 //! Light is measured per square *point*, so a star looks equally bright at every render resolution.
 
 use crate::eye_pattern::EyePattern;
 use crate::gaia3d::Gaia3DSettings;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -35,7 +36,7 @@ pub const DOT_KERNEL: usize = 2 * DOT_REACH + 1;
 pub const SUBPIXELS: usize = 64;
 
 pub const MAX_HALO_POINTS: f32 = 200.0;
-const MAX_SPIKE_POINTS: f32 = 600.0;
+pub const MAX_SPIKE_POINTS: f32 = 600.0;
 pub const SPIKE_SIGMA_PX: f32 = 0.6;
 /// Spikes are drawn up to this far from their line.
 pub const SPIKE_HALF_WIDTH_PX: f32 = 3.0 * SPIKE_SIGMA_PX;
@@ -137,11 +138,11 @@ pub struct PointLight {
 /// linear color at the center.
 pub type GlowQuad = [f32; 9];
 
-struct SpikeLine {
-    cos: f32,
-    sin: f32,
+pub struct SpikeLine {
+    pub cos: f32,
+    pub sin: f32,
     /// Pixel value at the center for a flux of 1.
-    peak: f32,
+    pub peak: f32,
 }
 
 /// Everything about drawing a star that is the same for all of them.
@@ -152,14 +153,14 @@ pub struct Optics {
     /// Largest entry of `dot` at each distance from the central pixel.
     pub dot_max: [f32; DOT_REACH + 1],
     /// Pixel value at the center of the halo for a flux of 1.
-    halo_peak: f32,
+    pub halo_peak: f32,
     pub halo_scale_px: f32,
     /// How the light of the halo is spread around the star, if not evenly.
     pub eye: Option<Arc<EyePattern>>,
     /// The most that `eye` adds to the light anywhere, and at the brightest place of the halo.
-    eye_max: f32,
-    eye_brightest: f32,
-    spike_lines: Vec<SpikeLine>,
+    pub eye_max: f32,
+    pub eye_brightest: f32,
+    pub spike_lines: Vec<SpikeLine>,
     pub spike_scale_px: f32,
 }
 
@@ -412,6 +413,7 @@ impl Band<'_> {
 }
 
 /// Draw `stars` into an image of `width` x `height` pixels.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn render(
     stars: &[PointLight],
     [width, height]: [usize; 2],

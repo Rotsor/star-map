@@ -1,0 +1,12 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2021"
+description = "Builds the web version of the star map, see docs/web.md"
+publish = false
+
+[dependencies]
+anyhow = "1"
+flate2 = "1"
+# The same version as in the package itself.
+wasm-bindgen-cli-support = "=0.2.130"

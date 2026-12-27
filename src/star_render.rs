@@ -9,7 +9,7 @@
 
 use crate::gaia3d::{
     transverse_jitter_offset, ErrorBarMode, Gaia3DFrameStats, Gaia3DSettings, Gaia3DState, Star3D,
-    View3D, NEARBY_EXTRA_MAG,
+    View3D, NEARBY_EXTRA_MAG, SPRITE_PAD,
 };
 use crate::night_gpu::NightImage;
 use crate::night_sky::{self, exposed_flux, unit_luminance_color, GlowQuad, Optics, PointLight};
@@ -25,8 +25,6 @@ use std::time::{Duration, Instant};
 /// Stars per parallel batch.
 const BATCH: usize = 8_192;
 const MAX_ERROR_BARS: usize = 9_000;
-/// Data Viz stars centered up to this many points outside the viewport are drawn, as they can reach in.
-pub const SPRITE_PAD: f32 = 28.0;
 /// Stars from this [`SpriteLook::lum`] on are drawn on top of all others.
 pub const BRIGHT_LUM: f32 = 5.2;
 

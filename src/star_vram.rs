@@ -11,12 +11,12 @@
 //!
 //! If anything fails, [`StarVram::failure`] says why and the caller goes back to the CPU path.
 
-use crate::gaia3d::Star3D;
+use crate::gaia3d::{Star3D, SPRITE_PAD};
 use crate::night_gpu::{NightGpu, NightImage, MAX_DOT_PX};
 use crate::night_sky::{GlowQuad, Optics, DOT_REACH};
 use crate::star_bricks::StarBrick;
 use crate::star_gpu::FRAGMENT_SHADER;
-use crate::star_render::{Jitter, StarScene, VisibleBrick, BRIGHT_LUM, SPRITE_PAD};
+use crate::star_render::{Jitter, StarScene, VisibleBrick, BRIGHT_LUM};
 use anyhow::{anyhow, Result};
 use eframe::egui_glow::CallbackFn;
 use eframe::glow::{self, HasContext as _};

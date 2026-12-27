@@ -1,0 +1,931 @@
+//! The stars in video memory, and drawing them with WebGPU.
+//!
+//! The CPU never sees the stars of a frame. It writes a list of bricks that may have visible ones, and
+//! `cull.wgsl` makes the list of stars to draw from them. That list stays as it is until the camera, the
+//! settings or the loaded stars change, so egui can repaint its panels without any work for the stars.
+
+use super::decode::GPU_STAR;
+use crate::eye_pattern::{self, EyePattern};
+use crate::gaia3d::star_sprite_image;
+use crate::night_sky::{
+    Optics, DOT_KERNEL, DOT_REACH, FULL_COLOR_LUM, SKY, SPIKE_HALF_WIDTH_PX, SPIKE_SIGMA_PX, SUBPIXELS,
+};
+use bytemuck::{Pod, Zeroable};
+use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, RenderState};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use wgpu::util::DeviceExt as _;
+
+/// Stars in one chunk, `CHUNK` in `stars.wgsl`.
+const CHUNK: u32 = 256;
+/// Bytes of `Chunk` and `Group`.
+const CHUNK_BYTES: u64 = 96;
+const GROUP_BYTES: u64 = 16;
+/// Largest number of stars to draw at first. It grows as soon as a frame has more.
+const FIRST_REFS: u64 = 1 << 19;
+const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Buffers for results on their way back to the CPU.
+const MAX_READBACKS: usize = 3;
+
+pub const MODE_SPRITES: u32 = 0;
+pub const MODE_NIGHT: u32 = 1;
+pub const MODE_COUNT: u32 = 2;
+
+/// `Frame` in `stars.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct Frame {
+    pub right: [f32; 3],
+    pub focal_px: f32,
+    pub up: [f32; 3],
+    pub px_per_point: f32,
+    pub forward: [f32; 3],
+    /// Filled in by [`StarGpu`], like the number of bricks.
+    pub num_chunks: u32,
+    pub center_px: [f32; 2],
+    pub target_px: [f32; 2],
+    pub bounds: [f32; 4],
+    pub glow_bounds: [f32; 4],
+    pub focus: [f32; 4],
+    pub dist_range: [f32; 2],
+    pub max_plx_rel_err_pct: f32,
+    pub max_kind: u32,
+    pub jitter_scale: f32,
+    pub jitter_seed: u32,
+    pub num_shells: u32,
+    pub mode: u32,
+    pub pointer_px: [f32; 2],
+    pub num_bricks: u32,
+    pub bar_sigma: f32,
+    pub mag_limit: f32,
+    pub brightness: f32,
+    pub star_size: f32,
+    pub bright_lum: f32,
+    pub faintest_mag: f32,
+    pub flux_one_mag: f32,
+    pub exposure_ev: f32,
+    pub invisible: f32,
+    pub glow_mag: f32,
+    pub halo_peak: f32,
+    pub halo_scale_px: f32,
+    pub max_halo_px: f32,
+    pub eye_max: f32,
+    pub eye_brightest: f32,
+    pub spike_scale_px: f32,
+    pub max_spike_px: f32,
+    pub num_spikes: u32,
+    pub has_eye: u32,
+    pub unused: [u32; 2],
+    pub spikes: [[f32; 4]; 4],
+    pub dot_max: [f32; 8],
+}
+
+/// `Brick` in `stars.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct GpuBrick {
+    pub from_eye: [f32; 3],
+    pub step: f32,
+    pub from_sun: [f32; 3],
+    pub err_step: f32,
+    pub first_star: u32,
+    pub num_stars: u32,
+    /// Filled in by [`StarGpu`].
+    pub first_chunk: u32,
+    pub flags: u32,
+}
+
+pub const FADES_LATE: u32 = 1;
+pub const IS_CUBE: u32 = 2;
+pub const HAS_ERRORS: u32 = 4;
+
+/// `Result` in `cull.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+struct CullResult {
+    draws: [[u32; 4]; 3],
+    counts: [u32; 2],
+    best: u32,
+    best_brick: u32,
+    best_star: [u32; 4],
+    best_offset: [f32; 4],
+}
+
+const DRAW_0: u64 = 0;
+const DRAW_1: u64 = 16;
+const DRAW_BARS: u64 = 32;
+
+/// The star closest to the pointer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Picked {
+    /// Place in the list of bricks of that frame.
+    pub brick: usize,
+    pub star: [u32; 4],
+    /// Displacement by the jitter experiment.
+    pub offset: [f32; 3],
+}
+
+/// What the graphics card found in a frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Found {
+    /// The number passed to [`StarGpu::draw`].
+    pub frame: u64,
+    pub counts: [usize; 2],
+    pub picked: Option<Picked>,
+}
+
+/// Free parts of the star buffer as `start -> length`. Neighboring parts are always merged.
+#[derive(Default)]
+struct FreeSpans(BTreeMap<u32, u32>);
+
+impl FreeSpans {
+    fn take(&mut self, len: u32) -> Option<u32> {
+        let (&start, &available) = self.0.iter().find(|(_, &available)| available >= len)?;
+        self.0.remove(&start);
+        if available > len {
+            self.0.insert(start + len, available - len);
+        }
+        Some(start)
+    }
+
+    fn give_back(&mut self, mut start: u32, mut len: u32) {
+        if let Some(next_len) = self.0.remove(&(start + len)) {
+            len += next_len;
+        }
+        if let Some((&prev, &prev_len)) = self.0.range(..start).next_back() {
+            if prev + prev_len == start {
+                start = prev;
+                len += prev_len;
+            }
+        }
+        self.0.insert(start, len);
+    }
+}
+
+/// Buffers for one run of the shaders in `cull.wgsl`, and their size in chunks, bricks and references.
+struct Scratch {
+    frame: wgpu::Buffer,
+    bricks: wgpu::Buffer,
+    result: wgpu::Buffer,
+}
+
+impl Scratch {
+    fn new(device: &wgpu::Device) -> Self {
+        use wgpu::BufferUsages as U;
+        let buffer = |size, usage| make_buffer(device, size, usage);
+        Self {
+            frame: buffer(std::mem::size_of::<Frame>() as u64, U::UNIFORM | U::COPY_DST),
+            bricks: buffer(1 << 16, U::STORAGE | U::COPY_DST),
+            result: buffer(std::mem::size_of::<CullResult>() as u64, U::STORAGE | U::INDIRECT | U::COPY_SRC),
+        }
+    }
+}
+
+fn make_buffer(device: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    let descriptor = wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false };
+    device.create_buffer(&descriptor)
+}
+
+/// Results on their way back from the graphics card.
+#[derive(Default)]
+struct Readbacks {
+    free: Vec<wgpu::Buffer>,
+    made: usize,
+    /// A result was not fetched because all buffers were in use.
+    skipped: bool,
+    arrived: Vec<(u32, Found)>,
+}
+
+/// Everything that a painting callback needs. It is made anew only when some of it changes.
+struct Painter {
+    sprites: [wgpu::RenderPipeline; 2],
+    bars: wgpu::RenderPipeline,
+    show: wgpu::RenderPipeline,
+    stars_group: wgpu::BindGroup,
+    textures_group: wgpu::BindGroup,
+    result: wgpu::Buffer,
+    show_group: Option<wgpu::BindGroup>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Layer {
+    Sprites,
+    ErrorBars,
+    NightSky,
+}
+
+thread_local! {
+    /// What [`PaintStars`] paints with. egui only takes callbacks that could move between threads, which
+    /// buffers in a browser cannot.
+    static PAINTER: RefCell<Option<Rc<Painter>>> = const { RefCell::new(None) };
+}
+
+struct PaintStars(Layer);
+
+impl CallbackTrait for PaintStars {
+    fn paint(
+        &self,
+        info: egui::PaintCallbackInfo,
+        pass: &mut wgpu::RenderPass<'static>,
+        _: &CallbackResources,
+    ) {
+        let Some(painter) = PAINTER.with_borrow(Clone::clone) else { return };
+        // Shaders compute positions on the whole screen.
+        let [width, height] = info.screen_size_px;
+        pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+        if self.0 == Layer::NightSky {
+            if let Some(group) = &painter.show_group {
+                pass.set_pipeline(&painter.show);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            return;
+        }
+        pass.set_bind_group(0, &painter.stars_group, &[]);
+        pass.set_bind_group(1, &painter.textures_group, &[]);
+        if self.0 == Layer::ErrorBars {
+            pass.set_pipeline(&painter.bars);
+            pass.draw_indirect(&painter.result, DRAW_BARS);
+            return;
+        }
+        for (pipeline, arguments) in painter.sprites.iter().zip([DRAW_0, DRAW_1]) {
+            pass.set_pipeline(pipeline);
+            pass.draw_indirect(&painter.result, arguments);
+        }
+    }
+}
+
+/// The image that light is added up in.
+struct Light {
+    size: [u32; 2],
+    view: wgpu::TextureView,
+}
+
+/// How the image of the night sky is shown. `Show` in `show.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+struct Show {
+    origin_px: [f32; 2],
+    scale: f32,
+    filtered: u32,
+    sky: [f32; 3],
+    full_color_lum: f32,
+}
+
+/// Where the image of the night sky is on screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NightImage {
+    /// Top left corner in pixels of the screen.
+    pub origin_px: [f32; 2],
+    /// Width and height in pixels of the image.
+    pub size: [u32; 2],
+    /// Image pixels per screen pixel.
+    pub scale: f32,
+}
+
+pub struct StarGpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    ctx: egui::Context,
+
+    stars: wgpu::Buffer,
+    /// Stars that fit now, and at most.
+    capacity: u32,
+    max_stars: u32,
+    free: FreeSpans,
+
+    palette: wgpu::Buffer,
+    chunks: wgpu::Buffer,
+    groups: wgpu::Buffer,
+    refs: wgpu::Buffer,
+    drawing: Scratch,
+    counting: Scratch,
+
+    cull_layout: wgpu::BindGroupLayout,
+    /// `cull`, `scan_chunks`, `scan_groups` and `emit`.
+    cull: [wgpu::ComputePipeline; 4],
+    stars_layout: wgpu::BindGroupLayout,
+    textures_layout: wgpu::BindGroupLayout,
+    show_layout: wgpu::BindGroupLayout,
+    dots: wgpu::RenderPipeline,
+    glows: wgpu::RenderPipeline,
+    sprites: [wgpu::RenderPipeline; 2],
+    bars: wgpu::RenderPipeline,
+    show: wgpu::RenderPipeline,
+
+    sprite_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    dot_view: wgpu::TextureView,
+    /// The seed of the pattern in it.
+    eye: Option<u32>,
+    eye_view: wgpu::TextureView,
+    light: Option<Light>,
+    show_uniform: wgpu::Buffer,
+    shown: Option<Show>,
+
+    painter: Option<Rc<Painter>>,
+    /// What the last frame was drawn from, so that the same is not drawn again.
+    last: Option<(Frame, Vec<GpuBrick>)>,
+    readbacks: Arc<Mutex<Readbacks>>,
+    /// Frames drawn so far, and those where only the pointer had moved.
+    pub frames: [u64; 2],
+}
+
+/// What this page needs of the graphics card, as far as it has it.
+pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+    let offered = adapter.limits();
+    let mut limits = wgpu::Limits::default();
+    // The default of 128 MB is only enough for 8 million stars.
+    let bytes = (MAX_STARS as u64 * GPU_STAR as u64) as u32;
+    limits.max_storage_buffer_binding_size = offered.max_storage_buffer_binding_size.min(bytes);
+    limits.max_buffer_size = offered.max_buffer_size.min(bytes as u64).max(limits.max_buffer_size);
+    limits.max_texture_dimension_2d = offered.max_texture_dimension_2d.min(16_384);
+    wgpu::DeviceDescriptor {
+        label: Some("star map"),
+        required_features: wgpu::Features::empty(),
+        required_limits: limits,
+        memory_hints: wgpu::MemoryHints::default(),
+    }
+}
+
+/// 384 MB, twice as many as the desktop app keeps in memory.
+const MAX_STARS: u32 = 24_000_000;
+
+fn table_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: usize,
+    rows: &[f32],
+) -> wgpu::TextureView {
+    let size = wgpu::Extent3d {
+        width: width as u32,
+        height: (rows.len() / width) as u32,
+        depth_or_array_layers: 1,
+    };
+    let descriptor = wgpu::TextureDescriptor {
+        label: None,
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    };
+    let data = bytemuck::cast_slice(rows);
+    let texture = device.create_texture_with_data(queue, &descriptor, Default::default(), data);
+    texture.create_view(&Default::default())
+}
+
+impl StarGpu {
+    /// `max_stars` can only lower the limit that the graphics card sets. `palette` has the color for each
+    /// code of `BP - RP`.
+    pub fn new(state: &RenderState, ctx: egui::Context, max_stars: u32, palette: &[[u8; 4]; 256]) -> Self {
+        let (device, queue) = (state.device.clone(), state.queue.clone());
+        let limits = device.limits();
+        let fits = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+        let max_stars = max_stars.min(MAX_STARS).min((fits / GPU_STAR as u64) as u32);
+        use wgpu::{BufferUsages as U, ShaderStages as S};
+
+        let shared = include_str!("stars.wgsl");
+        let shader = |source: String| {
+            let source = wgpu::ShaderSource::Wgsl(source.into());
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source })
+        };
+        let constants = format!(
+            "const DOT_REACH = {DOT_REACH}u;\nconst SUBPIXELS = {SUBPIXELS};\n\
+             const SPIKE_HALF_WIDTH = {SPIKE_HALF_WIDTH_PX:?};\nconst SPIKE_SIGMA = {SPIKE_SIGMA_PX:?};\n\
+             const EYE_ANGLES = {};\nconst EYE_RADII = {};\nconst EYE_ROW_SCALE = {:?};\n\
+             const EYE_ROW_STEP = {:?};\n",
+            eye_pattern::ANGLES,
+            eye_pattern::RADII,
+            eye_pattern::ROW_SCALE,
+            eye_pattern::row_step(),
+        );
+        let cull_shader = shader([shared, include_str!("cull.wgsl")].concat());
+        let draw_shader = shader([&constants, shared, include_str!("draw.wgsl")].concat());
+        let show_shader = shader(include_str!("show.wgsl").to_string());
+
+        let layout = |entries: &[wgpu::BindGroupLayoutEntry]| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries })
+        };
+        let buffer = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let uniform = wgpu::BufferBindingType::Uniform;
+        let storage = |read_only| wgpu::BufferBindingType::Storage { read_only };
+        let texture = |binding, filterable| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: S::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let cull_layout = layout(&[
+            buffer(0, S::COMPUTE, uniform),
+            buffer(1, S::COMPUTE, uniform),
+            buffer(2, S::COMPUTE, storage(true)),
+            buffer(3, S::COMPUTE, storage(true)),
+            buffer(4, S::COMPUTE, storage(false)),
+            buffer(5, S::COMPUTE, storage(false)),
+            buffer(6, S::COMPUTE, storage(false)),
+            buffer(7, S::COMPUTE, storage(false)),
+        ]);
+        let stars_layout = layout(&[
+            buffer(0, S::VERTEX_FRAGMENT, uniform),
+            buffer(1, S::VERTEX, uniform),
+            buffer(2, S::VERTEX, storage(true)),
+            buffer(3, S::VERTEX, storage(true)),
+            buffer(4, S::VERTEX, storage(true)),
+            buffer(6, S::VERTEX, storage(true)),
+            buffer(7, S::VERTEX, storage(true)),
+        ]);
+        let textures_layout = layout(&[
+            texture(0, true),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: S::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            texture(2, false),
+            texture(3, false),
+        ]);
+        let show_layout = layout(&[buffer(0, S::FRAGMENT, uniform), texture(1, false)]);
+
+        let pipeline_layout = |bind_group_layouts: &[&wgpu::BindGroupLayout]| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts,
+                push_constant_ranges: &[],
+            })
+        };
+        let compute_layout = pipeline_layout(&[&cull_layout]);
+        let cull = ["cull", "scan_chunks", "scan_groups", "emit"].map(|name| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&compute_layout),
+                module: &cull_shader,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+        let add = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let add = wgpu::BlendState { color: add, alpha: add };
+        let over = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        let render = |module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, [vertex, fragment]: [&str; 2], format, blend, topology| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(vertex),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some(vertex),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState { topology, ..Default::default() },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(fragment),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let draw_layout = pipeline_layout(&[&stars_layout, &textures_layout]);
+        let (strip, list) = (wgpu::PrimitiveTopology::TriangleStrip, wgpu::PrimitiveTopology::TriangleList);
+        let screen = state.target_format;
+        let stars_with = |names, format, blend, topology| {
+            render(&draw_shader, &draw_layout, names, format, Some(blend), topology)
+        };
+        let dots = stars_with(["star_dot", "dot_fragment"], LIGHT_FORMAT, add, strip);
+        let glows = stars_with(["glow", "glow_fragment"], LIGHT_FORMAT, add, list);
+        let sprites = ["dim_sprite", "bright_sprite"]
+            .map(|vertex| stars_with([vertex, "sprite_fragment"], screen, over, strip));
+        let bars = stars_with(["bar", "bar_fragment"], screen, over, strip);
+        let names = ["everywhere", "show_fragment"];
+        let show = render(&show_shader, &pipeline_layout(&[&show_layout]), names, screen, None, list);
+
+        let image = star_sprite_image();
+        let sprite = device.create_texture_with_data(
+            &queue,
+            &wgpu::TextureDescriptor {
+                label: Some("star sprite"),
+                size: wgpu::Extent3d {
+                    width: image.size[0] as u32,
+                    height: image.size[1] as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            Default::default(),
+            bytemuck::cast_slice(&image.pixels),
+        );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let dot = &Optics::new(crate::night_sky::StarGlow::Round, 0, 1.0, 1.0).dot;
+        let dot_view = table_texture(&device, &queue, DOT_KERNEL, bytemuck::cast_slice(dot));
+        let eye_view = table_texture(&device, &queue, 1, &[1.0]);
+
+        let capacity = (1u32 << 20).min(max_stars);
+        let palette = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("star colors"),
+            contents: bytemuck::cast_slice(palette),
+            usage: U::UNIFORM,
+        });
+        Self {
+            stars: make_buffer(&device, capacity as u64 * GPU_STAR as u64, U::STORAGE | U::COPY_DST | U::COPY_SRC),
+            capacity,
+            max_stars,
+            free: FreeSpans(BTreeMap::from([(0, capacity)])),
+            palette,
+            chunks: make_buffer(&device, 1024 * CHUNK_BYTES, U::STORAGE),
+            groups: make_buffer(&device, 256 * GROUP_BYTES, U::STORAGE),
+            refs: make_buffer(&device, 4 * FIRST_REFS, U::STORAGE),
+            drawing: Scratch::new(&device),
+            counting: Scratch::new(&device),
+            show_uniform: make_buffer(&device, std::mem::size_of::<Show>() as u64, U::UNIFORM | U::COPY_DST),
+            device,
+            queue,
+            ctx,
+            cull_layout,
+            cull,
+            stars_layout,
+            textures_layout,
+            show_layout,
+            dots,
+            glows,
+            sprites,
+            bars,
+            show,
+            sprite_view: sprite.create_view(&Default::default()),
+            sampler,
+            dot_view,
+            eye: None,
+            eye_view,
+            light: None,
+            shown: None,
+            painter: None,
+            last: None,
+            readbacks: Arc::default(),
+            frames: [0; 2],
+        }
+    }
+
+    pub fn max_stars(&self) -> usize {
+        self.max_stars as usize
+    }
+
+    /// Video memory for stars in bytes.
+    pub fn star_bytes(&self) -> u64 {
+        self.capacity as u64 * GPU_STAR as u64
+    }
+
+    /// Put stars into video memory. Returns where they are, or `None` if there is no room.
+    pub fn upload(&mut self, data: &[u8]) -> Option<u32> {
+        let len = (data.len() / GPU_STAR) as u32;
+        if len == 0 {
+            return Some(0);
+        }
+        let start = loop {
+            match self.free.take(len) {
+                Some(start) => break start,
+                None if self.capacity == self.max_stars => return None,
+                None => self.grow(len),
+            }
+        };
+        self.queue.write_buffer(&self.stars, start as u64 * GPU_STAR as u64, data);
+        self.last = None;
+        Some(start)
+    }
+
+    fn grow(&mut self, by: u32) {
+        let capacity = self.capacity.saturating_mul(2).max(self.capacity + by).min(self.max_stars);
+        let larger = make_buffer(&self.device, capacity as u64 * GPU_STAR as u64, self.stars.usage());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&self.stars, 0, &larger, 0, self.star_bytes());
+        self.queue.submit([encoder.finish()]);
+        self.free.give_back(self.capacity, capacity - self.capacity);
+        (self.stars, self.capacity) = (larger, capacity);
+        self.painter = None;
+    }
+
+    pub fn release(&mut self, start: u32, stars: usize) {
+        if stars > 0 {
+            self.free.give_back(start, stars as u32);
+        }
+        self.last = None;
+    }
+
+    /// Everything that arrived since the last call: results of [`Self::draw`] and [`Self::count`].
+    pub fn found(&mut self) -> Vec<(u32, Found)> {
+        let mut readbacks = self.readbacks.lock().unwrap();
+        for (mode, found) in &readbacks.arrived {
+            // Too many stars for the list. The next frame gets a longer one.
+            let wanted = 4 * found.counts.iter().sum::<usize>() as u64;
+            if *mode != MODE_COUNT && wanted > self.refs.size() {
+                let fits = self.device.limits().max_storage_buffer_binding_size as u64;
+                let size = (wanted + wanted / 2).next_multiple_of(4096).min(fits);
+                if size > self.refs.size() {
+                    self.refs = make_buffer(&self.device, size, wgpu::BufferUsages::STORAGE);
+                    (self.painter, self.last) = (None, None);
+                }
+            }
+        }
+        if std::mem::take(&mut readbacks.skipped) {
+            self.last = None;
+        }
+        std::mem::take(&mut readbacks.arrived)
+    }
+
+    /// Record the shaders that choose stars, for the bricks in this frame. `makes_list` is false if only
+    /// their numbers or the star under the pointer matter.
+    fn choose(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &mut Frame,
+        bricks: &mut [GpuBrick],
+        makes_list: bool,
+    ) {
+        let mut chunks = 0;
+        for brick in bricks.iter_mut() {
+            brick.first_chunk = chunks;
+            chunks += brick.num_stars.div_ceil(CHUNK);
+        }
+        (frame.num_chunks, frame.num_bricks) = (chunks, bricks.len() as u32);
+        let counting = frame.mode == MODE_COUNT;
+        let bricks: &[u8] = bytemuck::cast_slice(bricks);
+        let groups = chunks.div_ceil(256);
+        let mut ensure = |buffer: &mut wgpu::Buffer, bytes: u64| {
+            if buffer.size() < bytes {
+                *buffer = make_buffer(&self.device, bytes.next_power_of_two(), buffer.usage());
+                self.painter = None;
+            }
+        };
+        ensure(&mut self.chunks, chunks as u64 * CHUNK_BYTES);
+        ensure(&mut self.groups, groups as u64 * GROUP_BYTES);
+        let scratch = if counting { &mut self.counting } else { &mut self.drawing };
+        ensure(&mut scratch.bricks, bricks.len() as u64);
+        self.queue.write_buffer(&scratch.frame, 0, bytemuck::bytes_of(frame));
+        self.queue.write_buffer(&scratch.bricks, 0, bricks);
+        let buffers = [
+            &scratch.frame, &self.palette, &self.stars, &scratch.bricks, &self.chunks, &self.groups,
+            &self.refs, &scratch.result,
+        ];
+        let entries: Vec<wgpu::BindGroupEntry> = (0..)
+            .zip(buffers)
+            .map(|(binding, b)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() })
+            .collect();
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.cull_layout,
+            entries: &entries,
+        });
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_bind_group(0, &group, &[]);
+        let sizes = [(256.min(chunks), groups), (groups, 1), (1, 1), (256.min(chunks), groups)];
+        let steps = if makes_list { 4 } else { 3 };
+        for (pipeline, (x, y)) in self.cull.iter().zip(sizes).take(steps) {
+            // Without chunks, the third one still has to say that there are no stars.
+            if x * y > 0 {
+                pass.set_pipeline(pipeline);
+                pass.dispatch_workgroups(x, y, 1);
+            }
+        }
+    }
+
+    /// Record a copy of the result for the CPU. Returns the buffer it goes to.
+    fn fetch(&self, encoder: &mut wgpu::CommandEncoder, mode: u32) -> Option<wgpu::Buffer> {
+        let size = std::mem::size_of::<CullResult>() as u64;
+        let mut readbacks = self.readbacks.lock().unwrap();
+        let buffer = readbacks.free.pop().or_else(|| {
+            let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+            let more = readbacks.made < MAX_READBACKS;
+            readbacks.made += more as usize;
+            more.then(|| make_buffer(&self.device, size, usage))
+        });
+        let Some(buffer) = buffer else {
+            readbacks.skipped = true;
+            return None;
+        };
+        let from = if mode == MODE_COUNT { &self.counting.result } else { &self.drawing.result };
+        encoder.copy_buffer_to_buffer(from, 0, &buffer, 0, size);
+        Some(buffer)
+    }
+
+    /// Read a buffer from [`Self::fetch`] once the graphics card has filled it.
+    fn wait_for(&self, buffer: Option<wgpu::Buffer>, mode: u32, frame: u64) {
+        let Some(buffer) = buffer else { return };
+        let (readbacks, ctx, mapped) = (self.readbacks.clone(), self.ctx.clone(), buffer.clone());
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |outcome| {
+            let mut readbacks = readbacks.lock().unwrap();
+            if outcome.is_err() {
+                // The device is gone, and says so elsewhere.
+                readbacks.made -= 1;
+                return;
+            }
+            let result: CullResult = bytemuck::pod_read_unaligned(&mapped.slice(..).get_mapped_range());
+            mapped.unmap();
+            readbacks.free.push(mapped);
+            let [x, y, z, _] = result.best_offset;
+            let picked = (result.best != u32::MAX).then_some(Picked {
+                brick: result.best_brick as usize,
+                star: result.best_star,
+                offset: [x, y, z],
+            });
+            let counts = result.counts.map(|n| n as usize);
+            readbacks.arrived.push((mode, Found { frame, counts, picked }));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Count the stars that pass the cutoffs in `frame`. False if there will be no answer.
+    pub fn count(&mut self, mut frame: Frame, mut bricks: Vec<GpuBrick>) -> bool {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.choose(&mut encoder, &mut frame, &mut bricks, false);
+        // This used the same buffers for chunks as the frames.
+        self.last = None;
+        let buffer = self.fetch(&mut encoder, MODE_COUNT);
+        let has_answer = buffer.is_some();
+        self.queue.submit([encoder.finish()]);
+        self.wait_for(buffer, MODE_COUNT, 0);
+        has_answer
+    }
+
+    /// Choose the stars of a frame, and in Night-Sky mode add up their light. [`Self::layer`] shows the
+    /// result. Does nothing and returns false if the last frame was the same. If only the pointer has moved,
+    /// it just looks for the star there.
+    pub fn draw(
+        &mut self,
+        mut frame: Frame,
+        mut bricks: Vec<GpuBrick>,
+        night: Option<(NightImage, Option<&EyePattern>)>,
+        number: u64,
+    ) -> bool {
+        let show = night.map(|(image, _)| Show {
+            origin_px: image.origin_px,
+            scale: image.scale,
+            filtered: (image.scale != 1.0) as u32,
+            sky: SKY,
+            full_color_lum: FULL_COLOR_LUM,
+        });
+        if let Some((image, eye)) = night {
+            self.prepare_night(image, eye);
+        }
+        if let Some(show) = show.filter(|show| self.shown != Some(*show)) {
+            self.shown = Some(show);
+            self.queue.write_buffer(&self.show_uniform, 0, bytemuck::bytes_of(&show));
+        }
+        let last = self.last.as_ref().filter(|(last, b)| {
+            let same_pointer = Frame { pointer_px: frame.pointer_px, ..*last };
+            self.painter.is_some() && same_pointer == frame && *b == bricks
+        });
+        let is_same = last.is_some();
+        if last.is_some_and(|(last, _)| last.pointer_px == frame.pointer_px) {
+            return false;
+        }
+        let asked = (frame, bricks.clone());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.choose(&mut encoder, &mut frame, &mut bricks, !is_same);
+        let painter = self.painter();
+        if let Some(light) = self.light.as_ref().filter(|_| night.is_some() && !is_same) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("starlight"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &light.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &painter.stars_group, &[]);
+            pass.set_bind_group(1, &painter.textures_group, &[]);
+            for (pipeline, arguments) in [(&self.dots, DRAW_0), (&self.glows, DRAW_1)] {
+                pass.set_pipeline(pipeline);
+                pass.draw_indirect(&self.drawing.result, arguments);
+            }
+        }
+        let buffer = self.fetch(&mut encoder, frame.mode);
+        self.queue.submit([encoder.finish()]);
+        self.wait_for(buffer, frame.mode, number);
+        self.last = Some(asked);
+        self.frames[is_same as usize] += 1;
+        true
+    }
+
+    /// Make the textures that Night-Sky mode needs.
+    fn prepare_night(&mut self, image: NightImage, eye: Option<&EyePattern>) {
+        if let Some(eye) = eye.filter(|eye| self.eye != Some(eye.seed)) {
+            self.eye_view = table_texture(&self.device, &self.queue, eye_pattern::ANGLES, &eye.table);
+            self.eye = Some(eye.seed);
+            self.painter = None;
+        }
+        if self.light.as_ref().is_none_or(|light| light.size != image.size) {
+            let [width, height] = image.size;
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("starlight"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: LIGHT_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            self.light = Some(Light { size: image.size, view: texture.create_view(&Default::default()) });
+            self.painter = None;
+        }
+    }
+
+    fn painter(&mut self) -> Rc<Painter> {
+        if let Some(painter) = &self.painter {
+            return painter.clone();
+        }
+        let group = |layout, entries: &[(u32, wgpu::BindingResource)]| {
+            let entries: Vec<wgpu::BindGroupEntry> = entries
+                .iter()
+                .map(|(binding, resource)| wgpu::BindGroupEntry {
+                    binding: *binding,
+                    resource: resource.clone(),
+                })
+                .collect();
+            let descriptor = wgpu::BindGroupDescriptor { label: None, layout, entries: &entries };
+            self.device.create_bind_group(&descriptor)
+        };
+        let first_draw = wgpu::BufferBinding {
+            buffer: &self.drawing.result,
+            offset: 0,
+            size: NonZeroU64::new(16),
+        };
+        let texture = wgpu::BindingResource::TextureView;
+        let painter = Rc::new(Painter {
+            sprites: self.sprites.clone(),
+            bars: self.bars.clone(),
+            show: self.show.clone(),
+            stars_group: group(&self.stars_layout, &[
+                (0, self.drawing.frame.as_entire_binding()),
+                (1, self.palette.as_entire_binding()),
+                (2, self.stars.as_entire_binding()),
+                (3, self.drawing.bricks.as_entire_binding()),
+                (4, self.chunks.as_entire_binding()),
+                (6, self.refs.as_entire_binding()),
+                (7, wgpu::BindingResource::Buffer(first_draw)),
+            ]),
+            textures_group: group(&self.textures_layout, &[
+                (0, texture(&self.sprite_view)),
+                (1, wgpu::BindingResource::Sampler(&self.sampler)),
+                (2, texture(&self.dot_view)),
+                (3, texture(&self.eye_view)),
+            ]),
+            result: self.drawing.result.clone(),
+            show_group: self.light.as_ref().map(|light| {
+                group(&self.show_layout, &[
+                    (0, self.show_uniform.as_entire_binding()),
+                    (1, texture(&light.view)),
+                ])
+            }),
+        });
+        self.painter = Some(painter.clone());
+        painter
+    }
+
+    /// Something for egui to paint, from the last frame.
+    pub fn layer(&mut self, rect: egui::Rect, layer: Layer) -> egui::Shape {
+        let painter = self.painter();
+        PAINTER.set(Some(painter));
+        egui_wgpu::Callback::new_paint_callback(rect, PaintStars(layer)).into()
+    }
+}
