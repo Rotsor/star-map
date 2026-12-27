@@ -149,14 +149,14 @@ fn main() -> Result<()> {
     // Launch interactive GPU desktop Star Map Explorer
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Roman Star Map Explorer — Nancy Grace Roman Space Telescope")
+            .with_title("Star Map Explorer")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Roman Star Map Explorer",
+        "Star Map Explorer",
         native_options,
         Box::new(move |cc| {
             let mut app = app::StarMapApp::new(cc, data_root, initial_view);
@@ -179,7 +179,7 @@ pub fn cpu_stars_requested() -> bool {
 
 fn print_help() {
     println!(
-        r#"Roman Star Map Explorer — Nancy Grace Roman Space Telescope
+        r#"Star Map Explorer
 
 USAGE:
     roman-star-map                                Launch the Star Map Explorer in the 3D night sky

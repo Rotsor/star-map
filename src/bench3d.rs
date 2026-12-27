@@ -284,7 +284,7 @@ pub fn run_in_window(data_root: &Path, backend: &str) -> Result<()> {
     };
     let (data_root, backend) = (data_root.to_path_buf(), backend.to_string());
     eframe::run_native(
-        "Roman Star Map 3D benchmark",
+        "Star Map 3D benchmark",
         options,
         Box::new(move |cc| {
             let mut tour = Tour::new(&data_root, &backend, Some(cc.egui_ctx.clone()))?;
@@ -355,7 +355,7 @@ pub fn run_switch(data_root: &Path, _backend: &str) -> Result<()> {
     };
     let data_root = data_root.to_path_buf();
     eframe::run_native(
-        "Roman Star Map switch benchmark",
+        "Star Map switch benchmark",
         options,
         Box::new(move |cc| {
             let mut state = Gaia3DState::new(&data_root, Some(cc.egui_ctx.clone()));

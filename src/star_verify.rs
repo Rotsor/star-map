@@ -369,7 +369,7 @@ pub fn run(data_root: &Path, backend: CacheBackend3D) -> Result<()> {
     let failures: Arc<Mutex<Vec<String>>> = Arc::default();
     let found = failures.clone();
     eframe::run_native(
-        "Roman Star Map GPU star check",
+        "Star Map GPU star check",
         options,
         Box::new(move |cc| {
             let mut state = Gaia3DState::new(&data_root, Some(cc.egui_ctx.clone()));
