@@ -1,11 +1,12 @@
-//! Reads the Gaia DR4 star store `data/dr4/stars.db` that `prototypes/dr4-store` fills. Never writes to it.
+//! How the stars of Gaia DR4 are arranged, and the reader for the SQLite store that `prototypes/dr4-store`
+//! fills. The app normally reads the packed files made from that store, see [`crate::dr4_packed`].
 //!
-//! The store is a SQLite database. Each star is in one *cell*: a tier of absolute magnitude, and a cube of
-//! that tier's size. A cell's key is `tier | Morton(ix, iy, iz)`, so every cube of an octree above the
-//! cells is one range of keys. Each imported file adds at most one fragment per cell to the tables `render`
-//! and `detail`, with 12 bytes per star in each.
+//! Each star is in one *cell*: a tier of absolute magnitude, and a cube of that tier's size. A cell's key is
+//! `tier | Morton(ix, iy, iz)`, so every cube of an octree above the cells is one range of keys. In the
+//! SQLite store, each imported file adds at most one fragment per cell to the tables `render` and `detail`,
+//! with 12 or 14 and 12 bytes per star. Nothing here writes to it.
 //!
-//! Most of the millions of cells hold a handful of stars. So [`Dr4Index`] is made once from the whole store:
+//! Most of the millions of cells hold a handful of stars. So [`Dr4Index`] is made once from all stars:
 //! an octree for each tier, whose leaves are the largest cubes with at most [`MAX_STARS_PER_LEAF`] stars.
 //! Leaves are what the 3D map loads and draws.
 
@@ -15,7 +16,7 @@ use crate::gaia3d::{
 };
 use crate::star_bricks::Aabb;
 use crate::wcs::Vec3;
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use std::cell::RefCell;
@@ -28,12 +29,12 @@ pub const NUM_DR4_TIERS: u8 = 11;
 pub const DR4_SOURCES: u64 = 2_000_033_276;
 const AXIS_BITS: u32 = 19;
 const POS_BITS: u32 = 21;
-/// Bytes per star in the table `detail`.
-const DETAIL: usize = 12;
+/// Bytes per star in the table `detail`, and in the packed files.
+pub const DETAIL: usize = 12;
 /// Layouts that this code knows, with the bytes per star in the table `render`. Both have cubes of 2,560 pc
 /// for tier 0, half of that for each further tier, but at least 80 pc. The second one adds two bytes about
 /// dust to the end of each record, which are not used here.
-const LAYOUTS: [(&str, usize); 2] = [("2560 80 file", 12), ("2560 80 file r14-dust d12", 14)];
+pub const LAYOUTS: [(&str, usize); 2] = [("2560 80 file", 12), ("2560 80 file r14-dust d12", 14)];
 const MAX_STARS_PER_LEAF: u64 = if cfg!(test) { 1_000 } else { 16_000 };
 const MAX_STARS_TO_READ: u64 = 8 * MAX_STARS_PER_LEAF;
 /// Stars at least this bright are compared with the Hipparcos catalog, which fills in what Gaia lacks.
@@ -67,7 +68,7 @@ impl Dr4Distances {
 
     /// Whether a star is shown, by the last byte of its render record.
     #[inline]
-    fn include(self, quality: u8) -> bool {
+    pub fn include(self, quality: u8) -> bool {
         kind_of(quality) <= self as usize
     }
 }
@@ -80,6 +81,10 @@ fn kind_of(quality: u8) -> usize {
 
 fn cell_size(tier: u8) -> f64 {
     (2560.0 / (1u32 << tier) as f64).max(80.0)
+}
+
+pub fn is_valid_cell(key: u64) -> bool {
+    Dr4Cube { first: key, level: 0 }.tier() < NUM_DR4_TIERS
 }
 
 /// Every third bit of a Morton code.
@@ -104,7 +109,7 @@ impl Dr4Cube {
         (self.first >> (3 * AXIS_BITS)) as u8
     }
 
-    fn last(self) -> u64 {
+    pub fn last(self) -> u64 {
         self.first + ((1u64 << (3 * self.level)) - 1)
     }
 
@@ -113,8 +118,13 @@ impl Dr4Cube {
         (0..8u64).map(move |i| Self { first: self.first + (i << (3 * level)), level })
     }
 
+    /// Where the tier ends. The last one has no end, but hardly any stars beyond this.
+    pub fn faintest_abs_mag(self) -> f64 {
+        -0.5 + 1.5 * (self.tier() as f64 + if self.tier() == NUM_DR4_TIERS - 1 { 1.0 } else { 0.0 })
+    }
+
     /// Corner with the lowest coordinates, and length of an edge, in parsecs.
-    fn origin_and_size(self) -> (Vec3, f64) {
+    pub fn origin_and_size(self) -> (Vec3, f64) {
         let size = cell_size(self.tier());
         let at = |axis| (axis_of(self.first, axis) as f64 - (1u32 << (AXIS_BITS - 1)) as f64) * size;
         (Vec3::new(at(0), at(1), at(2)), size * (1u32 << self.level) as f64)
@@ -130,7 +140,7 @@ impl Dr4Cube {
 
 /// Number of stars and brightest absolute magnitude in a cube, for each choice of [`Dr4Distances`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Content {
+pub struct Content {
     stars: [u32; NUM_DISTANCE_KINDS],
     /// As stored: thousandths of a magnitude above -20.
     brightest: [u16; NUM_DISTANCE_KINDS],
@@ -170,24 +180,57 @@ pub struct BrightStar {
     pub g: f32,
 }
 
+/// What an index was made from. It is only good for exactly that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dr4Version {
+    Sqlite {
+        /// Imported files, and the last one of them. Later ones are ignored until the index is made again.
+        files: u64,
+        last_batch: i64,
+        /// Gaia sources in these files, including those without a distance.
+        sources: u64,
+        /// Bytes per star in the table `render`.
+        record: usize,
+    },
+    /// From `manifest.json`.
+    Packed { checksum: u64, stars: u64, blocks: u64 },
+}
+
+impl Dr4Version {
+    /// How an index file starts.
+    fn magic(self) -> &'static [u8] {
+        match self {
+            Self::Sqlite { .. } => MAGIC_SQLITE,
+            Self::Packed { .. } => MAGIC_PACKED,
+        }
+    }
+
+    fn numbers(self) -> [u64; 4] {
+        match self {
+            Self::Sqlite { files, last_batch, sources, record } => {
+                [files, last_batch as u64, sources, record as u64]
+            }
+            Self::Packed { checksum, stars, blocks } => [checksum, stars, blocks, 0],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dr4Index {
-    /// Imported files, and the last one of them. Later ones are ignored until the index is made again.
-    pub files: u64,
-    last_batch: i64,
-    /// Gaia sources in these files, including those without a distance.
-    pub sources: u64,
-    /// Bytes per star in the table `render`.
-    record: usize,
+    pub version: Dr4Version,
     /// The first ones are the roots of the tiers that have stars.
     nodes: Vec<Node>,
     roots: u32,
     pub bright: Vec<BrightStar>,
 }
 
+/// `path` can also be a URI of SQLite. `file:C:/stars.db?immutable=1` creates no temporary files next to a
+/// store that nobody writes to.
 fn open(path: &Path) -> Result<Connection> {
-    ensure!(path.exists(), "{} does not exist", path.display());
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let is_uri = path.to_str().is_some_and(|p| p.starts_with("file:"));
+    ensure!(is_uri || path.exists(), "{} does not exist", path.display());
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    let db = Connection::open_with_flags(path, flags)?;
     db.busy_timeout(Duration::from_secs(5))?;
     Ok(db)
 }
@@ -206,15 +249,19 @@ fn with_db<T>(path: &Path, run: impl FnOnce(&Connection) -> Result<T>) -> Result
     })
 }
 
-/// Imported files, the last one's number, their sources, and the bytes per star in the table `render`.
-fn contents(db: &Connection) -> Result<(u64, i64, u64, usize)> {
+fn contents(db: &Connection) -> Result<Dr4Version> {
     let layout: String =
         db.query_row("SELECT value FROM meta WHERE name = 'layout'", [], |r| r.get(0))?;
     let known = LAYOUTS.iter().find(|(name, _)| *name == layout);
     let record = known.with_context(|| format!("the DR4 store has the unknown layout \"{layout}\""))?.1;
     let sql = "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(SUM(rows), 0) FROM batch";
     Ok(db.query_row(sql, [], |r| {
-        Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get::<_, i64>(2)? as u64, record))
+        Ok(Dr4Version::Sqlite {
+            files: r.get::<_, i64>(0)? as u64,
+            last_batch: r.get(1)?,
+            sources: r.get::<_, i64>(2)? as u64,
+            record,
+        })
     })?)
 }
 
@@ -230,7 +277,7 @@ fn position(record: &[u8], origin: Vec3, size: f64) -> Vec3 {
 }
 
 #[inline]
-fn abs_mag(stored: u16) -> f64 {
+pub fn abs_mag(stored: u16) -> f64 {
     stored as f64 / 1000.0 - 20.0
 }
 
@@ -239,7 +286,7 @@ fn stored_mag(record: &[u8]) -> u16 {
     u16::from_le_bytes([record[8], record[9]])
 }
 
-/// Stars of a cube with the chosen kinds of distances, up to file `last_batch`.
+/// Stars of a cube in the SQLite store with the chosen kinds of distances, up to file `last_batch`.
 pub fn load_cube(
     path: &Path,
     cube: Dr4Cube,
@@ -276,7 +323,7 @@ pub fn load_cube(
     })
 }
 
-fn star(render: &[u8], detail: &[u8], origin: Vec3, size: f64) -> Star3D {
+pub fn star(render: &[u8], detail: &[u8], origin: Vec3, size: f64) -> Star3D {
     let p = position(render, origin, size);
     let distance = p.norm();
     let number = |i: usize| u16::from_le_bytes([detail[i], detail[i + 1]]);
@@ -302,57 +349,136 @@ fn star(render: &[u8], detail: &[u8], origin: Vec3, size: f64) -> Star3D {
 }
 
 impl Dr4Index {
-    /// Read the index of a store from `file`, or make it if there is none or files were added since.
+    /// Read the index of a SQLite store from `file`, or make it if there is none or files were added since.
     /// `progress` counts the stars looked at.
-    pub fn open(store: &Path, file: &Path, progress: &AtomicU64) -> Result<Self> {
+    pub fn open_sqlite(store: &Path, file: &Path, progress: &AtomicU64) -> Result<Self> {
         let now = contents(&open(store)?)?;
-        if let Ok(index) = std::fs::read(file).map_err(Into::into).and_then(|b| Self::from_bytes(&b)) {
-            if (index.files, index.last_batch, index.sources, index.record) == now {
-                return Ok(index);
-            }
+        if let Some(index) = Self::read(file, now) {
+            return Ok(index);
         }
-        let index = Self::build(store, now, progress)?;
+        let Dr4Version::Sqlite { last_batch, record, .. } = now else { unreachable!() };
+        let scan = Scan { store, last_batch, record, progress };
+        let pool = scan_threads()?;
+        let (mut cells, mut bright): (Cells, Vec<BrightStar>) = Default::default();
+        for tier in 0..NUM_DR4_TIERS {
+            let (more, found) = pool.install(|| scan.cells(Dr4Cube::whole_tier(tier)))?;
+            cells.extend(more);
+            bright.extend(found);
+        }
+        let index = Self::from_cells(now, &cells, bright);
+        index.save(file)?;
+        Ok(index)
+    }
+
+    /// The index in `file`, if it was made from this version.
+    pub fn read(file: &Path, version: Dr4Version) -> Option<Self> {
+        let index = Self::from_bytes(&std::fs::read(file).ok()?).ok()?;
+        (index.version == version).then_some(index)
+    }
+
+    pub fn save(&self, file: &Path) -> Result<()> {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let part = file.with_extension("part");
-        std::fs::write(&part, index.to_bytes())?;
-        std::fs::rename(&part, file)?;
-        Ok(index)
+        std::fs::write(&part, self.to_bytes())?;
+        Ok(std::fs::rename(&part, file)?)
     }
 
-    fn build(
-        store: &Path,
-        (files, last_batch, sources, record): (u64, i64, u64, usize),
-        progress: &AtomicU64,
-    ) -> Result<Self> {
-        let scan = Scan { store, last_batch, record, progress };
-        // On threads of its own, because drawing uses those shared by the whole program and would have to
-        // wait. Half of the processor is left for that.
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().div_ceil(2));
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
-        let mut nodes = Vec::new();
-        let mut bright = Vec::new();
-        let mut trees = Vec::new();
-        for tier in 0..NUM_DR4_TIERS {
-            let root = Dr4Cube::whole_tier(tier);
-            let (cells, found) = pool.install(|| scan.cells(root))?;
-            bright.extend(found);
-            if !cells.is_empty() {
-                trees.push((root, cells));
-            }
-        }
-        let roots = trees.len() as u32;
-        nodes.extend(trees.iter().map(|(cube, _)| Node {
-            cube: *cube,
-            content: Content::EMPTY,
-            children: 0,
-            num_children: 0,
-        }));
-        for (i, (_, cells)) in trees.iter().enumerate() {
+    /// `cells` are all that have stars, in order.
+    pub fn from_cells(version: Dr4Version, cells: &Cells, bright: Vec<BrightStar>) -> Self {
+        let tier = |key: u64| Dr4Cube { first: key, level: 0 }.tier();
+        let trees: Vec<&[(u64, Content)]> = cells.chunk_by(|a, b| tier(a.0) == tier(b.0)).collect();
+        let mut nodes: Vec<Node> = trees
+            .iter()
+            .map(|cells| Node {
+                cube: Dr4Cube::whole_tier(tier(cells[0].0)),
+                content: Content::EMPTY,
+                children: 0,
+                num_children: 0,
+            })
+            .collect();
+        for (i, cells) in trees.iter().enumerate() {
             grow(&mut nodes, i, cells);
         }
-        Ok(Self { files, last_batch, sources, record, nodes, roots, bright })
+        Self { version, nodes, roots: trees.len() as u32, bright }
+    }
+
+    /// Cubes to compare with the stars themselves: mostly leaves, and one in five a larger cube that
+    /// [`Self::visible`] may choose instead.
+    pub fn random_cubes(&self, leaves: usize) -> Vec<Dr4Cube> {
+        let pick = |from: Vec<&Node>, n: usize| -> Vec<Dr4Cube> {
+            (0..n.min(from.len())).map(|i| from[i * 7_919_333 % from.len()].cube).collect()
+        };
+        let (leaf, larger): (Vec<&Node>, Vec<&Node>) =
+            self.nodes.iter().partition(|n| n.num_children == 0);
+        let larger = larger.into_iter().filter(|n| n.content.total() <= MAX_STARS_TO_READ).collect();
+        let mut out = pick(leaf, leaves);
+        out.extend(pick(larger, leaves / 5));
+        out
+    }
+
+    fn node(&self, cube: Dr4Cube) -> Option<&Node> {
+        let mut among = &self.nodes[..self.roots as usize];
+        loop {
+            let node = among.iter().find(|n| (n.cube.first..=n.cube.last()).contains(&cube.first))?;
+            if node.cube.level <= cube.level {
+                return (node.cube == cube).then_some(node);
+            }
+            among = &self.nodes[node.children as usize..][..node.num_children as usize];
+        }
+    }
+
+    /// Number of stars in one of the cubes.
+    pub fn stars_in(&self, cube: Dr4Cube, distances: Dr4Distances) -> u64 {
+        self.node(cube).map_or(0, |n| n.content.stars[distances as usize] as u64)
+    }
+
+    /// Absolute magnitude of the brightest star in one of the cubes.
+    pub fn brightest(&self, cube: Dr4Cube, distances: Dr4Distances) -> Option<f64> {
+        self.node(cube).map(|n| abs_mag(n.content.brightest[distances as usize]))
+    }
+
+    /// Fails if these cannot be the stars of one of the cubes.
+    pub fn check_cube(&self, cube: Dr4Cube, distances: Dr4Distances, stars: &[Star3D]) -> Result<()> {
+        let node = self.node(cube).context("no such cube")?;
+        let (content, i) = (&node.content, distances as usize);
+        ensure!(stars.len() == content.stars[i] as usize, "wrong number of stars: {}", stars.len());
+        let ((x0, x1), (y0, y1), (z0, z1)) = cube.aabb();
+        for s in stars {
+            let inside = |v: f32, lo: f64, hi: f64| (lo..=hi).contains(&(v as f64));
+            ensure!(
+                inside(s.x, x0, x1) && inside(s.y, y0, y1) && inside(s.z, z0, z1),
+                "star {} is outside of its cube",
+                s.catalog_id
+            );
+            let least = abs_mag(content.brightest[i]) as f32;
+            ensure!(s.abs_mag >= least - 1e-4, "star {} is too bright", s.catalog_id);
+            // The position, absolute and apparent magnitude were stored separately.
+            let g = s.abs_mag + 5.0 * s.dist_pc.log10() - 5.0;
+            ensure!((g - s.g_mag).abs() < 0.05, "star {}: {} {}", s.catalog_id, g, s.g_mag);
+        }
+        Ok(())
+    }
+
+    /// Fails if some stars are in none of the leaves, or in several.
+    pub fn check_leaves(&self) -> Result<()> {
+        let leaves = self.nodes.iter().filter(|n| n.num_children == 0);
+        let sum: u64 = leaves.map(|n| n.content.total()).sum();
+        let all = self.num_stars(Dr4Distances::All);
+        ensure!(sum == all, "the leaves have {sum} stars instead of {all}");
+        Ok(())
+    }
+
+    /// Whether another index says the same about the stars, whatever it was made from.
+    pub fn has_same_cubes(&self, other: &Self) -> bool {
+        let sorted = |index: &Self| {
+            let bits = |s: &BrightStar| [s.x, s.y, s.z, s.g].map(f32::to_bits);
+            let mut bright: Vec<_> = index.bright.iter().map(bits).collect();
+            bright.sort_unstable();
+            bright
+        };
+        self.nodes == other.nodes && self.roots == other.roots && sorted(self) == sorted(other)
     }
 
     pub fn num_leaves(&self) -> usize {
@@ -362,10 +488,6 @@ impl Dr4Index {
     pub fn num_stars(&self, distances: Dr4Distances) -> u64 {
         let roots = &self.nodes[..self.roots as usize];
         roots.iter().map(|n| n.content.stars[distances as usize] as u64).sum()
-    }
-
-    pub fn last_batch(&self) -> i64 {
-        self.last_batch
     }
 
     /// Calls `found` with cubes that together have all stars to load: every one in view that has a star brighter than `limit` as seen from the camera,
@@ -409,10 +531,9 @@ impl Dr4Index {
         }
     }
 
-    fn to_bytes(&self) -> Vec<u8> {
-        let mut out = MAGIC.to_vec();
-        let record = self.record as u64;
-        for n in [self.files, self.last_batch as u64, self.sources, record, self.roots as u64] {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.version.magic().to_vec();
+        for n in self.version.numbers().into_iter().chain([self.roots as u64]) {
             out.extend(n.to_le_bytes());
         }
         out.extend((self.nodes.len() as u64).to_le_bytes());
@@ -431,8 +552,10 @@ impl Dr4Index {
         out
     }
 
-    fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let mut rest = bytes.strip_prefix(MAGIC).context("not an index of the DR4 store")?;
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let packed = bytes.starts_with(MAGIC_PACKED);
+        let magic = if packed { MAGIC_PACKED } else { MAGIC_SQLITE };
+        let mut rest = bytes.strip_prefix(magic).context("not an index of DR4 stars")?;
         let mut take = |n: usize| -> Result<&[u8]> {
             let (part, after) = rest.split_at_checked(n).context("the DR4 index is cut off")?;
             rest = after;
@@ -445,9 +568,12 @@ impl Dr4Index {
             u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
         }
         let head = take(48)?;
-        let (files, last_batch, sources) =
-            (u64_at(head, 0), u64_at(head, 8) as i64, u64_at(head, 16));
-        let record = u64_at(head, 24) as usize;
+        let [a, b, c, d] = std::array::from_fn(|i| u64_at(head, 8 * i));
+        let version = if packed {
+            Dr4Version::Packed { checksum: a, stars: b, blocks: c }
+        } else {
+            Dr4Version::Sqlite { files: a, last_batch: b as i64, sources: c, record: d as usize }
+        };
         let (roots, num_nodes) = (u64_at(head, 32) as u32, u64_at(head, 40) as usize);
         let size = num_nodes.checked_mul(NODE_BYTES).context("the DR4 index is damaged")?;
         let nodes: Vec<Node> = take(size)?
@@ -464,8 +590,16 @@ impl Dr4Index {
                 },
             })
             .collect();
-        let valid = |n: &Node| n.children as usize + n.num_children as usize <= nodes.len();
-        ensure!(roots as usize <= nodes.len() && nodes.iter().all(valid), "the DR4 index is damaged");
+        // It can come from a server, and must not send a search in circles or out of bounds.
+        let valid = |(i, n): (usize, &Node)| {
+            n.children as usize + n.num_children as usize <= nodes.len()
+                && (n.num_children == 0 || n.children as usize > i)
+                && u32::from(n.cube.level) <= AXIS_BITS
+                && n.cube.first & ((1 << (3 * n.cube.level)) - 1) == 0
+                && is_valid_cell(n.cube.first)
+        };
+        let all_valid = nodes.iter().enumerate().all(valid);
+        ensure!(roots as usize <= nodes.len() && all_valid, "the DR4 index is damaged");
         let num_bright = u64_at(take(8)?, 0) as usize;
         let size = num_bright.checked_mul(16).context("the DR4 index is damaged")?;
         let bright = take(size)?
@@ -475,11 +609,12 @@ impl Dr4Index {
                 BrightStar { x: f(0), y: f(1), z: f(2), g: f(3) }
             })
             .collect();
-        Ok(Self { files, last_batch, sources, record, nodes, roots, bright })
+        Ok(Self { version, nodes, roots, bright })
     }
 }
 
-const MAGIC: &[u8] = b"DR4INDEX2";
+const MAGIC_SQLITE: &[u8] = b"DR4INDEX2";
+const MAGIC_PACKED: &[u8] = b"DR4PACKED1";
 const NODE_BYTES: usize = 32;
 
 /// Least and greatest distance from a place to a box.
@@ -520,7 +655,69 @@ fn grow(nodes: &mut Vec<Node>, at: usize, cells: &[(u64, Content)]) {
     }
 }
 
-/// Reads all render records once, on all threads.
+/// Threads to look at every star with. They are not those shared by the whole program, because drawing uses
+/// them and would have to wait. Half of the processor is left for that.
+pub fn scan_threads() -> Result<rayon::ThreadPool> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().div_ceil(2));
+    Ok(rayon::ThreadPoolBuilder::new().num_threads(threads).build()?)
+}
+
+/// Adds up the stars of one cell for the index.
+pub struct CellSummary {
+    key: u64,
+    content: Content,
+    origin: Vec3,
+    size: f64,
+    /// Fainter stars than this cannot reach `BRIGHT_G`, even at the near side of the cell.
+    bright_limit: f64,
+}
+
+impl CellSummary {
+    pub fn new(key: u64) -> Self {
+        let cell = Dr4Cube { first: key, level: 0 };
+        let (origin, size) = cell.origin_and_size();
+        let nearest = distance_range(cell.aabb(), Vec3::new(0.0, 0.0, 0.0)).0.max(0.01);
+        let bright_limit = BRIGHT_G + 5.0 - 5.0 * nearest.log10();
+        Self { key, content: Content::EMPTY, origin, size, bright_limit }
+    }
+
+    /// Count a star, and add it to `bright` if it is bright as seen from Earth. `record` is its render
+    /// record, of which only the position is used.
+    #[inline]
+    pub fn add<R: AsRef<[u8]>>(
+        &mut self,
+        mag: u16,
+        quality: u8,
+        record: impl FnOnce() -> R,
+        bright: &mut Vec<BrightStar>,
+    ) {
+        for i in kind_of(quality)..NUM_DISTANCE_KINDS {
+            self.content.stars[i] += 1;
+            self.content.brightest[i] = self.content.brightest[i].min(mag);
+        }
+        if abs_mag(mag) < self.bright_limit {
+            let p = position(record().as_ref(), self.origin, self.size);
+            let g = abs_mag(mag) + 5.0 * p.norm().max(0.01).log10() - 5.0;
+            if g < BRIGHT_G {
+                bright.push(BrightStar { x: p.x as f32, y: p.y as f32, z: p.z as f32, g: g as f32 });
+            }
+        }
+    }
+
+    /// Add this cell to a sorted list, which may already have a part of it.
+    pub fn finish(self, cells: &mut Cells) {
+        push_cell(cells, (self.key, self.content));
+    }
+}
+
+pub fn push_cell(cells: &mut Cells, (key, content): (u64, Content)) {
+    match cells.last_mut() {
+        Some((last, sum)) if *last == key => sum.add(&content),
+        _ => cells.push((key, content)),
+    }
+}
+
+/// Reads all render records of a SQLite store once, on all threads.
 struct Scan<'a> {
     store: &'a Path,
     last_batch: i64,
@@ -528,7 +725,7 @@ struct Scan<'a> {
     progress: &'a AtomicU64,
 }
 
-type Cells = Vec<(u64, Content)>;
+pub type Cells = Vec<(u64, Content)>;
 
 impl Scan<'_> {
     /// All cells of a cube in order, and the stars in them that are bright as seen from Earth.
@@ -565,32 +762,12 @@ impl Scan<'_> {
                 let key = row.get::<_, i64>(0)? as u64;
                 let data = row.get_ref(1)?.as_blob()?;
                 ensure!(data.len() % self.record == 0, "cell {key} is damaged");
-                let mut content = Content::EMPTY;
-                // Fainter stars than this cannot reach `BRIGHT_G`, even at the near side of the cell.
-                let cell = Dr4Cube { first: key, level: 0 };
-                let (origin, size) = cell.origin_and_size();
-                let nearest = distance_range(cell.aabb(), Vec3::new(0.0, 0.0, 0.0)).0.max(0.01);
-                let bright_limit = BRIGHT_G + 5.0 - 5.0 * nearest.log10();
+                let mut cell = CellSummary::new(key);
                 for r in data.chunks_exact(self.record) {
-                    let (mag, kind) = (stored_mag(r), kind_of(r[11]));
-                    for i in kind..NUM_DISTANCE_KINDS {
-                        content.stars[i] += 1;
-                        content.brightest[i] = content.brightest[i].min(mag);
-                    }
-                    if abs_mag(mag) < bright_limit {
-                        let p = position(r, origin, size);
-                        let g = abs_mag(mag) + 5.0 * p.norm().max(0.01).log10() - 5.0;
-                        if g < BRIGHT_G {
-                            let (x, y, z) = (p.x as f32, p.y as f32, p.z as f32);
-                            bright.push(BrightStar { x, y, z, g: g as f32 });
-                        }
-                    }
+                    cell.add(stored_mag(r), r[11], || r, &mut bright);
                 }
-                stars += content.total();
-                match cells.last_mut() {
-                    Some((last, sum)) if *last == key => sum.add(&content),
-                    _ => cells.push((key, content)),
-                }
+                stars += cell.content.total();
+                cell.finish(&mut cells);
             }
             self.progress.fetch_add(stars, Ordering::Relaxed);
             Ok((cells, bright))
@@ -598,76 +775,15 @@ impl Scan<'_> {
     }
 }
 
-/// `--check-dr4`: make or read the index, then compare random cubes with the store, star by star.
-pub fn run_check(store: &Path, index_file: &Path) -> Result<()> {
-    let start = std::time::Instant::now();
-    let index = Dr4Index::open(store, index_file, &AtomicU64::new(0))?;
-    println!(
-        "Index ready after {:.1} s: {} files, {} sources, {} leaves, {} nodes, {} bright stars",
-        start.elapsed().as_secs_f64(),
-        index.files,
-        index.sources,
-        index.num_leaves(),
-        index.nodes.len(),
-        index.bright.len()
-    );
-    for d in Dr4Distances::CHOICES {
-        println!("  {:?}: {} stars", d, index.num_stars(d));
-    }
-    let leaves: Vec<&Node> = index.nodes.iter().filter(|n| n.num_children == 0).collect();
-    let start = std::time::Instant::now();
-    let picked: Vec<&Node> = (0..2_000).map(|i| leaves[i * 7_919_333 % leaves.len()]).collect();
-    let stars: Vec<u64> = picked
-        .par_iter()
-        .map(|leaf| {
-            let mut total = 0;
-            for d in Dr4Distances::CHOICES {
-                let stars = load_cube(store, leaf.cube, index.last_batch, d)?;
-                let (content, i) = (&leaf.content, d as usize);
-                ensure!(stars.len() == content.stars[i] as usize, "{:?}: wrong count", leaf.cube);
-                let ((x0, x1), (y0, y1), (z0, z1)) = leaf.cube.aabb();
-                for s in &stars {
-                    let inside = |v: f32, lo: f64, hi: f64| (lo..=hi).contains(&(v as f64));
-                    ensure!(
-                        inside(s.x, x0, x1) && inside(s.y, y0, y1) && inside(s.z, z0, z1),
-                        "star {} is outside of its cube",
-                        s.catalog_id
-                    );
-                    let least = abs_mag(content.brightest[i]) as f32;
-                    ensure!(s.abs_mag >= least - 1e-4, "star {} is too bright", s.catalog_id);
-                    // The position, absolute and apparent magnitude were stored separately.
-                    let g = s.abs_mag + 5.0 * s.dist_pc.log10() - 5.0;
-                    ensure!((g - s.g_mag).abs() < 0.05, "star {}: {} {}", s.catalog_id, g, s.g_mag);
-                }
-                total += stars.len() as u64;
-            }
-            Ok(total)
-        })
-        .collect::<Result<_>>()?;
-    println!(
-        "{} random leaves with {} stars match the index, {:.1} s",
-        picked.len(),
-        stars.iter().sum::<u64>(),
-        start.elapsed().as_secs_f64()
-    );
-    let sum: u64 = leaves.iter().map(|n| n.content.total()).sum();
-    if sum != index.num_stars(Dr4Distances::All) {
-        return Err(anyhow!("the leaves have {} stars", sum));
-    }
-    Ok(())
-}
-
-/// A small store with made-up stars, written like `prototypes/dr4-store` does. The kind of a star's
-/// distance is its ID modulo 3. The first star is a bright one.
+/// Render and detail records by cell and imported file.
 #[cfg(test)]
-pub fn write_test_store(path: &Path) -> Vec<Star3D> {
-    write_test_store_as(path, LAYOUTS[0])
-}
+pub type TestFragments = std::collections::BTreeMap<(u64, i64), (Vec<u8>, Vec<u8>)>;
 
+/// Made-up stars, also as records like those of `prototypes/dr4-store`, with this many bytes in the table
+/// `render`. The kind of a star's distance is its ID modulo 3. The first star is a bright one.
 #[cfg(test)]
-fn write_test_store_as(path: &Path, (layout, record): (&str, usize)) -> Vec<Star3D> {
-    use std::collections::BTreeMap;
-    let mut fragments: BTreeMap<(u64, i64), (Vec<u8>, Vec<u8>)> = BTreeMap::new();
+pub fn test_stars(record: usize) -> (TestFragments, Vec<Star3D>) {
+    let mut fragments = TestFragments::new();
     let mut stars = Vec::new();
     let mut random = 1u64;
     let mut next = || {
@@ -710,6 +826,18 @@ fn write_test_store_as(path: &Path, (layout, record): (&str, usize)) -> Vec<Star
         fragment.0.extend(render);
         fragment.1.extend(detail);
     }
+    (fragments, stars)
+}
+
+/// A small SQLite store with [`test_stars`].
+#[cfg(test)]
+pub fn write_test_store(path: &Path) -> Vec<Star3D> {
+    write_test_store_as(path, LAYOUTS[0])
+}
+
+#[cfg(test)]
+pub fn write_test_store_as(path: &Path, (layout, record): (&str, usize)) -> Vec<Star3D> {
+    let (fragments, stars) = test_stars(record);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut db = Connection::open(path).unwrap();
     db.execute_batch(
@@ -744,7 +872,10 @@ mod tests {
     use super::*;
 
     fn folder(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("dr4_{}_{}", name, std::process::id()))
+        let dir = std::env::temp_dir().join(format!("dr4_{}_{}", name, std::process::id()));
+        // An earlier run may have left files, and process IDs are used again.
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
     }
 
     #[test]
@@ -753,9 +884,9 @@ mod tests {
         let (store, file) = (dir.join("stars.db"), dir.join("index.bin"));
         let stars = write_test_store(&store);
         let progress = AtomicU64::new(0);
-        let index = Dr4Index::open(&store, &file, &progress).unwrap();
+        let index = Dr4Index::open_sqlite(&store, &file, &progress).unwrap();
         assert_eq!(progress.load(Ordering::Relaxed), stars.len() as u64);
-        assert_eq!((index.files, index.sources), (5, 60_000));
+        assert_eq!(index.version.numbers(), [5, 5, 60_000, 12]);
         for d in Dr4Distances::CHOICES {
             assert_eq!(index.num_stars(d), 20_000 * (d as u64 + 1));
         }
@@ -790,7 +921,7 @@ mod tests {
             let store = dir.join(name);
             write_test_store_as(&store, layout);
             // Both use the same index file, which must not be mistaken for that of the other store.
-            let index = Dr4Index::open(&store, &dir.join("index.bin"), &AtomicU64::new(0)).unwrap();
+            let index = Dr4Index::open_sqlite(&store, &dir.join("index.bin"), &AtomicU64::new(0)).unwrap();
             let leaves = index.nodes.iter().filter(|n| n.num_children == 0);
             let stars: Vec<Vec<Star3D>> = leaves
                 .map(|n| load_cube(&store, n.cube, 5, Dr4Distances::All).unwrap())
@@ -798,8 +929,8 @@ mod tests {
             (index, format!("{stars:?}"))
         };
         let (plain, dust) = (load("plain.db", LAYOUTS[0]), load("dust.db", LAYOUTS[1]));
-        assert_eq!((plain.0.record, dust.0.record), (12, 14));
-        assert_eq!(plain.0.nodes, dust.0.nodes);
+        assert_ne!(plain.0.version, dust.0.version);
+        assert!(plain.0.has_same_cubes(&dust.0));
         assert!(plain.1 == dust.1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -811,7 +942,7 @@ mod tests {
         write_test_store(&store);
         let open = || {
             let looked_at = AtomicU64::new(0);
-            let index = Dr4Index::open(&store, &file, &looked_at).unwrap();
+            let index = Dr4Index::open_sqlite(&store, &file, &looked_at).unwrap();
             (index, looked_at.into_inner())
         };
         let (first, _) = open();
@@ -821,7 +952,7 @@ mod tests {
             .execute("INSERT INTO batch (unit, rows) VALUES ('new', 7)", [])
             .unwrap();
         let (grown, looked_at) = open();
-        assert_eq!((grown.files, grown.sources, looked_at), (6, 60_007, 60_000));
+        assert_eq!((grown.version.numbers(), looked_at), ([6, 6, 60_007, 12], 60_000));
         // A cut off index is made again too.
         let bytes = std::fs::read(&file).unwrap();
         for len in [0, 5, 30, bytes.len() / 2, bytes.len() - 1] {
@@ -831,10 +962,31 @@ mod tests {
             .unwrap()
             .execute("UPDATE meta SET value = '640 20 file'", [])
             .unwrap();
-        let error = Dr4Index::open(&store, &file, &AtomicU64::new(0)).unwrap_err();
+        let error = Dr4Index::open_sqlite(&store, &file, &AtomicU64::new(0)).unwrap_err();
         assert!(error.to_string().contains("unknown layout"));
         // Fails where threads still have the store open.
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_damaged_index_is_refused() {
+        let cube = |first| Dr4Cube { first, level: 0 };
+        let version = Dr4Version::Packed { checksum: 1, stars: 1_500, blocks: 2 };
+        let content = Content { stars: [500; 3], brightest: [9; 3] };
+        let index = Dr4Index::from_cells(version, &vec![(8, content), (9, content), (70, content)], Vec::new());
+        assert_eq!(Dr4Index::from_bytes(&index.to_bytes()).unwrap(), index);
+        assert!(index.nodes.len() > 3 && index.brightest(cube(9), Dr4Distances::All).is_none());
+        for (what, damage) in [
+            ("a circle", (|n| n.children = 0) as fn(&mut Node)),
+            ("children that are not there", |n| n.children = 1_000),
+            ("a tier that is not there", |n| n.cube.first |= 1 << 63),
+            ("a cube that is too large", |n| n.cube.level = 60),
+            ("a cube at a wrong place", |n| n.cube.first += 1),
+        ] {
+            let mut damaged = index.clone();
+            damage(&mut damaged.nodes[0]);
+            assert!(Dr4Index::from_bytes(&damaged.to_bytes()).is_err(), "{what}");
+        }
     }
 
     #[test]

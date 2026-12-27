@@ -1,0 +1,600 @@
+//! Reads Gaia DR4 from the packed files that `dr4-store pack` makes: `render.bin` with what is needed to
+//! draw, `detail.bin` with the rest, `index.bin` and `manifest.json`. They are in a local folder, or on a
+//! web server (see [`crate::dr4_server`]).
+//!
+//! Stars are in blocks of up to 8,192, in the order of their cells and then of their brightness. A block can
+//! have many cells, and a cell can go on for many blocks. `index.bin` says where each block is, but not
+//! which kinds of distances its stars have, nor how far they spread. So the app chooses what to load by
+//! [`Dr4Index`], which is made from the files once and can lie next to them as [`OCTREE_FILE`].
+
+use crate::dr4_store::{
+    is_valid_cell, push_cell, scan_threads, star, BrightStar, Cells, CellSummary, Dr4Cube, Dr4Distances, Dr4Index,
+    Dr4Version, DETAIL,
+};
+use crate::gaia3d::Star3D;
+use anyhow::{ensure, Context, Result};
+use rayon::prelude::*;
+use std::cell::RefCell;
+use std::fs::File;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Bytes per star in a block of `render.bin`.
+const RENDER: usize = 14;
+const ENTRY_BYTES: usize = 40;
+/// The [`Dr4Index`] of the packed files. The packer does not write it, `--index-dr4` does.
+pub const OCTREE_FILE: &str = "octree.bin";
+
+/// The two files with stars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Part {
+    Render,
+    Detail,
+}
+
+impl Part {
+    pub const BOTH: [Self; 2] = [Self::Render, Self::Detail];
+
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Render => "render.bin",
+            Self::Detail => "detail.bin",
+        }
+    }
+}
+
+/// One entry of `index.bin`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Block {
+    first_cell: u64,
+    /// Where it starts in the two files, and its compressed bytes there.
+    offsets: [u64; 2],
+    bytes: [u32; 2],
+    pub stars: u32,
+}
+
+impl Block {
+    pub fn range(&self, part: Part) -> Range<u64> {
+        let start = self.offsets[part as usize];
+        start..start + self.bytes[part as usize] as u64
+    }
+}
+
+/// What the app needs from `manifest.json`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Manifest {
+    pub checksum: u64,
+    stars: u64,
+    blocks: u64,
+}
+
+impl Manifest {
+    pub fn read(manifest: &[u8]) -> Result<Self> {
+        let manifest: serde_json::Value =
+            serde_json::from_slice(manifest).context("manifest.json is damaged")?;
+        let number = |v: &serde_json::Value| v.as_u64().context("manifest.json lacks a number");
+        let checksum = manifest["checksum"].as_str().and_then(|s| u64::from_str_radix(s, 16).ok());
+        let checksum = checksum.context("manifest.json has no checksum")?;
+        for (record, bytes) in [("render_record", RENDER), ("detail_record", DETAIL)] {
+            let found = number(&manifest[record]["bytes"])?;
+            ensure!(found == bytes as u64, "the packed files have the unknown layout {record} {found}");
+        }
+        let (stars, blocks) = (number(&manifest["stars"])?, number(&manifest["blocks"])?);
+        ensure!(blocks < 1 << 26, "manifest.json has too many blocks");
+        Ok(Self { checksum, stars, blocks })
+    }
+
+    pub fn version(self) -> Dr4Version {
+        Dr4Version::Packed { checksum: self.checksum, stars: self.stars, blocks: self.blocks }
+    }
+
+    /// Size of `index.bin`.
+    pub fn index_bytes(self) -> u64 {
+        self.blocks * ENTRY_BYTES as u64
+    }
+}
+
+/// `manifest.json` and `index.bin`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Contents {
+    pub version: Dr4Version,
+    pub checksum: u64,
+    pub blocks: Vec<Block>,
+}
+
+impl Contents {
+    pub fn read(manifest: Manifest, index: &[u8]) -> Result<Self> {
+        ensure!(
+            index.len() as u64 == manifest.index_bytes(),
+            "index.bin does not have the {} blocks of manifest.json",
+            manifest.blocks
+        );
+        let blocks: Vec<Block> = index
+            .chunks_exact(ENTRY_BYTES)
+            .map(|e| {
+                let u64_at = |i: usize| u64::from_le_bytes(e[i..i + 8].try_into().unwrap());
+                let u32_at = |i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
+                Block {
+                    first_cell: u64_at(0),
+                    offsets: [u64_at(8), u64_at(16)],
+                    bytes: [u32_at(24), u32_at(28)],
+                    stars: u32_at(32),
+                }
+            })
+            .collect();
+        let follows = |a: &Block, b: &Block| {
+            a.first_cell <= b.first_cell && Part::BOTH.iter().all(|&p| a.range(p).end == b.range(p).start)
+        };
+        // Limits, so that a damaged file cannot ask for huge amounts of memory.
+        let sane = |b: &Block| {
+            (1..=1 << 20).contains(&b.stars)
+                && b.bytes.iter().all(|&n| n <= 1 << 26)
+                && is_valid_cell(b.first_cell)
+        };
+        ensure!(
+            blocks.iter().all(sane)
+                && blocks.windows(2).all(|w| follows(&w[0], &w[1]))
+                && blocks.first().is_none_or(|b| b.offsets == [0, 0])
+                && blocks.iter().map(|b| b.stars as u64).sum::<u64>() == manifest.stars,
+            "index.bin is damaged"
+        );
+        Ok(Self { version: manifest.version(), checksum: manifest.checksum, blocks })
+    }
+
+    /// Where neighbouring blocks are in one of the files.
+    pub fn range(&self, part: Part, blocks: Range<usize>) -> Range<u64> {
+        let blocks = &self.blocks[blocks];
+        let start = blocks.first().map_or(0, |b| b.range(part).start);
+        start..blocks.last().map_or(start, |b| b.range(part).end)
+    }
+
+    /// Size of one of the files.
+    pub fn file_size(&self, part: Part) -> u64 {
+        self.blocks.last().map_or(0, |b| b.range(part).end)
+    }
+
+    /// The blocks that may have stars of a cube. A cell can go on in several blocks, and the first star of a
+    /// cube is mostly in the middle of one.
+    pub fn blocks_of(&self, cube: Dr4Cube) -> Range<usize> {
+        let end = self.blocks.partition_point(|b| b.first_cell <= cube.last());
+        let start = self.blocks.partition_point(|b| b.first_cell < cube.first);
+        start.saturating_sub(1)..end
+    }
+}
+
+/// Where the compressed blocks come from.
+pub trait ReadBlocks: Send + Sync {
+    /// The bytes of neighbouring blocks, one after the other.
+    fn read(&self, contents: &Contents, part: Part, blocks: Range<usize>) -> Result<Vec<u8>>;
+}
+
+/// The packed files in a local folder.
+pub struct Folder {
+    files: [File; 2],
+}
+
+impl Folder {
+    /// Open a folder and read its list of blocks.
+    pub fn open(dir: &Path) -> Result<(Self, Contents)> {
+        ensure!(dir.is_dir(), "{} does not exist", dir.display());
+        let path = |name: &str| dir.join(name);
+        let read = |name: &str| {
+            std::fs::read(path(name)).with_context(|| format!("cannot read {}", path(name).display()))
+        };
+        let contents = Contents::read(Manifest::read(&read("manifest.json")?)?, &read("index.bin")?)?;
+        let open = |part: Part| -> Result<File> {
+            let path = path(part.file_name());
+            let file = File::open(&path).with_context(|| format!("cannot read {}", path.display()))?;
+            let (size, wanted) = (file.metadata()?.len(), contents.file_size(part));
+            ensure!(size == wanted, "{} has {size} bytes instead of {wanted}", path.display());
+            Ok(file)
+        };
+        Ok((Self { files: [open(Part::Render)?, open(Part::Detail)?] }, contents))
+    }
+}
+
+impl ReadBlocks for Folder {
+    fn read(&self, contents: &Contents, part: Part, blocks: Range<usize>) -> Result<Vec<u8>> {
+        let range = contents.range(part, blocks);
+        let mut out = vec![0; (range.end - range.start) as usize];
+        read_exact_at(&self.files[part as usize], &mut out, range.start)
+            .with_context(|| format!("cannot read {}", part.file_name()))?;
+        Ok(out)
+    }
+}
+
+/// Read from a place in a file that other threads read at the same time.
+fn read_exact_at(file: &File, out: &mut [u8], at: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_exact_at(file, out, at);
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < out.len() {
+            match std::os::windows::fs::FileExt::seek_read(file, &mut out[done..], at + done as u64)? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                n => done += n,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
+    thread_local! {
+        static DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
+    }
+    DECOMPRESSOR.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            *slot = Some(zstd::bulk::Decompressor::new()?);
+        }
+        Ok(slot.as_mut().unwrap().decompress(data, limit)?)
+    })
+}
+
+/// A decompressed block of `render.bin`. Its columns stay as they are, because often only a few of its cells
+/// are needed.
+struct RenderBlock {
+    data: Vec<u8>,
+    runs: usize,
+    stars: usize,
+}
+
+impl RenderBlock {
+    fn new(compressed: &[u8], block: &Block) -> Result<Self> {
+        let stars = block.stars as usize;
+        let data = decompress(compressed, 4 + stars * (12 + RENDER))?;
+        ensure!(data.len() >= 4, "a block is damaged");
+        let runs = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+        ensure!((1..=stars).contains(&runs), "a block is damaged");
+        let out = Self { data, runs, stars };
+        ensure!(
+            out.data.len() == 4 + runs * 12 + stars * RENDER
+                && out.runs().map(|(_, r)| r.len()).sum::<usize>() == stars
+                && out.runs().next().is_some_and(|(cell, _)| cell == block.first_cell)
+                && out.runs().all(|(cell, _)| is_valid_cell(cell)),
+            "a block does not match index.bin"
+        );
+        Ok(out)
+    }
+
+    /// The cells in this block, and which of its stars they have.
+    fn runs(&self) -> impl Iterator<Item = (u64, Range<usize>)> + '_ {
+        let mut at = 0;
+        self.data[4..4 + self.runs * 12].chunks_exact(12).map(move |h| {
+            let stars = u32::from_le_bytes(h[8..].try_into().unwrap()) as usize;
+            let run = at..at + stars;
+            at = run.end;
+            (u64::from_le_bytes(h[..8].try_into().unwrap()), run)
+        })
+    }
+
+    /// One of the 14 bytes of all stars.
+    #[inline]
+    fn column(&self, byte: usize) -> &[u8] {
+        let start = 4 + self.runs * 12 + byte * self.stars;
+        &self.data[start..start + self.stars]
+    }
+
+    fn columns(&self) -> [&[u8]; RENDER] {
+        std::array::from_fn(|b| self.column(b))
+    }
+}
+
+/// Calls `found` with number and magnitude of the stars in a run. The files have the step from one to the next.
+#[inline]
+fn for_each_mag(columns: &[&[u8]; RENDER], run: Range<usize>, mut found: impl FnMut(usize, u16)) {
+    let mut mag = 0u16;
+    for i in run {
+        mag = mag.wrapping_add(u16::from_le_bytes([columns[8][i], columns[9][i]]));
+        found(i, mag);
+    }
+}
+
+/// Check that a compressed block is what `index.bin` says, before it is kept.
+pub fn check_block(block: &Block, part: Part, data: &[u8]) -> Result<()> {
+    match part {
+        Part::Render => {
+            RenderBlock::new(data, block)?;
+        }
+        Part::Detail => {
+            detail_block(data, block)?;
+        }
+    }
+    Ok(())
+}
+
+fn detail_block(compressed: &[u8], block: &Block) -> Result<Vec<u8>> {
+    let bytes = block.stars as usize * DETAIL;
+    let data = decompress(compressed, bytes)?;
+    ensure!(data.len() == bytes, "a block does not match index.bin");
+    Ok(data)
+}
+
+/// The packed files, wherever they are.
+pub struct Packed {
+    pub contents: Arc<Contents>,
+    source: Box<dyn ReadBlocks>,
+}
+
+impl Packed {
+    pub fn new(contents: Arc<Contents>, source: Box<dyn ReadBlocks>) -> Self {
+        Self { contents, source }
+    }
+
+    /// Stars of a cube with the chosen kinds of distances.
+    pub fn load(&self, cube: Dr4Cube, distances: Dr4Distances) -> Result<Vec<Star3D>> {
+        let blocks = self.contents.blocks_of(cube);
+        let render = self.source.read(&self.contents, Part::Render, blocks.clone())?;
+        let detail = self.source.read(&self.contents, Part::Detail, blocks.clone())?;
+        let (mut render, mut detail) = (&render[..], &detail[..]);
+        let mut stars = Vec::new();
+        for block in &self.contents.blocks[blocks] {
+            let (r, rest) = render.split_at(block.bytes[0] as usize);
+            render = rest;
+            let (d, rest) = detail.split_at(block.bytes[1] as usize);
+            detail = rest;
+            let r = RenderBlock::new(r, block)?;
+            let columns = r.columns();
+            // Not needed if the cube starts right after this block.
+            let mut details = None;
+            for (key, run) in r.runs().filter(|(key, _)| (cube.first..=cube.last()).contains(key)) {
+                if details.is_none() {
+                    details = Some(detail_block(d, block)?);
+                }
+                let details = details.as_ref().unwrap();
+                let (origin, size) = Dr4Cube { first: key, level: 0 }.origin_and_size();
+                for_each_mag(&columns, run, |i, mag| {
+                    if distances.include(columns[11][i]) {
+                        let mut record: [u8; RENDER] = std::array::from_fn(|b| columns[b][i]);
+                        record[8..10].copy_from_slice(&mag.to_le_bytes());
+                        let detail: [u8; DETAIL] = std::array::from_fn(|b| details[b * r.stars + i]);
+                        stars.push(star(&record, &detail, origin, size));
+                    }
+                });
+            }
+        }
+        Ok(stars)
+    }
+
+    /// Look at every star once, to choose later which cubes to load. `progress` counts the stars.
+    pub fn make_index(&self, progress: &AtomicU64) -> Result<Dr4Index> {
+        /// Blocks to read at once.
+        const BLOCKS: usize = 32;
+        let starts: Vec<usize> = (0..self.contents.blocks.len()).step_by(BLOCKS).collect();
+        let parts: Vec<(Cells, Vec<BrightStar>)> = scan_threads()?.install(|| {
+            let scan = |&start: &usize| {
+                self.scan(start..(start + BLOCKS).min(self.contents.blocks.len()), progress)
+            };
+            starts.par_iter().map(scan).collect::<Result<_>>()
+        })?;
+        let (mut cells, mut bright): (Cells, Vec<BrightStar>) = Default::default();
+        for (more, found) in parts {
+            // The first cell may go on from the last block.
+            more.into_iter().for_each(|cell| push_cell(&mut cells, cell));
+            bright.extend(found);
+        }
+        ensure!(cells.windows(2).all(|w| w[0].0 < w[1].0), "the packed files are not in order");
+        Ok(Dr4Index::from_cells(self.contents.version, &cells, bright))
+    }
+
+    fn scan(&self, blocks: Range<usize>, progress: &AtomicU64) -> Result<(Cells, Vec<BrightStar>)> {
+        let data = self.source.read(&self.contents, Part::Render, blocks.clone())?;
+        let mut data = &data[..];
+        let (mut cells, mut bright): (Cells, Vec<BrightStar>) = Default::default();
+        for block in &self.contents.blocks[blocks] {
+            let (r, rest) = data.split_at(block.bytes[0] as usize);
+            data = rest;
+            let r = RenderBlock::new(r, block)?;
+            let columns = r.columns();
+            for (key, run) in r.runs() {
+                let mut cell = CellSummary::new(key);
+                for_each_mag(&columns, run, |i, mag| {
+                    let position = || -> [u8; 8] { std::array::from_fn(|b| columns[b][i]) };
+                    cell.add(mag, columns[11][i], position, &mut bright);
+                });
+                cell.finish(&mut cells);
+            }
+            progress.fetch_add(block.stars as u64, Ordering::Relaxed);
+        }
+        Ok((cells, bright))
+    }
+}
+
+/// Where the index of a version of the packed files is kept, if there is none next to them.
+pub fn own_index_path(cache_dir: &Path, checksum: u64) -> PathBuf {
+    cache_dir.join(format!("dr4_octree_{checksum:016x}.bin"))
+}
+
+/// Open a folder with packed files. Their index is read from there, or from the app's own folder, or made.
+pub fn open_folder(dir: &Path, cache_dir: &Path, progress: &AtomicU64) -> Result<(Packed, Dr4Index)> {
+    let (folder, contents) = Folder::open(dir)?;
+    let packed = Packed::new(Arc::new(contents), Box::new(folder));
+    let own = own_index_path(cache_dir, packed.contents.checksum);
+    let known = [&dir.join(OCTREE_FILE), &own]
+        .into_iter()
+        .find_map(|file| Dr4Index::read(file, packed.contents.version));
+    let index = match known {
+        Some(index) => index,
+        None => {
+            let index = packed.make_index(progress)?;
+            index.save(&own)?;
+            index
+        }
+    };
+    Ok((packed, index))
+}
+
+/// `--index-dr4`: write the index next to the packed files, for a server that will have them.
+pub fn write_octree(dir: &Path, cache_dir: &Path) -> Result<()> {
+    let (_, index) = open_folder(dir, cache_dir, &AtomicU64::new(0))?;
+    let file = dir.join(OCTREE_FILE);
+    index.save(&file)?;
+    println!("{} is ready. A server needs it next to the other files.", file.display());
+    Ok(())
+}
+
+/// Write [`crate::dr4_store::test_stars`] like the packer does, but with smaller blocks, so that some cells
+/// have several of them.
+#[cfg(test)]
+pub fn write_test_files(dir: &Path) -> Vec<Star3D> {
+    let (fragments, stars) = crate::dr4_store::test_stars(RENDER);
+    let mut records: Vec<(u64, [u8; RENDER], [u8; DETAIL])> = Vec::new();
+    for ((cell, _), (render, detail)) in &fragments {
+        let details = detail.chunks_exact(DETAIL);
+        let both = render.chunks_exact(RENDER).zip(details);
+        records.extend(both.map(|(r, d)| (*cell, r.try_into().unwrap(), d.try_into().unwrap())));
+    }
+    let mag = |r: &[u8; RENDER]| u16::from_le_bytes([r[8], r[9]]);
+    records.sort_by_key(|(cell, r, _)| (*cell, mag(r)));
+    let (mut render, mut detail, mut index) = (Vec::new(), Vec::new(), Vec::new());
+    let blocks = records.chunks(700);
+    let num_blocks = blocks.len();
+    for block in blocks {
+        let runs: Vec<_> = block.chunk_by(|a, b| a.0 == b.0).collect();
+        let mut r = (runs.len() as u32).to_le_bytes().to_vec();
+        for run in &runs {
+            r.extend(run[0].0.to_le_bytes());
+            r.extend((run.len() as u32).to_le_bytes());
+        }
+        let mut steps = Vec::new();
+        for run in &runs {
+            let mut last = 0;
+            for (_, star, _) in *run {
+                let mut star = *star;
+                let step = mag(&star) - last;
+                last = mag(&star);
+                star[8..10].copy_from_slice(&step.to_le_bytes());
+                steps.push(star);
+            }
+        }
+        (0..RENDER).for_each(|b| r.extend(steps.iter().map(|s| s[b])));
+        let mut d = Vec::new();
+        (0..DETAIL).for_each(|b| d.extend(block.iter().map(|(_, _, s)| s[b])));
+        let (r, d) = (zstd::bulk::compress(&r, 3).unwrap(), zstd::bulk::compress(&d, 3).unwrap());
+        index.extend(block[0].0.to_le_bytes());
+        index.extend((render.len() as u64).to_le_bytes());
+        index.extend((detail.len() as u64).to_le_bytes());
+        let brightest = block.iter().map(|(_, r, _)| mag(r) as u32).min().unwrap();
+        for n in [r.len() as u32, d.len() as u32, block.len() as u32, brightest] {
+            index.extend(n.to_le_bytes());
+        }
+        render.extend(r);
+        detail.extend(d);
+    }
+    let manifest = serde_json::json!({
+        "stars": records.len(), "blocks": num_blocks, "checksum": "00000000000000ab",
+        "render_record": {"bytes": RENDER}, "detail_record": {"bytes": DETAIL},
+    });
+    std::fs::create_dir_all(dir).unwrap();
+    let files =
+        [("render.bin", render), ("detail.bin", detail), ("index.bin", index), ("manifest.json", manifest.to_string().into())];
+    for (name, data) in files {
+        std::fs::write(dir.join(name), data).unwrap();
+    }
+    stars
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dr4_store::{load_cube, write_test_store_as, LAYOUTS};
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dr4_packed_{}_{}", name, std::process::id()));
+        // An earlier run may have left files, and process IDs are used again.
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn sorted(mut stars: Vec<Star3D>) -> String {
+        stars.sort_by_key(|s| s.catalog_id);
+        format!("{stars:?}")
+    }
+
+    #[test]
+    fn test_packed_files_have_the_same_stars_as_the_store() {
+        let dir = folder("same");
+        let (store, files) = (dir.join("stars.db"), dir.join("packed"));
+        write_test_store_as(&store, LAYOUTS[1]);
+        let stars = write_test_files(&files);
+        let looked_at = AtomicU64::new(0);
+        let wanted = Dr4Index::open_sqlite(&store, &dir.join("index.bin"), &looked_at).unwrap();
+        let (packed, index) = open_folder(&files, &dir, &AtomicU64::new(0)).unwrap();
+        assert!(index.has_same_cubes(&wanted));
+        let blocks = &packed.contents.blocks;
+        assert!(blocks.windows(2).any(|w| w[0].first_cell == w[1].first_cell), "a cell has several blocks");
+        let cubes = index.random_cubes(10_000);
+        assert!(cubes.len() > 100);
+        for cube in cubes {
+            for d in Dr4Distances::CHOICES {
+                let loaded = packed.load(cube, d).unwrap();
+                assert_eq!(loaded.len() as u64, index.stars_in(cube, d));
+                assert!(sorted(loaded) == sorted(load_cube(&store, cube, 5, d).unwrap()), "{cube:?}");
+            }
+        }
+        for tier in 0..11 {
+            let whole = Dr4Cube { first: tier << 57, level: 19 };
+            let loaded = packed.load(whole, Dr4Distances::All).unwrap().len();
+            assert_eq!(loaded, load_cube(&store, whole, 5, Dr4Distances::All).unwrap().len());
+        }
+        assert_eq!(stars.len(), 60_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_index_is_made_once_or_read_from_next_to_the_files() {
+        let dir = folder("once");
+        let files = dir.join("packed");
+        write_test_files(&files);
+        let open = |cache: &str| {
+            let looked_at = AtomicU64::new(0);
+            let (_, index) = open_folder(&files, &dir.join(cache), &looked_at).unwrap();
+            (index, looked_at.into_inner())
+        };
+        let (first, looked_at) = open("a");
+        assert_eq!(looked_at, 60_000);
+        assert_eq!(open("a"), (first.clone(), 0));
+        assert_eq!(open("b"), (first.clone(), 60_000));
+        write_octree(&files, &dir.join("a")).unwrap();
+        assert_eq!(open("c"), (first.clone(), 0));
+        // The one of other files is not used.
+        let other = Dr4Version::Packed { checksum: 5, stars: 60_000, blocks: 86 };
+        let mut old = first.clone();
+        old.version = other;
+        old.save(&files.join(OCTREE_FILE)).unwrap();
+        assert_eq!(open("d"), (first, 60_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_damaged_files_are_reported() {
+        let dir = folder("damaged");
+        let error = |what: &str| {
+            let error = open_folder(&dir, &dir.join("cache"), &AtomicU64::new(0)).err();
+            format!("{:#}", error.unwrap_or_else(|| panic!("{what} is not noticed")))
+        };
+        assert!(error("no folder").contains("does not exist"));
+        for (file, damage, expected) in [
+            ("manifest.json", (|d| d.truncate(20)) as fn(&mut Vec<u8>), "manifest.json is damaged"),
+            ("index.bin", |d| d.truncate(400), "index.bin does not have"),
+            ("index.bin", |d| d[8] = 1, "index.bin is damaged"),
+            ("index.bin", |d| d[7] = 0xff, "index.bin is damaged"),
+            ("render.bin", |d| d.truncate(1_000), "render.bin has 1000 bytes"),
+            ("render.bin", |d| d[..300].fill(0), ""),
+        ] {
+            write_test_files(&dir);
+            let path = dir.join(file);
+            let mut data = std::fs::read(&path).unwrap();
+            damage(&mut data);
+            std::fs::write(&path, data).unwrap();
+            let found = error(file);
+            assert!(found.contains(expected), "{found}");
+        }
+        std::fs::remove_file(dir.join("detail.bin")).unwrap();
+        assert!(error("a missing file").contains("detail.bin"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

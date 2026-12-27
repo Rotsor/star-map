@@ -97,31 +97,64 @@ Two things can make a query fail:
 
 ## Gaia DR4, side by side
 
-`CacheBackend3D::Dr4Store` (`Gaia DR4` in the panel, `cache=dr4` in `--view`) draws a local store of Gaia DR4 instead, to compare it with DR3. DR3 stays the default until DR4 has proven itself. The two share no data, and this mode downloads nothing.
+`CacheBackend3D::Dr4Store` (`Gaia DR4` in the panel, `cache=dr4` in `--view`) draws Gaia DR4 instead, to compare it with DR3. DR3 stays the default until DR4 has proven itself. The two share no data.
 
-**The store** is `data/dr4/stars.db`, a SQLite database that the separate program `dr4-store` fills from ESA's bulk files. The app only reads it, also while it is being filled. Each star is in one *cell*: a tier of absolute magnitude (11 tiers, 1.5 mag each) and a cube of that tier's size (2,560 pc for the brightest, 80 pc from tier 5 on). Keys are the tier followed by the Morton code of the cube, so any cube of an octree is one range of keys. A star takes 12 bytes to draw and 12 more for its ID, parallax error and `G`. A newer variant of the store has 14 bytes to draw, with two about dust. The app reads both, but does not use the dust yet. It cannot read the packed files that `dr4-store` can make for a server.
+**Where the stars come from** is one setting: a folder, or the address of a web server (`http://` or `https://`). It is the field `From` in the panel, which is saved in `data/gaia3d/dr4_source.txt`, or `--dr4-source <folder or URL>` for one run. Without a setting, it is the folder `data/dr4/packed`. A path that ends in `.db` is read as the SQLite store that the packed files are made from.
 
-**The index.** Most of the millions of cells hold only a few stars, too few to check and draw one by one. So the app reads the whole store once and writes `data/gaia3d/dr4_index.bin`: an octree per tier, whose leaves are the largest cubes with at most 16,000 stars, each with its brightest star. A leaf is loaded and drawn like a DR3 box. Where only few stars of the chosen kinds are inside, a larger cube is loaded instead, and a single cell with more than 8,000 stars is divided in memory. The index is made again when files were added to the store, which takes about 45 s for the complete store. Code: [src/dr4_store.rs](src/dr4_store.rs).
+**The packed files** come from the separate program `dr4-store`. Each star is in one *cell*: a tier of absolute magnitude (11 tiers, 1.5 mag each) and a cube of that tier's size (2,560 pc for the brightest, 80 pc from tier 5 on). Keys are the tier followed by the Morton code of the cube, so any cube of an octree is one range of keys. Stars are in blocks of 8,192, in the order of cells and then of brightness.
 
-**Which stars.** The store has all stars for which any distance can be given, and marks where it comes from. The panel offers three choices:
+| File | Size | Holds |
+|---|---:|---|
+| `render.bin` | 20.0 GB | position, absolute magnitude, color, kind of distance and dust, 14 bytes per star before compression. The dust is not used yet. |
+| `detail.bin` | 14.5 GB | Gaia ID, parallax error and `G`, 12 bytes per star before compression |
+| `index.bin` | 9.3 MB | where each of the 231,275 blocks is, and its first cell |
+| `manifest.json` | 1 KB | number of stars, and a checksum that names this version |
+| `octree.bin` | 9.4 MB | only needed on a server, see below |
+
+**The octree.** Most of the millions of cells hold only a few stars, too few to check and draw one by one. So the app reads all of `render.bin` once, which takes about 5 s, and makes an octree per tier. Its leaves are the largest cubes with at most 16,000 stars. It knows the number of stars and the brightest one in each cube, for each choice of distances. A leaf is loaded and drawn like a DR3 box. Where only few stars of the chosen kinds are inside, a larger cube is loaded instead, and a single cell with more than 8,000 stars is divided in memory. The octree is kept as `data/gaia3d/dr4_octree_<checksum>.bin`, and an `octree.bin` next to the files is used if it is there.
+
+**On a server.** Any web server that supports HTTP ranges will do. It needs all five files in one folder. `--index-dr4 <folder>` writes `octree.bin`, because clients cannot read 20 GB to make it. A new version of the files should get a new address.
+
+- The app asks for up to 16 neighbouring blocks at a time, with 8 requests in parallel, and marks cubes that are not there yet with `?`.
+- Blocks are checked against `index.bin` and kept in `data/gaia3d/dr4_server/<checksum>/`. Files of different versions are never mixed. Beyond 10 GB, the blocks not used for longest are deleted.
+- Failed requests are repeated after 1 s, then after twice as long each time, up to a minute. The panel shows the reason. If the server has other files than before, the app opens them.
+- `Pause All`, or turning off `Live 3D Stream`, stops all requests. What was downloaded before is still shown.
+- A server that ignores ranges sends whole files. The app reports that, instead of downloading them.
+
+**How much a view needs.** `--measure-dr4` lists it for the views of the benchmark. With `+ Spectrum`:
+
+| View | `render.bin` | `detail.bin` | Stars in these blocks | of the chosen kinds |
+|---|---:|---:|---:|---:|
+| Around the Sun, default settings | 63 MB | 47 MB | 5.7 million | 4.5 million |
+| M7 close-up | 166 MB | 140 MB | 16.5 million | 5.7 million |
+| 2,000 pc away | 53 MB | 37 MB | 4.6 million | 3.4 million |
+| Overview from 3,000 pc | 38 MB | 27 MB | 3.3 million | 2.5 million |
+| Around the Sun to magnitude 13.5 | 218 MB | 157 MB | 19.2 million | 16.0 million |
+| Night sky at +3 EV | 123 MB | 108 MB | 12.7 million | 4.8 million |
+
+Views towards the Galactic centre read many rough guesses that are not shown. `detail.bin` is not needed to draw, but the app always loads both.
+
+Code: [src/dr4_packed.rs](src/dr4_packed.rs) for the files, [src/dr4_server.rs](src/dr4_server.rs) for downloads, [src/dr4_source.rs](src/dr4_source.rs) for the setting, and [src/dr4_store.rs](src/dr4_store.rs) for cells, the octree and the SQLite store.
+
+**Which stars.** The files have all stars for which any distance can be given, and marks where it comes from. The panel offers three choices:
 
 | Choice | Adds stars whose distance comes from |
 |---|---|
-| `Parallax` (default) | a parallax with `parallax_over_error ≥ 5`, the same rule as for DR3 |
-| `+ Spectrum` | Gaia's own estimate from spectrum and brightness, `distance_gspphot` |
+| `Parallax` | a parallax with `parallax_over_error ≥ 5`, the same rule as for DR3 |
+| `+ Spectrum` (default) | Gaia's own estimate from spectrum and brightness, `distance_gspphot` |
 | `+ Guesses` | an uncertain parallax. These are stand-ins, not good enough for science. |
 
-The complete store has 257 million, 1,011 million and 1,856 million stars for these choices. Stars without a good parallax get no error bar, the line for a star says where its distance comes from, and any limit on the parallax error hides them.
+They have 257 million, 1,011 million and 1,856 million stars for these choices. `Parallax` is the fair comparison with DR3. `+ Guesses` adds less than 1% to the stars drawn in the views of the benchmark, but the view of M7 loads almost three times as many stars. Stars without a good parallax get no error bar, the line for a star says where its distance comes from, and any limit on the parallax error hides them.
 
-**Differences from the DR3 mode:** the stars brighter than `G` 8.2 come from the store as well, so `allsky_g82.bin` is not drawn. Hipparcos stars are added where DR4 has none. Parts of the sky that are not imported yet are empty, without `?`. The panel says how much is imported.
+**Differences from the DR3 mode:** the stars brighter than `G` 8.2 come from DR4 as well, so `allsky_g82.bin` is not drawn. Hipparcos stars are added where DR4 has none. In a SQLite store that is still being filled, parts of the sky that are not imported yet are empty, without `?`, and the panel says how much is imported.
 
-`--check-dr4` makes the index and compares 2,000 random leaves with it. `--verify-gpu-stars dr4` and `--bench-3d-window dr4` work like for DR3. `--dr4-store <file>` uses a store in another place.
+`--check-dr4` compares 2,400 random cubes with the octree. With `--against <folder, URL or .db file>` it also compares them star by star with another source. For a store that nothing writes to, `file:<path>?immutable=1` keeps SQLite from creating temporary files next to it. `--verify-gpu-stars dr4` and `--bench-3d-window dr4` work like for DR3, and `--bench-populate dr4` measures how fast a server fills an empty cache.
 
 ## Where Gaia's data ends
 
 A `?` stands for data that is not downloaded yet. A faint `×` stands for stars that could be visible from the camera and are not in the map because Gaia cannot measure their distance, so there is nothing to download. The code is in [src/data_end.rs](src/data_end.rs), and `× where Gaia's data ends` in the panel turns it off (`end=0` in `--view`).
 
-A place gets a mark if a star there can look brighter from the camera than the magnitude limit, and yet be too faint as seen from the Sun. The limit there follows from the median parallax error by `G`, measured in the DR3 boxes and the DR4 store: a parallax has to be known to better than 20%. At 2,000 pc that is about `G` 17.5 for DR3 and 18.3 for DR4. `+ Spectrum` reaches `G` 19.9 anywhere, and `+ Guesses` 20.7. The strength of a mark follows from a rough estimate of how many stars are missing, using the density of stars near the Sun and a simple disk for the Milky Way. Dust and clusters are not considered, so the marks are a hint and not a measurement. The older layouts get no marks, because they leave out faint stars themselves.
+A place gets a mark if a star there can look brighter from the camera than the magnitude limit, and yet be too faint as seen from the Sun. The limit there follows from the median parallax error by `G`, measured in the DR3 boxes and in DR4: a parallax has to be known to better than 20%. At 2,000 pc that is about `G` 17.5 for DR3 and 18.3 for DR4. `+ Spectrum` reaches `G` 19.9 anywhere, and `+ Guesses` 20.7. The strength of a mark follows from a rough estimate of how many stars are missing, using the density of stars near the Sun and a simple disk for the Milky Way. Dust and clusters are not considered, so the marks are a hint and not a measurement. The older layouts get no marks, because they leave out faint stars themselves.
 
 ## Older layouts
 

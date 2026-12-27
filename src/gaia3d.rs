@@ -1,6 +1,8 @@
 use crate::constellations::{all_constellations, Constellation};
 use crate::esa_tap::{execution_slots, run_async_query, TapFormat};
-use crate::dr4_store::{distance_range, Dr4Distances, Dr4Index, NUM_DR4_TIERS};
+use crate::dr4_server::Downloads;
+use crate::dr4_source::{Dr4Source, OpenDr4};
+use crate::dr4_store::{distance_range, Dr4Cube, Dr4Distances, NUM_DR4_TIERS};
 use crate::gaia_box_jobs::{fetch_boxes, plan_box_jobs, BoxJob, BoxResult, Patch};
 use crate::gaia_boxes::{
     box_tier, BoxIndex, BoxKey, BoxMap, NEARBY_SHELLS, NUM_BOX_SHELLS, NUM_BOX_TIERS,
@@ -17,7 +19,7 @@ use crate::gaia_tiered::{
 use crate::night_sky::StarGlow;
 use crate::star_render::SPRITE_PAD;
 use crate::star_bricks::{
-    BaseStars, BrickKey, BrickLoader, BrickSource, BrickStore, LoadRequest, StarBrick,
+    BaseStars, BrickKey, BrickLoader, BrickSource, BrickStore, LoadError, LoadRequest, StarBrick,
     MAX_STARS_IN_RAM,
 };
 use crate::star_gpu::GpuStars;
@@ -33,7 +35,7 @@ use std::f64::consts::PI;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -61,7 +63,7 @@ pub const LAYER_ALLSKY: u8 = 0;
 pub const LAYER_LOCAL: u8 = 1;
 pub const LAYER_CURATED: u8 = 3;
 pub const LAYER_CELL: u8 = 4;
-/// Stars from the Gaia DR4 store, and those of them within 67 pc.
+/// Stars from Gaia DR4, and those of them within 67 pc.
 pub const LAYER_DR4: u8 = 5;
 pub const LAYER_DR4_NEARBY: u8 = 6;
 /// Stand in for the parallax error of stars whose distance is not from a parallax.
@@ -2861,7 +2863,7 @@ impl Gaia3DSettings {
 
     /// Faintest apparent magnitude streamed for the current mode. Deliberately more generous than the
     /// fade-out of stars and `?` glyphs, so both reach zero opacity before leaving the visible set.
-    fn streaming_mag_limit(&self) -> f64 {
+    pub fn streaming_mag_limit(&self) -> f64 {
         if self.realistic_photometry {
             self.faintest_night_mag() as f64
         } else {
@@ -2914,7 +2916,7 @@ pub enum CacheBackend3D {
     TieredMg,
     /// Legacy untiered `40 pc` Cartesian cache (`data/gaia3d/cells/c40_*.bin`, `115 pc` bubble).
     Legacy40pc,
-    /// Gaia DR4 from the local store that `prototypes/dr4-store` fills. It never downloads anything.
+    /// Gaia DR4 from the files that `prototypes/dr4-store` makes, in a folder or on a server.
     Dr4Store,
 }
 
@@ -2939,6 +2941,8 @@ impl CacheBackend3D {
     }
 }
 
+/// Seconds until the next attempt to open the DR4 files on a server that does not answer.
+const DR4_RETRY_S: f64 = 10.0;
 /// Most disk loads handed to the background loader at once. More follow as these finish.
 const MAX_LOAD_REQUESTS: usize = 256;
 
@@ -2949,17 +2953,6 @@ fn view_penalty(view: &View3D, center: Vec3) -> f64 {
     let fwd_cos = if d_eye > 1e-3 { rel.dot(view.forward) / d_eye } else { 1.0 };
     let behind = if fwd_cos < 0.0 { 4.0 } else { 0.0 };
     (1.0 - fwd_cos.clamp(0.0, 1.0)) * 2.5 + behind
-}
-
-/// The Gaia DR4 star store: `dr4/stars.db` in the data folder, or the file after `--dr4-store`.
-pub fn dr4_store_path(data_root: &Path) -> PathBuf {
-    let args: Vec<String> = std::env::args().collect();
-    let given = args.iter().position(|a| a == "--dr4-store").and_then(|i| args.get(i + 1));
-    given.map_or_else(|| data_root.join("dr4").join("stars.db"), PathBuf::from)
-}
-
-pub fn dr4_index_path(cache_dir: &Path) -> PathBuf {
-    cache_dir.join("dr4_index.bin")
 }
 
 /// A download from ESA that fills the cache of one of the backends.
@@ -3023,23 +3016,53 @@ struct CutoffSignature {
     focus: Option<(f32, [f64; 3])>,
 }
 
-/// The local Gaia DR4 store and what is known about it.
+/// Gaia DR4 and what is known about it.
 pub struct Dr4State {
-    store: Arc<PathBuf>,
-    pub index: Option<Arc<Dr4Index>>,
+    pub source: Dr4Source,
+    pub open: Option<Arc<OpenDr4>>,
     pub distances: Dr4Distances,
     pub error: Option<String>,
-    /// Stars looked at so far, while the index is made.
+    /// Stars looked at so far, while the index is read or made.
     pub opening: Option<Arc<AtomicU64>>,
-    tx: Sender<Result<Dr4Index, String>>,
-    rx: Receiver<Result<Dr4Index, String>>,
+    /// Only what the last call of `open_dr4` finds counts.
+    attempt: u64,
+    /// When to try again to reach a server.
+    retry_at: f64,
+    /// Whether anything may be requested from a server.
+    online: Arc<AtomicBool>,
+    /// Visible cubes that are not downloaded yet, and whether they are on their way.
+    unloaded_visible: Vec<(Dr4Cube, bool)>,
+    tx: Sender<(u64, Result<OpenDr4, String>)>,
+    rx: Receiver<(u64, Result<OpenDr4, String>)>,
 }
 
 impl Dr4State {
-    fn new(store: PathBuf) -> Self {
+    fn new(source: Dr4Source) -> Self {
         let (tx, rx) = unbounded();
-        let distances = Dr4Distances::Parallax;
-        Self { store: Arc::new(store), index: None, distances, error: None, opening: None, tx, rx }
+        // Rough guesses add hardly any stars to most views, but take long to load and can mislead.
+        let distances = Dr4Distances::Spectrum;
+        Self {
+            source,
+            open: None,
+            distances,
+            error: None,
+            opening: None,
+            attempt: 0,
+            retry_at: 0.0,
+            online: Arc::default(),
+            unloaded_visible: Vec::new(),
+            tx,
+            rx,
+        }
+    }
+
+    fn downloads(&self) -> Option<&Downloads> {
+        self.open.as_ref()?.reader.downloads()
+    }
+
+    /// What is wrong with the source, if anything.
+    pub fn problem(&self) -> Option<String> {
+        self.error.clone().or_else(|| self.downloads()?.error())
     }
 }
 
@@ -3172,7 +3195,7 @@ impl Gaia3DState {
 
         let mut s = Self {
             cache_dir,
-            dr4: Dr4State::new(dr4_store_path(data_root)),
+            dr4: Dr4State::new(Dr4Source::chosen(data_root)),
             cache_backend: CacheBackend3D::DirectHpx,
             camera: Camera3D::default(),
             animation: None,
@@ -3299,36 +3322,50 @@ impl Gaia3DState {
             CacheBackend3D::TieredMg | CacheBackend3D::Legacy40pc => {
                 self.request_job("local", CatalogJobKind::SolarNeighborhood);
             }
-            CacheBackend3D::Dr4Store => self.open_dr4(),
+            CacheBackend3D::Dr4Store => {
+                if self.dr4.opening.is_none() {
+                    self.open_dr4();
+                }
+            }
         }
     }
 
-    /// Read the index of the DR4 store in the background. It is made first if files were added to the store,
-    /// which takes a few seconds for each billion stars.
+    /// Open the DR4 stars in the background. If they have no index yet, it is made first, which takes a few
+    /// seconds for each billion stars.
     fn open_dr4(&mut self) {
-        if self.dr4.opening.is_some() {
-            return;
-        }
         let progress = Arc::new(AtomicU64::new(0));
         self.dr4.opening = Some(progress.clone());
         self.dr4.error = None;
-        let (store, file) = (self.dr4.store.clone(), dr4_index_path(&self.cache_dir));
-        let (tx, ctx) = (self.dr4.tx.clone(), self.egui_ctx.clone());
+        self.dr4.attempt += 1;
+        self.dr4.online.store(self.is_online(), Ordering::SeqCst);
+        let online = self.dr4.online.clone();
+        let (source, attempt) = (self.dr4.source.clone(), self.dr4.attempt);
+        let (cache_dir, tx) = (self.cache_dir.clone(), self.dr4.tx.clone());
+        let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let index = Dr4Index::open(&store, &file, &progress).map_err(|e| e.to_string());
-            let _ = tx.send(index);
+            let open = OpenDr4::open(&source, &cache_dir, &progress, online, ctx.clone());
+            let open = open.map_err(|e| format!("{e:#}"));
+            let _ = tx.send((attempt, open));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
         });
     }
 
-    /// For benchmarks and checks: wait until the index of the DR4 store is read.
+    /// For benchmarks and checks: wait until the index of the DR4 stars is read.
     pub fn wait_for_dr4(&mut self) {
         while self.dr4.opening.is_some() {
             std::thread::sleep(Duration::from_millis(5));
             self.poll_background(0.0);
         }
+    }
+
+    /// Read DR4 from somewhere else, or open the same place again.
+    pub fn set_dr4_source(&mut self, source: Dr4Source) {
+        self.dr4.source = source;
+        self.dr4.open = None;
+        self.rebuild_base_stars();
+        self.open_dr4();
     }
 
     pub fn set_dr4_distances(&mut self, distances: Dr4Distances) {
@@ -3376,7 +3413,10 @@ impl Gaia3DState {
             CacheBackend3D::DirectHpx => self.hpx_disk_cached_chunks_count(),
             CacheBackend3D::TieredMg => self.known_disk_cells.len(),
             CacheBackend3D::Legacy40pc => self.legacy_known_disk_cells.len(),
-            CacheBackend3D::Dr4Store => self.dr4.index.as_ref().map_or(0, |i| i.num_leaves()),
+            CacheBackend3D::Dr4Store => match self.dr4.downloads() {
+                Some(downloads) => downloads.num_downloaded(),
+                None => self.dr4.open.as_ref().map_or(0, |o| o.index.num_leaves()),
+            },
         }
     }
 
@@ -3445,7 +3485,7 @@ impl Gaia3DState {
             CacheBackend3D::DirectHpx => self.direct_hpx_unloaded_visible.len(),
             CacheBackend3D::TieredMg => self.unloaded_visible_cells.len(),
             CacheBackend3D::Legacy40pc => self.legacy_unloaded_visible.len(),
-            CacheBackend3D::Dr4Store => 0,
+            CacheBackend3D::Dr4Store => self.dr4.unloaded_visible.len(),
         }
     }
 
@@ -3466,7 +3506,9 @@ impl Gaia3DState {
                 .iter()
                 .filter(|(_, inf)| *inf)
                 .count(),
-            CacheBackend3D::Dr4Store => 0,
+            CacheBackend3D::Dr4Store => {
+                self.dr4.unloaded_visible.iter().filter(|(_, inf)| *inf).count()
+            }
         }
     }
 
@@ -3474,7 +3516,8 @@ impl Gaia3DState {
         match self.cache_backend {
             CacheBackend3D::DirectHpx | CacheBackend3D::TieredMg => self.hpx_queue.len(),
             CacheBackend3D::Legacy40pc => self.legacy_cell_queue.len(),
-            CacheBackend3D::Dr4Store => 0,
+            CacheBackend3D::Dr4Store if !self.is_online() => 0,
+            CacheBackend3D::Dr4Store => self.dr4.downloads().map_or(0, |d| d.counts().1),
         }
     }
 
@@ -3483,7 +3526,7 @@ impl Gaia3DState {
         match self.cache_backend {
             CacheBackend3D::DirectHpx | CacheBackend3D::TieredMg => self.hpx_jobs_in_flight.len(),
             CacheBackend3D::Legacy40pc => self.legacy_batches_in_flight.len(),
-            CacheBackend3D::Dr4Store => 0,
+            CacheBackend3D::Dr4Store => self.dr4.downloads().map_or(0, |d| d.counts().0),
         }
     }
 
@@ -3496,12 +3539,18 @@ impl Gaia3DState {
                 .iter()
                 .map(|b| b.leaf_count())
                 .sum(),
-            CacheBackend3D::Dr4Store => 0,
+            CacheBackend3D::Dr4Store => self.active_streaming_unloaded_count(),
         }
+    }
+
+    /// Whether the current settings allow to download stars.
+    fn is_online(&self) -> bool {
+        !self.offline_mode && self.settings.stream_visible_cells
     }
 
     pub fn set_offline_mode(&mut self, offline: bool) {
         self.offline_mode = offline;
+        self.dr4.online.store(self.is_online(), Ordering::SeqCst);
         if offline {
             self.hpx_queue.clear();
             self.legacy_cell_queue.clear();
@@ -3666,7 +3715,11 @@ impl Gaia3DState {
             return;
         }
         let moving = self.note_camera_motion(now);
-        let online = !self.offline_mode && self.settings.stream_visible_cells;
+        let online = self.is_online();
+        self.dr4.online.store(online, Ordering::SeqCst);
+        if self.cache_backend == CacheBackend3D::Dr4Store && online {
+            self.reopen_dr4_if_needed(now);
+        }
         let c = &self.camera;
         let s = &self.settings;
         let sig = StreamSignature {
@@ -3719,6 +3772,7 @@ impl Gaia3DState {
         self.direct_hpx_unloaded_visible.clear();
         self.legacy_cell_queue.clear();
         self.legacy_unloaded_visible.clear();
+        self.dr4.unloaded_visible.clear();
         self.disk_loads_pending = 0;
     }
 
@@ -3801,9 +3855,10 @@ impl Gaia3DState {
         self.hpx_queue = jobs.into_iter().map(FetchJob::Column).collect();
     }
 
-    fn refresh_dr4(&mut self, view: &View3D, vis_lim: f64) {
-        let Some(index) = self.dr4.index.clone() else {
-            return;
+    /// Cubes of the DR4 stars to load for a view, most important first. The first number says how important.
+    pub fn dr4_cubes_in_view(&self, view: &View3D, vis_lim: f64) -> Vec<(f64, Dr4Cube)> {
+        let Some(open) = &self.dr4.open else {
+            return Vec::new();
         };
         let (settings, pivot) = (&self.settings, self.camera.target);
         let extra = if settings.realistic_photometry { 0.0 } else { NEARBY_EXTRA_MAG as f64 };
@@ -3817,22 +3872,55 @@ impl Gaia3DState {
         };
         let mut ranked = Vec::new();
         let limits = (vis_lim, vis_lim + extra);
-        index.visible(view.eye, &shown, self.dr4.distances, limits, keep, |app_mag, cube| {
-            if !self.bricks.touch(&BrickKey::Dr4(cube)) {
-                let ((x0, x1), (y0, y1), (z0, z1)) = cube.aabb();
-                let center = Vec3::new(x0 + x1, y0 + y1, z0 + z1).scale(0.5);
-                ranked.push((app_mag + view_penalty(view, center), cube));
-            }
+        open.index.visible(view.eye, &shown, self.dr4.distances, limits, keep, |app_mag, cube| {
+            let ((x0, x1), (y0, y1), (z0, z1)) = cube.aabb();
+            let center = Vec3::new(x0 + x1, y0 + y1, z0 + z1).scale(0.5);
+            ranked.push((app_mag + view_penalty(view, center), cube));
         });
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ranked
+    }
+
+    /// A server may have been out of reach, or may have other files now.
+    fn reopen_dr4_if_needed(&mut self, now: f64) {
+        if self.dr4.opening.is_some() || !matches!(self.dr4.source, Dr4Source::Server(_)) {
+            return;
+        }
+        if self.dr4.downloads().is_some_and(Downloads::has_other_version) {
+            self.dr4.open = None;
+            self.rebuild_base_stars();
+        }
+        if self.dr4.open.is_none() {
+            if now >= self.dr4.retry_at {
+                self.open_dr4();
+            } else {
+                self.repaint_after(self.dr4.retry_at - now + 0.01);
+            }
+        }
+    }
+
+    fn refresh_dr4(&mut self, view: &View3D, vis_lim: f64) {
+        let Some(open) = self.dr4.open.clone() else {
+            return;
+        };
+        let mut ranked = self.dr4_cubes_in_view(view, vis_lim);
+        ranked.retain(|(_, cube)| !self.bricks.touch(&BrickKey::Dr4(*cube)));
+        if let Some(downloads) = open.reader.downloads() {
+            let mut missing = Vec::new();
+            ranked.retain(|&(_, cube)| {
+                let has = downloads.has(cube);
+                if !has {
+                    missing.push(cube);
+                }
+                has
+            });
+            let in_flight = downloads.set_wanted(&missing);
+            self.dr4.unloaded_visible = missing.into_iter().zip(in_flight).collect();
+        }
         let pending = ranked.len();
         let loads = ranked.into_iter().take(MAX_LOAD_REQUESTS).map(|(_, cube)| LoadRequest {
             key: BrickKey::Dr4(cube),
-            source: BrickSource::Dr4 {
-                store: self.dr4.store.clone(),
-                last_batch: index.last_batch(),
-                distances: self.dr4.distances,
-            },
+            source: BrickSource::Dr4 { dr4: open.clone(), distances: self.dr4.distances },
         });
         let loads = loads.collect();
         self.request_loads(loads, pending);
@@ -4266,13 +4354,23 @@ impl Gaia3DState {
                 }
             }
         }
-        while let Ok(index) = self.dr4.rx.try_recv() {
+        while let Ok((attempt, open)) = self.dr4.rx.try_recv() {
+            if attempt != self.dr4.attempt {
+                continue;
+            }
             self.dr4.opening = None;
-            match index {
-                Ok(index) => self.dr4.index = Some(Arc::new(index)),
-                Err(e) => self.dr4.error = Some(e),
+            match open {
+                Ok(open) => self.dr4.open = Some(Arc::new(open)),
+                Err(e) => {
+                    self.dr4.error = Some(e);
+                    // While paused, the reason is known. Then try as soon as downloads go on.
+                    self.dr4.retry_at = if self.is_online() { now + DR4_RETRY_S } else { now };
+                }
             }
             changed = true;
+        }
+        if self.dr4.downloads().is_some_and(Downloads::take_changed) {
+            self.stream_epoch += 1;
         }
         for loaded in self.loader.finished() {
             self.stream_epoch += 1;
@@ -4291,11 +4389,13 @@ impl Gaia3DState {
                     self.bricks.insert(loaded.key, bricks);
                 }
                 // Asking again and again would not help.
-                Err(store) if matches!(loaded.key, BrickKey::Dr4(_)) => {
-                    self.dr4.index = None;
-                    self.dr4.error = Some(format!("Cannot read {}", store.display()));
+                // They are downloaded again.
+                Err(LoadError::Dr4(_)) if self.dr4.downloads().is_some() => {}
+                Err(LoadError::Dr4(e)) => {
+                    self.dr4.open = None;
+                    self.dr4.error = Some(e);
                 }
-                Err(unreadable) => self.forget_cache_file(&unreadable),
+                Err(LoadError::File(unreadable)) => self.forget_cache_file(&unreadable),
             }
         }
         while let Ok(msg) = self.batch_rx.try_recv() {
@@ -4360,7 +4460,7 @@ impl Gaia3DState {
         let mut seen_gaia_ids: HashSet<u64> = HashSet::new();
 
         // All-Sky (G < 8.2) & Solar Neighborhood Shell 0 (< 66.7 pc, 8.2 <= G < 12.5). The default
-        // backend has boxes with all of the latter, and the DR4 store has all stars.
+        // backend has boxes with all of the latter, and DR4 comes with all stars.
         let catalogs: &[&str] = match self.cache_backend {
             CacheBackend3D::DirectHpx => &["allsky"],
             CacheBackend3D::TieredMg | CacheBackend3D::Legacy40pc => &["allsky", "local"],
@@ -4412,9 +4512,9 @@ impl Gaia3DState {
             let allsky = self.datasets.get("allsky").into_iter().flatten();
             let in_dr3 = strips(&mut allsky.map(|s| (s.x, s.y, s.z, s.g_mag)));
             // The 2D map shows DR3 with every backend.
-            let in_dr4 = match (&self.dr4.index, self.cache_backend) {
-                (Some(index), CacheBackend3D::Dr4Store) => {
-                    Some(strips(&mut index.bright.iter().map(|s| (s.x, s.y, s.z, s.g))))
+            let in_dr4 = match (&self.dr4.open, self.cache_backend) {
+                (Some(open), CacheBackend3D::Dr4Store) => {
+                    Some(strips(&mut open.index.bright.iter().map(|s| (s.x, s.y, s.z, s.g))))
                 }
                 _ => None,
             };
@@ -4977,6 +5077,9 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Nearly all DR4 stars are brighter.
+const DR4_FAINTEST_G: f32 = 21.0;
+
 #[inline]
 fn hash_unit_f64(seed: u64) -> f64 {
     ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
@@ -5018,14 +5121,62 @@ struct UnloadedBox {
     center: Vec3,
     size_pc: f64,
     seed: u64,
-    tier: Option<u8>,
+    /// `None` for `Legacy40pc`.
+    range: Option<MissingStars>,
     brightest_app_mag: f64,
     in_flight: bool,
 }
 
+/// Which stars a box that is not loaded can have.
+#[derive(Clone, Copy)]
+struct MissingStars {
+    /// Distances from the Sun in pc, absolute magnitudes, and magnitudes seen from the Sun.
+    sun_dist: (f32, f32),
+    abs_mag: (f32, f32),
+    g: (f32, f32),
+}
+
+impl MissingStars {
+    fn of_tier(tier: u8) -> Self {
+        let spec = tier_spec(tier);
+        Self {
+            sun_dist: (spec.min_sun_dist_pc as f32, spec.max_sun_dist_pc as f32),
+            abs_mag: (spec.mg_lo.map_or(-5.5, |lo| lo as f32), spec.mg_hi as f32),
+            g: (TIERED_MIN_G, TIERED_MAX_G),
+        }
+    }
+}
+
 fn collect_unloaded_boxes(state: &Gaia3DState, eye: Vec3) -> Vec<UnloadedBox> {
     match state.cache_backend {
-        CacheBackend3D::DirectHpx | CacheBackend3D::Dr4Store => Vec::new(),
+        CacheBackend3D::DirectHpx => Vec::new(),
+        CacheBackend3D::Dr4Store => {
+            let Some(open) = &state.dr4.open else {
+                return Vec::new();
+            };
+            let unloaded = state.dr4.unloaded_visible.iter();
+            let boxes = unloaded.filter_map(|&(cube, in_flight)| {
+                let brightest = open.index.brightest(cube, state.dr4.distances)?;
+                let (origin, size_pc) = cube.origin_and_size();
+                let bounds = cube.aabb();
+                Some(UnloadedBox {
+                    bounds,
+                    center: origin.add(Vec3::new(size_pc, size_pc, size_pc).scale(0.5)),
+                    size_pc,
+                    seed: splitmix64(splitmix64(cube.first) ^ cube.level as u64),
+                    range: Some(MissingStars {
+                        sun_dist: (0.0, f32::INFINITY),
+                        abs_mag: (brightest as f32, cube.faintest_abs_mag() as f32),
+                        g: (f32::NEG_INFINITY, DR4_FAINTEST_G),
+                    }),
+                    brightest_app_mag: brightest
+                        + 5.0 * distance_range(bounds, eye).0.max(0.05).log10()
+                        - 5.0,
+                    in_flight,
+                })
+            });
+            boxes.collect()
+        }
         CacheBackend3D::TieredMg => state
             .unloaded_visible_cells
             .iter()
@@ -5041,7 +5192,7 @@ fn collect_unloaded_boxes(state: &Gaia3DState, eye: Vec3) -> Vec<UnloadedBox> {
                         ) ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
                     ) ^ (cell.iz as i64 as u64).wrapping_mul(0xbf58476d1ce4e5b9),
                 ),
-                tier: Some(cell.tier),
+                range: Some(MissingStars::of_tier(cell.tier)),
                 brightest_app_mag: cell.brightest_possible_app_mag_from(eye),
                 in_flight,
             })
@@ -5063,7 +5214,7 @@ fn collect_unloaded_boxes(state: &Gaia3DState, eye: Vec3) -> Vec<UnloadedBox> {
                                 ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
                         ) ^ (cell.iz as i64 as u64).wrapping_mul(0xbf58476d1ce4e5b9),
                     ),
-                    tier: None,
+                    range: None,
                     brightest_app_mag: 8.2 + 5.0 * (d_eye / d_sun).log10(),
                     in_flight,
                 }
@@ -5636,7 +5787,7 @@ fn draw_missing_translucent_cubes(
     ];
 
     for (d_eye, bx) in ordered {
-        let bubble_fade = if bx.tier.is_some() {
+        let bubble_fade = if bx.range.is_some() {
             1.0_f32
         } else {
             let w_eye = smoothstep_desc(r_eye, r_eye * 0.58, d_eye);
@@ -5777,13 +5928,7 @@ fn draw_missing_question_marks(
         let is_in_flight = bx.in_flight;
         let size = bx.size_pc;
         let ((x0, _), (y0, _), (z0, _)) = bx.bounds;
-        let (min_sun_d, max_sun_d) = match bx.tier {
-            Some(t) => {
-                let sp = tier_spec(t);
-                (sp.min_sun_dist_pc as f32, sp.max_sun_dist_pc as f32)
-            }
-            None => (66.7_f32, 12_500.0_f32),
-        };
+        let (min_sun_d, max_sun_d) = bx.range.map_or((66.7_f32, 12_500.0_f32), |r| r.sun_dist);
 
         let sample_count = if only_visible_parts { 14usize } else { 6usize };
         for k in 0..sample_count {
@@ -5817,7 +5962,7 @@ fn draw_missing_question_marks(
                 }
             }
 
-            let bubble_fade = if bx.tier.is_some() {
+            let bubble_fade = if bx.range.is_some() {
                 1.0_f32
             } else {
                 let pv = Vec3::new(px64, py64, pz64);
@@ -5842,15 +5987,10 @@ fn draw_missing_question_marks(
             }
 
             let u = hash_unit_f64(s.wrapping_add(0x2545f4914f6cdd1d)) as f32;
-            let app_mag = if let Some(t) = bx.tier {
-                let spec = tier_spec(t);
+            let app_mag = if let Some(r) = bx.range {
                 let dm_sun = 5.0 * d_sun.max(0.1).log10() - 5.0;
-                let m_lo_from_g82 = TIERED_MIN_G - dm_sun;
-                let m_hi_from_g152 = TIERED_MAX_G - dm_sun;
-                let m_lo_eff = spec
-                    .mg_lo
-                    .map_or(m_lo_from_g82.max(-5.5), |lo| (lo as f32).max(m_lo_from_g82));
-                let m_hi_eff = (spec.mg_hi as f32).min(m_hi_from_g152);
+                let m_lo_eff = r.abs_mag.0.max(r.g.0 - dm_sun);
+                let m_hi_eff = r.abs_mag.1.min(r.g.1 - dm_sun);
                 if m_hi_eff <= m_lo_eff + 0.01 {
                     continue;
                 }
@@ -5954,13 +6094,7 @@ fn draw_missing_fog_of_war(
             continue;
         }
         let ((x0, _), (y0, _), (z0, _)) = bx.bounds;
-        let (min_sun_d, max_sun_d) = match bx.tier {
-            Some(t) => {
-                let sp = tier_spec(t);
-                (sp.min_sun_dist_pc as f32, sp.max_sun_dist_pc as f32)
-            }
-            None => (66.7_f32, 12_500.0_f32),
-        };
+        let (min_sun_d, max_sun_d) = bx.range.map_or((66.7_f32, 12_500.0_f32), |r| r.sun_dist);
 
         for k in 0..PUFFS_PER_CELL {
             let s = splitmix64(bx.seed ^ (k as u64).wrapping_mul(0x94d049bb133111eb));
@@ -5990,7 +6124,7 @@ fn draw_missing_fog_of_war(
                 }
             }
 
-            let bubble_fade = if bx.tier.is_some() {
+            let bubble_fade = if bx.range.is_some() {
                 1.0_f32
             } else {
                 let pv = Vec3::new(px64, py64, pz64);
@@ -6370,10 +6504,10 @@ fn draw_3d_hud(
         let warn = egui::Color32::from_rgb(255, 206, 115);
         if let Some(stars) = &state.dr4.opening {
             let millions = stars.load(Ordering::Relaxed) / 1_000_000;
-            lines.push((format!("Indexing the DR4 store: {millions} million stars..."), warn));
+            lines.push((format!("Opening Gaia DR4: looked at {millions} million stars..."), warn));
         }
-        if let Some(e) = &state.dr4.error {
-            lines.push((format!("DR4 store: {e}"), warn));
+        if let Some(e) = state.dr4.problem() {
+            lines.push((format!("Gaia DR4: {e}"), warn));
         }
     }
     if !state.loading_keys.is_empty() {
@@ -6515,6 +6649,7 @@ fn draw_3d_hud(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dr4_server::test_server::{Behavior, TestServer};
     use crate::star_render::count_without_culling;
     use crate::esa_tap::GaiaRow;
     use crate::gaia_box_jobs::store_boxes;
@@ -7179,6 +7314,8 @@ mod tests {
             backend.cli_name(),
             std::process::id()
         ));
+        // An earlier run may have left files, and process IDs are used again.
+        let _ = fs::remove_dir_all(&dir);
         let mut st = Gaia3DState::new(&dir, None);
         st.datasets.clear();
         st.rebuild_base_stars();
@@ -7265,10 +7402,37 @@ mod tests {
 
     #[test]
     fn test_dr4_view_shows_exactly_the_visible_stars_of_the_store() {
-        let mut st = empty_state("dr4", CacheBackend3D::DirectHpx);
-        let store = st.cache_dir.join("stars.db");
-        let all = crate::dr4_store::write_test_store(&store);
-        st.dr4.store = Arc::new(store);
+        check_dr4_views("dr4 store", |dir| {
+            let store = dir.join("stars.db");
+            (crate::dr4_store::write_test_store(&store), Dr4Source::Sqlite(store))
+        });
+    }
+
+    #[test]
+    fn test_dr4_view_shows_exactly_the_visible_stars_of_the_packed_files() {
+        check_dr4_views("dr4 folder", |dir| {
+            let files = dir.join("packed");
+            (crate::dr4_packed::write_test_files(&files), Dr4Source::Folder(files))
+        });
+    }
+
+    #[test]
+    fn test_dr4_view_shows_exactly_the_visible_stars_of_a_server() {
+        check_dr4_views("dr4 server", |dir| {
+            let files = dir.join("packed");
+            let all = crate::dr4_packed::write_test_files(&files);
+            crate::dr4_packed::write_octree(&files, &dir.join("made")).unwrap();
+            let failing = Behavior { fail_every: 4, ..Default::default() };
+            (all, Dr4Source::Server(TestServer::start(&files, failing).url))
+        });
+    }
+
+    /// Compare what several views show with all stars of a source.
+    fn check_dr4_views(name: &str, make_source: impl FnOnce(&Path) -> (Vec<Star3D>, Dr4Source)) {
+        let mut st = empty_state(name, CacheBackend3D::DirectHpx);
+        let (all, source) = make_source(&st.cache_dir);
+        st.dr4.source = source;
+        st.set_offline_mode(false);
         // One bright star is in both catalogs, and the other is missing in Gaia.
         let (x, y, z) = (all[0].x, all[0].y, all[0].z);
         let hip = |id, x, y, z| Star3D { catalog_id: id, x, y, z, layer: LAYER_CURATED, ..all[0] };
@@ -7278,6 +7442,13 @@ mod tests {
         st.datasets.insert("allsky".to_string(), vec![dr3]);
         st.set_cache_backend(CacheBackend3D::Dr4Store);
         st.wait_for_dr4();
+        let mut clock = 0.0;
+        while st.dr4.open.is_none() && clock < 100.0 {
+            // A server can fail right at the start.
+            clock += DR4_RETRY_S + 1.0;
+            st.update_visible_cell_streaming(test_viewport(), clock);
+            st.wait_for_dr4();
+        }
         assert_eq!(st.dr4.error, None);
         let base: Vec<u64> = st.stars.stars.iter().map(|s| s.catalog_id).collect();
         assert_eq!(base, [2]);
@@ -7316,10 +7487,60 @@ mod tests {
     }
 
     #[test]
+    fn test_dr4_marks_what_is_not_downloaded_and_pauses() {
+        let mut st = empty_state("dr4 marks", CacheBackend3D::DirectHpx);
+        let files = st.cache_dir.join("packed");
+        crate::dr4_packed::write_test_files(&files);
+        crate::dr4_packed::write_octree(&files, &st.cache_dir.join("made")).unwrap();
+        let server = TestServer::start(&files, Behavior::default());
+        let rect = test_viewport();
+        st.dr4.source = Dr4Source::Server(server.url.clone());
+        st.camera.distance = 300.0;
+        assert!(st.offline_mode);
+        st.set_cache_backend(CacheBackend3D::Dr4Store);
+        st.wait_for_dr4();
+        st.update_visible_cell_streaming(rect, 1.0);
+        assert!(st.dr4.problem().unwrap().contains("paused") && st.dr4.opening.is_none());
+        assert_eq!(server.requests(), 0);
+
+        // It opens by itself when downloads go on. Then they are paused again, before the first block.
+        st.set_offline_mode(false);
+        st.update_visible_cell_streaming(rect, 1.0);
+        st.wait_for_dr4();
+        assert_eq!((st.dr4.problem(), server.requests()), (None, 3));
+        st.set_offline_mode(true);
+        for _ in 0..5 {
+            st.poll_background(1.0);
+            st.update_visible_cell_streaming(rect, 1.0);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let missing = st.active_unloaded_count();
+        assert!(missing > 10 && st.active_streaming_unloaded_count() == 0);
+        assert_eq!((server.requests(), st.active_queue_len(), st.disk_loads_pending), (3, 0, 0));
+        let view = st.camera.build_view(rect);
+        let boxes = collect_unloaded_boxes(&st, view.eye);
+        assert_eq!(boxes.len(), missing, "every missing cube is marked");
+        let limit = st.settings.streaming_mag_limit() + NEARBY_EXTRA_MAG as f64;
+        assert!(boxes.iter().all(|b| b.brightest_app_mag < limit));
+
+        // The switch for live streaming pauses as well.
+        st.set_offline_mode(false);
+        st.settings.stream_visible_cells = false;
+        st.update_visible_cell_streaming(rect, 1.0);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(server.requests(), 3);
+        st.settings.stream_visible_cells = true;
+        load_everything_on_disk(&mut st, rect);
+        assert!(server.requests() > 3 && st.active_unloaded_count() == 0);
+        assert!(st.loaded_stars().count() > 1_000);
+        let _ = fs::remove_dir_all(&st.cache_dir);
+    }
+
+    #[test]
     fn test_missing_dr4_store_is_reported_and_not_created() {
         let mut st = empty_state("no dr4", CacheBackend3D::DirectHpx);
         let store = st.cache_dir.join("stars.db");
-        st.dr4.store = Arc::new(store.clone());
+        st.dr4.source = Dr4Source::Sqlite(store.clone());
         st.set_cache_backend(CacheBackend3D::Dr4Store);
         st.wait_for_dr4();
         assert!(st.dr4.error.as_ref().unwrap().contains("does not exist"));
@@ -7446,7 +7667,9 @@ mod tests {
         let start = std::time::Instant::now();
         loop {
             st.update_visible_cell_streaming(rect, 1.0);
-            if st.disk_loads_pending == 0 {
+            // The DR4 server of a test is as good as a disk.
+            let downloads = if st.offline_mode { 0 } else { st.dr4.unloaded_visible.len() };
+            if st.disk_loads_pending + downloads == 0 {
                 return;
             }
             assert!(start.elapsed() < Duration::from_secs(60), "background loads never finished");
