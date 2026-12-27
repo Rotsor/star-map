@@ -13,13 +13,46 @@
   html, body { margin: 0; height: 100%; overflow: hidden; background: #05070d; color: #b8c4d8; }
   body { font: 16px/1.5 system-ui, sans-serif; }
   #map { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
+  #trouble { position: absolute; z-index: 1; top: 1em; left: 50%; translate: -50%; width: max-content;
+    max-width: min(40em, 90vw); box-sizing: border-box; padding: 0.8em 1em; border: 1px solid #ffc466;
+    border-radius: 8px; background: #1c1a16; color: #ffe2b0; font: 15px/1.4 system-ui, sans-serif; }
+  #trouble[hidden] { display: none; }
+  #trouble button { margin-left: 0.6em; font: inherit; }
   #message { position: absolute; inset: 0; display: grid; place-content: center; padding: 2em; text-align: center; }
 </style>
 </head>
 <body>
 <canvas id="map"></canvas>
 <div id="message">Loading the star map…</div>
+<div id="trouble" role="alert" hidden>
+  <span id="trouble-text"></span>
+  <button onclick="location.reload()">Reload</button>
+  <button onclick="this.parentElement.hidden = true">Hide</button>
+</div>
 <script>
+  // Without this, the map would just freeze. It is done here because the device of wgpu 24 loses its callback.
+  if (window.GPUAdapter) {
+    const showTrouble = text => {
+      document.getElementById("trouble-text").textContent = text;
+      document.getElementById("trouble").hidden = false;
+    };
+    const requestDevice = GPUAdapter.prototype.requestDevice;
+    GPUAdapter.prototype.requestDevice = async function (...options) {
+      const device = await requestDevice.apply(this, options);
+      device.lost.then(info => {
+        console.error("The graphics card was lost:", info.reason, info.message);
+        showTrouble("The browser has lost its connection to the graphics card, perhaps because its memory is full. " +
+          "If a reload does not help, close other tabs or programs that use a lot of it.");
+      });
+      device.addEventListener("uncapturederror", event => {
+        if (event.error instanceof GPUOutOfMemoryError) {
+          showTrouble("The memory of the graphics card is full, so parts of the map may be missing. " +
+            "A lower Resolution or exposure needs less of it.");
+        }
+      });
+      return device;
+    };
+  }
   // The first files are needed in any case, so start with them while the program is still loading. Those about
   // Gaia can be replaced on the server, so ask each time whether they are still the same.
   const starFiles = {

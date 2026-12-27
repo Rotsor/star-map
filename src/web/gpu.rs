@@ -261,7 +261,43 @@ impl CallbackTrait for PaintStars {
 /// The image that light is added up in.
 struct Light {
     size: [u32; 2],
+    view: Image,
+}
+
+/// An image on the graphics card that can be destroyed.
+struct Image {
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+impl Image {
+    fn new(texture: wgpu::Texture) -> Self {
+        let view = texture.create_view(&Default::default());
+        Self { texture, view }
+    }
+}
+
+impl std::ops::Deref for Image {
+    type Target = wgpu::TextureView;
+
+    fn deref(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+}
+
+/// One step of `spill.wgsl`.
+struct SpillStep {
+    /// Index in [`StarGpu::spill_steps`].
+    pipeline: usize,
+    level: u32,
+    group: wgpu::BindGroup,
+    to: wgpu::TextureView,
+}
+
+/// What has been replaced, but may still be needed for the frame that is being drawn.
+enum Old {
+    Image(Image),
+    Buffer(wgpu::Buffer),
 }
 
 /// How the image of the night sky is shown. `Show` in `show.wgsl`.
@@ -329,18 +365,23 @@ pub struct StarGpu {
     sampler: wgpu::Sampler,
     /// Size of the dot in `dot_view`.
     dot: Option<f32>,
-    dot_view: wgpu::TextureView,
+    dot_view: Image,
     /// The seed of the pattern in it.
     eye: Option<u32>,
-    eye_view: wgpu::TextureView,
+    eye_view: Image,
     light: Option<Light>,
     /// The steps of `spill.wgsl`: too bright, coarser, blur across, blur down, fill, room, coarser room.
     spill_steps: [wgpu::RenderPipeline; 7],
     spill_layout: wgpu::BindGroupLayout,
     /// Images for each level, or none while no light spills: the light that has come there, the sum with
     /// all coarser levels, and the room for light.
-    spill: Vec<[wgpu::TextureView; 3]>,
-    black_view: wgpu::TextureView,
+    spill: Vec<[Image; 3]>,
+    /// All steps in order. They stay the same as long as the images do.
+    spill_order: Vec<SpillStep>,
+    /// Browsers free memory of the graphics card only when they collect garbage, which can take minutes.
+    /// So everything large goes here when it is replaced, and is destroyed before the next frame.
+    old: Vec<Old>,
+    black_view: Image,
     show_uniform: wgpu::Buffer,
     shown: Option<Show>,
 
@@ -377,7 +418,7 @@ fn table_texture(
     queue: &wgpu::Queue,
     width: usize,
     rows: &[f32],
-) -> wgpu::TextureView {
+) -> Image {
     let size = wgpu::Extent3d {
         width: width as u32,
         height: (rows.len() / width) as u32,
@@ -395,7 +436,7 @@ fn table_texture(
     };
     let data = bytemuck::cast_slice(rows);
     let texture = device.create_texture_with_data(queue, &descriptor, Default::default(), data);
-    texture.create_view(&Default::default())
+    Image::new(texture)
 }
 
 impl StarGpu {
@@ -646,6 +687,8 @@ impl StarGpu {
             spill_steps,
             spill_layout,
             spill: Vec::new(),
+            spill_order: Vec::new(),
+            old: Vec::new(),
             black_view,
             shown: None,
             painter: None,
@@ -689,7 +732,8 @@ impl StarGpu {
         encoder.copy_buffer_to_buffer(&self.stars, 0, &larger, 0, self.star_bytes());
         self.queue.submit([encoder.finish()]);
         self.free.give_back(self.capacity, capacity - self.capacity);
-        (self.stars, self.capacity) = (larger, capacity);
+        self.old.push(Old::Buffer(std::mem::replace(&mut self.stars, larger)));
+        self.capacity = capacity;
         self.painter = None;
     }
 
@@ -710,7 +754,8 @@ impl StarGpu {
                 let fits = self.device.limits().max_storage_buffer_binding_size as u64;
                 let size = (wanted + wanted / 2).next_multiple_of(4096).min(fits);
                 if size > self.refs.size() {
-                    self.refs = make_buffer(&self.device, size, wgpu::BufferUsages::STORAGE);
+                    let larger = make_buffer(&self.device, size, wgpu::BufferUsages::STORAGE);
+                    self.old.push(Old::Buffer(std::mem::replace(&mut self.refs, larger)));
                     (self.painter, self.last) = (None, None);
                 }
             }
@@ -741,7 +786,8 @@ impl StarGpu {
         let groups = chunks.div_ceil(256);
         let mut ensure = |buffer: &mut wgpu::Buffer, bytes: u64| {
             if buffer.size() < bytes {
-                *buffer = make_buffer(&self.device, bytes.next_power_of_two(), buffer.usage());
+                let larger = make_buffer(&self.device, bytes.next_power_of_two(), buffer.usage());
+                self.old.push(Old::Buffer(std::mem::replace(buffer, larger)));
                 self.painter = None;
             }
         };
@@ -845,6 +891,13 @@ impl StarGpu {
         night: Option<(NightImage, &Optics)>,
         number: u64,
     ) -> bool {
+        // The last frame is on its way to the graphics card by now, so nothing needs these any more.
+        for old in self.old.drain(..) {
+            match old {
+                Old::Image(image) => image.texture.destroy(),
+                Old::Buffer(buffer) => buffer.destroy(),
+            }
+        }
         let mut spill_factors = [0.0; 8];
         if let Some((image, optics)) = night {
             spill_factors[..SPILL_LEVELS].copy_from_slice(&image.tone.spill_factors(optics.px_per_point));
@@ -920,12 +973,14 @@ impl StarGpu {
     /// Make the textures that Night-Sky mode needs.
     fn prepare_night(&mut self, image: NightImage, dot: &Dot, eye: Option<&EyePattern>) {
         if self.dot != Some(dot.sigma_px) {
-            self.dot_view = table_texture(&self.device, &self.queue, dot.width(), &dot.table);
+            let table = table_texture(&self.device, &self.queue, dot.width(), &dot.table);
+            self.old.push(Old::Image(std::mem::replace(&mut self.dot_view, table)));
             self.dot = Some(dot.sigma_px);
             self.painter = None;
         }
         if let Some(eye) = eye.filter(|eye| self.eye != Some(eye.seed)) {
-            self.eye_view = table_texture(&self.device, &self.queue, eye_pattern::ANGLES, &eye.table);
+            let table = table_texture(&self.device, &self.queue, eye_pattern::ANGLES, &eye.table);
+            self.old.push(Old::Image(std::mem::replace(&mut self.eye_view, table)));
             self.eye = Some(eye.seed);
             self.painter = None;
         }
@@ -940,27 +995,32 @@ impl StarGpu {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
-            texture.create_view(&Default::default())
+            Image::new(texture)
         };
         let is_new = self.light.as_ref().is_none_or(|light| light.size != image.size);
         if is_new {
-            self.light = Some(Light { size: image.size, view: float_image(image.size) });
+            let light = Light { size: image.size, view: float_image(image.size) };
+            self.old.extend(self.light.replace(light).map(|light| Old::Image(light.view)));
             self.painter = None;
         }
         let spills = image.tone.spill > 0.0;
         if is_new || spills == self.spill.is_empty() {
             let halves = std::iter::successors(Some(image.size), |s| Some(s.map(|n| n.div_ceil(2))));
             let levels = if spills { SPILL_LEVELS } else { 0 };
-            self.spill = halves.take(levels).map(|size| [size; 3].map(float_image)).collect();
+            let images = halves.take(levels).map(|size| [size; 3].map(float_image)).collect();
+            let replaced = std::mem::replace(&mut self.spill, images);
+            self.old.extend(replaced.into_iter().flatten().map(Old::Image));
+            self.spill_order = self.order_spill();
             self.painter = None;
         }
     }
 
-    /// Record the steps that spread light which is too bright for its pixel, as `Tone::spill_over` does.
-    fn spill_over(&self, encoder: &mut wgpu::CommandEncoder) {
-        let Some(light) = &self.light else { return };
+    /// The steps that spread light which is too bright for its pixel, as `Tone::spill_over` does.
+    fn order_spill(&self) -> Vec<SpillStep> {
+        let Some(light) = &self.light else { return Vec::new() };
         let black = &self.black_view;
-        let mut step = |number: usize, level: usize, from: [&wgpu::TextureView; 4], to: &wgpu::TextureView| {
+        let mut steps = Vec::new();
+        let mut step = |pipeline: usize, level: usize, from: [&wgpu::TextureView; 4], to: &wgpu::TextureView| {
             let mut entries =
                 vec![wgpu::BindGroupEntry { binding: 0, resource: self.show_uniform.as_entire_binding() }];
             // Light, sum of the next level, room, room of the next level.
@@ -973,21 +1033,7 @@ impl StarGpu {
                 layout: &self.spill_layout,
                 entries: &entries,
             });
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("too bright light"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: to,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.spill_steps[number]);
-            pass.set_bind_group(0, &group, &[]);
-            pass.draw(0..3, level as u32..level as u32 + 1);
+            steps.push(SpillStep { pipeline, level: level as u32, group, to: to.clone() });
         };
         for (level, [bright, sum, room]) in self.spill.iter().enumerate() {
             if level == 0 {
@@ -1004,6 +1050,27 @@ impl StarGpu {
         for (level, [bright, sum, room]) in self.spill.iter().enumerate().rev() {
             let [more, of] = self.spill.get(level + 1).map_or([black; 2], |[_, sum, room]| [sum, room]);
             step(4, level, [bright, more, room, of], sum);
+        }
+        steps
+    }
+
+    fn spill_over(&self, encoder: &mut wgpu::CommandEncoder) {
+        for step in &self.spill_order {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("too bright light"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &step.to,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.spill_steps[step.pipeline]);
+            pass.set_bind_group(0, &step.group, &[]);
+            pass.draw(0..3, step.level..step.level + 1);
         }
     }
 

@@ -21,8 +21,24 @@ const WARN: Color32 = Color32::from_rgb(255, 196, 102);
 const BAD: Color32 = Color32::from_rgb(255, 145, 125);
 const DIM: Color32 = Color32::from_rgb(155, 175, 200);
 
+/// Say on the page itself that something is wrong, since the map cannot be drawn any more. `index.html` does
+/// the same for trouble with the graphics card.
+fn report_trouble(text: &str) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    if let Some(e) = document.get_element_by_id("trouble-text") {
+        e.set_text_content(Some(text));
+    }
+    if let Some(e) = document.get_element_by_id("trouble") {
+        let _ = e.remove_attribute("hidden");
+    }
+}
+
 pub fn main() {
-    console_error_panic_hook::set_once();
+    std::panic::set_hook(Box::new(|info| {
+        console_error_panic_hook::hook(info);
+        // The view is in the address, so a reload leads back to it.
+        report_trouble("The star map has stopped because of an error in the program.");
+    }));
     // Web workers run this too, but only need the functions in `worker.rs`.
     let Some(window) = web_sys::window() else { return };
     let document = window.document().expect("a page");
