@@ -51,24 +51,31 @@ impl StarHit {
 
 /// Optional transverse jitter experiment. Each star keeps its offset while others stream in.
 #[derive(Clone, Copy)]
-struct Jitter {
-    seed: u64,
-    scale: f32,
+pub struct Jitter {
+    pub seed: u64,
+    pub scale: f32,
 }
 
 impl Jitter {
-    fn from_settings(s: &Gaia3DSettings) -> Option<Self> {
+    pub fn from_settings(s: &Gaia3DSettings) -> Option<Self> {
         (s.transverse_jitter_experiment && s.transverse_jitter_scale > 0.0)
             .then_some(Self { seed: s.transverse_jitter_seed, scale: s.transverse_jitter_scale })
     }
 
+    /// Displacement of a star in pc.
     fn offset(self, star: &Star3D) -> (f32, f32, f32) {
+        let (x, y, z) = Self::unit_offset(star, self.seed);
+        (x * self.scale, y * self.scale, z * self.scale)
+    }
+
+    /// Displacement of a star at scale 1. It is proportional to the scale.
+    pub fn unit_offset(star: &Star3D, seed: u64) -> (f32, f32, f32) {
         let id = if star.catalog_id != 0 {
             star.catalog_id
         } else {
             ((star.x.to_bits() as u64) << 32) | star.y.to_bits() as u64
         };
-        transverse_jitter_offset(star, id as usize, self.seed, self.scale)
+        transverse_jitter_offset(star, id as usize, seed, 1.0)
     }
 }
 
@@ -89,26 +96,63 @@ fn visible_bricks(
     let settings = &state.settings;
     let pivot = state.camera.target;
     let shown = view.frustum_of(area);
-    // Jitter moves stars out of their brick's box by an unbounded amount.
-    let jittered = Jitter::from_settings(settings).is_some();
+    let jitter = Jitter::from_settings(settings);
+    if let Some(Jitter { seed, .. }) = jitter {
+        // Takes a moment for millions of stars, but only once for each seed.
+        let bricks: Vec<_> = state.bricks.bricks(state.cache_backend).collect();
+        bricks.par_iter().for_each(|b| {
+            b.jitter_reach(seed);
+        });
+    }
     state.bricks.visible_bricks(state.cache_backend, |b| {
-        if !b.may_pass_cutoff(settings, pivot) && !jittered {
-            0
-        } else if jittered {
-            b.stars.len()
-        } else if !shown.touches(b.aabb) {
+        // The cutoffs go by the real positions of the stars.
+        if !b.may_pass_cutoff(settings, pivot) || !shown.touches(drawn_aabb(b, jitter)) {
             0
         } else {
-            count_visible(view, b, mag_limit)
+            count_visible(view, b, jitter, mag_limit)
         }
     })
 }
 
+/// Box around the stars of a brick where they are drawn.
+fn drawn_aabb(brick: &StarBrick, jitter: Option<Jitter>) -> Aabb {
+    let Some(Jitter { seed, scale }) = jitter else {
+        return brick.aabb;
+    };
+    let reach = (brick.jitter_reach(seed) * scale) as f64;
+    let wider = |(lo, hi): (f64, f64)| (lo - reach, hi + reach);
+    let (x, y, z) = brick.aabb;
+    (wider(x), wider(y), wider(z))
+}
+
 /// Number of leading stars of a brick that can appear brighter than `mag_limit`.
-fn count_visible(view: &View3D, brick: &StarBrick, mag_limit: f32) -> usize {
-    let nearest = min_distance(view, brick.aabb).max(0.05) as f32;
+fn count_visible(
+    view: &View3D,
+    brick: &StarBrick,
+    jitter: Option<Jitter>,
+    mag_limit: f32,
+) -> usize {
+    let nearest = min_distance(view, drawn_aabb(brick, jitter)).max(0.05) as f32;
     let extra = if brick.fades_late { NEARBY_EXTRA_MAG } else { 0.0 };
     brick.count_brighter_than(mag_limit + extra + 5.0 - 5.0 * nearest.log10() + 0.01)
+}
+
+/// Number of stars that a frame has to draw, by looking at every loaded star.
+#[cfg(test)]
+pub fn count_without_culling(state: &Gaia3DState, view: &View3D) -> usize {
+    let settings = &state.settings;
+    // As in `render_star_sprites` and `render_night_sky` at one pixel per point.
+    let pad = if settings.realistic_photometry { 5.0 } else { SPRITE_PAD };
+    let stars: Vec<Star3D> = state.loaded_stars().copied().collect();
+    projected(&stars, settings, view, state.camera.target, view.rect.expand(pad))
+        .filter(|&(star, .., app_mag)| {
+            if settings.realistic_photometry {
+                app_mag < settings.faintest_night_mag()
+            } else {
+                sprite_look(star, app_mag, settings).is_some()
+            }
+        })
+        .count()
 }
 
 /// Base catalog stars and visible brick stars, cut into batches.
@@ -204,13 +248,14 @@ impl StarScene {
         bricks: &[(Arc<StarBrick>, usize)],
     ) -> Self {
         let bright_limit = state.settings.viz_mag_limit + 0.5 - BRIGHT_LUM;
+        let jitter = Jitter::from_settings(&state.settings);
         let base = (state.stars.clone(), state.stars.stars.len());
         let bricks = std::iter::once(&base)
             .chain(bricks)
             .map(|(brick, len)| VisibleBrick {
                 brick: brick.clone(),
                 len: *len,
-                bright_len: count_visible(view, brick, bright_limit).min(*len),
+                bright_len: count_visible(view, brick, jitter, bright_limit).min(*len),
             })
             .collect();
         let settings = state.settings.clone();

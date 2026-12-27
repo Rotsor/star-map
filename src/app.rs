@@ -253,7 +253,7 @@ impl StarMapApp {
             let c = &self.gaia3d.camera;
             let s = &self.gaia3d.settings;
             return format!(
-                "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} res={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} cache={} dr4d={} offline={} size={}x{} dpi={:.2}",
+                "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} res={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} offline={} size={}x{} dpi={:.2}",
                 c.target.x,
                 c.target.y,
                 c.target.z,
@@ -274,6 +274,12 @@ impl StarMapApp {
                 if s.use_focus_cutoff { 1 } else { 0 },
                 s.focus_radius_pc,
                 s.missing_viz_mode.config_key(),
+                s.show_data_end as u8,
+                if s.transverse_jitter_experiment {
+                    format!("{:.2}:{}", s.transverse_jitter_scale, s.transverse_jitter_seed)
+                } else {
+                    "off".to_string()
+                },
                 self.gaia3d.cache_backend.cli_name(),
                 self.gaia3d.dr4.distances as u8,
                 if self.offline_mode { 1 } else { 0 },
@@ -350,6 +356,17 @@ impl StarMapApp {
                         "miss" => {
                             if let Some(mode) = MissingDataVizMode::from_config_key(v) {
                                 self.gaia3d.settings.missing_viz_mode = mode;
+                            }
+                        }
+                        "end" => self.gaia3d.settings.show_data_end = b,
+                        // Scale and seed, or anything else to turn it off.
+                        "jitter" => {
+                            let s = &mut self.gaia3d.settings;
+                            let parts = v.split_once(':');
+                            let parts = parts.map(|(scale, seed)| (scale.parse(), seed.parse()));
+                            s.transverse_jitter_experiment = matches!(parts, Some((Ok(_), Ok(_))));
+                            if let Some((Ok(scale), Ok(seed))) = parts {
+                                (s.transverse_jitter_scale, s.transverse_jitter_seed) = (scale, seed);
                             }
                         }
                         "cache" => {
@@ -1414,6 +1431,9 @@ impl StarMapApp {
                         .on_hover_text(tip);
                     }
                 });
+
+                ui.checkbox(&mut self.gaia3d.settings.show_data_end, "× where Gaia's data ends")
+                    .on_hover_text("Marks places where stars could be visible from the camera that are not in the map, because they are too faint or too far from the Sun for Gaia to measure their distance. Unlike '?', there is nothing to download.");
 
                 if miss_enabled {
                     ui.add(

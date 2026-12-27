@@ -16,7 +16,7 @@ use crate::night_gpu::{NightGpu, NightImage, MAX_DOT_PX};
 use crate::night_sky::{GlowQuad, Optics, DOT_REACH};
 use crate::star_bricks::StarBrick;
 use crate::star_gpu::FRAGMENT_SHADER;
-use crate::star_render::{StarScene, VisibleBrick, BRIGHT_LUM, SPRITE_PAD};
+use crate::star_render::{Jitter, StarScene, VisibleBrick, BRIGHT_LUM, SPRITE_PAD};
 use anyhow::{anyhow, Result};
 use eframe::egui_glow::CallbackFn;
 use eframe::glow::{self, HasContext as _};
@@ -28,6 +28,10 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 /// is non-zero for streamed stars, which fade out differently from the base catalogs.
 type PackedStar = [f32; 6];
 const STAR_BYTES: usize = std::mem::size_of::<PackedStar>();
+/// Displacement by the jitter experiment at scale 1, in pc.
+type PackedOffset = [f32; 3];
+const OFFSET_BYTES: usize = std::mem::size_of::<PackedOffset>();
+const OFFSET_ATTRIBUTE: u32 = 3;
 
 /// Video memory is allocated in pages of this many stars (24 MB).
 const PAGE_STARS: usize = 1 << 20;
@@ -43,6 +47,9 @@ pub const STAR_GLSL: &str = r#"
 layout(location = 0) in vec4 a_pos_mag;
 layout(location = 1) in float a_plx_rel_err;
 layout(location = 2) in vec4 a_rgb_streamed;
+// Displacement by the jitter experiment at scale 1, or zero.
+layout(location = 3) in vec3 a_jitter;
+uniform float u_jitter_scale;
 // The viewport is larger than the image by this margin on each side.
 uniform float u_margin_px;
 uniform vec2 u_viewport_px;
@@ -67,7 +74,7 @@ vec3 linear_from_srgb(vec3 c) {
 // is in front of the camera. False for all others.
 bool star_in_front(out vec3 rel, out float depth, out float app_mag) {
     vec3 pos = a_pos_mag.xyz;
-    rel = (pos - u_eye_hi) - u_eye_lo;
+    rel = (pos - u_eye_hi) - u_eye_lo + a_jitter * u_jitter_scale;
     depth = dot(rel, u_forward);
     app_mag = a_pos_mag.w + 5.0 * 0.30102999566 * log2(max(length(rel), 0.05)) - 5.0;
     float dist = length(pos);
@@ -165,6 +172,9 @@ impl FreeSpans {
 struct Page {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
+    /// A [`PackedOffset`] for each star, only while the jitter experiment is on.
+    offsets: Option<glow::Buffer>,
+    capacity: usize,
     free: FreeSpans,
 }
 
@@ -173,6 +183,8 @@ struct Resident {
     page: usize,
     start: usize,
     len: usize,
+    /// Seed of its displacements in [`Page::offsets`].
+    jitter_seed: Option<u64>,
     brick: Weak<StarBrick>,
 }
 
@@ -303,6 +315,9 @@ impl Memory {
             for page in self.pages.drain(..) {
                 gl.delete_vertex_array(page.vao);
                 gl.delete_buffer(page.vbo);
+                if let Some(offsets) = page.offsets {
+                    gl.delete_buffer(offsets);
+                }
             }
         }
         if let Some(night) = self.night.take() {
@@ -351,7 +366,7 @@ impl Memory {
         unsafe {
             let vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
             let vbo = gl.create_buffer().map_err(|e| anyhow!(e))?;
-            self.pages.push(Page { vao, vbo, free: FreeSpans::new(capacity) });
+            self.pages.push(Page { vao, vbo, offsets: None, capacity, free: FreeSpans::new(capacity) });
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             gl.buffer_data_size(glow::ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
@@ -420,9 +435,81 @@ impl Memory {
                 gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, offset, bytemuck::cast_slice(&data));
             }
             let brick_ref = Arc::downgrade(brick);
-            self.resident.insert(brick.id, Resident { page, start, len, brick: brick_ref });
+            self.resident.insert(brick.id, Resident { page, start, len, jitter_seed: None, brick: brick_ref });
         }
         check_errors(gl, "uploading stars")
+    }
+
+    /// Bring the displacements of the jitter experiment in line with the settings, up to the limit per
+    /// frame. Until then, stars are drawn where they were before.
+    fn update_offsets(&mut self, gl: &glow::Context, scene: &StarScene) -> Result<()> {
+        let Some(Jitter { seed, .. }) = Jitter::from_settings(&scene.settings) else {
+            let mut used = false;
+            for page in &mut self.pages {
+                if let Some(offsets) = page.offsets.take() {
+                    used = true;
+                    // SAFETY: the buffer was created on this context and is forgotten here. Without an
+                    // array, the attribute is zero for all stars.
+                    unsafe {
+                        gl.bind_vertex_array(Some(page.vao));
+                        gl.disable_vertex_attrib_array(OFFSET_ATTRIBUTE);
+                        gl.bind_vertex_array(None);
+                        gl.delete_buffer(offsets);
+                    }
+                }
+            }
+            if used {
+                self.resident.values_mut().for_each(|r| r.jitter_seed = None);
+            }
+            return Ok(());
+        };
+        let mut stars = 0;
+        let mut stale = Vec::new();
+        for VisibleBrick { brick, .. } in &scene.bricks {
+            let Some(at) = self.resident.get_mut(&brick.id) else { continue };
+            if at.jitter_seed == Some(seed) {
+                continue;
+            }
+            if stars > 0 && stars + at.len > UPLOAD_STARS_PER_FRAME {
+                self.uploads_pending = true;
+                break;
+            }
+            stars += at.len;
+            at.jitter_seed = Some(seed);
+            stale.push((at.page, at.start, brick));
+        }
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let packed: Vec<Vec<PackedOffset>> = stale
+            .par_iter()
+            .map(|(.., brick)| {
+                brick.stars.iter().map(|s| Jitter::unit_offset(s, seed).into()).collect()
+            })
+            .collect();
+        for ((page, start, _), data) in stale.into_iter().zip(packed) {
+            let page = &mut self.pages[page];
+            // SAFETY: plain OpenGL calls on the current context. The buffer has room for as many stars as
+            // the page, and the brick lies within the page.
+            unsafe {
+                if page.offsets.is_none() {
+                    let buffer = gl.create_buffer().map_err(|e| anyhow!(e))?;
+                    page.offsets = Some(buffer);
+                    gl.bind_vertex_array(Some(page.vao));
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+                    // Stars whose own displacements are not here yet stay in place.
+                    let zeros = vec![0_u8; page.capacity * OFFSET_BYTES];
+                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &zeros, glow::STATIC_DRAW);
+                    gl.vertex_attrib_pointer_f32(OFFSET_ATTRIBUTE, 3, glow::FLOAT, false, 0, 0);
+                    gl.enable_vertex_attrib_array(OFFSET_ATTRIBUTE);
+                    gl.bind_vertex_array(None);
+                }
+                gl.bind_buffer(glow::ARRAY_BUFFER, page.offsets);
+                let at = (start * OFFSET_BYTES) as i32;
+                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, at, bytemuck::cast_slice(&data));
+            }
+        }
+        check_errors(gl, "uploading the jitter")
     }
 
     /// Draw the leading `count` stars of each brick as points with the current program.
@@ -480,6 +567,7 @@ impl Memory {
             night.release_image(gl);
         }
         self.upload_missing(gl, scene)?;
+        self.update_offsets(gl, scene)?;
 
         let [width, height] = info.screen_size_px.map(|v| v as f32);
         let (center, settings) = (scene.view.center, &scene.settings);
@@ -524,6 +612,7 @@ impl Memory {
         let _ = check_errors(gl, "");
         self.check_points(gl, MAX_DOT_PX)?;
         self.upload_missing(gl, scene)?;
+        self.update_offsets(gl, scene)?;
         let mut night = match self.night.take() {
             Some(night) => night,
             None => NightGpu::new(gl, &frame.optics)?,
@@ -623,6 +712,7 @@ fn set_star_uniforms(
             gl.uniform_3_f32(gl.get_uniform_location(program, name).as_ref(), x, y, z);
         };
         float("u_margin_px", margin);
+        float("u_jitter_scale", Jitter::from_settings(settings).map_or(0.0, |j| j.scale));
         vec2("u_viewport_px", viewport);
         vec2("u_center_px", target.center_px);
         float("u_focal_px", view.focal_px as f32 * target.px_per_point);

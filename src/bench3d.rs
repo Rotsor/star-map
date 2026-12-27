@@ -72,6 +72,7 @@ fn stages() -> Vec<Stage> {
         Stage { preload: false, ..night("night sky +3 EV", 3.0, None) },
         night("night sky +6 EV", 6.0, None),
         night("+6 EV to mag 13", 6.0, Some(13.0)),
+        Stage { target: m7, dist: 1244.0, ..night("night overview", 5.7, None) },
     ]
 }
 
@@ -134,6 +135,7 @@ impl Tour {
         if let Some(i) = choice.and_then(|v| v.parse::<usize>().ok()) {
             state.set_dr4_distances(*Dr4Distances::CHOICES.get(i).context("no such choice")?);
         }
+        state.settings.transverse_jitter_experiment = args.iter().any(|a| a == "--jitter");
         println!(
             "Startup: {:.0} ms with {} files",
             start.elapsed().as_secs_f64() * 1e3,
@@ -290,6 +292,81 @@ pub fn run_in_window(data_root: &Path, backend: &str) -> Result<()> {
                 Some(reason) => println!("Stars projected on the CPU: {}", reason),
             }
             Ok(Box::new(WindowBench { tour, last_frame: None }))
+        }),
+    )
+    .map_err(|e| anyhow!("eframe error: {}", e))
+}
+
+/// Switches between the cache layouts while drawing, and reports how long frames take.
+struct SwitchBench {
+    state: Gaia3DState,
+    /// Layouts, and for how long to show each.
+    steps: Vec<(CacheBackend3D, f64)>,
+    step: usize,
+    step_start: Instant,
+    last_frame: Option<Instant>,
+    frames_ms: Vec<f64>,
+}
+
+impl eframe::App for SwitchBench {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(last) = self.last_frame.replace(Instant::now()) {
+            self.frames_ms.push(last.elapsed().as_secs_f64() * 1e3);
+        }
+        if self.step_start.elapsed().as_secs_f64() > self.steps[self.step].1 {
+            let all = &mut self.frames_ms;
+            println!(
+                "{:<7} {:>5} frames, median {:>6.1} ms, p95 {:>6.1} ms, longest {:>7.1} ms",
+                self.steps[self.step].0.cli_name(),
+                all.len(),
+                quantile(all, 0.5),
+                quantile(all, 0.95),
+                quantile(all, 1.0)
+            );
+            all.clear();
+            self.step += 1;
+            let Some((backend, _)) = self.steps.get(self.step) else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.step -= 1;
+                return;
+            };
+            self.step_start = Instant::now();
+            self.state.set_cache_backend(*backend);
+        }
+        let now = ctx.input(|i| i.time);
+        self.state.poll_background(now);
+        let rect = ctx.screen_rect();
+        self.state.update_visible_cell_streaming(rect, now);
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        self.state.last_stats = render_gaia_3d_viewport(ctx, &painter, rect, &mut self.state, None);
+        ctx.request_repaint();
+    }
+}
+
+/// `--bench-3d-switch`: like a user who tries the DR4 store and goes back to DR3 soon after.
+pub fn run_switch(data_root: &Path, _backend: &str) -> Result<()> {
+    use CacheBackend3D::{DirectHpx, Dr4Store};
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
+        ..Default::default()
+    };
+    let data_root = data_root.to_path_buf();
+    eframe::run_native(
+        "Roman Star Map switch benchmark",
+        options,
+        Box::new(move |cc| {
+            let mut state = Gaia3DState::new(&data_root, Some(cc.egui_ctx.clone()));
+            state.set_offline_mode(true);
+            state.ensure_default_loaded();
+            state.enable_gpu_stars(cc);
+            Ok(Box::new(SwitchBench {
+                state,
+                steps: vec![(DirectHpx, 4.0), (Dr4Store, 5.0), (DirectHpx, 8.0), (Dr4Store, 4.0)],
+                step: 0,
+                step_start: Instant::now(),
+                last_frame: None,
+                frames_ms: Vec::new(),
+            }))
         }),
     )
     .map_err(|e| anyhow!("eframe error: {}", e))

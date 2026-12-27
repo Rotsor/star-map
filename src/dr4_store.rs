@@ -327,12 +327,16 @@ impl Dr4Index {
         progress: &AtomicU64,
     ) -> Result<Self> {
         let scan = Scan { store, last_batch, record, progress };
+        // On threads of its own, because drawing uses those shared by the whole program and would have to
+        // wait. Half of the processor is left for that.
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().div_ceil(2));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
         let mut nodes = Vec::new();
         let mut bright = Vec::new();
         let mut trees = Vec::new();
         for tier in 0..NUM_DR4_TIERS {
             let root = Dr4Cube::whole_tier(tier);
-            let (cells, found) = scan.cells(root)?;
+            let (cells, found) = pool.install(|| scan.cells(root))?;
             bright.extend(found);
             if !cells.is_empty() {
                 trees.push((root, cells));

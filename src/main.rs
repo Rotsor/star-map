@@ -2,6 +2,7 @@ mod app;
 mod bench3d;
 mod catalog;
 mod constellations;
+mod data_end;
 mod dr4_store;
 mod esa_tap;
 mod gaia3d;
@@ -134,6 +135,7 @@ fn main() -> Result<()> {
     for (flag, run) in [
         ("--bench-3d", bench3d::run_headless as fn(&std::path::Path, &str) -> _),
         ("--bench-3d-window", bench3d::run_in_window),
+        ("--bench-3d-switch", bench3d::run_switch),
         ("--bench-populate", bench3d::run_populate),
     ] {
         if let Some(pos) = args.iter().position(|a| a == flag) {
@@ -201,7 +203,9 @@ USAGE:
     roman-star-map --download-views               Download all stars that --verify-gpu-stars shows, or with --tour those of --bench-3d
     roman-star-map --bench-3d [hpx|tiered|legacy|dr4] Headless 3D frame-time benchmark over the local cache (zero network)
     roman-star-map --bench-3d-window [hpx|...]    The same benchmark in a real window, including the GPU. Add --preload to wait
-                                                  for all stars before each stage, and --dr4-distances <0|1|2> to choose DR4 stars
+                                                  for all stars before each stage, --dr4-distances <0|1|2> to choose DR4 stars,
+                                                  and --jitter for the jitter experiment
+    roman-star-map --bench-3d-switch              Frame times while switching from DR3 to the DR4 store and back
     roman-star-map --verify-gpu-stars [hpx|dr4]   Check that stars look the same projected on the GPU and on the CPU
     roman-star-map --probe-esa <file>             Time ESA queries for patches of sky (format: src/tap_probe.rs)
     roman-star-map --bench-populate [hpx|tiered]  Time to fill an empty cache from the live ESA archive for three views

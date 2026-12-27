@@ -8,6 +8,7 @@
 //! Files are read, parsed and sorted on worker threads, so loading never blocks a frame, and the
 //! least recently seen bricks are dropped once the store exceeds its budget (they reload from disk).
 
+use crate::star_render::Jitter;
 use crate::gaia3d::{
     load_stars_cache, save_stars_cache, CacheBackend3D, CellKey, Gaia3DSettings, Star3D,
 };
@@ -31,6 +32,7 @@ const KEEP_FRAMES: u64 = 240;
 const LOADER_THREADS: usize = 4;
 /// More stars than this at one place of the DR4 store are divided into several bricks.
 const MAX_STARS_PER_BRICK: usize = 8_000;
+const MAG_STEP: usize = 64;
 
 pub fn sort_brightest_first(stars: &mut [Star3D]) {
     stars.sort_unstable_by(|a, b| {
@@ -74,6 +76,11 @@ pub struct StarBrick {
     pub aabb: Aabb,
     /// Some of its stars stay visible longer in Data Viz mode, see [`Star3D::fades_late`].
     pub fades_late: bool,
+    /// Absolute magnitude of the first star, and of the first one in each [`MAG_STEP`] stars.
+    brightest: f32,
+    mags: Vec<f32>,
+    /// Farthest displacement of a star by the jitter experiment at scale 1, and the seed it is for.
+    jitter_reach: Mutex<Option<(u64, f32)>>,
 }
 
 impl StarBrick {
@@ -90,7 +97,25 @@ impl StarBrick {
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let fades_late = stars.iter().any(Star3D::fades_late);
-        Self { id, stars, aabb: ((lo[0], hi[0]), (lo[1], hi[1]), (lo[2], hi[2])), fades_late }
+        let mags: Vec<f32> = stars.iter().step_by(MAG_STEP).map(|s| s.abs_mag).collect();
+        let brightest = mags.first().copied().unwrap_or(f32::INFINITY);
+        Self { id, stars, aabb: ((lo[0], hi[0]), (lo[1], hi[1]), (lo[2], hi[2])), fades_late, brightest, mags, jitter_reach: Mutex::default() }
+    }
+
+    /// How far the jitter experiment moves stars out of [`Self::aabb`] at scale 1, in pc.
+    pub fn jitter_reach(&self, seed: u64) -> f32 {
+        let mut known = self.jitter_reach.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, reach)) = known.filter(|(s, _)| *s == seed) {
+            return reach;
+        }
+        let farthest = self.stars.iter().fold(0.0_f32, |farthest, star| {
+            let (x, y, z) = Jitter::unit_offset(star, seed);
+            farthest.max(x * x + y * y + z * z)
+        });
+        // Rounded up a bit.
+        let reach = farthest.sqrt() * 1.001;
+        *known = Some((seed, reach));
+        reach
     }
 
     /// Divide stars into bricks of at most `max_stars` stars that are close together. In a small brick,
@@ -134,10 +159,15 @@ impl StarBrick {
             || nearest(pivot) * (1.0 - SLACK) <= settings.focus_radius_pc as f64
     }
 
-    /// Number of leading stars with `abs_mag < limit`.
+    /// Number of leading stars that has all stars with `abs_mag < limit`, and fewer than [`MAG_STEP`]
+    /// others. This runs for every loaded brick in every frame, and a search through the stars themselves
+    /// would wait for main memory at nearly each step.
     #[inline]
     pub fn count_brighter_than(&self, limit: f32) -> usize {
-        self.stars.partition_point(|s| s.abs_mag < limit)
+        if self.brightest >= limit {
+            return 0;
+        }
+        (self.mags.partition_point(|&m| m < limit) * MAG_STEP).min(self.stars.len())
     }
 }
 
@@ -565,7 +595,10 @@ mod tests {
         }
         let limit = b.stars[120].abs_mag;
         let n = b.count_brighter_than(limit);
-        assert!(b.stars[..n].iter().all(|s| s.abs_mag < limit));
+        let brighter = b.stars.iter().filter(|s| s.abs_mag < limit).count();
+        assert!((brighter..brighter + MAG_STEP).contains(&n), "{n} for {brighter}");
+        assert_eq!(b.count_brighter_than(b.stars[0].abs_mag), 0);
+        assert_eq!(b.count_brighter_than(f32::INFINITY), b.stars.len());
         assert!(b.stars[n..].iter().all(|s| s.abs_mag >= limit));
     }
 

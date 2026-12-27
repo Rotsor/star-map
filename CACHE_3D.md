@@ -117,6 +117,12 @@ The complete store has 257 million, 1,011 million and 1,856 million stars for th
 
 `--check-dr4` makes the index and compares 2,000 random leaves with it. `--verify-gpu-stars dr4` and `--bench-3d-window dr4` work like for DR3. `--dr4-store <file>` uses a store in another place.
 
+## Where Gaia's data ends
+
+A `?` stands for data that is not downloaded yet. A faint `×` stands for stars that could be visible from the camera and are not in the map because Gaia cannot measure their distance, so there is nothing to download. The code is in [src/data_end.rs](src/data_end.rs), and `× where Gaia's data ends` in the panel turns it off (`end=0` in `--view`).
+
+A place gets a mark if a star there can look brighter from the camera than the magnitude limit, and yet be too faint as seen from the Sun. The limit there follows from the median parallax error by `G`, measured in the DR3 boxes and the DR4 store: a parallax has to be known to better than 20%. At 2,000 pc that is about `G` 17.5 for DR3 and 18.3 for DR4. `+ Spectrum` reaches `G` 19.9 anywhere, and `+ Guesses` 20.7. The strength of a mark follows from a rough estimate of how many stars are missing, using the density of stars near the Sun and a simple disk for the Milky Way. Dust and clusters are not considered, so the marks are a hint and not a measurement. The older layouts get no marks, because they leave out faint stars themselves.
+
 ## Older layouts
 
 The backends `TieredMg` and `Legacy40pc`, and the `--verify-hpx-*` commands, use `hpx_tiered/` and other folders with the old limit `G < 15.2`. Within 67 pc they use `local_65pc.bin` (`G < 12.5`). Their `?` marks stop at the same limits, so far from the Sun they do not say what is missing. The default backend reads none of these files, and it does not delete them.

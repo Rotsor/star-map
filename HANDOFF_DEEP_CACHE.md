@@ -187,6 +187,13 @@ The user asked for drawing from the new DR4 store as well, with DR3 kept until D
 - Speed with everything loaded: Data Viz views as fast as DR3 or faster, night sky about the same. Loading a view the first time is slower than for DR3, about 1 to 3 s (up to 10 s near M7 with `+ Guesses`).
 
 - The variant `stars-dust.db` (14 bytes per star), which `dr4-store` was filling at that time, is read too: 826 files of it passed `--check-dr4`. The dust values are not used.
-- DR3 draws about 4% slower than before this change (median of 5 runs, sum over all views), because the code now allows several bricks per box.
 
-Not done: the packed files (`render.bin`, `index.bin`) that `dr4-store` can make are not read. Nothing compares the DR4 stars with ESA inside the app. Parts that are not imported get no `?`, only the percentage in the panel. A sign for places where Gaia's data ends is still open, the user has not chosen one.
+Not done: the packed files (`render.bin`, `index.bin`) that `dr4-store` can make are not read. Nothing compares the DR4 stars with ESA inside the app. Parts that are not imported get no `?`, only the percentage in the panel.
+
+## Reports from the user, fixed (2026-12-27)
+
+- **Freeze of several seconds after trying DR4 and going back to HPX:** making the DR4 index took all threads that drawing needs too. It now has its own. `--bench-3d-switch`: longest frame after going back 5,614 ms before, 20 to 30 ms now.
+- **Very low frame rate with the jitter experiment:** it drew all loaded stars, on the CPU. Now the GPU does it, and only for stars that can be visible. Data Viz views take a few ms. The night sky takes about 18 to 37 ms, because the glow of bright stars is still found on the CPU. The user said that this is enough.
+- Finding the visible stars of each brick was the largest part of drawing a frame. A list of every 64th magnitude makes DR3 views about twice as fast as before the DR4 work.
+- The copied view text now has the jitter (`jitter=scale:seed`), which was missing when the user reported the problem.
+- `×` marks where Gaia's data ends, see [CACHE_3D.md](CACHE_3D.md).

@@ -2731,6 +2731,8 @@ pub struct Gaia3DSettings {
     pub error_bar_sigma: f32,
     /// Optional experiment: add independent Gaussian random offsets on the two axes perpendicular
     /// to the Sun->Star line with std = 1σ radial parallax uncertainty (tests if cluster stretchiness is purely parallax error!).
+    /// Mark where Gaia's data ends with a faint `×`, see [`crate::data_end`].
+    pub show_data_end: bool,
     pub transverse_jitter_experiment: bool,
     /// Multiplier for the transverse jitter experiment (1.0 = exact match to 1σ radial uncertainty).
     pub transverse_jitter_scale: f32,
@@ -2786,6 +2788,7 @@ impl Default for Gaia3DSettings {
             max_plx_rel_err_pct: 20.0,
             error_bar_mode: ErrorBarMode::HoverOnly,
             error_bar_sigma: 1.0,
+            show_data_end: true,
             transverse_jitter_experiment: false,
             transverse_jitter_scale: 1.0,
             transverse_jitter_seed: 1,
@@ -2890,6 +2893,8 @@ struct FetchResult {
 
 #[derive(Debug, Default)]
 pub struct Gaia3DFrameStats {
+    /// Marks where Gaia's data ends.
+    pub data_end_marks: usize,
     pub stars_total: usize,
     pub stars_in_cutoff: usize,
     pub stars_drawn: usize,
@@ -3252,9 +3257,6 @@ impl Gaia3DState {
         let Some(vram) = &self.star_vram else {
             return Some("this OpenGL version is too old".to_string());
         };
-        if self.settings.transverse_jitter_experiment {
-            return Some("the jitter experiment needs it".to_string());
-        }
         vram.failure(self.settings.realistic_photometry)
     }
 
@@ -4760,6 +4762,7 @@ pub fn render_gaia_3d_viewport(
     {
         draw_unloaded_block_placeholders(ctx, &cp, &view, state, pivot);
     }
+    stats.data_end_marks = crate::data_end::draw(&cp, &view, state);
 
     // 4. Clean, non-noisy 3D landmarks (Solar System, M7, major nearby clusters)
     if state.settings.show_landmarks {
@@ -6393,6 +6396,13 @@ fn draw_3d_hud(
         ));
     }
 
+    if stats.data_end_marks > 0 {
+        lines.push((
+            "×  Gaia cannot measure the distances of faint stars here".to_string(),
+            egui::Color32::from_rgb(165, 178, 205),
+        ));
+    }
+
     if state.settings.transverse_jitter_experiment {
         lines.push((
             format!(
@@ -6505,6 +6515,7 @@ fn draw_3d_hud(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::star_render::count_without_culling;
     use crate::esa_tap::GaiaRow;
     use crate::gaia_box_jobs::store_boxes;
     use crate::gaia_boxes::{star_from_row, tier_and_shell};
@@ -7392,24 +7403,21 @@ mod tests {
                 for st in [&mut st_hpx, &mut st_cart] {
                     st.settings.realistic_photometry = realistic;
                     st.settings.exposure_ev = 3.0;
-                    let ctx = egui::Context::default();
-                    let mut drawn = 0;
-                    let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                        let painter = ctx.layer_painter(egui::LayerId::background());
-                        drawn = render_gaia_3d_viewport(ctx, &painter, rect, st, None).stars_drawn;
-                    });
-                    // With jitter on, every loaded star is tested. A tiny scale leaves them in place.
-                    st.settings.transverse_jitter_experiment = true;
-                    st.settings.transverse_jitter_scale = 1e-12;
-                    let mut drawn_unculled = 0;
-                    let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                        let painter = ctx.layer_painter(egui::LayerId::background());
-                        drawn_unculled =
-                            render_gaia_3d_viewport(ctx, &painter, rect, st, None).stars_drawn;
-                    });
+                    for jitter_scale in [0.0, 1.0, 20.0] {
+                        st.settings.transverse_jitter_experiment = jitter_scale > 0.0;
+                        st.settings.transverse_jitter_scale = jitter_scale;
+                        let ctx = egui::Context::default();
+                        let mut drawn = 0;
+                        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                            let painter = ctx.layer_painter(egui::LayerId::background());
+                            drawn =
+                                render_gaia_3d_viewport(ctx, &painter, rect, st, None).stars_drawn;
+                        });
+                        let all = count_without_culling(st, &st.camera.build_view(rect));
+                        assert!(drawn > 0);
+                        assert_eq!(drawn, all, "'{label}' {realistic} {jitter_scale}");
+                    }
                     st.settings.transverse_jitter_experiment = false;
-                    assert!(drawn > 0);
-                    assert_eq!(drawn, drawn_unculled, "'{}' realistic={}", label, realistic);
                 }
             }
         }
