@@ -2510,7 +2510,8 @@ impl Gaia3DState {
 
     /// Open what only the current backend needs.
     fn prepare_backend(&mut self) {
-        if self.cache_backend == CacheBackend3D::Dr4 && self.dr4.opening.is_none() {
+        let is_ready = self.dr4.open.is_some() || self.dr4.opening.is_some();
+        if self.cache_backend == CacheBackend3D::Dr4 && !is_ready {
             self.open_dr4();
         }
     }
@@ -5756,6 +5757,15 @@ mod tests {
             assert_eq!(s.dist_bounds_sigma(1.0), (s.dist_pc, s.dist_pc));
             assert!(!st.settings.star_passes_cutoff(s, st.camera.target));
         }
+
+        // Coming back from DR3 must not open DR4 again: when that is done, all stars would blink.
+        st.set_cache_backend(CacheBackend3D::Dr3);
+        st.set_cache_backend(CacheBackend3D::Dr4);
+        assert!(st.dr4.open.is_some() && st.dr4.opening.is_none());
+        load_everything_on_disk(&mut st, rect);
+        let loaded = st.loaded_stars().count();
+        st.poll_background(clock);
+        assert!(loaded > 1 && st.loaded_stars().count() == loaded);
         let _ = fs::remove_dir_all(&st.cache_dir);
     }
 
