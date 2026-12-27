@@ -1,6 +1,7 @@
 //! Controls of the 3D map that the desktop app and the web version share: the side panel, hotkeys, the
 //! status bar, the mouse, and views as text.
 
+use crate::controls;
 use crate::dr4_store::Dr4Distances;
 use crate::gaia3d::{
     render_gaia_3d_viewport, CacheBackend3D, Camera3D, Camera3DAnimation, ErrorBarMode, Gaia3DState,
@@ -347,7 +348,7 @@ pub fn view_cards(
 
         if gaia3d.settings.realistic_photometry {
             ui.add(
-                egui::Slider::new(&mut gaia3d.settings.exposure_ev, -3.0..=6.0)
+                egui::Slider::new(&mut gaia3d.settings.exposure_ev, -3.0..=8.0)
                     .text("Exposure (EV)")
                     .fixed_decimals(1),
             )
@@ -817,8 +818,13 @@ pub fn hotkeys(
             gaia3d.settings.realistic_photometry =
                 !gaia3d.settings.realistic_photometry;
         }
-        if i.key_pressed(egui::Key::Escape) {
+        if i.key_pressed(egui::Key::Escape) && !std::mem::take(&mut gaia3d.controls.show_list) {
             gaia3d.selected_star = None;
+        }
+        // In browsers, F1 opens the browser's own help.
+        let is_f1 = cfg!(not(target_arch = "wasm32")) && i.key_pressed(egui::Key::F1);
+        if i.key_pressed(egui::Key::Questionmark) || i.key_pressed(egui::Key::H) || is_f1 {
+            gaia3d.controls.show_list = !gaia3d.controls.show_list;
         }
         if i.key_pressed(egui::Key::Num0) {
             let def = Camera3D::default();
@@ -868,6 +874,9 @@ pub fn status_bar(
 ) -> StatusClicks {
     let ctx = ui.ctx().clone();
     let mut clicks = StatusClicks::default();
+    if ui.small_button("? Controls").on_hover_text("List all mouse, touch and keyboard controls [?]").clicked() {
+        gaia3d.controls.show_list = !gaia3d.controls.show_list;
+    }
     if ui
         .small_button("Copy View [Shift+C]")
         .on_hover_text("Copy current 3D camera & display config to clipboard (pressing C with no hovered/pinned star also copies 3D view)")
@@ -1026,91 +1035,7 @@ pub fn map(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState, now: f64) {
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
 
-    // Orbit (left drag) or Pan pivot (right/middle/shift+left drag, or two fingers)
-    let shift = ctx.input(|i| i.modifiers.shift);
-    let fingers = ctx.multi_touch().filter(|_| response.dragged());
-    if response.dragged_by(egui::PointerButton::Secondary)
-        || response.dragged_by(egui::PointerButton::Middle)
-        || (response.dragged_by(egui::PointerButton::Primary) && shift)
-        || fingers.is_some()
-    {
-        gaia3d.animation = None;
-        // The first finger also counts as the pointer, which a pinch moves.
-        let delta = fingers.map_or(response.drag_delta(), |f| f.translation_delta);
-        let (_, right, up, _) = gaia3d.camera.basis();
-        let scale = (gaia3d.camera.distance * 0.0018).max(0.01);
-        let camera = &mut gaia3d.camera;
-        let moved = right.scale(-delta.x as f64 * scale).add(up.scale(delta.y as f64 * scale));
-        camera.target = camera.target.add(moved);
-    } else if response.dragged_by(egui::PointerButton::Primary) {
-        gaia3d.animation = None;
-        let delta = response.drag_delta();
-        gaia3d.camera.yaw -= delta.x as f64 * 0.0065;
-        gaia3d.camera.pitch += delta.y as f64 * 0.0065;
-        gaia3d.camera.clamp();
-    }
-
-    // Smooth exponential zoom on scroll / pinch
-    if response.hovered() {
-        let (scroll_y, zoom_delta) =
-            ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-        if scroll_y.abs() > 0.01 {
-            gaia3d.animation = None;
-            let factor = (-scroll_y as f64 * 0.0022).exp();
-            gaia3d.camera.distance *= factor;
-            gaia3d.camera.clamp();
-        }
-        if (zoom_delta - 1.0).abs() > 0.001 {
-            gaia3d.animation = None;
-            gaia3d.camera.distance /= zoom_delta as f64;
-            gaia3d.camera.clamp();
-        }
-    }
-
-    // Smooth WASD / QE free-fly pivot nudge
-    if !ctx.wants_keyboard_input() {
-        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05) as f64;
-        let (fw, bk, lf, rt, up_k, dn_k) = ctx.input(|i| {
-            (
-                i.key_down(egui::Key::W),
-                i.key_down(egui::Key::S),
-                i.key_down(egui::Key::A),
-                i.key_down(egui::Key::D),
-                i.key_down(egui::Key::E),
-                i.key_down(egui::Key::Q),
-            )
-        });
-        if fw || bk || lf || rt || up_k || dn_k {
-            gaia3d.animation = None;
-            let (_, right, up, forward) = gaia3d.camera.basis();
-            let speed = (gaia3d.camera.distance * 0.85).max(3.0) * dt;
-            if fw {
-                gaia3d.camera.target =
-                    gaia3d.camera.target.add(forward.scale(speed));
-            }
-            if bk {
-                gaia3d.camera.target =
-                    gaia3d.camera.target.add(forward.scale(-speed));
-            }
-            if rt {
-                gaia3d.camera.target =
-                    gaia3d.camera.target.add(right.scale(speed));
-            }
-            if lf {
-                gaia3d.camera.target =
-                    gaia3d.camera.target.add(right.scale(-speed));
-            }
-            if up_k {
-                gaia3d.camera.target =
-                    gaia3d.camera.target.add(up.scale(speed));
-            }
-            if dn_k {
-                gaia3d.camera.target =
-                    gaia3d.camera.target.add(up.scale(-speed));
-            }
-            ctx.request_repaint();
-        }
-    }
+    let hover_pos = controls::steer(ui, gaia3d, &response);
 
     let painter = ui.painter();
     gaia3d.update_visible_cell_streaming(rect, now);
@@ -1119,11 +1044,13 @@ pub fn map(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState, now: f64) {
         painter,
         rect,
         gaia3d,
-        response.hover_pos(),
+        hover_pos,
     );
+    gaia3d.controls.draw_sticks(painter, rect);
 
     if response.clicked() {
-        if let Some(cp) = response.interact_pointer_pos() {
+        let clicked = response.interact_pointer_pos();
+        if let Some(cp) = clicked.filter(|&p| !gaia3d.controls.covers(rect, p)) {
             let mut hit_landmark = false;
             for &(lm_idx, lm_rect) in &stats3d.clickable_landmarks {
                 if lm_rect.contains(cp) {
@@ -1139,6 +1066,7 @@ pub fn map(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState, now: f64) {
         }
     }
     gaia3d.last_stats = stats3d;
+    controls::list_window(&ctx, &mut gaia3d.controls);
 }
 
 /// A row from right to left, for buttons followed by something that takes the rest of the width.

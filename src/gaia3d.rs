@@ -14,6 +14,7 @@ desktop! {
 use crate::dr4_server::Downloads;
 use crate::dr4_source::{Dr4Source, OpenDr4};
 use crate::constellations::all_constellations;
+use crate::controls::Controls;
 use crate::dr4_store::{Dr4Cube, Dr4Distances, NUM_DR4_TIERS};
 use crate::esa_tap::{execution_slots, run_async_query, TapFormat};
 use crate::gaia_box_jobs::{fetch_boxes, plan_box_jobs, BoxJob, BoxResult, Patch};
@@ -2356,6 +2357,7 @@ pub struct Gaia3DState {
     pub selected_landmark: Option<usize>,
     /// Star pinned by clicking in 3D view (for easy inspection & clipboard copy).
     pub selected_star: Option<Star3D>,
+    pub controls: Controls,
 
     /// Base catalogs keyed by dataset ID (`"curated"`, `"hipparcos"`, `"allsky"`).
     pub datasets: HashMap<String, Vec<Star3D>>,
@@ -2436,6 +2438,7 @@ impl Gaia3DState {
             constellations,
             selected_landmark: sun_idx,
             selected_star: None,
+            controls: Controls::default(),
             datasets,
             stars: Arc::new(StarBrick::new(Vec::new())),
             missing_bright_2d: Vec::new(),
@@ -5232,15 +5235,18 @@ fn draw_3d_hud(
     }
 
     // Bottom-right subtle control hint
-    let mut hint = "Left-Drag: Orbit  •  Right/Shift-Drag: Pan  •  Scroll: Zoom  •  Click Star: Pin  •  [C]: Copy Star  •  [N]: Night-Sky".to_string();
-    if cfg!(not(target_arch = "wasm32")) {
-        hint += "  •  [V]: 2D";
+    let layout = |hint: &str| {
+        let color = egui::Color32::from_rgba_unmultiplied(150, 168, 196, 175);
+        painter.layout_no_wrap(hint.to_string(), egui::FontId::proportional(10.5), color)
+    };
+    let mut g_hint = layout(if state.controls.is_touch {
+        "One finger: Turn  •  Two: Move and zoom  •  Tap Star: Pin"
+    } else {
+        "Drag: Turn  •  Right-Drag: Move  •  Scroll: Zoom  •  W A S D: Fly  •  Click Star: Pin  •  [?]: All controls"
+    });
+    if g_hint.size().x > rect.width() - 28.0 {
+        g_hint = layout("[?]: All controls");
     }
-    let g_hint = painter.layout_no_wrap(
-        hint,
-        egui::FontId::proportional(10.5),
-        egui::Color32::from_rgba_unmultiplied(150, 168, 196, 175),
-    );
     let h_pos = egui::pos2(
         rect.right() - g_hint.size().x - 14.0,
         rect.bottom() - g_hint.size().y - 10.0,

@@ -9,6 +9,7 @@ use super::start_files::{
 };
 use super::view::{passes_cutoffs, Frames, PickedStar};
 use crate::constellations::{all_constellations, Constellation};
+use crate::controls::Controls;
 use crate::dr4_packed::Contents;
 use crate::dr4_store::{distance_range, Aabb, Dr4Cube, Dr4Distances, Dr4Index, NEARBY_PC};
 use crate::gaia3d::{
@@ -131,6 +132,7 @@ pub struct Gaia3DState {
     pub constellations: Vec<Constellation>,
     pub selected_landmark: Option<usize>,
     pub selected_star: Option<Star3D>,
+    pub controls: Controls,
     pub loading_keys: HashSet<String>,
     pub offline_mode: bool,
     pub last_stats: Gaia3DFrameStats,
@@ -194,6 +196,7 @@ impl Gaia3DState {
             constellations: all_constellations(),
             selected_landmark: None,
             selected_star: None,
+            controls: Controls::default(),
             loading_keys: HashSet::new(),
             offline_mode: false,
             last_stats: Gaia3DFrameStats::default(),
