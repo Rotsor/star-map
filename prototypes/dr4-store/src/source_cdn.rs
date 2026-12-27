@@ -1,5 +1,5 @@
 //! Reads chosen columns and `source_id` ranges straight out of ESA's DR4 Parquet files with HTTP range
-//! requests. Nothing is saved to disk.
+//! requests. The needed columns of whole files can be kept in a folder, and are then read from there.
 //!
 //! The files tile the sky in HEALPix regions, are sorted by `source_id`, and store every column in
 //! pages of 20,000 stars that can be fetched and decoded one by one.
@@ -8,12 +8,13 @@ use crate::model::{Row, COLUMNS};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use parquet::column::reader::{get_typed_column_reader, ColumnReader};
-use parquet::data_type::{DataType, DoubleType, FloatType, Int64Type};
+use parquet::data_type::{BoolType, DataType, DoubleType, FloatType, Int64Type};
 use parquet::errors::ParquetError;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::reader::{ChunkReader, FileReader, Length, SerializedFileReader};
 use parquet::file::serialized_reader::ReadOptionsBuilder;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -102,6 +103,59 @@ struct Shared {
     bytes: AtomicU64,
 }
 
+/// Where a file's columns are kept.
+pub fn cached_path(cache: &Path, file: &SkyFile) -> PathBuf {
+    cache.join(format!("{}.columns", file.path.rsplit('/').next().unwrap()))
+}
+
+fn column_numbers(reader: &SerializedFileReader<Remote>) -> Result<Vec<usize>> {
+    let schema = reader.metadata().file_metadata().schema_descr();
+    COLUMNS
+        .iter()
+        .map(|name| {
+            schema
+                .columns()
+                .iter()
+                .position(|c| c.name() == *name)
+                .with_context(|| format!("column {name}"))
+        })
+        .collect()
+}
+
+/// Downloads the needed columns of a file, exactly as published, and saves them. Returns the bytes.
+///
+/// Format: u32 length of a JSON header, the header (columns, length of the original file, position
+/// and length of each part in it), then the parts.
+pub fn fetch(client: &reqwest::blocking::Client, file: &SkyFile, cache: &Path) -> Result<u64> {
+    let remote = Remote::open(client, format!("{BASE}{}", file.path))?;
+    anyhow::ensure!(remote.0.len == file.bytes, "ESA's file has another size than listed");
+    let reader = SerializedFileReader::new(remote.clone())?;
+    let mut parts = Vec::new();
+    for g in reader.metadata().row_groups() {
+        for &c in &column_numbers(&reader)? {
+            let (start, len) = g.column(c).byte_range();
+            parts.push((start, start + len));
+        }
+    }
+    remote.prefetch(parts)?;
+    let chunks = remote.0.chunks.lock().unwrap();
+    let places: Vec<_> = chunks.iter().map(|(at, data)| (*at, data.len())).collect();
+    let header = serde_json::to_vec(
+        &serde_json::json!({"columns": COLUMNS, "file_bytes": remote.0.len, "parts": places}),
+    )?;
+    // Renamed when complete, so a file with the final name is always whole.
+    let (to, part) = (cached_path(cache, file), cached_path(cache, file).with_extension("part"));
+    let mut out = std::fs::File::create(&part)?;
+    out.write_all(&(header.len() as u32).to_le_bytes())?;
+    out.write_all(&header)?;
+    for (_, data) in chunks.iter() {
+        out.write_all(data)?;
+    }
+    drop(out);
+    std::fs::rename(part, to)?;
+    Ok(chunks.iter().map(|c| c.1.len() as u64).sum())
+}
+
 /// A file on the CDN. Ranges that were announced with `prefetch` are served from memory.
 #[derive(Clone)]
 struct Remote(Arc<Shared>);
@@ -116,6 +170,36 @@ impl Remote {
             requests: AtomicU64::new(1),
             bytes: AtomicU64::new(data.len() as u64),
             chunks: Mutex::new(vec![(start, data)]),
+        })))
+    }
+
+    /// Reads a file saved by [`fetch`].
+    fn open_cached(client: &reqwest::blocking::Client, url: String, path: &Path) -> Result<Self> {
+        let mut f = std::fs::File::open(path)?;
+        let mut n = [0; 4];
+        f.read_exact(&mut n)?;
+        let mut header = vec![0; u32::from_le_bytes(n) as usize];
+        f.read_exact(&mut header)?;
+        let header: serde_json::Value = serde_json::from_slice(&header)?;
+        anyhow::ensure!(
+            header["columns"] == serde_json::json!(COLUMNS),
+            "{path:?} holds other columns: delete it and fetch again"
+        );
+        let mut data = Vec::new();
+        f.read_to_end(&mut data)?;
+        let (mut data, mut chunks) = (Bytes::from(data), Vec::new());
+        for p in header["parts"].as_array().context("parts")? {
+            let (at, len) = (p[0].as_u64().context("part")?, p[1].as_u64().context("part")?);
+            anyhow::ensure!(len as usize <= data.len(), "{path:?} is cut off");
+            chunks.push((at, data.split_to(len as usize)));
+        }
+        Ok(Remote(Arc::new(Shared {
+            client: client.clone(),
+            url,
+            len: header["file_bytes"].as_u64().context("file_bytes")?,
+            requests: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            chunks: Mutex::new(chunks),
         })))
     }
 
@@ -162,8 +246,11 @@ impl Remote {
         })
     }
 
+    /// Frees downloaded data that has been used. Data from the cache stays until the file is done.
     fn release_data(&self) {
-        self.0.chunks.lock().unwrap().truncate(1);
+        if self.0.requests.load(Relaxed) > 0 {
+            self.0.chunks.lock().unwrap().truncate(1);
+        }
     }
 }
 
@@ -270,25 +357,20 @@ where
 /// Stream the stars of `file` with IDs in any of the (sorted) `ranges` to `sink`, one row group at a time.
 pub fn read_file(
     client: &reqwest::blocking::Client,
+    cache: Option<&Path>,
     file: &SkyFile,
     ranges: &[(u64, u64)],
     mut sink: impl FnMut(Vec<Row>) -> Result<()>,
 ) -> Result<Cost> {
-    let remote = Remote::open(client, format!("{BASE}{}", file.path))?;
+    let url = format!("{BASE}{}", file.path);
+    let remote = match cache.map(|c| cached_path(c, file)).filter(|p| p.exists()) {
+        Some(p) => Remote::open_cached(client, url, &p)?,
+        None => Remote::open(client, url)?,
+    };
     let options = ReadOptionsBuilder::new().with_page_index().build();
     let reader = SerializedFileReader::new_with_options(remote.clone(), options)?;
     let meta = reader.metadata();
-    let schema = meta.file_metadata().schema_descr();
-    let cols: Vec<usize> = COLUMNS
-        .iter()
-        .map(|name| {
-            schema
-                .columns()
-                .iter()
-                .position(|c| c.name() == *name)
-                .with_context(|| format!("column {name}"))
-        })
-        .collect::<Result<_>>()?;
+    let cols = column_numbers(&reader)?;
     let mut rows_read = 0;
     for g in 0..meta.num_row_groups() {
         let group_rows = meta.row_group(g).num_rows() as usize;
@@ -345,6 +427,7 @@ pub fn read_file(
         let (ra, dec, plx, err, poe) = (f64s(1)?, f64s(2)?, f64s(3)?, f32s(4)?, f32s(5)?);
         let (gmag, col, dist, bias) = (f32s(6)?, f32s(7)?, f32s(8)?, f64s(9)?);
         let (ebp, ag) = (f32s(10)?, f32s(11)?);
+        let bad = read_column::<BoolType>(group.get_column_reader(cols[12])?, r0, n, false)?;
         remote.release_data();
         let rows = (0..n)
             .filter(|&i| ranges.iter().any(|r| (r.0..=r.1).contains(&(id[i] as u64))))
@@ -361,6 +444,7 @@ pub fn read_file(
                 parallax_bias: bias[i],
                 ebpminrp: ebp[i],
                 ag: ag[i],
+                unreliable: bad[i],
             })
             .collect();
         sink(rows)?;
@@ -389,7 +473,7 @@ pub fn read_ranges(
 ) -> Result<(Vec<Row>, Cost)> {
     let (mut rows, mut total) = (Vec::new(), Cost::default());
     for f in files_for(files, ranges) {
-        let c = read_file(client, f, ranges, |r| {
+        let c = read_file(client, None, f, ranges, |r| {
             rows.extend(r);
             Ok(())
         })?;

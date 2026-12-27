@@ -29,9 +29,11 @@ pub struct Row {
     /// Dust: reddening of BP-RP and dimming in G, in mag.
     pub ebpminrp: f32,
     pub ag: f32,
+    /// ESA's warning that the position fit, and so the parallax, may be wrong. Missing counts as false.
+    pub unreliable: bool,
 }
 
-pub const COLUMNS: [&str; 12] = [
+pub const COLUMNS: [&str; 13] = [
     "source_id",
     "ra",
     "dec",
@@ -44,6 +46,7 @@ pub const COLUMNS: [&str; 12] = [
     "tentative_parallax_bias",
     "ebpminrp",
     "ag",
+    "unreliable_astrometry",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +71,8 @@ impl Row {
     /// also be written as plain arithmetic in ADQL (see `source_tap::distance_predicate`).
     pub fn distance(&self) -> Option<(f64, DistKind)> {
         let w = self.unbiased_parallax();
-        let (d, kind) = if self.parallax_over_error >= 5.0 && w > 0.0 {
+        // Flagged parallaxes put millions of distant stars next to the Sun, see docs/dr4.
+        let (d, kind) = if self.parallax_over_error >= 5.0 && w > 0.0 && !self.unreliable {
             (1000.0 / w, DistKind::Parallax)
         } else if self.distance_gspphot > 0.0 {
             (self.distance_gspphot as f64, DistKind::Gspphot)
@@ -227,6 +231,19 @@ pub struct Placed {
     pub detail: [u8; DETAIL_BYTES],
 }
 
+impl Placed {
+    /// The magnitude and the ID are part of the records.
+    pub fn from_records(cell: Cell, render: [u8; RENDER_BYTES], detail: [u8; DETAIL_BYTES]) -> Self {
+        Placed {
+            cell,
+            mag: u16::from_le_bytes([render[8], render[9]]),
+            source_id: u64::from_le_bytes(detail[..8].try_into().unwrap()),
+            render,
+            detail,
+        }
+    }
+}
+
 /// Everything a batch needs to know about a star besides its records.
 #[derive(Debug, Clone, Copy)]
 pub struct Placement {
@@ -324,6 +341,7 @@ mod tests {
             parallax_bias: -0.03,
             ebpminrp: 0.5,
             ag: 1.0,
+            unreliable: false,
         }
     }
 
@@ -385,6 +403,23 @@ mod tests {
             (b.cell, &b.render[..12], b.detail)
         );
         assert_eq!(b.render[12..], [NO_DUST, NO_DUST]);
+    }
+
+    #[test]
+    fn flagged_parallaxes_are_only_guesses() {
+        let flagged = Row {
+            unreliable: true,
+            ..row()
+        };
+        assert_eq!(row().distance().unwrap().1, DistKind::Parallax);
+        let (d, kind) = flagged.distance().unwrap();
+        assert_eq!(kind, DistKind::Weak);
+        assert!((d - 1000.0 / 3.53).abs() < 0.1);
+        let spectrum = Row {
+            distance_gspphot: 900.0,
+            ..flagged
+        };
+        assert_eq!(spectrum.distance(), Some((900.0, DistKind::Gspphot)));
     }
 
     #[test]

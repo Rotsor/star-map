@@ -245,11 +245,5 @@ fn decode<'a>(cell: Cell, render: &'a [u8], detail: &'a [u8]) -> impl Iterator<I
     render
         .chunks_exact(RENDER_BYTES)
         .zip(detail.chunks_exact(DETAIL_BYTES))
-        .map(move |(r, d)| Placed {
-            cell,
-            mag: u16::from_le_bytes([r[8], r[9]]),
-            source_id: u64::from_le_bytes(d[..8].try_into().unwrap()),
-            render: r.try_into().unwrap(),
-            detail: d.try_into().unwrap(),
-        })
+        .map(move |(r, d)| Placed::from_records(cell, r.try_into().unwrap(), d.try_into().unwrap()))
 }

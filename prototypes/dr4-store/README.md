@@ -1,8 +1,21 @@
 # dr4-store
 
-A standalone prototype that fills a voxel star store from Gaia DR4, either file by file (offline) or on demand (lazy). The app does not run it, but reads the stores it makes. The designs are in [docs/dr4](../../docs/dr4/offline-population.md).
+A standalone program that turns Gaia DR4 into the packed files that the app reads. It can also fill a SQLite store, either file by file (offline) or on demand (lazy), to compare ways of doing so. The app does not run it. The designs are in [docs/dr4](../../docs/dr4/offline-population.md).
 
-Run it from this folder. Downloads stay in memory; stores and the file list go to `data/`, which git ignores.
+Run it from this folder. To make the packed files for all of DR4:
+
+```
+cargo run --release -- fetch  --cache <cache folder> --all yes
+cargo run --release -- build  --cache <cache folder> --out <new folder> --all yes
+cargo run --release -- verify --out <new folder>
+```
+
+- `fetch` keeps the needed columns of ESA's files, about 100 GB. Repeat it if files failed: finished ones are skipped.
+- `build` needs about 50 GB of free space for a while, and 35 GB for the result. It does not use the network, except for the list of files the first time.
+- With `--region 110,0012` instead of `--all yes`, both work on parts of the sky.
+- A new column in `COLUMNS` means fetching everything again. Other changes in `model.rs` only need a new `build`.
+
+The SQLite store and the experiments with it:
 
 ```
 cargo run --release -- offline  --db data/off.db --region 110,0012,32112,7003010
@@ -14,6 +27,7 @@ cargo run --release -- pack     --db data/off.db --out data/pack
 cargo run --release -- verify   --out data/pack
 ```
 
+- These commands do not use the cache. Stores and the file list go to `data/`, which git ignores.
 - `offline --all yes` fills the full store: 100 GB of downloads and 72 GB on disk.
 - `offline` can be stopped and repeated: finished files are skipped.
 - `lazy --strategy file` uses the same batches as `offline`, so both can fill one store.
@@ -24,9 +38,10 @@ cargo run --release -- verify   --out data/pack
 |---|---|
 | `model.rs` | distance, cell and 26-byte record of a star |
 | `sky.rs` | HEALPix pixels that can hold a cell's stars |
-| `source_cdn.rs` | column and page reads from ESA's Parquet files over HTTP |
+| `source_cdn.rs` | column and page reads from ESA's Parquet files over HTTP, and the cache |
+| `build.rs` | makes the packed files from the cache |
 | `source_tap.rs` | queries to ESA's database |
 | `store.rs` | SQLite store with atomic batches |
 | `lazy.rs` | the batch strategies |
 | `simulate.rs` | replays the strategies on a filled store, without network |
-| `pack.rs` | rewrites a store as static files for a web server |
+| `pack.rs` | the packed files: compresses, checks and verifies them; also makes them from a store |

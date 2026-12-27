@@ -87,14 +87,7 @@ fn decode(render: &[u8], detail: &[u8]) -> Result<Vec<Placed>> {
             let (mut render, detail) = stars.next().unwrap();
             mag += u16::from_le_bytes([render[8], render[9]]);
             render[8..10].copy_from_slice(&mag.to_le_bytes());
-            let source_id = u64::from_le_bytes(detail[..8].try_into()?);
-            out.push(Placed {
-                cell,
-                mag,
-                source_id,
-                render,
-                detail,
-            });
+            out.push(Placed::from_records(cell, render, detail));
         }
     }
     Ok(out)
@@ -111,7 +104,7 @@ fn encode_checked(block: &[Placed]) -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 /// Order-independent checksum of all records, to compare the store with the files.
-fn checksum(stars: &[Placed]) -> u64 {
+pub fn checksum(stars: &[Placed]) -> u64 {
     stars.iter().fold(0u64, |sum, s| {
         let mut h = s.cell.0;
         for part in [&s.render[..], &s.detail[..]] {
@@ -126,48 +119,57 @@ fn checksum(stars: &[Placed]) -> u64 {
     })
 }
 
+/// A part of the files, in the order of cells.
 #[derive(Default)]
-struct Chunk {
+pub struct Chunk {
     cells: usize,
     checksum: u64,
     /// First cell, stars, brightest magnitude, render and detail bytes of each block.
     blocks: Vec<(Cell, u32, u16, Vec<u8>, Vec<u8>)>,
 }
 
+fn add_block(block: &[Placed], out: &mut Chunk) -> Result<()> {
+    let Some(first) = block.first() else {
+        return Ok(());
+    };
+    let (r, d) = encode_checked(block)?;
+    let brightest = block.iter().map(|s| s.mag).min().unwrap();
+    out.checksum = out.checksum.wrapping_add(checksum(block));
+    out.blocks
+        .push((first.cell, block.len() as u32, brightest, r, d));
+    Ok(())
+}
+
+/// Adds whole cells, sorted by [`Store::order`].
+pub fn add_cells(stars: &[Placed], out: &mut Chunk) -> Result<()> {
+    out.cells += stars.chunk_by(|a, b| a.cell == b.cell).count();
+    stars
+        .chunks(BLOCK_STARS)
+        .try_for_each(|block| add_block(block, out))
+}
+
 fn pack_ranges(store: &Store, ranges: &[(i64, i64)]) -> Result<Chunk> {
     let mut out = Chunk::default();
     let mut block: Vec<Placed> = Vec::with_capacity(BLOCK_STARS);
-    fn flush(block: &mut Vec<Placed>, out: &mut Chunk) -> Result<()> {
-        if let Some(first) = block.first() {
-            let (r, d) = encode_checked(block)?;
-            let brightest = block.iter().map(|s| s.mag).min().unwrap();
-            out.checksum = out.checksum.wrapping_add(checksum(block));
-            out.blocks
-                .push((first.cell, block.len() as u32, brightest, r, d));
-            block.clear();
-        }
-        Ok(())
-    }
     for &r in ranges {
         store.for_cells_in(r, |_, stars| {
             out.cells += 1;
             for s in stars {
                 block.push(s);
                 if block.len() == BLOCK_STARS {
-                    flush(&mut block, &mut out)?;
+                    add_block(&block, &mut out)?;
+                    block.clear();
                 }
             }
             Ok(())
         })?;
     }
-    flush(&mut block, &mut out)?;
+    add_block(&block, &mut out)?;
     Ok(out)
 }
 
-/// Reads, compresses and checks parts of the store on `jobs` threads, and writes them in order.
+/// Packs a store that is complete.
 pub fn pack(db: &Path, dir: &Path, jobs: usize) -> Result<Packed> {
-    /// How far tasks may run ahead of the writer, to bound memory.
-    const AHEAD: usize = 64;
     let ranges = Store::open_existing(db)?.split()?;
     let tier = |r: &(i64, i64)| Cell(r.0 as u64).tier();
     // Each task ends with one block that is not full, so tasks should not be too small either.
@@ -176,6 +178,22 @@ pub fn pack(db: &Path, dir: &Path, jobs: usize) -> Result<Packed> {
         .flat_map(|t| t.chunks(if tier(&t[0]) < 6 { 16 } else { 4 }))
         .collect();
     println!("{} ranges in {} tasks", ranges.len(), tasks.len());
+    let tasks = &tasks;
+    write_packed(dir, jobs, tasks.len(), &|| {
+        let store = Store::open_existing(db)?;
+        Ok(move |i: usize| pack_ranges(&store, tasks[i]))
+    })
+}
+
+/// Makes `tasks` chunks on `jobs` threads, each with its own worker, and writes them in order.
+pub fn write_packed<W: FnMut(usize) -> Result<Chunk>>(
+    dir: &Path,
+    jobs: usize,
+    tasks: usize,
+    worker: &(impl Fn() -> Result<W> + Sync),
+) -> Result<Packed> {
+    /// How far tasks may run ahead of the writer, to bound memory.
+    const AHEAD: usize = 64;
     std::fs::create_dir_all(dir)?;
     let file = |n: &str| -> Result<_> { Ok(BufWriter::new(std::fs::File::create(dir.join(n))?)) };
     let (mut rf, mut df, mut xf) = (file("render.bin")?, file("detail.bin")?, file("index.bin")?);
@@ -184,19 +202,19 @@ pub fn pack(db: &Path, dir: &Path, jobs: usize) -> Result<Packed> {
     let (tx, rx) = crossbeam_channel::unbounded();
     std::thread::scope(|s| -> Result<()> {
         for _ in 0..jobs {
-            let (tx, next, written, tasks) = (tx.clone(), &next, &written, &tasks);
+            let (tx, next, written) = (tx.clone(), &next, &written);
             s.spawn(move || {
-                let store = Store::open_existing(db);
+                let mut work = worker();
                 loop {
                     let i = next.fetch_add(1, Relaxed);
-                    if i >= tasks.len() {
+                    if i >= tasks {
                         return;
                     }
                     while i > written.load(Relaxed).saturating_add(AHEAD) {
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    let got = match &store {
-                        Ok(st) => pack_ranges(st, tasks[i]),
+                    let got = match &mut work {
+                        Ok(w) => w(i),
                         Err(e) => Err(anyhow::anyhow!("{e:#}")),
                     };
                     if tx.send((i, got)).is_err() {
@@ -232,10 +250,9 @@ pub fn pack(db: &Path, dir: &Path, jobs: usize) -> Result<Packed> {
                         sum.index_bytes += entry.len();
                     }
                     let n = written.fetch_add(1, Relaxed) + 1;
-                    if n % (tasks.len() / 20).max(1) == 0 {
+                    if n % (tasks / 20).max(1) == 0 {
                         println!(
-                            "PROGRESS {n} of {} tasks, {:.0} million stars",
-                            tasks.len(),
+                            "PROGRESS packed {n} of {tasks} parts, {:.0} million stars",
                             sum.stars as f64 / 1e6
                         );
                     }
@@ -245,7 +262,7 @@ pub fn pack(db: &Path, dir: &Path, jobs: usize) -> Result<Packed> {
         };
         let result = write_all();
         // Let waiting workers run out if writing failed.
-        next.store(tasks.len(), Relaxed);
+        next.store(tasks, Relaxed);
         written.store(usize::MAX, Relaxed);
         drop(rx);
         result

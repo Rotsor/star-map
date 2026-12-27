@@ -185,6 +185,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<Row>> {
                 parallax_bias: num(f[9], f64::NAN)?,
                 ebpminrp: num(f[10], f32::NAN)?,
                 ag: num(f[11], f32::NAN)?,
+                unreliable: num(&f[12].to_lowercase(), false)?,
             })
         })
         .collect()

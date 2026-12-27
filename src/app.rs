@@ -1848,7 +1848,7 @@ impl StarMapApp {
             for (d, help) in Dr4Distances::CHOICES.into_iter().zip([
                 "Only stars whose parallax is known to better than 20%, the same rule as for DR3",
                 "Also stars whose distance Gaia estimated from their spectrum and brightness",
-                "Also stars with uncertain parallaxes. Their distances are rough guesses!",
+                "Also stars whose parallax is uncertain, or marked as unreliable by ESA. Their distances are rough guesses! Millions of distant stars are wrongly shown close to the Sun, as a cloud around it that does not exist.",
             ]) {
                 ui.selectable_value(&mut chosen, d, small(d.label().to_string())).on_hover_text(help);
             }

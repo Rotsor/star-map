@@ -140,11 +140,11 @@ Code: [src/dr4_packed.rs](src/dr4_packed.rs) for the files, [src/dr4_server.rs](
 
 | Choice | Adds stars whose distance comes from |
 |---|---|
-| `Parallax` | a parallax with `parallax_over_error ≥ 5`, the same rule as for DR3 |
+| `Parallax` | a parallax with `parallax_over_error ≥ 5`, the same rule as for DR3. Newer files leave out those that ESA marks as unreliable. |
 | `+ Spectrum` (default) | Gaia's own estimate from spectrum and brightness, `distance_gspphot` |
-| `+ Guesses` | an uncertain parallax. These are stand-ins, not good enough for science. |
+| `+ Guesses` | an uncertain or unreliable parallax. These are stand-ins, not good enough for science. Millions of distant stars wrongly appear close to the Sun. |
 
-They have 257 million, 1,011 million and 1,856 million stars for these choices. `Parallax` is the fair comparison with DR3. `+ Guesses` adds less than 1% to the stars drawn in the views of the benchmark, but the view of M7 loads almost three times as many stars. Stars without a good parallax get no error bar, the line for a star says where its distance comes from, and any limit on the parallax error hides them.
+The files in `data/dr4/packed-2` have 244 million, 999 million and 1,856 million stars for these choices. The older ones in `data/dr4/packed` have 257 million, 1,011 million and 1,856 million, and 3.6 million of their stars with a good parallax are wrongly placed within 100 pc of the Sun: see [docs/dr4](docs/dr4/offline-population.md#false-stars-near-the-sun). `Parallax` is the fair comparison with DR3. `+ Guesses` adds less than 1% to the stars drawn in the views of the benchmark, but the view of M7 loads almost three times as many stars. Stars without a good parallax get no error bar, the line for a star says where its distance comes from, and any limit on the parallax error hides them.
 
 **Differences from the DR3 mode:** the stars brighter than `G` 8.2 come from DR4 as well, so `allsky_g82.bin` is not drawn. Hipparcos stars are added where DR4 has none. In a SQLite store that is still being filled, parts of the sky that are not imported yet are empty, without `?`, and the panel says how much is imported.
 

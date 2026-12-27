@@ -4,7 +4,7 @@ Fetch stars from ESA when someone first looks at a voxel, and keep them. The alt
 
 **Verdict:** workable, and fast for single voxels. But a *view* is not a single voxel: most views need stars from much of the sky, so a few of them trigger most of the offline download anyway. Use lazy population to start showing stars before the offline run is finished, or if the server cannot hold 35 GB. Not instead of the offline run.
 
-**Status (2026-12-27):** all strategies below work in [prototypes/dr4-store](../../prototypes/dr4-store/README.md). The app does not use them. The offline run has been done since, so this is only of use for a smaller server. The measurements are from before the two dust columns were added, which make downloads about 7% larger.
+**Status (2026-12-27):** all strategies below work in [prototypes/dr4-store](../../prototypes/dr4-store/README.md). The app does not use them. The offline run has been done since, so this is only of use for a smaller server. The measurements are from before the columns for dust and unreliable parallaxes were added, which make downloads about 7% larger.
 
 ## Two sources at ESA
 

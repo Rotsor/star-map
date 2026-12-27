@@ -1,6 +1,7 @@
 //! Standalone prototype: fill a voxel star store from Gaia DR4, offline or lazily.
 //! See README.md for the commands and `docs/dr4/` in the repository for the two designs.
 
+mod build;
 mod lazy;
 mod model;
 mod pack;
@@ -22,6 +23,9 @@ use store::{Coverage, Store};
 
 const USAGE: &str = "\
 dr4-store files   [--sky L,B | --region R]                     list ESA's files, or the ones at a place
+dr4-store fetch   --cache DIR (--all yes | --region R | --sky L,B) [--jobs 4]          keep the needed columns of ESA's files
+dr4-store build   --cache DIR --out DIR (--all yes | --region R | --sky L,B) [--jobs 12] [--parts 1024]
+                                                               make packed files straight from the cache
 dr4-store offline --db F (--region R[,R..] | --sky L,B | --all yes) [--jobs 3]      stream whole files into the store
 dr4-store lazy    --db F --strategy S (--at L,B,PC --abs M | --like F --count N [--seed N]) [--source tap|cdn]
                   fetch only what the cells need; --like picks random cells of another store
@@ -74,23 +78,31 @@ fn main() -> Result<()> {
     let a = Args(map);
     match cmd.as_str() {
         "files" => files(&a),
+        "fetch" => fetch(&a),
         "offline" => offline(&a),
         "lazy" => lazy_fetch(&a),
         "stats" => stats(&Store::open_existing(Path::new(a.need("db")?))?),
+        "build" => {
+            let all = source_cdn::catalog(&source_cdn::client()?, &cache_dir())?;
+            let options = build::Options {
+                cache: Path::new(a.need("cache")?),
+                out: Path::new(a.need("out")?),
+                jobs: a.num("jobs", 12)?,
+                parts: a.num("parts", 1024)?,
+                grid: a.grid()?,
+                whole_sky: a.get("all") == Some("yes"),
+            };
+            report(build::build(&chosen_files(&a, &all)?, &options)?);
+            Ok(())
+        }
         "pack" => {
             let t = Instant::now();
-            let p = pack::pack(
+            report(pack::pack(
                 Path::new(a.need("db")?),
                 Path::new(a.need("out")?),
                 a.num("jobs", 12)?,
-            )?;
-            let per = |b: usize| b as f64 / p.stars.max(1) as f64;
-            println!("{p:?}");
-            println!(
-                "bytes per star: render {:.2}, detail {:.2}, index {:.3}; {:.0} KB per render block; {:.1} s",
-                per(p.render_bytes), per(p.detail_bytes), per(p.index_bytes),
-                p.render_bytes as f64 / p.blocks.max(1) as f64 / 1024.0, t.elapsed().as_secs_f64()
-            );
+            )?);
+            println!("{:.1} s", t.elapsed().as_secs_f64());
             Ok(())
         }
         "verify" => pack::verify(Path::new(a.need("out")?), a.num("jobs", 12)?),
@@ -102,6 +114,18 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn report(p: pack::Packed) {
+    let per = |b: usize| b as f64 / p.stars.max(1) as f64;
+    println!("{p:?}");
+    println!(
+        "bytes per star: render {:.2}, detail {:.2}, index {:.3}; {:.0} KB per render block",
+        per(p.render_bytes),
+        per(p.detail_bytes),
+        per(p.index_bytes),
+        p.render_bytes as f64 / p.blocks.max(1) as f64 / 1024.0
+    );
 }
 
 fn cache_dir() -> PathBuf {
@@ -151,6 +175,52 @@ fn files(a: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Downloads the columns of the chosen files that are not in the cache yet.
+fn fetch(a: &Args) -> Result<()> {
+    let (start, client) = (Instant::now(), source_cdn::client()?);
+    let cache = Path::new(a.need("cache")?);
+    std::fs::create_dir_all(cache)?;
+    let mut todo = chosen_files(a, &source_cdn::catalog(&client, &cache_dir())?)?;
+    anyhow::ensure!(!todo.is_empty(), "no such file");
+    todo.retain(|f| !source_cdn::cached_path(cache, f).exists());
+    let total = todo.len();
+    println!("{total} files to download");
+    let queue = Mutex::new(todo.into_iter());
+    let sum = Mutex::new((0, 0u64, Vec::new()));
+    std::thread::scope(|s| {
+        for _ in 0..a.num("jobs", 4).unwrap_or(4) {
+            s.spawn(|| loop {
+                let Some(f) = queue.lock().unwrap().next() else {
+                    return;
+                };
+                let got = source_cdn::fetch(&client, &f, cache);
+                let mut sum = sum.lock().unwrap();
+                match got {
+                    Ok(bytes) => {
+                        sum.0 += 1;
+                        sum.1 += bytes;
+                    }
+                    Err(e) => {
+                        println!("FAILED {}: {e:#}", f.path);
+                        sum.2.push(f.path);
+                    }
+                }
+                if sum.0 % 100 == 0 || sum.0 == total {
+                    println!(
+                        "PROGRESS {} of {total} files, {:.1} GB, {:.0} s",
+                        sum.0,
+                        sum.1 as f64 / 1e9,
+                        start.elapsed().as_secs_f64()
+                    );
+                }
+            });
+        }
+    });
+    let failed = sum.into_inner().unwrap().2.len();
+    anyhow::ensure!(failed == 0, "{failed} files failed: run the same command again");
+    Ok(())
+}
+
 fn place_all(rows: &[Row], grid: &Grid, batch: Option<&Batch>) -> (Vec<Placed>, u64) {
     let mut unplaced = 0;
     let stars = rows
@@ -190,7 +260,7 @@ fn ingest_files(
                 };
                 let t = Instant::now();
                 let (mut stars, mut cov, mut stray) = (Vec::new(), Coverage::default(), 0u64);
-                let got = source_cdn::read_file(client, &f, &[(0, u64::MAX >> 1)], |rows| {
+                let got = source_cdn::read_file(client, None, &f, &[(0, u64::MAX >> 1)], |rows| {
                     cov.rows += rows.len() as u64;
                     let out = |r: &&Row| {
                         sky::pixel_center_offset_rad(r.source_id, r.ra, r.dec) > 2.5 / 3438.0
