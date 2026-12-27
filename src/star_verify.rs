@@ -48,7 +48,7 @@ fn night(s: &mut Gaia3DSettings, exposure_ev: f32, limit: Option<f32>, glow: Sta
 }
 
 fn cases() -> Vec<Case> {
-    use StarGlow::{Eye, Hubble, Webb};
+    use StarGlow::{Eye, Hubble, Round, Webb};
     let sun = Place::At(Vec3::new(0.0, 0.0, 0.0));
     let m7 = Place::At(Vec3::new(278.4, -20.2, -21.9));
     let far = Place::FarthestStar;
@@ -71,7 +71,11 @@ fn cases() -> Vec<Case> {
         case("night 0 EV", sun, 0.02, |s| night(s, 0.0, None, Eye)),
         case("night +3 EV, Hubble", sun, 0.02, |s| night(s, 3.0, None, Hubble)),
         case("night +6 EV, Webb", sun, 0.02, |s| night(s, 6.0, None, Webb)),
-        case("night +6 EV to mag 13", sun, 0.02, |s| night(s, 6.0, Some(13.0), Eye)),
+        case("night +6 EV to mag 13", sun, 0.02, |s| night(s, 6.0, Some(13.0), Round)),
+        case("night +4 EV, another eye", sun, 0.02, |s| {
+            night(s, 4.0, None, Eye);
+            s.night_eye_seed = 7;
+        }),
         case("night faintest limit", sun, 0.02, |s| {
             night(s, 6.0, Some(NIGHT_MAG_LIMITS.1), Eye);
         }),
@@ -350,7 +354,7 @@ fn download_view(state: &mut Gaia3DState, label: &str, clock: Instant) {
         most_missing,
         start.elapsed().as_secs_f64(),
         state.loaded_star_count(),
-        state.hpx_disk_cached_chunks_count()
+        state.disk_cached_cells_count()
     );
 }
 

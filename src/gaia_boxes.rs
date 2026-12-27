@@ -7,7 +7,6 @@
 use crate::esa_tap::GaiaRow;
 use crate::gaia3d::{Star3D, LAYER_CELL, LAYER_LOCAL};
 use crate::gaia_hpx::{source_id_to_hpx_ipix, MAX_HPX_ORDER};
-use crate::gaia_tiered::{tier_spec, NUM_TIERS, TIERED_MIN_G};
 use crate::star_bricks::sort_brightest_first;
 use crate::wcs::{galactic_to_icrs, vec_to_radec_rad, Vec3};
 use std::collections::{HashMap, HashSet};
@@ -17,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const NUM_BOX_TIERS: u8 = 9;
+/// Brighter stars are in the base catalog and in no box.
+pub const BASE_CATALOG_G: f32 = 8.2;
 pub const NUM_BOX_SHELLS: u8 = (SHELL_EDGES.len() - 1) as u8;
 const BOX_DIR: &str = "hpx_deep";
 /// Parallax (mas) at the edges between shells, from the Sun outwards.
@@ -63,37 +64,30 @@ pub struct BoxTier {
 
 pub fn box_tier(tier: u8) -> &'static BoxTier {
     static TIERS: OnceLock<[BoxTier; NUM_BOX_TIERS as usize]> = OnceLock::new();
-    const DWARF_MG: [f64; 3] = [7.0, 8.5, 10.0];
-    const DWARF_K: [f64; 3] = [2_511.886_432, 5_011.872_336, 10_000.0];
+    /// Absolute magnitudes at the edges between tiers, and what they mean for `k_lo` and `k_hi`.
+    const MG: [f64; NUM_BOX_TIERS as usize - 1] = [-0.5, 1.0, 2.5, 4.0, 5.5, 7.0, 8.5, 10.0];
+    const K: [f64; NUM_BOX_TIERS as usize - 1] = [
+        79.432_823,
+        158.489_319,
+        316.227_766,
+        630.957_344,
+        1_258.925_412,
+        2_511.886_432,
+        5_011.872_336,
+        10_000.0,
+    ];
     const REACH_PC: [f64; NUM_BOX_TIERS as usize] =
         [25_000.0, 12_400.0, 12_400.0, 10_000.0, 6_400.0, 6_400.0, 6_400.0, 4_400.0, 2_200.0];
     const SIZE_PC: [f64; NUM_BOX_TIERS as usize] =
         [2_800.0, 1_400.0, 690.0, 350.0, 175.0, 90.0, 80.0, 50.0, 50.0];
     &TIERS.get_or_init(|| {
-        std::array::from_fn(|t| {
-            let (reach_pc, size_pc) = (REACH_PC[t], SIZE_PC[t]);
-            if t < NUM_TIERS as usize {
-                let spec = tier_spec(t as u8);
-                let k = |sql: &str| sql.parse().unwrap();
-                BoxTier {
-                    mg_lo: spec.mg_lo,
-                    mg_hi: Some(spec.mg_hi),
-                    k_lo: spec.k_lo_sql.map_or(0.0, k),
-                    k_hi: k(spec.k_hi_sql),
-                    reach_pc,
-                    size_pc,
-                }
-            } else {
-                let i = t - NUM_TIERS as usize;
-                BoxTier {
-                    mg_lo: Some(DWARF_MG[i]),
-                    mg_hi: DWARF_MG.get(i + 1).copied(),
-                    k_lo: DWARF_K[i],
-                    k_hi: DWARF_K.get(i + 1).copied().unwrap_or(f64::INFINITY),
-                    reach_pc,
-                    size_pc,
-                }
-            }
+        std::array::from_fn(|t| BoxTier {
+            mg_lo: t.checked_sub(1).map(|i| MG[i]),
+            mg_hi: MG.get(t).copied(),
+            k_lo: t.checked_sub(1).map_or(0.0, |i| K[i]),
+            k_hi: K.get(t).copied().unwrap_or(f64::INFINITY),
+            reach_pc: REACH_PC[t],
+            size_pc: SIZE_PC[t],
         })
     })[tier as usize]
 }
@@ -298,7 +292,7 @@ impl BoxKey {
         let edge = |part: u32| near + (far - near) * (part as f64 / parts);
         let tier = box_tier(self.tier);
         // Stars this close are brighter than the base catalog's limit.
-        let least = tier.mg_hi.map_or(0.0, |m| 10f64.powf((TIERED_MIN_G as f64 - m + 5.0) / 5.0));
+        let least = tier.mg_hi.map_or(0.0, |m| 10f64.powf((BASE_CATALOG_G as f64 - m + 5.0) / 5.0));
         // Positions are stored in single precision.
         const SLACK: f64 = 1e-6;
         let near = (edge(self.part) * (1.0 - SLACK)).max(least * 0.9999);
@@ -457,7 +451,7 @@ impl BoxIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gaia_hpx_tiered::{hpx_dxdy_to_galactic, HpxFrustum3D};
+    use crate::gaia_hpx::{hpx_dxdy_to_galactic, HpxFrustum3D};
 
     fn all_tier_shells() -> impl Iterator<Item = (u8, u8)> {
         (0..NUM_BOX_TIERS).flat_map(|t| (0..NUM_BOX_SHELLS).map(move |s| (t, s)))
@@ -613,7 +607,7 @@ mod tests {
                     let distance = u.scale(r).sub(eye).norm();
                     assert!(f.min_dist_to_point(eye) <= distance + 1e-6, "{:?}", key);
                     // The brightest star that may be at this point.
-                    let from_g = TIERED_MIN_G as f64 - 5.0 * r.log10() + 5.0;
+                    let from_g = BASE_CATALOG_G as f64 - 5.0 * r.log10() + 5.0;
                     let mg = box_tier(key.tier).mg_lo.map_or(from_g, |lo| lo.max(from_g));
                     let app_mag = mg + 5.0 * distance.max(0.05).log10() - 5.0;
                     assert!(bound <= app_mag + 1e-6, "{:?} from {:?}", key, eye);

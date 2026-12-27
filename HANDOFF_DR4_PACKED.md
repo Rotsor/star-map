@@ -2,7 +2,7 @@
 
 Written 2026-12-27. State of the code: `main` at `9f428ae`, plus the new default below.
 
-**Done on 2026-12-27**, on the branch `claude/dr4-packed-files-1c7fa8`. [CACHE_3D.md](CACHE_3D.md) describes the result. This file keeps the format, the reasons and the results of the checks at the end. Still open: whether to remove the SQLite reader, and the two ways to save downloads below.
+**Done on 2026-12-27**, on the branch `claude/dr4-packed-files-1c7fa8`. [CACHE_3D.md](CACHE_3D.md) describes the result. This file keeps the format, the reasons and the results of the checks at the end. Later that day, DR4 became the default, read from a server, and `DirectHpx` was renamed to `Dr3`. Still open: whether to remove the SQLite reader, and the two ways to save downloads below.
 
 ## The task
 

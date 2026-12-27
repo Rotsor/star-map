@@ -655,7 +655,7 @@ impl Memory {
             margin_px: (DOT_REACH + 1) as f32,
         });
         self.draw_points(gl, scene, |visible| visible.len);
-        night.add_glows(gl, optics, glows);
+        night.add_glows(gl, optics, glows)?;
         // Some drivers only report now that they cannot blend floats.
         check_errors(gl, "drawing the night sky")
     }

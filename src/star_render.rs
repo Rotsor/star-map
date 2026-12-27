@@ -666,7 +666,8 @@ pub fn render_night_sky(
 ) -> Option<StarHit> {
     let image = NightImage::new(ctx, view.rect, &state.settings);
     let ppp = image.px_per_point;
-    let optics = Optics::new(state.settings.night_glow, state.settings.night_glow_strength, ppp);
+    let s = &state.settings;
+    let optics = Optics::new(s.night_glow, s.night_eye_seed, s.night_glow_strength, ppp);
     let faintest_mag = state.settings.faintest_night_mag();
     let near = view.rect.expand(5.0 / ppp);
     let near_bricks = visible_bricks(state, view, near, faintest_mag);

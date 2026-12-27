@@ -9,7 +9,7 @@
 > - **Loading** ([src/star_bricks.rs](src/star_bricks.rs)): 4 background threads read chunks into bricks sorted by absolute magnitude. Bricks out of view are evicted, least recently used first, above 12 million stars.
 > - **Drawing** ([src/star_render.rs](src/star_render.rs), [src/star_gpu.rs](src/star_gpu.rs)): bricks are culled in parallel and drawn as GPU instances, with egui meshes as the fallback.
 > - **Checks:** `--verify-hpx-columns`, `--bench-3d`, `--bench-3d-window`, `--bench-populate` (see `--help`).
-> - **Default backend:** `DirectHpx` since 2026-12-26, confirmed by the user as section 3 asks. `TieredMg` and `Legacy40pc` remain selectable in the 3D Catalogs panel and with `cache=tiered|legacy`.
+> - **Default backend:** `DirectHpx` since 2026-12-26, confirmed by the user as section 3 asks. Since 2026-12-27 it is called `Dr3`, Gaia DR4 is the default, and `TieredMg`, `Legacy40pc` and their files in `src/` are gone.
 
 ---
 

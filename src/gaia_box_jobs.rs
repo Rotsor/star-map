@@ -8,17 +8,16 @@
 //!   the rest anyway. Up to 220 pc that also goes for the tiers of the dwarfs.
 //! - Beyond, queries are limited to the shells and tiers the view can show.
 
-use crate::esa_tap::{Aborted, GaiaRow};
+use crate::esa_tap::{parse_gaia_fits, Aborted, GaiaRow, TapFormat};
 use crate::gaia3d::{
-    init_esa_auth_from_env_or_disk, init_tap_query_log, load_stars_cache, save_stars_cache, Star3D,
+    init_esa_auth_from_env_or_disk, init_tap_query_log, load_stars_cache,
+    run_esa_tap_async_with_retries_unless, save_stars_cache, Star3D,
 };
 use crate::gaia_boxes::{
     box_shell_plx, box_tier, can_hold_stars, cut_into_boxes, query_order, star_from_row,
-    tier_and_shell, BoxKey, NEARBY_SHELLS, NUM_BOX_SHELLS, NUM_BOX_TIERS,
+    tier_and_shell, BoxKey, BASE_CATALOG_G, NEARBY_SHELLS, NUM_BOX_SHELLS, NUM_BOX_TIERS,
 };
 use crate::gaia_hpx::{hpx_source_id_range, MAX_HPX_ORDER};
-use crate::gaia_hpx_columns::{run_queries, COLUMN_MAXREC};
-use crate::gaia_tiered::TIERED_MIN_G;
 use crate::wcs::{galactic_to_icrs, vec_to_radec_deg, Vec3};
 use anyhow::{anyhow, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -32,6 +31,47 @@ const LAST_COLUMN_TIER: u8 = 5;
 /// Patches at the Galactic centre, as order and number. As a single query, ESA needs up to a minute for
 /// each of them and sometimes gives up.
 const SLOW_PATCHES: [(u8, u64); 4] = [(1, 28), (1, 40), (1, 41), (2, 112)];
+
+/// Row ceiling per query. A patch that reaches it is fetched again as its 4 quarters.
+const QUERY_MAXREC: usize = 2_000_000;
+
+/// Run archive queries, each a label and its SQL with [`QUERY_MAXREC`], at the same time. Returns their
+/// stars together, or `None` if a query reached the row limit.
+fn run_queries(
+    queries: Vec<(String, String)>,
+    is_final: fn(&anyhow::Error) -> bool,
+    row_count: &mut usize,
+) -> Result<Option<Vec<GaiaRow>>> {
+    let fetch = |(label, sql): (String, String)| {
+        let (body, count) = run_esa_tap_async_with_retries_unless(
+            &label,
+            &sql,
+            QUERY_MAXREC,
+            TapFormat::Fits,
+            is_final,
+        )?;
+        let rows = if count < QUERY_MAXREC { Some(parse_gaia_fits(&body)?) } else { None };
+        Ok((rows, count))
+    };
+    let results: Vec<Result<(Option<Vec<GaiaRow>>, usize)>> = std::thread::scope(|scope| {
+        let threads: Vec<_> =
+            queries.into_iter().map(|query| scope.spawn(move || fetch(query))).collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap_or_else(|_| Err(anyhow!("Download thread panicked"))))
+            .collect()
+    });
+    let mut all = Some(Vec::new());
+    for result in results {
+        let (rows, count) = result?;
+        *row_count += count;
+        all = all.zip(rows).map(|(mut all, rows)| {
+            all.extend(rows);
+            all
+        });
+    }
+    Ok(all)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Patch {
@@ -180,7 +220,7 @@ impl BoxJob {
         };
         format!(
             "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE {}parallax_over_error > 5 AND phot_g_mean_mag >= {:.2} AND ({})",
-            maxrec, patch, TIERED_MIN_G, shells.join(" OR ")
+            maxrec, patch, BASE_CATALOG_G, shells.join(" OR ")
         )
     }
 
@@ -235,7 +275,7 @@ type Fetch<'a> = dyn Fn(BoxJob, &mut usize) -> Result<Option<Vec<GaiaRow>>> + 'a
 pub fn fetch_boxes(cache_dir: &Path, job: BoxJob) -> BoxResult {
     store_boxes(cache_dir, job, &|job, row_count| {
         let queries = job.queries().into_iter();
-        let queries = queries.map(|q| (q.display_label(), q.tap_sql(COLUMN_MAXREC)));
+        let queries = queries.map(|q| (q.display_label(), q.tap_sql(QUERY_MAXREC)));
         let result = run_queries(queries.collect(), |e| e.is::<Aborted>(), row_count);
         match result {
             // Too slow. Trying the same again would only take another minute.
@@ -334,7 +374,7 @@ fn check_place(dir: &Path, place: &Place) -> Result<String> {
         String::new()
     };
     let sql = format!(
-        "SELECT TOP {COLUMN_MAXREC} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE {circle}parallax > {} AND parallax < {} AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.2 AND phot_g_mean_mag < {} AND parallax * POWER(10, 0.2 * phot_g_mean_mag) > {} AND parallax * POWER(10, 0.2 * phot_g_mean_mag) < {}",
+        "SELECT TOP {QUERY_MAXREC} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE {circle}parallax > {} AND parallax < {} AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.2 AND phot_g_mean_mag < {} AND parallax * POWER(10, 0.2 * phot_g_mean_mag) > {} AND parallax * POWER(10, 0.2 * phot_g_mean_mag) < {}",
         1000.0 / d_hi,
         1000.0 / d_lo,
         // Follows from the other limits, but ESA is much faster with it.

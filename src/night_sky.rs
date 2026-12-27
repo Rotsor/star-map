@@ -14,9 +14,11 @@
 //!
 //! Light is measured per square *point*, so a star looks equally bright at every render resolution.
 
+use crate::eye_pattern::EyePattern;
 use crate::gaia3d::Gaia3DSettings;
 use rayon::prelude::*;
 use std::f32::consts::PI;
+use std::sync::Arc;
 
 /// Apparent magnitude of a star with flux 1 at 0 EV.
 pub const FLUX_ONE_MAG: f32 = 2.5;
@@ -32,7 +34,7 @@ pub const DOT_REACH: usize = 4;
 pub const DOT_KERNEL: usize = 2 * DOT_REACH + 1;
 pub const SUBPIXELS: usize = 64;
 
-const MAX_HALO_POINTS: f32 = 200.0;
+pub const MAX_HALO_POINTS: f32 = 200.0;
 const MAX_SPIKE_POINTS: f32 = 600.0;
 pub const SPIKE_SIGMA_PX: f32 = 0.6;
 /// Spikes are drawn up to this far from their line.
@@ -46,15 +48,17 @@ pub const FULL_COLOR_LUM: f32 = 0.045;
 /// What very bright stars show around them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StarGlow {
-    /// Light scattered in the eye.
+    /// Light scattered in an eye with the usual imperfections, see [`crate::eye_pattern`].
     Eye,
+    /// The same light evenly around the star.
+    Round,
     /// The four vanes that hold Hubble's secondary mirror.
     Hubble,
     /// Six spikes from the edges of Webb's hexagonal mirrors and two short ones from a strut.
     Webb,
 }
 
-/// Round halo falling off as `r^-3`, like the CIE glare formula below about one degree.
+/// Halo falling off as `r^-3`, like the CIE glare formula below about one degree.
 struct Halo {
     /// Light in the halo, relative to the dot.
     share: f32,
@@ -71,11 +75,12 @@ struct Spikes {
 }
 
 impl StarGlow {
-    pub const ALL: [Self; 3] = [Self::Eye, Self::Hubble, Self::Webb];
+    pub const ALL: [Self; 4] = [Self::Eye, Self::Round, Self::Hubble, Self::Webb];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Eye => "Eye",
+            Self::Round => "Round",
             Self::Hubble => "Hubble",
             Self::Webb => "Webb",
         }
@@ -84,6 +89,7 @@ impl StarGlow {
     pub fn config_key(self) -> &'static str {
         match self {
             Self::Eye => "eye",
+            Self::Round => "round",
             Self::Hubble => "hubble",
             Self::Webb => "webb",
         }
@@ -100,7 +106,7 @@ impl StarGlow {
             (Halo { share: 0.03, scale: 3.0 }, Some(Spikes { share, scale: 2.5, lines }))
         };
         match self {
-            Self::Eye => (Halo { share: 0.08, scale: 3.0 }, None),
+            Self::Eye | Self::Round => (Halo { share: 0.08, scale: 3.0 }, None),
             Self::Hubble => telescope(0.05, CROSS),
             Self::Webb => telescope(0.06, HEXAGON),
         }
@@ -140,7 +146,7 @@ struct SpikeLine {
 
 /// Everything about drawing a star that is the same for all of them.
 pub struct Optics {
-    px_per_point: f32,
+    pub px_per_point: f32,
     /// Share of the light in the pixels around the central one, by subpixel position.
     pub dot: Vec<[f32; DOT_KERNEL]>,
     /// Largest entry of `dot` at each distance from the central pixel.
@@ -148,12 +154,18 @@ pub struct Optics {
     /// Pixel value at the center of the halo for a flux of 1.
     halo_peak: f32,
     pub halo_scale_px: f32,
+    /// How the light of the halo is spread around the star, if not evenly.
+    pub eye: Option<Arc<EyePattern>>,
+    /// The most that `eye` adds to the light anywhere, and at the brightest place of the halo.
+    eye_max: f32,
+    eye_brightest: f32,
     spike_lines: Vec<SpikeLine>,
     pub spike_scale_px: f32,
 }
 
 impl Optics {
-    pub fn new(glow: StarGlow, strength: f32, px_per_point: f32) -> Self {
+    /// `eye_seed` chooses the eye for [`StarGlow::Eye`].
+    pub fn new(glow: StarGlow, eye_seed: u32, strength: f32, px_per_point: f32) -> Self {
         let dot: Vec<[f32; DOT_KERNEL]> = (0..SUBPIXELS)
             .map(|sub| {
                 let center = (sub as f64 + 0.5) / SUBPIXELS as f64;
@@ -174,6 +186,11 @@ impl Optics {
         let halo_scale_px = halo.scale * px_per_point;
         // The integral of (1 + r²/s²)^-1.5 over the plane is 2πs².
         let halo_peak = per_px * strength * halo.share / (2.0 * PI * halo_scale_px.powi(2));
+        let eye = (glow == StarGlow::Eye).then(|| EyePattern::of(eye_seed));
+        let eye_max = eye.as_ref().map_or(1.0, |eye| eye.max);
+        let eye_brightest = eye.as_ref().map_or(1.0, |eye| {
+            eye.brightest(|r| (1.0 + (r / halo.scale).powi(2)).powf(-1.5))
+        });
         let mut spike_scale_px = 1.0;
         let mut spike_lines = Vec::new();
         if let Some(spikes) = spikes {
@@ -193,6 +210,9 @@ impl Optics {
             dot_max,
             halo_peak,
             halo_scale_px,
+            eye,
+            eye_max,
+            eye_brightest,
             spike_lines,
             spike_scale_px,
         }
@@ -200,7 +220,7 @@ impl Optics {
 
     /// Smallest flux with a visible glow.
     fn glow_flux(&self) -> f32 {
-        let peak = self.spike_lines.iter().map(|l| l.peak).fold(self.halo_peak, f32::max);
+        let peak = self.spike_lines.iter().map(|l| l.peak).fold(self.halo_peak * self.eye_brightest, f32::max);
         INVISIBLE / peak.max(1e-12)
     }
 
@@ -216,6 +236,11 @@ impl Optics {
 
     fn halo_radius_px(&self, flux: f32) -> f32 {
         let above = flux * self.halo_peak / INVISIBLE;
+        if above * self.eye_brightest <= 1.0 {
+            return 0.0;
+        }
+        // Up to the end of the longest ray.
+        let above = above * self.eye_max;
         let radius = self.halo_scale_px * (above.powf(2.0 / 3.0) - 1.0).max(0.0).sqrt();
         radius.min(MAX_HALO_POINTS * self.px_per_point)
     }
@@ -238,7 +263,7 @@ impl Optics {
             (radius > 0.0).then_some([star.x, star.y, cos, sin, radius, edge, r, g, b])
         };
         let radius = self.halo_radius_px(star.flux);
-        let edge = (1.0 + (radius / self.halo_scale_px).powi(2)).powf(-1.5);
+        let edge = self.eye_max * (1.0 + (radius / self.halo_scale_px).powi(2)).powf(-1.5);
         let halo = quad(0.0, 0.0, radius, edge, self.halo_peak);
         let spikes = self.spike_lines.iter().filter_map(move |line| {
             let radius = self.spike_radius_px(line, star.flux);
@@ -336,13 +361,19 @@ impl Band<'_> {
             peak * t * t.sqrt()
         };
         // Reach exactly zero at the edge, which would otherwise show as a faint disk.
-        let edge = falloff(radius * radius);
+        let edge = optics.eye_max * falloff(radius * radius);
+        let around = |dx: f32, dy: f32| match &optics.eye {
+            Some(eye) => eye.at(dx / optics.px_per_point, dy / optics.px_per_point),
+            None => 1.0,
+        };
         let (from, to) = ((star.y - radius).floor() as isize, (star.y + radius).floor() as isize);
         for y in self.clip_rows(from, to) {
-            let dy2 = (y as f32 + 0.5 - star.y).powi(2);
+            let dy = y as f32 + 0.5 - star.y;
+            let dy2 = dy * dy;
             let half = (radius * radius - dy2).max(0.0).sqrt();
             self.add(y, (star.x - half, star.x + half), star.rgb, |x| {
-                (falloff((x - star.x).powi(2) + dy2) - edge).max(0.0)
+                let dx = x - star.x;
+                (falloff(dx * dx + dy2) * around(dx, dy) - edge).max(0.0)
             });
         }
     }
@@ -531,7 +562,7 @@ mod tests {
         // Stars from super-bright to the limit, exposed by 6 EV or brighter by as much themselves.
         let shift = 2.5 * 2.0_f32.log10() * 6.0;
         for glow in StarGlow::ALL {
-            let optics = Optics::new(glow, 1.0, 1.5);
+            let optics = Optics::new(glow, 1, 1.0, 1.5);
             let image = |ev: f32, fainter: f32| {
                 let stars: Vec<PointLight> = (0..60)
                     .map(|i| PointLight {
@@ -575,7 +606,7 @@ mod tests {
     #[test]
     fn test_dot_keeps_its_light_at_every_position_and_resolution() {
         for px_per_point in [0.5, 1.0, 1.5, 2.0] {
-            let optics = Optics::new(StarGlow::Eye, 0.0, px_per_point);
+            let optics = Optics::new(StarGlow::Eye, 1, 0.0, px_per_point);
             for (x, y) in [(10.0, 10.0), (10.5, 10.5), (10.25, 10.9), (10.99, 10.01)] {
                 let star = PointLight { x, y, flux: 1.0, rgb: WHITE };
                 let total: f32 = light(&[star], 21, &optics).iter().sum();
@@ -588,13 +619,23 @@ mod tests {
     #[test]
     fn test_only_bright_stars_glow_and_glows_end_smoothly() {
         for glow in StarGlow::ALL {
-            let optics = Optics::new(glow, 1.0, 1.0);
+            let optics = Optics::new(glow, 1, 1.0, 1.0);
             assert_eq!(optics.glow_radius_px(0.05), 0.0, "{:?}", glow);
             let radii = [1.0, 10.0, 100.0, 1000.0].map(|flux| optics.glow_radius_px(flux));
             assert!(radii.windows(2).all(|r| r[1] > 1.5 * r[0]), "{:?}: {:?}", glow, radii);
 
             let star = PointLight { x: 150.5, y: 150.5, flux: 300.0, rgb: WHITE };
             let px = light(&[star], 301, &optics);
+            if glow == StarGlow::Eye {
+                // Its rays are uneven, so only look at how they end.
+                let radius = optics.glow_radius_px(300.0);
+                let end = px.iter().enumerate().filter(|(i, _)| {
+                    let (dx, dy) = ((i % 301) as f32 - 150.0, (i / 301) as f32 - 150.0);
+                    ((radius - 1.5)..radius + 1.5).contains(&dx.hypot(dy))
+                });
+                assert!(end.map(|(_, v)| *v).fold(0.0, f32::max) < INVISIBLE);
+                continue;
+            }
             // To the right along a spike, if there is one: outside the dot, never a steeper step than
             // the `r^-3` of the halo, apart from invisible ones. That includes the edge of the glow.
             let row = &px[150 * 301 + 150..151 * 301];
@@ -607,9 +648,29 @@ mod tests {
     }
 
     #[test]
+    fn test_eye_spreads_the_light_of_the_round_halo_unevenly() {
+        let image = |glow, seed| {
+            let star = PointLight { x: 150.5, y: 150.5, flux: 3_000.0, rgb: WHITE };
+            light(&[star], 301, &Optics::new(glow, seed, 1.0, 1.0))
+        };
+        let (round, eye) = (image(StarGlow::Round, 1), image(StarGlow::Eye, 1));
+        let sum = |px: &[f32]| px.iter().sum::<f32>();
+        assert!((sum(&eye) / sum(&round) - 1.0).abs() < 0.02);
+        // On a circle around the star, some places are much brighter than others.
+        let circle = |px: &[f32]| {
+            let around = (0..360).map(|a| (a as f32).to_radians().sin_cos());
+            let at = |(s, c): (f32, f32)| px[(150.5 + 20.0 * s) as usize * 301 + (150.5 + 20.0 * c) as usize];
+            let values: Vec<f32> = around.map(at).collect();
+            values.iter().copied().fold(0.0, f32::max) / values.iter().copied().fold(f32::MAX, f32::min)
+        };
+        assert!(circle(&round) < 1.5 && circle(&eye) > 4.0, "{} {}", circle(&round), circle(&eye));
+        assert_ne!(eye, image(StarGlow::Eye, 2));
+    }
+
+    #[test]
     fn test_image_does_not_depend_on_bands() {
         // The same star drawn across a band border and moved down by one whole band.
-        let optics = Optics::new(StarGlow::Webb, 1.0, 1.5);
+        let optics = Optics::new(StarGlow::Webb, 1, 1.0, 1.5);
         let image = |y: f32| {
             render(&[PointLight { x: 40.2, y, flux: 200.0, rgb: WHITE }], [80, 160], &optics)
         };

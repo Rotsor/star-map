@@ -543,7 +543,7 @@ pub fn all_landmarks() -> Vec<Landmark> {
             max_fov_deg: 150.0,
             min_fov_deg: 0.02,
             priority: 91,
-            note: "Brilliant naked-eye open cluster (~280 pc / 913 ly) in Scorpius, projected in front of the Milky Way bulge. Switch to 3D Gaia mode [V] with a distance cutoff to isolate it in 3D!",
+            note: "Brilliant naked-eye open cluster (~276 pc / 901 ly) in Scorpius, projected in front of the Milky Way bulge. Switch to 3D Gaia mode [V] with a distance cutoff to isolate it in 3D!",
         },
         Landmark {
             name: "M6 — Butterfly Cluster (NGC 6405)",
@@ -555,7 +555,7 @@ pub fn all_landmarks() -> Vec<Landmark> {
             max_fov_deg: 120.0,
             min_fov_deg: 0.02,
             priority: 83,
-            note: "Open cluster in Scorpius (~487 pc / 1,590 ly), sitting just NW of M7 on the sky yet nearly twice as far away in 3D.",
+            note: "Open cluster in Scorpius (~451 pc / 1,470 ly), sitting just NW of M7 on the sky yet over 1.6 times as far away in 3D.",
         },
         Landmark {
             name: "Hyades Cluster (Mel 25)",
@@ -567,7 +567,7 @@ pub fn all_landmarks() -> Vec<Landmark> {
             max_fov_deg: 175.0,
             min_fov_deg: 0.1,
             priority: 82,
-            note: "Nearest open star cluster to the Solar System (~47 pc / 153 ly), forming the V-shaped head of Taurus beside foreground red giant Aldebaran.",
+            note: "Nearest open star cluster to the Solar System (~46 pc / 151 ly), forming the V-shaped head of Taurus beside foreground red giant Aldebaran.",
         },
         Landmark {
             name: "Beehive Cluster (M44 / Praesepe)",
@@ -579,7 +579,7 @@ pub fn all_landmarks() -> Vec<Landmark> {
             max_fov_deg: 150.0,
             min_fov_deg: 0.05,
             priority: 81,
-            note: "Rich nearby naked-eye open cluster (~186 pc / 607 ly) in Cancer.",
+            note: "Rich nearby naked-eye open cluster (~184 pc / 600 ly) in Cancer.",
         },
         Landmark {
             name: "Double Cluster (h & χ Persei)",
@@ -591,7 +591,7 @@ pub fn all_landmarks() -> Vec<Landmark> {
             max_fov_deg: 150.0,
             min_fov_deg: 0.03,
             priority: 84,
-            note: "Twin supergiant-rich open clusters (NGC 869 & NGC 884, ~2,300 pc) in the Perseus Arm.",
+            note: "Twin supergiant-rich open clusters (NGC 869 & NGC 884, ~2,260 pc) in the Perseus Arm.",
         },
         Landmark {
             name: "Rosette Nebula (NGC 2237)",
@@ -603,7 +603,7 @@ pub fn all_landmarks() -> Vec<Landmark> {
             max_fov_deg: 130.0,
             min_fov_deg: 0.03,
             priority: 82,
-            note: "Wreath-shaped H II emission nebula (~1,550 pc) sculpted by the central young open cluster NGC 2244.",
+            note: "Wreath-shaped H II emission nebula (~1,420 pc) sculpted by the central young open cluster NGC 2244.",
         },
         Landmark {
             name: "North America Nebula (NGC 7000)",
@@ -615,7 +615,7 @@ pub fn all_landmarks() -> Vec<Landmark> {
             max_fov_deg: 160.0,
             min_fov_deg: 0.05,
             priority: 83,
-            note: "Sprawling emission nebula complex (~795 pc) next to Deneb in Cygnus.",
+            note: "Sprawling emission nebula complex (~797 pc) next to Deneb in Cygnus.",
         },
         Landmark {
             name: "Southern Pleiades (IC 2602)",
@@ -627,7 +627,7 @@ pub fn all_landmarks() -> Vec<Landmark> {
             max_fov_deg: 140.0,
             min_fov_deg: 0.05,
             priority: 80,
-            note: "Bright naked-eye open cluster (~152 pc / 496 ly) around Theta Carinae.",
+            note: "Bright naked-eye open cluster (~151 pc / 492 ly) around Theta Carinae.",
         },
         Landmark {
             name: "Fornax Cluster Core (NGC 1399)",

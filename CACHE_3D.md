@@ -1,6 +1,6 @@
 # The 3D star cache
 
-How Gaia stars are stored for the 3D map: what a box is, which stars it holds, and how the app picks boxes for a view. This describes the default backend, `CacheBackend3D::DirectHpx`, as of 2026-12-26. [HANDOFF_DEEP_CACHE.md](HANDOFF_DEEP_CACHE.md) has the measurements and the reasons behind this layout.
+How Gaia stars are stored for the 3D map: what a box is, which stars it holds, and how the app picks boxes for a view. The map has two sources: Gaia DR4, the default, which [its own section](#gaia-dr4) describes, and Gaia DR3 (`CacheBackend3D::Dr3`, `cache=dr3` in `--view`), which the sections before that are about. [HANDOFF_DEEP_CACHE.md](HANDOFF_DEEP_CACHE.md) has the measurements and the reasons behind this layout.
 
 **The rule:** wherever the camera is, the map shows every Gaia star that is bright enough *from there* and has a known distance (`parallax_over_error > 5`). Where such stars are not downloaded yet, it shows `?`. Brightness from Earth plays no part.
 
@@ -95,11 +95,11 @@ Two things can make a query fail:
 - **RAM:** a box becomes a `StarBrick` with stars sorted by absolute magnitude, so drawing can stop at the first star too faint to be seen. Above 12 million stars, the boxes not seen for longest are dropped. Boxes in view are never dropped, so the densest views need more: a view of the whole sky down to `G` 14.7 has 20 million stars in RAM.
 - **Video memory:** 24 bytes per star, uploaded once ([src/star_vram.rs](src/star_vram.rs)).
 
-## Gaia DR4, side by side
+## Gaia DR4
 
-`CacheBackend3D::Dr4Store` (`Gaia DR4` in the panel, `cache=dr4` in `--view`) draws Gaia DR4 instead, to compare it with DR3. DR3 stays the default until DR4 has proven itself. The two share no data.
+`CacheBackend3D::Dr4` (`DR4` in the panel, `cache=dr4` in `--view`) is the default since 2026-12-27. It shares no data with DR3.
 
-**Where the stars come from** is one setting: a folder, or the address of a web server (`http://` or `https://`). It is the field `From` in the panel, which is saved in `data/gaia3d/dr4_source.txt`, or `--dr4-source <folder or URL>` for one run. Without a setting, it is the folder `data/dr4/packed`. A path that ends in `.db` is read as the SQLite store that the packed files are made from.
+**Where the stars come from** is one setting: a folder, or the address of a web server (`http://` or `https://`). It is the field `From` in the panel, which is saved in `data/gaia3d/dr4_source.txt`, or `--dr4-source <folder or URL>` for one run. Without a setting, it is the server `https://204-168-132-196.sslip.io/gaia-dr4` (`DEFAULT_SERVER` in [src/dr4_source.rs](src/dr4_source.rs)). A path that ends in `.db` is read as the SQLite store that the packed files are made from.
 
 **The packed files** come from the separate program `dr4-store`. Each star is in one *cell*: a tier of absolute magnitude (11 tiers, 1.5 mag each) and a cube of that tier's size (2,560 pc for the brightest, 80 pc from tier 5 on). Keys are the tier followed by the Morton code of the cube, so any cube of an octree is one range of keys. Stars are in blocks of 8,192, in the order of cells and then of brightness.
 
@@ -154,8 +154,8 @@ The files in `data/dr4/packed-2` have 244 million, 999 million and 1,856 million
 
 A `?` stands for data that is not downloaded yet. A faint `×` stands for stars that could be visible from the camera and are not in the map because Gaia cannot measure their distance, so there is nothing to download. The code is in [src/data_end.rs](src/data_end.rs), and `× where Gaia's data ends` in the panel turns it off (`end=0` in `--view`).
 
-A place gets a mark if a star there can look brighter from the camera than the magnitude limit, and yet be too faint as seen from the Sun. The limit there follows from the median parallax error by `G`, measured in the DR3 boxes and in DR4: a parallax has to be known to better than 20%. At 2,000 pc that is about `G` 17.5 for DR3 and 18.3 for DR4. `+ Spectrum` reaches `G` 19.9 anywhere, and `+ Guesses` 20.7. The strength of a mark follows from a rough estimate of how many stars are missing, using the density of stars near the Sun and a simple disk for the Milky Way. Dust and clusters are not considered, so the marks are a hint and not a measurement. The older layouts get no marks, because they leave out faint stars themselves.
+A place gets a mark if a star there can look brighter from the camera than the magnitude limit, and yet be too faint as seen from the Sun. The limit there follows from the median parallax error by `G`, measured in the DR3 boxes and in DR4: a parallax has to be known to better than 20%. At 2,000 pc that is about `G` 17.5 for DR3 and 18.3 for DR4. `+ Spectrum` reaches `G` 19.9 anywhere, and `+ Guesses` 20.7. The strength of a mark follows from a rough estimate of how many stars are missing, using the density of stars near the Sun and a simple disk for the Milky Way. Dust and clusters are not considered, so the marks are a hint and not a measurement.
 
-## Older layouts
+## Retired layouts
 
-The backends `TieredMg` and `Legacy40pc`, and the `--verify-hpx-*` commands, use `hpx_tiered/` and other folders with the old limit `G < 15.2`. Within 67 pc they use `local_65pc.bin` (`G < 12.5`). Their `?` marks stop at the same limits, so far from the Sun they do not say what is missing. The default backend reads none of these files, and it does not delete them.
+Two older caches of DR3 were removed on 2026-12-27, together with their `--verify-hpx-*` commands: cubes of 40 pc (`Legacy 40pc`) and an octree of cubes by brightness (`Tiered Cart`). Both left out stars fainter than `G` 15.2. Views copied from them (`cache=legacy`, `cache=tiered`) open with DR3. The app no longer reads their files in `data/gaia3d/`, and it does not delete them: `cells/`, `tiered_cells/`, `hpx/`, `hpx_tiered/`, `local_65pc.bin` and `cone_*.bin`.

@@ -45,12 +45,10 @@ fn log_interpolate(points: &[(f64, f64)], x: f64) -> Option<f64> {
 }
 
 /// Faintest `G` magnitude at which a typical star at this distance from the Sun is in the map.
-fn faintest_g(backend: CacheBackend3D, distances: Dr4Distances, dist_pc: f64) -> Option<f64> {
+fn faintest_g(backend: CacheBackend3D, distances: Dr4Distances, dist_pc: f64) -> f64 {
     let errors = match backend {
-        CacheBackend3D::DirectHpx => DR3_ERRORS,
-        CacheBackend3D::Dr4Store => DR4_ERRORS,
-        // They leave out faint stars themselves, wherever Gaia's data ends.
-        CacheBackend3D::TieredMg | CacheBackend3D::Legacy40pc => return None,
+        CacheBackend3D::Dr3 => DR3_ERRORS,
+        CacheBackend3D::Dr4 => DR4_ERRORS,
     };
     // Stars need `parallax_over_error > 5`.
     let largest_error = 1000.0 / dist_pc.max(0.1) / 5.0;
@@ -64,11 +62,11 @@ fn faintest_g(backend: CacheBackend3D, distances: Dr4Distances, dist_pc: f64) ->
         })
     };
     let other = match (backend, distances) {
-        (CacheBackend3D::Dr4Store, Dr4Distances::Spectrum) => FAINTEST_G_WITH_SPECTRUM,
-        (CacheBackend3D::Dr4Store, Dr4Distances::All) => FAINTEST_G,
+        (CacheBackend3D::Dr4, Dr4Distances::Spectrum) => FAINTEST_G_WITH_SPECTRUM,
+        (CacheBackend3D::Dr4, Dr4Distances::All) => FAINTEST_G,
         _ => f64::NEG_INFINITY,
     };
-    Some(with_parallax.max(other).min(FAINTEST_G))
+    with_parallax.max(other).min(FAINTEST_G)
 }
 
 fn abs_mag(app_mag: f64, dist: f64) -> f64 {
@@ -154,7 +152,7 @@ pub fn draw(painter: &egui::Painter, view: &View3D, state: &Gaia3DState) -> usiz
     let settings = &state.settings;
     let distances = state.dr4.distances;
     let backend = state.cache_backend;
-    if !settings.show_data_end || faintest_g(backend, distances, 1.0).is_none() {
+    if !settings.show_data_end {
         return 0;
     }
     let mag_limit = if settings.realistic_photometry {
@@ -170,18 +168,17 @@ pub fn draw(painter: &egui::Painter, view: &View3D, state: &Gaia3DState) -> usiz
             && !(settings.min_dist_pc as f64..=settings.max_dist_pc as f64).contains(&dist)
             || settings.use_focus_cutoff
                 && place.sub(pivot).norm() > settings.focus_radius_pc as f64;
-        match faintest_g(backend, distances, dist) {
-            Some(g) if !hidden => missing_density(mag_limit, g, place, from_eye),
-            _ => 0.0,
+        if hidden {
+            return 0.0;
         }
+        missing_density(mag_limit, faintest_g(backend, distances, dist), place, from_eye)
     };
     let on_screen = |place: Vec3| {
         let (x, y, _) = view.project_f32(place.x as f32, place.y as f32, place.z as f32)?;
         view.rect.contains(egui::pos2(x, y)).then_some((x, y))
     };
     let may_miss = |from_eye: f64, dist: f64| {
-        faintest_g(backend, distances, dist)
-            .is_some_and(|g| abs_mag(mag_limit, from_eye) > abs_mag(g, dist))
+        abs_mag(mag_limit, from_eye) > abs_mag(faintest_g(backend, distances, dist), dist)
     };
     marks(view.eye, may_miss, |place| on_screen(place).is_some(), missing, |place, strength| {
         let Some((x, y)) = on_screen(place) else {
@@ -202,34 +199,33 @@ pub fn draw(painter: &egui::Painter, view: &View3D, state: &Gaia3DState) -> usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use CacheBackend3D::{DirectHpx, Dr4Store, TieredMg};
+    use CacheBackend3D::{Dr3, Dr4};
 
     #[test]
     fn test_faintest_magnitude_follows_the_parallax_errors() {
-        let g = |backend, distances, d| faintest_g(backend, distances, d).unwrap();
+        let g = faintest_g;
         // 0.1 mas is 20% of the parallax at 2000 pc.
-        let dr3 = g(DirectHpx, Dr4Distances::Parallax, 2_000.0);
-        let dr4 = g(Dr4Store, Dr4Distances::Parallax, 2_000.0);
+        let dr3 = g(Dr3, Dr4Distances::Parallax, 2_000.0);
+        let dr4 = g(Dr4, Dr4Distances::Parallax, 2_000.0);
         assert!((17.0..18.0).contains(&dr3) && (18.0..19.0).contains(&dr4), "{dr3} {dr4}");
-        for (backend, d) in [(DirectHpx, 50.0), (Dr4Store, 50.0)] {
+        for (backend, d) in [(Dr3, 50.0), (Dr4, 50.0)] {
             assert_eq!(g(backend, Dr4Distances::Parallax, d), FAINTEST_G);
         }
-        assert_eq!(g(DirectHpx, Dr4Distances::Parallax, 20_000.0), f64::NEG_INFINITY);
+        assert_eq!(g(Dr3, Dr4Distances::Parallax, 20_000.0), f64::NEG_INFINITY);
         // The choice of distances is only about DR4.
-        assert_eq!(g(DirectHpx, Dr4Distances::All, 2_000.0), dr3);
-        assert_eq!(g(Dr4Store, Dr4Distances::Spectrum, 9_000.0), FAINTEST_G_WITH_SPECTRUM);
-        assert_eq!(g(Dr4Store, Dr4Distances::All, 9_000.0), FAINTEST_G);
-        assert_eq!(faintest_g(TieredMg, Dr4Distances::All, 100.0), None);
+        assert_eq!(g(Dr3, Dr4Distances::All, 2_000.0), dr3);
+        assert_eq!(g(Dr4, Dr4Distances::Spectrum, 9_000.0), FAINTEST_G_WITH_SPECTRUM);
+        assert_eq!(g(Dr4, Dr4Distances::All, 9_000.0), FAINTEST_G);
     }
 
     fn marks_seen_from(eye: Vec3, backend: CacheBackend3D, mag_limit: f64) -> Vec<Vec3> {
         let mut out = Vec::new();
         let missing = |place: Vec3, from_eye: f64| {
-            let g = faintest_g(backend, Dr4Distances::Parallax, place.norm()).unwrap();
+            let g = faintest_g(backend, Dr4Distances::Parallax, place.norm());
             missing_density(mag_limit, g, place, from_eye)
         };
         let may_miss = |from_eye: f64, dist: f64| {
-            let g = faintest_g(backend, Dr4Distances::Parallax, dist).unwrap();
+            let g = faintest_g(backend, Dr4Distances::Parallax, dist);
             abs_mag(mag_limit, from_eye) > abs_mag(g, dist)
         };
         marks(eye, may_miss, |_| true, missing, |place, _| out.push(place));
@@ -244,11 +240,11 @@ mod tests {
     fn test_marks_are_where_gaia_misses_visible_stars() {
         let count = |eye, backend, limit| marks_seen_from(eye, backend, limit).len();
         let (sun, far) = (Vec3::new(1.0, 1.0, 1.0), Vec3::new(1_500.0, 1_500.0, 20.0));
-        assert_eq!(count(sun, DirectHpx, 13.5), 0, "Gaia sees everything visible from the Sun");
-        assert!(count(far, DirectHpx, 11.0) > count(far, Dr4Store, 11.0), "DR4 reaches further");
-        assert!(count(far, Dr4Store, 13.0) > count(far, Dr4Store, 11.0));
+        assert_eq!(count(sun, Dr3, 13.5), 0, "Gaia sees everything visible from the Sun");
+        assert!(count(far, Dr3, 11.0) > count(far, Dr4, 11.0), "DR4 reaches further");
+        assert!(count(far, Dr4, 13.0) > count(far, Dr4, 11.0));
         let above_the_disk = Vec3::new(1_500.0, 1_500.0, 6_000.0);
-        assert_eq!(count(above_the_disk, DirectHpx, 11.0), 0, "no stars there");
+        assert_eq!(count(above_the_disk, Dr3, 11.0), 0, "no stars there");
     }
 
     /// Prints how long the marks take per frame: `cargo test --release data_end -- --ignored --nocapture`
@@ -257,15 +253,15 @@ mod tests {
     fn time_marks() {
         let start = std::time::Instant::now();
         for i in 0..200 {
-            std::hint::black_box(marks_seen_from(Vec3::new(i as f64, 1.0, 1.0), DirectHpx, 11.0));
+            std::hint::black_box(marks_seen_from(Vec3::new(i as f64, 1.0, 1.0), Dr3, 11.0));
         }
         println!("{:?} per frame, with all places shown", start.elapsed() / 200);
     }
 
     #[test]
     fn test_marks_stay_in_place_when_the_camera_moves() {
-        let a = marks_seen_from(Vec3::new(1_500.0, 1_500.0, 20.0), DirectHpx, 12.0);
-        let b = marks_seen_from(Vec3::new(1_501.0, 1_500.0, 20.0), DirectHpx, 12.0);
+        let a = marks_seen_from(Vec3::new(1_500.0, 1_500.0, 20.0), Dr3, 12.0);
+        let b = marks_seen_from(Vec3::new(1_501.0, 1_500.0, 20.0), Dr3, 12.0);
         let same = a.iter().filter(|p| b.iter().any(|q| p.sub(*q).norm() < 1e-9)).count();
         assert!(same * 10 > a.len() * 8, "{same} of {} are the same", a.len());
     }

@@ -9,9 +9,10 @@ use crate::catalog::{
 };
 use crate::constellations::{all_constellations, Constellation};
 use crate::gaia3d::{
-    render_gaia_3d_viewport, Camera3D, Camera3DAnimation, ErrorBarMode, Gaia3DState,
-    Landmark3DKind, MissingDataVizMode, NIGHT_MAG_LIMITS,
+    render_gaia_3d_viewport, CacheBackend3D, Camera3D, Camera3DAnimation, ErrorBarMode,
+    Gaia3DState, Landmark3DKind, MissingDataVizMode, NIGHT_MAG_LIMITS,
 };
+use crate::gaia_boxes::NUM_BOX_TIERS;
 use crate::hips::{HdrColormap, HdrToneSettings, HipsManager};
 use crate::landmarks::{all_landmarks, Landmark};
 use crate::night_sky::StarGlow;
@@ -119,6 +120,12 @@ pub struct StarMapApp {
     dragging_split: bool,
 }
 
+/// Whether a string from `Copy View` describes a view of the 3D map.
+fn is_3d_view_config(cfg: &str) -> bool {
+    cfg.split_whitespace()
+        .any(|t| t == "mode=3d" || t.starts_with("tx=") || t.starts_with("yaw="))
+}
+
 impl StarMapApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -154,7 +161,7 @@ impl StarMapApp {
         let roman = RomanTileManager::new(&data_root, Some(cc.egui_ctx.clone()));
         let mut gaia3d = Gaia3DState::new(&data_root, Some(cc.egui_ctx.clone()));
         let source = &gaia3d.dr4.source;
-        let is_default = *source == Dr4Source::default_for(&data_root);
+        let is_default = *source == Dr4Source::default();
         let dr4_source_input = if is_default { String::new() } else { source.to_string() };
         gaia3d.enable_gpu_stars(cc);
         // Pre-load Hipparcos + Gaia DR3 bright-star dedup patch so 2D Gaia maps patch saturated stars immediately
@@ -226,6 +233,10 @@ impl StarMapApp {
             toast_msg: None,
             dragging_split: false,
         };
+        // A 3D view that was copied leaves out some settings, and means the usual ones.
+        if !initial_view.as_deref().is_some_and(is_3d_view_config) {
+            app.gaia3d.start_on_earth();
+        }
         if let Some(view_str) = initial_view {
             app.apply_viewport_config(&view_str);
         }
@@ -274,7 +285,10 @@ impl StarMapApp {
                 if s.realistic_photometry { "hdr" } else { "dataviz" },
                 s.exposure_ev,
                 s.night_mag_limit.map_or("auto".to_string(), |m| format!("{m:.1}")),
-                s.night_glow.config_key(),
+                match s.night_glow {
+                    StarGlow::Eye => format!("eye:{}", s.night_eye_seed),
+                    glow => glow.config_key().to_string(),
+                },
                 s.night_glow_strength,
                 s.night_resolution,
                 s.viz_mag_limit,
@@ -326,10 +340,7 @@ impl StarMapApp {
 
     /// Parse and apply a 2D or 3D viewport config string produced by `Copy View [C]`.
     pub fn apply_viewport_config(&mut self, cfg: &str) -> bool {
-        let is_3d = cfg
-            .split_whitespace()
-            .any(|t| t == "mode=3d" || t.starts_with("tx=") || t.starts_with("yaw="));
-        if is_3d {
+        if is_3d_view_config(cfg) {
             self.enter_3d_mode();
             self.gaia3d.animation = None;
             let mut applied_any = false;
@@ -351,8 +362,12 @@ impl StarMapApp {
                                 v.parse::<f32>().ok().map(|m| m.clamp(NIGHT_MAG_LIMITS.0, NIGHT_MAG_LIMITS.1));
                         }
                         "glow" => {
-                            if let Some(glow) = StarGlow::from_config_key(v) {
+                            let (key, seed) = v.split_once(':').unwrap_or((v, ""));
+                            if let Some(glow) = StarGlow::from_config_key(key) {
                                 self.gaia3d.settings.night_glow = glow;
+                            }
+                            if let Ok(seed) = seed.parse() {
+                                self.gaia3d.settings.night_eye_seed = seed;
                             }
                         }
                         "glare" => if let Ok(val) = v.parse::<f32>() { self.gaia3d.settings.night_glow_strength = val; },
@@ -380,7 +395,7 @@ impl StarMapApp {
                             }
                         }
                         "cache" => {
-                            if let Some(b) = crate::gaia3d::CacheBackend3D::from_cli_name(v) {
+                            if let Some(b) = CacheBackend3D::from_cli_name(v) {
                                 self.gaia3d.set_cache_backend(b);
                             }
                         }
@@ -795,7 +810,7 @@ impl StarMapApp {
                         });
                     if cols[1]
                         .add_sized([cols[1].available_width(), 24.0], egui::Button::new(t3).selected(is_3d))
-                        .on_hover_text("Interactive 3D Milky Way star map using real Gaia DR3 parallaxes [V]")
+                        .on_hover_text("Interactive 3D map of the stars that Gaia measured, from its latest release DR4 [V]")
                         .clicked()
                     {
                         self.enter_3d_mode();
@@ -996,7 +1011,7 @@ impl StarMapApp {
                     ),
                 )
                 .on_hover_text(
-                    "Stands inside the Solar System (0.02 pc) in Realistic Night-Sky linear HDR mode (0.0 EV, CIE glare) — press [K] to toggle constellations",
+                    "Stands inside the Solar System (0.02 pc) in Realistic Night-Sky linear HDR mode (+2 EV) — press [K] to toggle constellations",
                 )
                 .clicked()
             {
@@ -1035,7 +1050,7 @@ impl StarMapApp {
                 "Enable Sun Distance Slice",
             )
             .on_hover_text(
-                "Optional 3D tomography slice from the Solar System (off by default so the full Milky Way renders continuously without a hard wall)",
+                "Optional 3D tomography slice from the Solar System (off by default so stars are shown at every distance)",
             );
 
             if self.gaia3d.settings.use_dist_cutoff {
@@ -1079,7 +1094,7 @@ impl StarMapApp {
             } else {
                 ui.label(
                     egui::RichText::new(format!(
-                        "Full Milky Way (no Sun cutoff) • {} stars in RAM",
+                        "No distance limit • {} stars in RAM",
                         self.gaia3d.last_stats.stars_in_cutoff,
                     ))
                     .monospace()
@@ -1265,13 +1280,21 @@ impl StarMapApp {
                     ui.label(small_label("Glow shape:"));
                     for glow in StarGlow::ALL {
                         let tip = match glow {
-                            StarGlow::Eye => "Soft round halo, like light scattered in the eye",
+                            StarGlow::Eye => "Uneven rays, as most people see around bright lights: from seams in the lens of the eye, eyelashes and small particles. Every star shows the same ones, because they come from the eye",
+                            StarGlow::Round => "Soft round halo, as a perfectly even eye would see",
                             StarGlow::Hubble => "Four diffraction spikes, like in Hubble images",
                             StarGlow::Webb => "Six long and two short diffraction spikes, like in Webb images",
                         };
                         let text = egui::RichText::new(glow.label()).size(10.0);
                         ui.selectable_value(&mut self.gaia3d.settings.night_glow, glow, text)
                             .on_hover_text(tip);
+                    }
+                    if self.gaia3d.settings.night_glow == StarGlow::Eye {
+                        let button = ui.small_button(egui::RichText::new("Another eye").size(10.0));
+                        if button.on_hover_text("Everyone sees other rays. Draw new ones").clicked() {
+                            let seed = &mut self.gaia3d.settings.night_eye_seed;
+                            *seed = seed.wrapping_add(1);
+                        }
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -1304,7 +1327,7 @@ impl StarMapApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .small_button("👁 From Earth")
-                            .on_hover_text("Apply View from Earth preset (0.02 pc, 0 EV Night-Sky + constellations)")
+                            .on_hover_text("Apply View from Earth preset (0.02 pc, +2 EV Night-Sky)")
                             .clicked()
                         {
                             self.gaia3d.apply_preset_view_from_earth(now);
@@ -1371,7 +1394,7 @@ impl StarMapApp {
                 ui.toggle_value(&mut self.gaia3d.settings.show_cutoff_rings, "Cutoff Rings");
                 ui.toggle_value(&mut self.gaia3d.settings.always_show_sun, "Pin Sun");
                 ui.toggle_value(&mut self.gaia3d.settings.stream_visible_cells, "Live 3D Stream")
-                    .on_hover_text("Lazily stream & permanently cache 40 pc Gaia DR3 voxels in adaptive octree batches (<220 pc all-sky shell, 2×2×2 = 8, 4×4×4 = 64, or 8×8×8 = 512 cells per ESA query)");
+                    .on_hover_text("Download the stars that are visible from the camera, and keep them on disk");
             });
         });
 
@@ -1417,15 +1440,15 @@ impl StarMapApp {
                         ),
                         (
                             MissingDataVizMode::TranslucentCubes,
-                            "Translucent 3D hatched/tinted wireframe cubes (or curved HEALPix frustums in Direct HPX mode) showing exact unloaded bounds",
+                            "Translucent 3D hatched/tinted wireframe cubes (or pieces of spherical shells for DR3) showing exact unloaded bounds",
                         ),
                         (
                             MissingDataVizMode::WholeCubeQuestionMarks,
-                            "Fill the entire unloaded 40 pc cube with magnitude-calibrated '?' markers",
+                            "Fill everything that is not loaded with magnitude-calibrated '?' markers",
                         ),
                         (
                             MissingDataVizMode::VisiblePartsQuestionMarks,
-                            "Fine 3×3×3 sub-grid: ONLY fill the parts of each cube where missing faint stars (G >= 8.2) would actually be visible",
+                            "Fine 3×3×3 sub-grid: ONLY fill the parts of each cube where missing stars would actually be visible",
                         ),
                         (
                             MissingDataVizMode::FogOfWar,
@@ -1461,45 +1484,46 @@ impl StarMapApp {
 
         // 4. Curated 3D Landmarks List
         Self::layer_card(ui, true, rgb(COLOR_RUBIN), |ui| {
-            ui.label(
-                egui::RichText::new("3D LANDMARKS (CLICK TO FLY)")
-                    .strong()
-                    .size(11.0)
-                    .color(rgb(COLOR_RUBIN)),
-            );
+            ui.set_min_width(ui.available_width());
             let mut fly_idx: Option<usize> = None;
+            let title = egui::RichText::new("3D LANDMARKS (CLICK TO FLY)")
+                .strong()
+                .size(11.0)
+                .color(rgb(COLOR_RUBIN));
+            // Closed at first, because the list is longer than the rest of the panel.
+            egui::CollapsingHeader::new(title).id_salt("landmarks_3d").show(ui, |ui| {
+                for (idx, lm) in self.gaia3d.landmarks.iter().enumerate() {
+                    let is_sel = self.gaia3d.selected_landmark == Some(idx);
 
-            for (idx, lm) in self.gaia3d.landmarks.iter().enumerate() {
-                let is_sel = self.gaia3d.selected_landmark == Some(idx);
-
-                ui.horizontal(|ui| {
-                    let dist_txt = if lm.kind == Landmark3DKind::SolarSystem {
-                        "0 pc".to_string()
-                    } else {
-                        self.gaia3d.settings.format_dist(lm.dist_pc)
-                    };
-                    let lbl = format!("{} {} ({})", lm.kind.glyph(), lm.short_name, dist_txt);
-                    let rt = egui::RichText::new(lbl)
-                        .size(11.0)
-                        .color(if is_sel {
-                            egui::Color32::WHITE
+                    ui.horizontal(|ui| {
+                        let dist_txt = if lm.kind == Landmark3DKind::SolarSystem {
+                            "0 pc".to_string()
                         } else {
-                            lm.kind.color()
-                        });
-                    let rt = if is_sel || lm.id == "m7" || lm.id == "solar_system" {
-                        rt.strong()
-                    } else {
-                        rt
-                    };
-                    if ui
-                        .add(egui::Button::new(rt).frame(is_sel))
-                        .on_hover_text(format!("{}\n{}", lm.name, lm.note))
-                        .clicked()
-                    {
-                        fly_idx = Some(idx);
-                    }
-                });
-            }
+                            self.gaia3d.settings.format_dist(lm.dist_pc)
+                        };
+                        let lbl = format!("{} {} ({})", lm.kind.glyph(), lm.short_name, dist_txt);
+                        let rt = egui::RichText::new(lbl)
+                            .size(11.0)
+                            .color(if is_sel {
+                                egui::Color32::WHITE
+                            } else {
+                                lm.kind.color()
+                            });
+                        let rt = if is_sel || lm.id == "m7" || lm.id == "solar_system" {
+                            rt.strong()
+                        } else {
+                            rt
+                        };
+                        if ui
+                            .add(egui::Button::new(rt).frame(is_sel))
+                            .on_hover_text(format!("{}\n{}", lm.name, lm.note))
+                            .clicked()
+                        {
+                            fly_idx = Some(idx);
+                        }
+                    });
+                }
+            });
 
             if let Some(idx) = fly_idx {
                 self.gaia3d.fly_to_landmark(idx, now);
@@ -1516,7 +1540,7 @@ impl StarMapApp {
             }
         });
 
-        // 5. Gaia DR3 Catalog Status Card
+        // 5. Data source and download status card
         Self::layer_card(ui, false, egui::Color32::from_rgb(130, 160, 200), |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -1553,70 +1577,43 @@ impl StarMapApp {
             let cur_backend = self.gaia3d.cache_backend;
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new("Cache:")
+                    egui::RichText::new("Source:")
                         .size(10.0)
                         .color(egui::Color32::from_rgb(155, 175, 200)),
                 );
-                if ui
-                    .selectable_label(
-                        cur_backend == crate::gaia3d::CacheBackend3D::DirectHpx,
-                        egui::RichText::new("Direct HPX").size(10.0),
-                    )
-                    .on_hover_text("All Gaia stars that are bright enough from the camera and have good distances, in boxes from data/gaia3d/hpx_deep/")
-                    .clicked()
-                {
-                    self.gaia3d.set_cache_backend(crate::gaia3d::CacheBackend3D::DirectHpx);
-                }
-                if ui
-                    .selectable_label(
-                        cur_backend == crate::gaia3d::CacheBackend3D::TieredMg,
-                        egui::RichText::new("Tiered Cart").size(10.0),
-                    )
-                    .on_hover_text("Option-A scale-invariant M_G Cartesian octree (640..20 pc cubes materialized from HPX L1, 1.5 mag steps)")
-                    .clicked()
-                {
-                    self.gaia3d.set_cache_backend(crate::gaia3d::CacheBackend3D::TieredMg);
-                }
-                if ui
-                    .selectable_label(
-                        cur_backend == crate::gaia3d::CacheBackend3D::Legacy40pc,
-                        egui::RichText::new("Legacy 40pc").size(10.0),
-                    )
-                    .on_hover_text("Previous untiered 40 pc cache (data/gaia3d/cells/, 115 pc bubble) — flip live for A/B comparison!")
-                    .clicked()
-                {
-                    self.gaia3d.set_cache_backend(crate::gaia3d::CacheBackend3D::Legacy40pc);
-                }
-                if ui
-                    .selectable_label(
-                        cur_backend == crate::gaia3d::CacheBackend3D::Dr4Store,
-                        egui::RichText::new("Gaia DR4").size(10.0),
-                    )
-                    .on_hover_text("Gaia DR4 from the packed files in a folder or on a web server, to compare with DR3")
-                    .clicked()
-                {
-                    self.gaia3d.set_cache_backend(crate::gaia3d::CacheBackend3D::Dr4Store);
+                let dr4_place = match self.gaia3d.dr4.source {
+                    Dr4Source::Server(_) => "star server",
+                    Dr4Source::Folder(_) | Dr4Source::Sqlite(_) => "local files",
+                };
+                for (backend, label, tip) in [
+                    (
+                        CacheBackend3D::Dr4,
+                        format!("DR4 ({dr4_place})"),
+                        "Gaia's newest release, from December 2026: more stars with better distances. It is read from files prepared for this map, on a web server or in a folder",
+                    ),
+                    (
+                        CacheBackend3D::Dr3,
+                        "DR3 (ESA archive)".to_string(),
+                        "Gaia's release from 2022: all stars that are bright enough from the camera and have good distances. It is downloaded piece by piece from ESA's public archive, which is slower",
+                    ),
+                ] {
+                    let text = egui::RichText::new(label).size(10.0);
+                    if ui.selectable_label(cur_backend == backend, text).on_hover_text(tip).clicked() {
+                        self.gaia3d.set_cache_backend(backend);
+                    }
                 }
             });
-            if cur_backend == crate::gaia3d::CacheBackend3D::Dr4Store {
+            if cur_backend == CacheBackend3D::Dr4 {
                 self.dr4_card(ui);
             }
             let n_all = self.gaia3d.datasets.get("allsky").map(|v| v.len()).unwrap_or(0);
-            let n_loc = self.gaia3d.datasets.get("local").map(|v| v.len()).unwrap_or(0);
             let n_hip = self.gaia3d.hipparcos_patched_count;
-            // Only the older cache backends have a separate catalog there.
-            use crate::gaia3d::CacheBackend3D::{Dr4Store, DirectHpx};
-            let nearby = if matches!(cur_backend, DirectHpx | Dr4Store) {
-                String::new()
-            } else {
-                format!("<67 pc: {}  •  ", n_loc)
-            };
             let gaia = match cur_backend {
-                Dr4Store => String::new(),
-                _ => format!("All-Sky (G<8.2): {}  •  ", n_all),
+                CacheBackend3D::Dr4 => String::new(),
+                CacheBackend3D::Dr3 => format!("All-Sky (G<8.2): {}  •  ", n_all),
             };
             ui.label(
-                egui::RichText::new(format!("{}{}Hipparcos: +{}", gaia, nearby, n_hip))
+                egui::RichText::new(format!("{}Hipparcos: +{}", gaia, n_hip))
                 .monospace()
                 .size(10.0)
                 .color(egui::Color32::from_rgb(155, 175, 200)),
@@ -1629,10 +1626,8 @@ impl StarMapApp {
             let ram_loaded = self.gaia3d.active_ram_loaded_count();
             let disk_pending = self.gaia3d.disk_loads_pending;
             let (mode_tag, unit_lbl) = match self.gaia3d.cache_backend {
-                crate::gaia3d::CacheBackend3D::DirectHpx => ("Direct HPX (T0–T8)", "sky patches"),
-                crate::gaia3d::CacheBackend3D::TieredMg => ("M_G Octree (T0–T5)", "sky columns"),
-                crate::gaia3d::CacheBackend3D::Legacy40pc => ("Legacy 40 pc Cache", "cubes"),
-                crate::gaia3d::CacheBackend3D::Dr4Store => ("Gaia DR4", "cubes"),
+                CacheBackend3D::Dr3 => ("Gaia DR3", "sky patches"),
+                CacheBackend3D::Dr4 => ("Gaia DR4", "cubes"),
             };
             let cell_status = if self.offline_mode {
                 format!(
@@ -1679,35 +1674,16 @@ impl StarMapApp {
                         egui::Color32::from_rgb(135, 195, 165)
                     }),
             );
-            match self.gaia3d.cache_backend {
-                crate::gaia3d::CacheBackend3D::DirectHpx => {
-                    let t = self.gaia3d.ram_loaded_per_tier();
-                    let hpx_n = self.gaia3d.hpx_disk_cached_chunks_count();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Direct HPX: {} boxes • T0:{} T1:{} T2:{} T3:{} T4:{} T5:{} T6:{} T7:{} T8:{}",
-                            hpx_n, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]
-                        ))
+            if self.gaia3d.cache_backend == CacheBackend3D::Dr3 {
+                let tiers = self.gaia3d.ram_loaded_per_tier();
+                let tiers = tiers.iter().take(NUM_BOX_TIERS as usize).enumerate();
+                let tiers: Vec<String> = tiers.map(|(t, n)| format!("T{t}:{n}")).collect();
+                ui.label(
+                    egui::RichText::new(format!("Boxes in RAM by tier: {}", tiers.join(" ")))
                         .monospace()
                         .size(9.0)
                         .color(egui::Color32::from_rgb(125, 210, 225)),
-                    );
-                }
-                crate::gaia3d::CacheBackend3D::TieredMg => {
-                    let t = self.gaia3d.ram_loaded_per_tier();
-                    let hpx_n = self.gaia3d.hpx_disk_cached_chunks_count();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "HPX L1: {} chunks (async, 0% waste) • T0:{} T1:{} T2:{} T3:{} T4:{} T5:{}",
-                            hpx_n, t[0], t[1], t[2], t[3], t[4], t[5]
-                        ))
-                        .monospace()
-                        .size(9.0)
-                        .color(egui::Color32::from_rgb(132, 194, 170)),
-                    );
-                }
-                crate::gaia3d::CacheBackend3D::Legacy40pc
-                | crate::gaia3d::CacheBackend3D::Dr4Store => {}
+                );
             }
             // Optional ESA Gaia Archive Account sign-in (dedicated 5-slot async queue, 120m timeout)
             ui.horizontal(|ui| {
@@ -1861,7 +1837,7 @@ impl StarMapApp {
                 let hint = self.gaia3d.dr4.source.to_string();
                 let field = egui::TextEdit::singleline(&mut self.dr4_source_input).hint_text(hint);
                 let field = ui.add(field.desired_width(ui.available_width())).on_hover_text(
-                    "A folder with the packed files of Gaia DR4, or the address of a web server that has them (https://...). Leave it empty for the usual folder, data/dr4/packed. Saved for the next start.",
+                    "A folder with the packed files of Gaia DR4, or the address of a web server that has them (https://...). Leave it empty for the default server. Saved for the next start.",
                 );
                 let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if apply || entered {
@@ -3205,7 +3181,7 @@ impl eframe::App for StarMapApp {
                                 self.gaia3d.last_stats.stars_drawn,
                             )
                         } else {
-                            format!("Full Milky Way  •  {} stars", self.gaia3d.last_stats.stars_drawn)
+                            format!("No distance limit  •  {} stars", self.gaia3d.last_stats.stars_drawn)
                         };
                         ui.label(
                             egui::RichText::new(slice_lbl)

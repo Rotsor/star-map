@@ -8,13 +8,11 @@ mod dr4_server;
 mod dr4_source;
 mod dr4_store;
 mod esa_tap;
+mod eye_pattern;
 mod gaia3d;
 mod gaia_box_jobs;
 mod gaia_boxes;
 mod gaia_hpx;
-mod gaia_hpx_columns;
-mod gaia_hpx_tiered;
-mod gaia_tiered;
 mod hips;
 mod landmarks;
 mod night_gpu;
@@ -85,25 +83,6 @@ fn main() -> Result<()> {
         return gaia3d::download_default_gaia3d_sync(&data_root);
     }
 
-    if args.iter().any(|a| a == "--verify-hpx-cartesian") {
-        return gaia_hpx::run_differential_verification(&data_root);
-    }
-
-    if args.iter().any(|a| a == "--probe-tiered-cartesian") {
-        return gaia_tiered::run_tiered_cartesian_live_probe(&data_root);
-    }
-
-    if args.iter().any(|a| a == "--verify-hpx-tiered") {
-        return gaia_hpx_tiered::run_large_scale_tiered_verification(&data_root);
-    }
-
-    if args.iter().any(|a| a == "--verify-hpx-columns") {
-        return gaia_hpx_columns::run_live_column_verification(&data_root);
-    }
-    if args.iter().any(|a| a == "--verify-hpx-tiered-local") {
-        return gaia_hpx_tiered::run_local_dual_pipeline_verification(&data_root);
-    }
-
     if let Some(pos) = args.iter().position(|a| a == "--probe-esa") {
         let file = args.get(pos + 1).ok_or_else(|| anyhow::anyhow!("--probe-esa needs a file"))?;
         return tap_probe::run(std::path::Path::new(file));
@@ -132,7 +111,7 @@ fn main() -> Result<()> {
 
     if let Some(i) = args.iter().position(|a| a == "--verify-gpu-stars") {
         let backend = args.get(i + 1).and_then(|a| gaia3d::CacheBackend3D::from_cli_name(a));
-        return star_verify::run(&data_root, backend.unwrap_or(gaia3d::CacheBackend3D::DirectHpx));
+        return star_verify::run(&data_root, backend.unwrap_or(gaia3d::CacheBackend3D::Dr3));
     }
 
     if args.iter().any(|a| a == "--verify-alignment") {
@@ -153,17 +132,19 @@ fn main() -> Result<()> {
     ] {
         if let Some(pos) = args.iter().position(|a| a == flag) {
             let backend = args.get(pos + 1).map(|s| s.as_str()).filter(|s| !s.starts_with("--"));
-            return run(&data_root, backend.unwrap_or("hpx"));
+            return run(&data_root, backend.unwrap_or("dr3"));
         }
     }
 
     let cpu_stars = cpu_stars_requested();
-    let start_3d = args.iter().any(|a| a == "--3d");
     let initial_view = args
         .iter()
         .position(|a| a == "--view")
         .and_then(|i| args.get(i + 1))
         .cloned();
+    // The 3D night sky comes first, unless a view or the 2D map is asked for.
+    let has_flag = |flag: &str| args.iter().any(|a| a == flag);
+    let start_3d = has_flag("--3d") || (initial_view.is_none() && !has_flag("--2d"));
 
     // Launch interactive GPU desktop Star Map Explorer
     let native_options = eframe::NativeOptions {
@@ -201,30 +182,25 @@ fn print_help() {
         r#"Roman Star Map Explorer — Nancy Grace Roman Space Telescope
 
 USAGE:
-    roman-star-map                                Launch interactive GPU Star Map Explorer
-    roman-star-map --3d                           Launch directly into 3D Gaia Star Map mode
+    roman-star-map                                Launch the Star Map Explorer in the 3D night sky
+    roman-star-map --2d                           Launch in the 2D sky map
     roman-star-map --cpu-stars                    Project 3D stars on the CPU: slower, for graphics driver trouble
     roman-star-map --download-gaia3d              Pre-download real Gaia DR3 3D base catalogs (All-Sky, Hipparcos)
-    roman-star-map --verify-hpx-cartesian         Verify Step 1+2 HEALPix L1 cache vs legacy Cartesian bit-exactness
-    roman-star-map --probe-tiered-cartesian       Live ESA probe of Option-A tiered M_G Cartesian octree (T0..T5)
-    roman-star-map --verify-hpx-tiered            Large-scale live ESA Phase-2 bit-exact verification (HEALPix -> T0..T5)
-    roman-star-map --verify-hpx-columns           Live check: a few ESA sky-column queries vs. the local cache, bit for bit
-    roman-star-map --verify-hpx-tiered-local      Fast 1M+ star local dual-pipeline bit-exact proof (zero network)
     roman-star-map --dr4-source <folder or URL>   Read Gaia DR4 from packed files in a folder or on a web server, or from a
-                                                  SQLite store (*.db), instead of <data>/dr4/packed
+                                                  SQLite store (*.db), instead of the default server
     roman-star-map --check-dr4 [--against <...>]  Check random parts of Gaia DR4, or compare them star by star with another source
     roman-star-map --index-dr4 <folder>           Write octree.bin next to packed files, which a web server needs
     roman-star-map --measure-dr4                  How many bytes of the packed files the views of --bench-3d need
     roman-star-map --verify-boxes [place]         Live check: downloaded boxes vs. direct ESA queries, star by star
     roman-star-map --download-views               Download all stars that --verify-gpu-stars shows, or with --tour those of --bench-3d
-    roman-star-map --bench-3d [hpx|tiered|legacy|dr4] Headless 3D frame-time benchmark over the local cache (zero network)
-    roman-star-map --bench-3d-window [hpx|...]    The same benchmark in a real window, including the GPU. Add --preload to wait
+    roman-star-map --bench-3d [dr3|dr4]          Headless 3D frame-time benchmark over the local cache (zero network)
+    roman-star-map --bench-3d-window [dr3|dr4]   The same benchmark in a real window, including the GPU. Add --preload to wait
                                                   for all stars before each stage, --dr4-distances <0|1|2> to choose DR4 stars,
                                                   and --jitter for the jitter experiment
-    roman-star-map --bench-3d-switch              Frame times while switching from DR3 to the DR4 store and back
-    roman-star-map --verify-gpu-stars [hpx|dr4]   Check that stars look the same projected on the GPU and on the CPU
+    roman-star-map --bench-3d-switch              Frame times while switching between DR3 and DR4
+    roman-star-map --verify-gpu-stars [dr3|dr4]  Check that stars look the same projected on the GPU and on the CPU
     roman-star-map --probe-esa <file>             Time ESA queries for patches of sky (format: src/tap_probe.rs)
-    roman-star-map --bench-populate [hpx|tiered]  Time to fill an empty cache from the live ESA archive for three views
+    roman-star-map --bench-populate [dr3|dr4]    Time to fill an empty cache from ESA's archive or the DR4 server for three views
     roman-star-map --download [all|pillars|hubble|<id>] [--tier preview|highres|ultrares]
                                                   Download official STScI/ESA JPEGs & build local tile pyramids
     roman-star-map --verify-alignment [<id>]      Render an offscreen WCS alignment verification composite PNG

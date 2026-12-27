@@ -10,17 +10,15 @@
 
 use crate::star_render::Jitter;
 use crate::gaia3d::{
-    load_stars_cache, save_stars_cache, CacheBackend3D, CellKey, Gaia3DSettings, Star3D,
+    load_stars_cache, CacheBackend3D, Gaia3DSettings, Star3D,
 };
 use crate::dr4_source::OpenDr4;
 use crate::dr4_store::{Dr4Cube, Dr4Distances, NUM_DR4_TIERS};
 use crate::gaia_boxes::BoxKey;
-use crate::gaia_hpx_tiered::filter_stars_for_tiered_cell;
-use crate::gaia_tiered::TieredCellKey;
 use crate::wcs::Vec3;
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -44,27 +42,21 @@ pub fn sort_brightest_first(stars: &mut [Star3D]) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BrickKey {
     Box(BoxKey),
-    Cube(TieredCellKey),
-    Legacy(CellKey),
     Dr4(Dr4Cube),
 }
 
 impl BrickKey {
     pub fn backend(self) -> CacheBackend3D {
         match self {
-            BrickKey::Box(_) => CacheBackend3D::DirectHpx,
-            BrickKey::Cube(_) => CacheBackend3D::TieredMg,
-            BrickKey::Legacy(_) => CacheBackend3D::Legacy40pc,
-            BrickKey::Dr4(_) => CacheBackend3D::Dr4Store,
+            BrickKey::Box(_) => CacheBackend3D::Dr3,
+            BrickKey::Dr4(_) => CacheBackend3D::Dr4,
         }
     }
 
-    fn tier(self) -> Option<u8> {
+    fn tier(self) -> u8 {
         match self {
-            BrickKey::Box(k) => Some(k.tier),
-            BrickKey::Cube(k) => Some(k.tier),
-            BrickKey::Legacy(_) => None,
-            BrickKey::Dr4(k) => Some(k.tier()),
+            BrickKey::Box(k) => k.tier,
+            BrickKey::Dr4(k) => k.tier(),
         }
     }
 }
@@ -205,7 +197,7 @@ impl BrickStore {
     }
 
     /// Loaded, or known to hold no stars at all.
-    #[inline]
+    #[cfg(test)]
     pub fn is_settled(&self, key: &BrickKey) -> bool {
         self.slots.contains_key(key) || self.empty.contains(key)
     }
@@ -300,9 +292,7 @@ impl BrickStore {
     pub fn bricks_per_tier(&self, backend: CacheBackend3D) -> [usize; NUM_DR4_TIERS as usize] {
         let mut out = [0; NUM_DR4_TIERS as usize];
         for k in self.slots.keys().filter(|k| k.backend() == backend) {
-            if let Some(t) = k.tier() {
-                out[t as usize] += 1;
-            }
+            out[k.tier() as usize] += 1;
         }
         out
     }
@@ -339,8 +329,6 @@ impl BrickStore {
 pub enum BrickSource {
     /// Read one cache file.
     File(PathBuf),
-    /// Assemble a Cartesian cube from HEALPix chunk files and save it as `cube_path`.
-    CubeFromChunks { chunk_paths: Vec<PathBuf>, cube_path: PathBuf },
     /// Read a cube of the DR4 stars.
     Dr4 { dr4: Arc<OpenDr4>, distances: Dr4Distances },
 }
@@ -484,7 +472,7 @@ fn run_worker(shared: &Shared, tx: &Sender<(u64, LoadedBrick)>, repaint: Option<
         };
         let bricks = load(&req).map(|mut stars| {
             stars.retain(|s| !base.contain(s));
-            // The files of the other layouts are small enough, but a single cell of DR4 can
+            // The boxes of DR3 are small enough, but a single cell of DR4 can
             // have more than 100,000 stars.
             let max_stars = if let BrickKey::Dr4(_) = req.key { MAX_STARS_PER_BRICK } else { usize::MAX };
             let mut bricks = Vec::new();
@@ -500,63 +488,23 @@ fn run_worker(shared: &Shared, tx: &Sender<(u64, LoadedBrick)>, repaint: Option<
     }
 }
 
-/// Read or assemble the stars of one request.
+/// Read the stars of one request.
 fn load(req: &LoadRequest) -> Result<Vec<Star3D>, LoadError> {
     match (&req.source, req.key) {
-        (BrickSource::CubeFromChunks { chunk_paths, cube_path }, BrickKey::Cube(cell)) => {
-            let mut stars = Vec::new();
-            for path in chunk_paths {
-                // Neighbouring cubes share chunks, so keep only this cube's stars of each one.
-                let chunk = chunk_cached(path).map_err(LoadError::File)?;
-                stars.extend(filter_stars_for_tiered_cell(cell, chunk.iter().copied()));
-            }
-            let stars = filter_stars_for_tiered_cell(cell, stars);
-            // Without the file, the cube is simply assembled again next time.
-            let _ = save_stars_cache(cube_path, &stars);
-            Ok(stars)
-        }
         (BrickSource::Dr4 { dr4, distances }, BrickKey::Dr4(cube)) => {
             dr4.reader.load(cube, *distances).map_err(|e| LoadError::Dr4(format!("{e:#}")))
         }
         (BrickSource::Dr4 { .. }, _) => Ok(Vec::new()),
-        (BrickSource::CubeFromChunks { cube_path: path, .. } | BrickSource::File(path), _) => {
+        (BrickSource::File(path), _) => {
             load_stars_cache(path).map_err(|_| LoadError::File(path.clone()))
         }
     }
 }
 
-/// Small shared cache of decoded chunk files: one chunk typically feeds dozens of cubes in a row.
-fn chunk_cached(path: &Path) -> Result<Arc<Vec<Star3D>>, PathBuf> {
-    const MAX_CHUNKS: usize = 48;
-    type Cache = Mutex<(u64, HashMap<PathBuf, (u64, Arc<Vec<Star3D>>)>)>;
-    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    {
-        let mut guard = cache.lock().unwrap();
-        guard.0 += 1;
-        let now = guard.0;
-        if let Some((used, stars)) = guard.1.get_mut(path) {
-            *used = now;
-            return Ok(stars.clone());
-        }
-    }
-    let stars = Arc::new(load_stars_cache(path).map_err(|_| path.to_path_buf())?);
-    let mut guard = cache.lock().unwrap();
-    let now = guard.0;
-    if guard.1.len() >= MAX_CHUNKS {
-        let oldest = guard.1.iter().min_by_key(|(_, (used, _))| *used).map(|(p, _)| p.clone());
-        if let Some(p) = oldest {
-            guard.1.remove(&p);
-        }
-    }
-    guard.1.insert(path.to_path_buf(), (now, stars.clone()));
-    Ok(stars)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gaia3d::LAYER_CELL;
+    use crate::gaia3d::{save_stars_cache, LAYER_CELL};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -624,14 +572,14 @@ mod tests {
             store.begin_frame();
         }
         let keep = store.slots[&hpx(2, 1)].first.stars[0].catalog_id;
-        let seen = store.visible_bricks(CacheBackend3D::DirectHpx, |b| {
+        let seen = store.visible_bricks(CacheBackend3D::Dr3, |b| {
             b.stars.iter().filter(|s| s.catalog_id == keep).count()
         });
         assert_eq!(seen.len(), 1);
         store.begin_frame();
         assert_eq!(store.evict_beyond(200), 3);
         assert!(store.is_settled(&hpx(2, 1)));
-        assert_eq!(store.star_count(CacheBackend3D::DirectHpx), 200);
+        assert_eq!(store.star_count(CacheBackend3D::Dr3), 200);
     }
 
     #[test]

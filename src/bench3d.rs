@@ -1,4 +1,4 @@
-//! 3D frame-time benchmark (`--bench-3d` and `--bench-3d-window`, each with `[hpx|tiered|legacy]`).
+//! 3D frame-time benchmark (`--bench-3d` and `--bench-3d-window`, each with `[dr3|dr4]`).
 //!
 //! Flies a scripted tour through the real on-disk Gaia cache with networking disabled, driving the
 //! exact per-frame path of the app (`poll_background` -> `update_visible_cell_streaming` ->
@@ -346,9 +346,9 @@ impl eframe::App for SwitchBench {
     }
 }
 
-/// `--bench-3d-switch`: like a user who tries the DR4 store and goes back to DR3 soon after.
+/// `--bench-3d-switch`: like a user who switches between DR3 and DR4.
 pub fn run_switch(data_root: &Path, _backend: &str) -> Result<()> {
-    use CacheBackend3D::{DirectHpx, Dr4Store};
+    use CacheBackend3D::{Dr3, Dr4};
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
         ..Default::default()
@@ -364,7 +364,7 @@ pub fn run_switch(data_root: &Path, _backend: &str) -> Result<()> {
             state.enable_gpu_stars(cc);
             Ok(Box::new(SwitchBench {
                 state,
-                steps: vec![(DirectHpx, 4.0), (Dr4Store, 5.0), (DirectHpx, 8.0), (Dr4Store, 4.0)],
+                steps: vec![(Dr3, 4.0), (Dr4, 5.0), (Dr3, 8.0), (Dr4, 4.0)],
                 step: 0,
                 step_start: Instant::now(),
                 last_frame: None,
@@ -394,7 +394,7 @@ pub fn run_populate(data_root: &Path, backend: &str) -> Result<()> {
     state.ensure_default_loaded();
     state.wait_for_dr4();
     let source = match backend {
-        CacheBackend3D::Dr4Store => state.dr4.source.to_string(),
+        CacheBackend3D::Dr4 => state.dr4.source.to_string(),
         _ => "live ESA archive".to_string(),
     };
     println!("Populate bench: backend={}, empty cache, {source}", backend.cli_name());
@@ -447,7 +447,7 @@ pub fn measure_dr4(data_root: &Path) -> Result<()> {
     let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0));
     let mut state = Gaia3DState::new(data_root, None);
     state.set_offline_mode(true);
-    state.set_cache_backend(CacheBackend3D::Dr4Store);
+    state.set_cache_backend(CacheBackend3D::Dr4);
     state.ensure_default_loaded();
     state.wait_for_dr4();
     if let Some(e) = &state.dr4.error {

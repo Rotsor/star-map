@@ -7,6 +7,7 @@
 //! The first row of the float image is the top one, so all pixel positions are the same as on the CPU.
 //! `--verify-gpu-stars` compares the results.
 
+use crate::eye_pattern::{self, EyePattern};
 use crate::night_sky::{
     GlowQuad, Optics, DOT_KERNEL, DOT_REACH, FULL_COLOR_LUM, INVISIBLE, SKY, SPIKE_HALF_WIDTH_PX,
     SPIKE_SIGMA_PX, SUBPIXELS,
@@ -126,19 +127,35 @@ void main() {
 const GLOW_FRAGMENT_SHADER: &str = r#"
 uniform float u_halo_scale_px;
 uniform float u_spike_scale_px;
+uniform float u_px_per_point;
+uniform bool u_has_eye;
+uniform highp sampler2D u_eye;
 flat in vec2 v_center;
 flat in vec2 v_direction;
 flat in float v_radius;
 flat in float v_edge;
 flat in vec3 v_light;
 out vec4 f_color;
+// EyePattern::at()
+float eye_pattern(vec2 offset) {
+    float r = length(offset);
+    if (r < 1e-3) return 1.0;
+    float row = min(log(1.0 + r / EYE_ROW_SCALE) * EYE_ROW_STEP, float(EYE_RADII - 1));
+    float column = (atan(offset.y, offset.x) / 6.28318530718 + 1.0) * float(EYE_ANGLES);
+    ivec2 at = ivec2(floor(column), floor(row));
+    ivec4 columns_rows = ivec4(at.x % EYE_ANGLES, (at.x + 1) % EYE_ANGLES, at.y, min(at.y + 1, EYE_RADII - 1));
+    float across = fract(column);
+    float above = mix(texelFetch(u_eye, columns_rows.xz, 0).r, texelFetch(u_eye, columns_rows.yz, 0).r, across);
+    float below = mix(texelFetch(u_eye, columns_rows.xw, 0).r, texelFetch(u_eye, columns_rows.yw, 0).r, across);
+    return mix(above, below, fract(row));
+}
 void main() {
     vec2 d = gl_FragCoord.xy - v_center;
     float value;
     if (v_direction == vec2(0.0)) {
         // Band::add_halo()
         float t = 1.0 / (1.0 + dot(d, d) / (u_halo_scale_px * u_halo_scale_px));
-        value = t * sqrt(t) - v_edge;
+        value = t * sqrt(t) * (u_has_eye ? eye_pattern(d / u_px_per_point) : 1.0) - v_edge;
     } else {
         // Band::add_spikes(), which draws the pixels that this parallelogram touches in their row.
         vec2 px = floor(gl_FragCoord.xy);
@@ -230,6 +247,8 @@ pub struct NightGpu {
     show_program: glow::Program,
     /// [`Optics::dot`], one row per subpixel position.
     dot_table: glow::Texture,
+    /// [`EyePattern::table`] and the seed it is for.
+    eye: Option<(u32, glow::Texture)>,
     glow_vao: glow::VertexArray,
     glow_vbo: glow::Buffer,
     /// For drawing without any vertex data.
@@ -259,12 +278,32 @@ unsafe fn nearest_texture(gl: &glow::Context) -> Result<glow::Texture> {
     }
 }
 
+/// Fill the bound texture with rows of `width` numbers.
+unsafe fn upload_table<T: bytemuck::Pod>(gl: &glow::Context, rows: &[T], width: usize) {
+    let data: &[f32] = bytemuck::cast_slice(rows);
+    let (width, height) = (width as i32, (data.len() / width) as i32);
+    let pixels = glow::PixelUnpackData::Slice(Some(bytemuck::cast_slice(data)));
+    let format = glow::R32F as i32;
+    // SAFETY: the texture has the size of the data.
+    unsafe {
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, format, width, height, 0, glow::RED, glow::FLOAT, pixels);
+    }
+}
+
 impl NightGpu {
     pub fn new(gl: &glow::Context, optics: &Optics) -> Result<Self> {
         let dot_consts =
             format!("const int DOT_REACH = {DOT_REACH};\nconst int SUBPIXELS = {SUBPIXELS};\n");
         let spike_consts = format!(
             "const float SPIKE_HALF_WIDTH = {SPIKE_HALF_WIDTH_PX:?};\nconst float SPIKE_SIGMA = {SPIKE_SIGMA_PX:?};\n"
+        );
+        let eye_consts = format!(
+            "const int EYE_ANGLES = {};\nconst int EYE_RADII = {};\nconst float EYE_ROW_SCALE = {:?};\nconst float EYE_ROW_STEP = {:?};\n",
+            eye_pattern::ANGLES,
+            eye_pattern::RADII,
+            eye_pattern::ROW_SCALE,
+            eye_pattern::row_step(),
         );
         let dot_program = link_program(
             gl,
@@ -274,25 +313,14 @@ impl NightGpu {
         let glow_program = link_program(
             gl,
             &[&spike_consts, GLOW_VERTEX_SHADER].concat(),
-            &[&spike_consts, GLOW_FRAGMENT_SHADER].concat(),
+            &[&spike_consts, &eye_consts, GLOW_FRAGMENT_SHADER].concat(),
         )?;
         let show_program = link_program(gl, SHOW_VERTEX_SHADER, SHOW_FRAGMENT_SHADER)?;
         // SAFETY: plain OpenGL calls on the current context. The table has the size passed, and the
         // attributes match `GlowQuad`.
         unsafe {
             let dot_table = nearest_texture(gl)?;
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::R32F as i32,
-                DOT_KERNEL as i32,
-                optics.dot.len() as i32,
-                0,
-                glow::RED,
-                glow::FLOAT,
-                glow::PixelUnpackData::Slice(Some(bytemuck::cast_slice(&optics.dot))),
-            );
+            upload_table(gl, &optics.dot, DOT_KERNEL);
 
             let glow_vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
             let glow_vbo = gl.create_buffer().map_err(|e| anyhow!(e))?;
@@ -312,6 +340,7 @@ impl NightGpu {
                 glow_program,
                 show_program,
                 dot_table,
+                eye: None,
                 glow_vao,
                 glow_vbo,
                 empty_vao,
@@ -328,6 +357,9 @@ impl NightGpu {
                 gl.delete_program(program);
             }
             gl.delete_texture(self.dot_table);
+            if let Some((_, texture)) = self.eye {
+                gl.delete_texture(texture);
+            }
             gl.delete_buffer(self.glow_vbo);
             gl.delete_vertex_array(self.glow_vao);
             gl.delete_vertex_array(self.empty_vao);
@@ -422,10 +454,37 @@ impl NightGpu {
         program
     }
 
+    /// Bind the texture with this pattern, uploading it first if it is another one than before.
+    fn bind_eye(&mut self, gl: &glow::Context, eye: &EyePattern) -> Result<()> {
+        // SAFETY: plain OpenGL calls on the current context.
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            if let Some((seed, texture)) = self.eye {
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                if seed == eye.seed {
+                    return Ok(());
+                }
+            }
+            let texture = match self.eye {
+                Some((_, texture)) => texture,
+                None => nearest_texture(gl)?,
+            };
+            upload_table(gl, &eye.table, eye_pattern::ANGLES);
+            self.eye = Some((eye.seed, texture));
+        }
+        Ok(())
+    }
+
     /// Add halos and spikes to the image.
-    pub fn add_glows(&self, gl: &glow::Context, optics: &Optics, glows: &[GlowQuad]) {
-        let Some(light) = self.light.as_ref().filter(|_| !glows.is_empty()) else {
-            return;
+    pub fn add_glows(&mut self, gl: &glow::Context, optics: &Optics, glows: &[GlowQuad]) -> Result<()> {
+        if glows.is_empty() {
+            return Ok(());
+        }
+        if let Some(eye) = &optics.eye {
+            self.bind_eye(gl, eye)?;
+        }
+        let Some(light) = &self.light else {
+            return Ok(());
         };
         let program = self.glow_program;
         let [width, height] = light.size;
@@ -437,6 +496,9 @@ impl NightGpu {
             gl.uniform_2_f32(size.as_ref(), width as f32, height as f32);
             uniform(gl, program, "u_halo_scale_px", optics.halo_scale_px);
             uniform(gl, program, "u_spike_scale_px", optics.spike_scale_px);
+            uniform(gl, program, "u_px_per_point", optics.px_per_point);
+            let has_eye = gl.get_uniform_location(program, "u_has_eye");
+            gl.uniform_1_i32(has_eye.as_ref(), optics.eye.is_some() as i32);
             gl.bind_vertex_array(Some(self.glow_vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.glow_vbo));
             let data: &[u8] = bytemuck::cast_slice(glows);
@@ -444,6 +506,7 @@ impl NightGpu {
             gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, glows.len() as i32);
             gl.bind_vertex_array(None);
         }
+        Ok(())
     }
 
     /// Tone-map the image onto the current framebuffer. The caller has set the clip rectangle and a

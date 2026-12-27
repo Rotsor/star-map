@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 /// In the app's own folder, with what was typed in the panel.
 const SETTING_FILE: &str = "dr4_source.txt";
+/// Where the packed files are, unless the user says otherwise.
+const DEFAULT_SERVER: &str = "https://204-168-132-196.sslip.io/gaia-dr4";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dr4Source {
@@ -24,12 +26,14 @@ pub enum Dr4Source {
     Sqlite(PathBuf),
 }
 
-impl Dr4Source {
-    pub fn default_for(data_root: &Path) -> Self {
-        Self::Folder(data_root.join("dr4").join("packed"))
+impl Default for Dr4Source {
+    fn default() -> Self {
+        Self::Server(DEFAULT_SERVER.to_string())
     }
+}
 
-    /// The one to use: after `--dr4-source`, or as saved by the panel, or the packed files in the data folder.
+impl Dr4Source {
+    /// The one to use: after `--dr4-source`, or as saved by the panel, or the default server.
     pub fn chosen(data_root: &Path) -> Self {
         let args: Vec<String> = std::env::args().collect();
         let given = |flag: &str| {
@@ -41,7 +45,7 @@ impl Dr4Source {
             .or_else(|| given("--dr4-store"))
             .or_else(saved)
             .and_then(|text| Self::parse(&text))
-            .unwrap_or_else(|| Self::default_for(data_root))
+            .unwrap_or_default()
     }
 
     /// Save what was typed in the panel for the next start. Nothing means the default.
@@ -51,7 +55,7 @@ impl Dr4Source {
             if file.exists() {
                 std::fs::remove_file(&file)?;
             }
-            return Ok(Self::default_for(data_root));
+            return Ok(Self::default());
         };
         std::fs::create_dir_all(data_root.join("gaia3d"))?;
         std::fs::write(&file, source.to_string())
@@ -215,4 +219,23 @@ pub fn run_check(source: &Dr4Source, against: Option<&Dr4Source>, cache_dir: &Pa
         start.elapsed().as_secs_f64()
     );
     dr4.index.check_leaves()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_source_is_the_server_unless_another_one_is_saved() {
+        let root = std::env::temp_dir().join(format!("dr4_source_test_{}", std::process::id()));
+        // As if typed in the panel, it is the same source.
+        assert_eq!(Dr4Source::parse(DEFAULT_SERVER), Some(Dr4Source::default()));
+        assert_eq!(Dr4Source::chosen(&root), Dr4Source::default());
+        let folder = Dr4Source::choose("D:/stars", &root).unwrap();
+        assert_eq!(folder, Dr4Source::Folder("D:/stars".into()));
+        assert_eq!(Dr4Source::chosen(&root), folder);
+        assert_eq!(Dr4Source::choose(" ", &root).unwrap(), Dr4Source::default());
+        assert_eq!(Dr4Source::chosen(&root), Dr4Source::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

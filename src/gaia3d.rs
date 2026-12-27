@@ -5,17 +5,9 @@ use crate::dr4_source::{Dr4Source, OpenDr4};
 use crate::dr4_store::{distance_range, Dr4Cube, Dr4Distances, NUM_DR4_TIERS};
 use crate::gaia_box_jobs::{fetch_boxes, plan_box_jobs, BoxJob, BoxResult, Patch};
 use crate::gaia_boxes::{
-    box_tier, BoxIndex, BoxKey, BoxMap, NEARBY_SHELLS, NUM_BOX_SHELLS, NUM_BOX_TIERS,
+    box_tier, BoxIndex, BoxKey, BoxMap, BASE_CATALOG_G, NEARBY_SHELLS, NUM_BOX_SHELLS, NUM_BOX_TIERS,
 };
-use crate::gaia_hpx_columns::{
-    fetch_column, plan_column_jobs, HpxChunkIndex, HpxColumnJob, HpxColumnResult,
-};
-use crate::gaia_hpx_tiered::{
-    covering_hpx_tiered_chunks_for_cell, hpx_dxdy_to_galactic, HpxFrustum3D, HpxTieredKey,
-};
-use crate::gaia_tiered::{
-    tier_spec, TieredCellKey, NUM_TIERS, TIERED_MAX_G, TIERED_MIN_G,
-};
+use crate::gaia_hpx::{hpx_dxdy_to_galactic, HpxFrustum3D};
 use crate::night_sky::StarGlow;
 use crate::star_render::SPRITE_PAD;
 use crate::star_bricks::{
@@ -27,7 +19,7 @@ use crate::star_render::{
     draw_realistic_error_bars, render_night_sky, render_star_sprites, StarCounter, StarHit,
 };
 use crate::star_vram::StarVram;
-use crate::wcs::{galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, vec_to_radec_deg, Vec3};
+use crate::wcs::{galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, Vec3};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::collections::{HashMap, HashSet};
@@ -71,679 +63,6 @@ pub const DISTANCE_FROM_SPECTRUM: f32 = -1.0;
 pub const DISTANCE_GUESSED: f32 = -2.0;
 /// How much longer stars that [`Star3D::fades_late`] stay visible in Data Viz mode, in magnitudes.
 pub const NEARBY_EXTRA_MAG: f32 = 0.6;
-
-/// 3D spatial voxel grid constants for lazy on-demand Gaia DR3 streaming.
-pub const CELL_SIZE_PC: f64 = 40.0;
-#[allow(dead_code)]
-pub const CELL_HALF_PC: f64 = CELL_SIZE_PC * 0.5;
-#[allow(dead_code)]
-pub const CELL_CIRCUMRADIUS_PC: f64 = 34.64101615137755; // 20 * sqrt(3)
-pub const CELL_MIN_CENTER_DIST_PC: f64 = 68.0;
-/// Outer ceiling for 3D Gaia voxel streaming (reaches past the Galactic Center at 8,178 pc!).
-pub const CELL_MAX_CENTER_DIST_PC: f64 = 10_000.0;
-/// Outer radius of the one-shot all-sky spherical parallax shell 1 (`66.7–220 pc`, zero sky-cone waste).
-#[allow(dead_code)]
-pub const INNER_SHELL_MAX_PC: f64 = 220.0;
-/// Outer radius of spherical parallax shell 2 (`d_far ∈ (220, 295] pc`, queried over `150–295.4 pc` so
-/// every straddling 40 pc cube's inner corner `d_near >= 220 - 40*sqrt(3) = 150.7 pc` is 100% enclosed!).
-#[allow(dead_code)]
-pub const MID_SHELL_MAX_PC: f64 = 295.0;
-#[allow(dead_code)]
-pub const MID_SHELL_MIN_PLX: f64 = 3.385; // 1000 / 295.4 pc
-#[allow(dead_code)]
-pub const MID_SHELL_MAX_PLX: f64 = 6.670; // 1000 / 149.9 pc
-#[allow(dead_code)]
-pub const MID_SHELL_MAX_G: f32 = 13.88; // M_G <= 6.5 at 295.4 pc is 13.85 < 13.88
-
-/// Exact 3D Galactic Cartesian voxel `(ix, iy, iz)` of side `CELL_SIZE_PC` (40 pc).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct CellKey {
-    pub ix: i32,
-    pub iy: i32,
-    pub iz: i32,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct CellTapQuery {
-    pub ra_deg: f64,
-    pub dec_deg: f64,
-    pub radius_deg: f64,
-    pub min_plx: f64,
-    pub max_plx: f64,
-    pub min_g: f32,
-    pub max_g: f32,
-    pub max_rows: usize,
-    pub d_near_pc: f64,
-    pub d_far_pc: f64,
-}
-
-impl CellKey {
-    #[inline]
-    pub fn from_pos(p: Vec3) -> Self {
-        Self {
-            ix: (p.x / CELL_SIZE_PC).floor() as i32,
-            iy: (p.y / CELL_SIZE_PC).floor() as i32,
-            iz: (p.z / CELL_SIZE_PC).floor() as i32,
-        }
-    }
-
-    #[inline]
-    pub fn bounds_pc(self) -> ((f64, f64), (f64, f64), (f64, f64)) {
-        let x0 = self.ix as f64 * CELL_SIZE_PC;
-        let y0 = self.iy as f64 * CELL_SIZE_PC;
-        let z0 = self.iz as f64 * CELL_SIZE_PC;
-        ((x0, x0 + CELL_SIZE_PC), (y0, y0 + CELL_SIZE_PC), (z0, z0 + CELL_SIZE_PC))
-    }
-
-    #[inline]
-    pub fn center_pc(self) -> Vec3 {
-        Vec3::new(
-            (self.ix as f64 + 0.5) * CELL_SIZE_PC,
-            (self.iy as f64 + 0.5) * CELL_SIZE_PC,
-            (self.iz as f64 + 0.5) * CELL_SIZE_PC,
-        )
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub fn contains_star(self, s: &Star3D) -> bool {
-        let ((x0, x1), (y0, y1), (z0, z1)) = self.bounds_pc();
-        let x = s.x as f64;
-        let y = s.y as f64;
-        let z = s.z as f64;
-        x >= x0 && x < x1 && y >= y0 && y < y1 && z >= z0 && z < z1
-    }
-
-    #[allow(dead_code)]
-    pub fn dataset_key(self) -> String {
-        format!("cell_{}_{}_{}", self.ix, self.iy, self.iz)
-    }
-
-    pub fn cache_rel_path(self) -> String {
-        format!("cells/c40_{}_{}_{}.bin", self.ix, self.iy, self.iz)
-    }
-
-    #[allow(dead_code)]
-    pub fn from_cache_filename(name: &str) -> Option<Self> {
-        let stem = name.strip_prefix("c40_")?.strip_suffix(".bin")?;
-        let mut parts = stem.split('_');
-        let ix = parts.next()?.parse::<i32>().ok()?;
-        let iy = parts.next()?.parse::<i32>().ok()?;
-        let iz = parts.next()?.parse::<i32>().ok()?;
-        if parts.next().is_some() {
-            return None;
-        }
-        Some(Self { ix, iy, iz })
-    }
-
-    #[allow(dead_code)]
-    pub fn from_dataset_key(key: &str) -> Option<Self> {
-        let rest = key.strip_prefix("cell_")?;
-        let mut parts = rest.split('_');
-        let ix = parts.next()?.parse::<i32>().ok()?;
-        let iy = parts.next()?.parse::<i32>().ok()?;
-        let iz = parts.next()?.parse::<i32>().ok()?;
-        if parts.next().is_some() {
-            return None;
-        }
-        Some(Self { ix, iy, iz })
-    }
-
-    /// Compute the exact bounding ICRS sky cone + parallax slice + adaptive G-mag ceiling
-    /// guaranteed to enclose every point inside this 40 pc Galactic Cartesian cube.
-    pub fn tap_bounding_query(self) -> Option<CellTapQuery> {
-        let c = self.center_pc();
-        let d_center = c.norm();
-        if d_center < CELL_MIN_CENTER_DIST_PC || d_center > CELL_MAX_CENTER_DIST_PC {
-            return None;
-        }
-        let ((x0, x1), (y0, y1), (z0, z1)) = self.bounds_pc();
-        let u_c = c.normalize();
-
-        // Closest point in the axis-aligned cube to the Solar System origin (0,0,0)
-        let cx_near = 0.0_f64.clamp(x0, x1);
-        let cy_near = 0.0_f64.clamp(y0, y1);
-        let cz_near = 0.0_f64.clamp(z0, z1);
-        let d_near_raw = (cx_near * cx_near + cy_near * cy_near + cz_near * cz_near).sqrt();
-
-        // Exact angular radius & far distance across all 8 corners of the cube
-        let mut min_dot = 1.0_f64;
-        let mut d_far = 0.0_f64;
-        for &x in &[x0, x1] {
-            for &y in &[y0, y1] {
-                for &z in &[z0, z1] {
-                    let p = Vec3::new(x, y, z);
-                    let dn = p.norm();
-                    if dn > d_far {
-                        d_far = dn;
-                    }
-                    if dn > 1e-6 {
-                        let dot = p.scale(1.0 / dn).dot(u_c);
-                        if dot < min_dot {
-                            min_dot = dot;
-                        }
-                    }
-                }
-            }
-        }
-        // Keep disjoint from SolarNeighborhood (< 66.67 pc, parallax >= 15.0 mas)
-        let d_near = d_near_raw.max(66.67);
-        if d_far <= d_near + 0.5 {
-            return None;
-        }
-        let radius_deg = min_dot.clamp(-1.0, 1.0).acos().to_degrees() + 0.15;
-        if radius_deg > 35.0 {
-            return None;
-        }
-
-        let (ra_deg, dec_deg) = vec_to_radec_deg(galactic_to_icrs(u_c));
-        let min_plx = (1000.0 / (d_far + 0.5)).max(0.08);
-        let max_plx = (1000.0 / (d_near - 0.5).max(1.0)).min(15.0);
-        if max_plx <= min_plx {
-            return None;
-        }
-        // Complete down to intrinsic M_G = 6.5 (all O/B/A/F/G and early-K stars), capped at G <= 15.2
-        let max_g = (6.5 + 5.0 * d_far.log10() - 5.0).clamp(10.5, 15.2) as f32;
-        Some(CellTapQuery {
-            ra_deg,
-            dec_deg,
-            radius_deg,
-            min_plx,
-            max_plx,
-            min_g: 8.2,
-            max_g,
-            max_rows: 15000,
-            d_near_pc: d_near,
-            d_far_pc: d_far,
-        })
-    }
-}
-
-/// Power-of-two octree-aligned super-block of `span × span × span` leaf `CellKey` voxels
-/// (`span = 0` → all-sky 67–220 pc spherical parallax shell; `1` → 40 pc / 1 cell; `2` → 80 pc / 8 cells;
-/// `4` → 160 pc / 64 cells; `8` → 320 pc / 512 cells).
-/// Fetches an entire subtree in a single ESA Gaia TAP query and persists all leaf `c40_*.bin` files to disk!
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct BatchKey {
-    pub bx: i32,
-    pub by: i32,
-    pub bz: i32,
-    pub span: i32,
-}
-
-#[allow(dead_code)]
-impl BatchKey {
-    /// Special sentinel batch representing the one-shot all-sky `66.7–220 pc` spherical parallax shell.
-    #[inline]
-    pub const fn inner_shell() -> Self {
-        Self {
-            bx: 0,
-            by: 0,
-            bz: 0,
-            span: 0,
-        }
-    }
-
-    /// Special sentinel batch representing the one-shot all-sky `220–295 pc` spherical parallax shell
-    /// (queried over `150–295.4 pc` so every cube with `220 < d_far <= 295` has 100% of its corners enclosed!).
-    #[inline]
-    pub const fn mid_shell() -> Self {
-        Self {
-            bx: 0,
-            by: 0,
-            bz: 0,
-            span: -1,
-        }
-    }
-
-    #[inline]
-    pub const fn is_inner_shell(self) -> bool {
-        self.span == 0
-    }
-
-    #[inline]
-    pub const fn is_mid_shell(self) -> bool {
-        self.span == -1
-    }
-
-    #[inline]
-    pub const fn is_shell(self) -> bool {
-        self.span <= 0
-    }
-
-    /// True iff this 40 pc leaf cube lies 100% inside the `66.7–220 pc` all-sky spherical parallax shell.
-    pub fn cell_fits_inner_shell(cell: CellKey) -> bool {
-        cell.tap_bounding_query()
-            .is_some_and(|q| q.d_far_pc <= INNER_SHELL_MAX_PC)
-    }
-
-    /// True iff this 40 pc leaf cube belongs strictly to Shell 2 (`220 < d_far <= 295 pc`) with all 8 corners
-    /// strictly inside `[150.5, 295.0] pc` (zero overlap with Shell 1, zero clipped inner corners!).
-    pub fn cell_fits_mid_shell(cell: CellKey) -> bool {
-        cell.tap_bounding_query().is_some_and(|q| {
-            q.d_far_pc > INNER_SHELL_MAX_PC
-                && q.d_far_pc <= MID_SHELL_MAX_PC
-                && q.d_near_pc >= 150.5
-        })
-    }
-
-    /// Every 40 pc leaf voxel completely enclosed inside the `66.7–220 pc` spherical parallax shell.
-    pub fn inner_shell_cells() -> Vec<CellKey> {
-        let r = (INNER_SHELL_MAX_PC / CELL_SIZE_PC).ceil() as i32;
-        let mut out = Vec::with_capacity(520);
-        for ix in -r..r {
-            for iy in -r..r {
-                for iz in -r..r {
-                    let c = CellKey { ix, iy, iz };
-                    if Self::cell_fits_inner_shell(c) {
-                        out.push(c);
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// Every 40 pc leaf voxel belonging strictly to Shell 2 (`220 < d_far <= 295 pc`, 100% enclosed in `[150, 295] pc`).
-    pub fn mid_shell_cells() -> Vec<CellKey> {
-        let r = (MID_SHELL_MAX_PC / CELL_SIZE_PC).ceil() as i32;
-        let mut out = Vec::with_capacity(750);
-        for ix in -r..r {
-            for iy in -r..r {
-                for iz in -r..r {
-                    let c = CellKey { ix, iy, iz };
-                    if Self::cell_fits_mid_shell(c) {
-                        out.push(c);
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    #[inline]
-    pub fn enclosing(cell: CellKey, span: i32) -> Self {
-        debug_assert!(span == 1 || span == 2 || span == 4 || span == 8);
-        Self {
-            bx: cell.ix.div_euclid(span) * span,
-            by: cell.iy.div_euclid(span) * span,
-            bz: cell.iz.div_euclid(span) * span,
-            span,
-        }
-    }
-
-    #[inline]
-    pub fn contains_cell(self, cell: CellKey) -> bool {
-        if self.is_inner_shell() {
-            return Self::cell_fits_inner_shell(cell);
-        }
-        if self.is_mid_shell() {
-            return Self::cell_fits_mid_shell(cell);
-        }
-        cell.ix >= self.bx
-            && cell.ix < self.bx + self.span
-            && cell.iy >= self.by
-            && cell.iy < self.by + self.span
-            && cell.iz >= self.bz
-            && cell.iz < self.bz + self.span
-    }
-
-    #[inline]
-    pub fn overlaps(self, other: BatchKey) -> bool {
-        if self == other {
-            return true;
-        }
-        // Shell 1 (d_far <= 220) and Shell 2 (220 < d_far <= 295) are strictly disjoint!
-        if self.is_shell() && other.is_shell() {
-            return false;
-        }
-        if self.is_shell() {
-            return other.child_cells().into_iter().any(|c| self.contains_cell(c));
-        }
-        if other.is_shell() {
-            return self.child_cells().into_iter().any(|c| other.contains_cell(c));
-        }
-        self.bx < other.bx + other.span
-            && other.bx < self.bx + self.span
-            && self.by < other.by + other.span
-            && other.by < self.by + self.span
-            && self.bz < other.bz + other.span
-            && other.bz < self.bz + self.span
-    }
-
-    #[inline]
-    pub fn bounds_pc(self) -> ((f64, f64), (f64, f64), (f64, f64)) {
-        let s = self.span as f64 * CELL_SIZE_PC;
-        let x0 = self.bx as f64 * CELL_SIZE_PC;
-        let y0 = self.by as f64 * CELL_SIZE_PC;
-        let z0 = self.bz as f64 * CELL_SIZE_PC;
-        ((x0, x0 + s), (y0, y0 + s), (z0, z0 + s))
-    }
-
-    #[inline]
-    pub fn center_pc(self) -> Vec3 {
-        let half = 0.5 * self.span as f64;
-        Vec3::new(
-            (self.bx as f64 + half) * CELL_SIZE_PC,
-            (self.by as f64 + half) * CELL_SIZE_PC,
-            (self.bz as f64 + half) * CELL_SIZE_PC,
-        )
-    }
-
-    pub fn leaf_count(self) -> usize {
-        if self.is_inner_shell() {
-            Self::inner_shell_cells().len()
-        } else if self.is_mid_shell() {
-            Self::mid_shell_cells().len()
-        } else {
-            (self.span * self.span * self.span) as usize
-        }
-    }
-
-    pub fn child_cells(self) -> Vec<CellKey> {
-        if self.is_inner_shell() {
-            return Self::inner_shell_cells();
-        }
-        if self.is_mid_shell() {
-            return Self::mid_shell_cells();
-        }
-        let mut out = Vec::with_capacity((self.span * self.span * self.span) as usize);
-        for dx in 0..self.span {
-            for dy in 0..self.span {
-                for dz in 0..self.span {
-                    out.push(CellKey {
-                        ix: self.bx + dx,
-                        iy: self.by + dy,
-                        iz: self.bz + dz,
-                    });
-                }
-            }
-        }
-        out
-    }
-
-    pub fn display_label(self) -> String {
-        if self.is_inner_shell() {
-            return "All-Sky Shell 1 (67–220 pc)".to_string();
-        }
-        if self.is_mid_shell() {
-            return "All-Sky Shell 2 (220–295 pc)".to_string();
-        }
-        format!(
-            "{}×{}×{} batch ({},{},{})",
-            self.span, self.span, self.span, self.bx, self.by, self.bz
-        )
-    }
-
-    /// Exact bounding ICRS sky cone + parallax shell + adaptive G-mag ceiling enclosing
-    /// all `span³` child 40 pc voxels, with geometric guardrails near the Solar System.
-    pub fn tap_bounding_query(self) -> Option<CellTapQuery> {
-        if self.is_shell() {
-            return None;
-        }
-        if self.span == 1 {
-            return CellKey {
-                ix: self.bx,
-                iy: self.by,
-                iz: self.bz,
-            }
-            .tap_bounding_query();
-        }
-        let c = self.center_pc();
-        let d_center = c.norm();
-        if d_center > CELL_MAX_CENTER_DIST_PC {
-            return None;
-        }
-        let ((x0, x1), (y0, y1), (z0, z1)) = self.bounds_pc();
-        let cx_near = 0.0_f64.clamp(x0, x1);
-        let cy_near = 0.0_f64.clamp(y0, y1);
-        let cz_near = 0.0_f64.clamp(z0, z1);
-        let d_near_raw = (cx_near * cx_near + cy_near * cy_near + cz_near * cz_near).sqrt();
-
-        // Keep multi-cell super-blocks safely away from the Solar System origin so cones stay tight
-        let (min_d_near, max_rad_deg, max_rows) = match self.span {
-            2 => (72.0, 28.0, 100_000),
-            4 => (170.0, 25.0, 400_000),
-            8 => (340.0, 25.0, 700_000),
-            _ => return None,
-        };
-        if d_near_raw < min_d_near {
-            return None;
-        }
-
-        let u_c = c.normalize();
-        let mut min_dot = 1.0_f64;
-        let mut d_far = 0.0_f64;
-        for &x in &[x0, x1] {
-            for &y in &[y0, y1] {
-                for &z in &[z0, z1] {
-                    let p = Vec3::new(x, y, z);
-                    let dn = p.norm();
-                    if dn > d_far {
-                        d_far = dn;
-                    }
-                    if dn > 1e-6 {
-                        let dot = p.scale(1.0 / dn).dot(u_c);
-                        if dot < min_dot {
-                            min_dot = dot;
-                        }
-                    }
-                }
-            }
-        }
-
-        let radius_deg = min_dot.clamp(-1.0, 1.0).acos().to_degrees() + 0.15;
-        if radius_deg > max_rad_deg {
-            return None;
-        }
-        let d_near = d_near_raw.max(66.67);
-        let (ra_deg, dec_deg) = vec_to_radec_deg(galactic_to_icrs(u_c));
-        let min_plx = (1000.0 / (d_far + 0.5)).max(0.08);
-        let max_plx = (1000.0 / (d_near - 0.5).max(1.0)).min(15.0);
-        if max_plx <= min_plx {
-            return None;
-        }
-        let max_g = (6.5 + 5.0 * d_far.log10() - 5.0).clamp(10.5, 15.2) as f32;
-        Some(CellTapQuery {
-            ra_deg,
-            dec_deg,
-            radius_deg,
-            min_plx,
-            max_plx,
-            min_g: 8.2,
-            max_g,
-            max_rows,
-            d_near_pc: d_near,
-            d_far_pc: d_far,
-        })
-    }
-
-    /// Partition raw stars into exact non-overlapping child `CellKey` buckets (discarding outside-box cone stars).
-    pub fn partition_stars(self, stars: Vec<Star3D>) -> Vec<(CellKey, Vec<Star3D>)> {
-        let children = self.child_cells();
-        let mut buckets: HashMap<CellKey, Vec<Star3D>> =
-            children.iter().map(|&c| (c, Vec::new())).collect();
-        for s in stars {
-            let ck = CellKey::from_pos(s.pos());
-            if let Some(v) = buckets.get_mut(&ck) {
-                v.push(s);
-            }
-        }
-        children
-            .into_iter()
-            .map(|c| {
-                let v = buckets.remove(&c).unwrap_or_default();
-                (c, v)
-            })
-            .collect()
-    }
-}
-
-#[allow(dead_code)]
-enum BatchOutcome {
-    /// Successfully fetched, partitioned into all leaf `CellKey` buckets, and persisted to `cells/c40_*.bin`.
-    /// Main thread registers these keys in `known_disk_cells` and streams only visible leaves into RAM!
-    PopulatedDiskCells(Vec<CellKey>),
-    /// Query hit the `TOP N` row ceiling on a multi-cell batch; split to `span / 2` without caching partial data.
-    TruncatedNeedsSplit,
-}
-
-#[allow(dead_code)]
-struct BatchFetchMsg {
-    batch: BatchKey,
-    result: Result<BatchOutcome, String>,
-}
-
-/// Format the exact ESA Gaia DR3 ADQL cone+parallax query for a Cartesian `CellTapQuery`.
-/// Shared between live Cartesian batch streaming and the Step-2 HEALPix differential verifier
-/// so both sides execute the exact same SQL predicate.
-pub(crate) fn format_cell_tap_sql(q: &CellTapQuery, max_rows: usize) -> String {
-    format!(
-        "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.4}, {:.4}, {:.3})) AND parallax >= {:.4} AND parallax < {:.4} AND parallax_over_error > 5 AND phot_g_mean_mag >= {:.2} AND phot_g_mean_mag < {:.2}",
-        max_rows, q.ra_deg, q.dec_deg, q.radius_deg, q.min_plx, q.max_plx, q.min_g, q.max_g
-    )
-}
-
-/// Fetch either the one-shot all-sky `66.7–220 pc` spherical parallax shell OR an octree super-block
-/// (`1×1×1`, `2×2×2`, `4×4×4`, or `8×8×8` of 40 pc voxels) in a SINGLE ESA Gaia TAP query,
-/// detect `TOP N` truncation losslessly, partition into exact 40 pc leaf cells, and persist all leaves to disk.
-#[allow(dead_code)]
-fn fetch_spatial_batch(cache_dir: &Path, batch: BatchKey) -> Result<BatchOutcome> {
-    if batch.is_inner_shell() {
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(12))
-            .timeout(Duration::from_secs(150))
-            .user_agent("RomanStarMapExplorer/0.2")
-            .build()?;
-
-        // All-sky spherical shell 1: 66.7–220 pc (parallax 4.54..15.0 mas, M_G <= 6.5 -> G < 13.25)
-        // ZERO sky-cone waste! Covers all ~494 inner 40 pc voxels in one ESA query (~15–25 s).
-        // CRITICAL: Must pass MAXREC in TAP POST form or ESA silently truncates anonymous sync queries at 50,000 rows!
-        let maxrec = 700_000usize;
-        let q_esa = "SELECT TOP 700000 source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE parallax >= 4.5400 AND parallax < 15.0000 AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.20 AND phot_g_mean_mag < 13.25";
-        let csv = run_tap_query_maxrec(&client, ESA_TAP_URL, q_esa, maxrec)
-            .or_else(|_| {
-                std::thread::sleep(Duration::from_millis(1500));
-                run_tap_query_maxrec(&client, ESA_TAP_URL, q_esa, maxrec)
-            })
-            .or_else(|_| {
-                std::thread::sleep(Duration::from_millis(3000));
-                run_tap_query_maxrec(&client, ESA_TAP_URL, q_esa, maxrec)
-            })?;
-
-        let raw_rows = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
-        if raw_rows >= maxrec {
-            return Ok(BatchOutcome::TruncatedNeedsSplit);
-        }
-
-        let stars = parse_gaia_csv(&csv, LAYER_CELL);
-        let partitioned = batch.partition_stars(stars);
-        let mut keys = Vec::with_capacity(partitioned.len());
-        for (cell, leaf_stars) in &partitioned {
-            let p = cache_dir.join(cell.cache_rel_path());
-            if !p.exists() {
-                let _ = save_stars_cache(&p, leaf_stars);
-            }
-            keys.push(*cell);
-        }
-        let _ = fs::write(cache_dir.join("cells").join(".inner_shell_220.done"), b"1");
-        return Ok(BatchOutcome::PopulatedDiskCells(keys));
-    }
-
-    if batch.is_mid_shell() {
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(12))
-            .timeout(Duration::from_secs(180))
-            .user_agent("RomanStarMapExplorer/0.2")
-            .build()?;
-
-        // All-sky spherical shell 2: writes strictly every 40 pc cube with `220 < d_far <= 295 pc`.
-        // Queried over `150–295.4 pc` (`parallax 3.385..6.670`) so every cube straddling the 220 pc boundary
-        // has 100% of its inner corners (`d_near >= 220 - 40*sqrt(3) = 150.7 pc`) completely enclosed!
-        let maxrec = 1_100_000usize;
-        let q_esa = format!(
-            "SELECT TOP {} source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE parallax >= {:.4} AND parallax <= {:.4} AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.20 AND phot_g_mean_mag < {:.2}",
-            maxrec, MID_SHELL_MIN_PLX, MID_SHELL_MAX_PLX, MID_SHELL_MAX_G
-        );
-        let csv = run_tap_query_maxrec(&client, ESA_TAP_URL, &q_esa, maxrec)
-            .or_else(|_| {
-                std::thread::sleep(Duration::from_millis(1500));
-                run_tap_query_maxrec(&client, ESA_TAP_URL, &q_esa, maxrec)
-            })
-            .or_else(|_| {
-                std::thread::sleep(Duration::from_millis(3000));
-                run_tap_query_maxrec(&client, ESA_TAP_URL, &q_esa, maxrec)
-            })?;
-
-        let raw_rows = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
-        if raw_rows >= maxrec {
-            return Ok(BatchOutcome::TruncatedNeedsSplit);
-        }
-
-        let stars = parse_gaia_csv(&csv, LAYER_CELL);
-        let partitioned = batch.partition_stars(stars);
-        let mut keys = Vec::with_capacity(partitioned.len());
-        for (cell, leaf_stars) in &partitioned {
-            let p = cache_dir.join(cell.cache_rel_path());
-            if !p.exists() {
-                let _ = save_stars_cache(&p, leaf_stars);
-            }
-            keys.push(*cell);
-        }
-        let _ = fs::write(cache_dir.join("cells").join(".mid_shell_295.done"), b"1");
-        return Ok(BatchOutcome::PopulatedDiskCells(keys));
-    }
-
-    let Some(q) = batch.tap_bounding_query() else {
-        return Ok(BatchOutcome::PopulatedDiskCells(Vec::new()));
-    };
-
-    let timeout_secs = match batch.span {
-        8 => 150,
-        4 => 120,
-        2 => 80,
-        _ => 45,
-    };
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("RomanStarMapExplorer/0.2")
-        .build()?;
-
-    let q_esa = format_cell_tap_sql(&q, q.max_rows);
-
-    // ESA Q3C spatial index ONLY (IRSA times out on spatial CONTAINS cones, stalling worker slots for 75s!).
-    // Pass MAXREC explicitly so ESA does NOT silently truncate responses at its 50,000-row default!
-    let csv = run_tap_query_maxrec(&client, ESA_TAP_URL, &q_esa, q.max_rows)
-        .or_else(|_| {
-            std::thread::sleep(Duration::from_millis(1500));
-            run_tap_query_maxrec(&client, ESA_TAP_URL, &q_esa, q.max_rows)
-        })
-        .or_else(|_| {
-            std::thread::sleep(Duration::from_millis(3000));
-            run_tap_query_maxrec(&client, ESA_TAP_URL, &q_esa, q.max_rows)
-        })?;
-
-    let raw_rows = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
-    if batch.span > 1 && raw_rows >= q.max_rows {
-        return Ok(BatchOutcome::TruncatedNeedsSplit);
-    }
-
-    let stars = parse_gaia_csv(&csv, LAYER_CELL);
-    let partitioned = batch.partition_stars(stars);
-
-    // Persist every valid leaf cell to `data/gaia3d/cells/c40_{ix}_{iy}_{iz}.bin` (without clobbering existing files)
-    let mut keys = Vec::with_capacity(partitioned.len());
-    for (cell, leaf_stars) in &partitioned {
-        let p = cache_dir.join(cell.cache_rel_path());
-        if !p.exists() {
-            let _ = save_stars_cache(&p, leaf_stars);
-        }
-        keys.push(*cell);
-    }
-    Ok(BatchOutcome::PopulatedDiskCells(keys))
-}
 
 /// Single 3D star in heliocentric Galactic Cartesian coordinates (parsecs).
 /// `+X` points toward the Galactic Center (l=0°, b=0°),
@@ -989,6 +308,13 @@ impl Landmark3D {
 }
 
 /// Curated, non-noisy set of 3D Milky Way landmarks (Solar System, M7, major nearby clusters & reference stars).
+///
+/// From Gaia DR4, with parallaxes corrected for their bias, like the stars on the map:
+/// - Clusters are at the middle of the stars that move together, at their mean parallax.
+/// - Nebulae keep the place of their gas, with the distance of the cluster in them or of their central star.
+/// - Barnard's Star and Polaris are single stars. The other ones are too bright for Gaia, so they are where
+///   Hipparcos saw them, as on the map.
+/// - The Galactic Center is too far for a parallax. Its distance follows from the orbits of stars around it.
 pub fn all_3d_landmarks() -> Vec<Landmark3D> {
     vec![
         Landmark3D {
@@ -1008,48 +334,48 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             name: "M7 — Ptolemy's Cluster (NGC 6475)",
             short_name: "M7 (Ptolemy's Cluster)",
             kind: Landmark3DKind::OpenCluster,
-            ra_deg: 268.463,
-            dec_deg: -34.793,
-            dist_pc: 280.0,
+            ra_deg: 268.491,
+            dec_deg: -34.847,
+            dist_pc: 276.2,
             radius_pc: 11.0,
             priority: 99,
-            note: "Brilliant ~220-Myr open cluster in Scorpius (~280 pc / 913 ly), sitting right in front of the Milky Way bulge.",
+            note: "Brilliant ~220-Myr open cluster in Scorpius (~276 pc / 901 ly), sitting right in front of the Milky Way bulge.",
         },
         Landmark3D {
             id: "pleiades",
             name: "Pleiades (M45)",
             short_name: "Pleiades (M45)",
             kind: Landmark3DKind::OpenCluster,
-            ra_deg: 56.75,
-            dec_deg: 24.117,
-            dist_pc: 136.0,
+            ra_deg: 56.677,
+            dec_deg: 24.154,
+            dist_pc: 135.3,
             radius_pc: 6.5,
             priority: 90,
-            note: "Iconic Seven Sisters open cluster of hot blue B-type stars (~136 pc / 444 ly).",
+            note: "Iconic Seven Sisters open cluster of hot blue B-type stars (~135 pc / 441 ly).",
         },
         Landmark3D {
             id: "hyades",
             name: "Hyades Cluster",
             short_name: "Hyades",
             kind: Landmark3DKind::OpenCluster,
-            ra_deg: 66.75,
-            dec_deg: 15.87,
-            dist_pc: 47.0,
+            ra_deg: 66.79,
+            dec_deg: 16.78,
+            dist_pc: 46.4,
             radius_pc: 5.5,
             priority: 87,
-            note: "Nearest open star cluster to the Solar System (~47 pc / 153 ly) in Taurus.",
+            note: "Nearest open star cluster to the Solar System (~46 pc / 151 ly) in Taurus.",
         },
         Landmark3D {
             id: "m6",
             name: "M6 — Butterfly Cluster (NGC 6405)",
             short_name: "M6 (Butterfly)",
             kind: Landmark3DKind::OpenCluster,
-            ra_deg: 265.083,
-            dec_deg: -32.253,
-            dist_pc: 487.0,
+            ra_deg: 265.104,
+            dec_deg: -32.222,
+            dist_pc: 450.6,
             radius_pc: 7.0,
             priority: 86,
-            note: "M7's sky neighbor in Scorpius — looks right beside M7 in 2D, yet lies ~207 pc farther behind it in 3D!",
+            note: "M7's sky neighbor in Scorpius — looks right beside M7 in 2D, yet lies ~174 pc farther behind it in 3D!",
         },
         Landmark3D {
             id: "orion_m42",
@@ -1058,22 +384,22 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             kind: Landmark3DKind::Nebula,
             ra_deg: 83.822,
             dec_deg: -5.391,
-            dist_pc: 412.0,
+            dist_pc: 390.2,
             radius_pc: 12.0,
             priority: 88,
-            note: "Nearest massive star-forming complex (~412 pc / 1,344 ly) in the Orion Arm.",
+            note: "Nearest massive star-forming complex (~390 pc / 1,270 ly) in the Orion Arm.",
         },
         Landmark3D {
             id: "beehive_m44",
             name: "Beehive Cluster (M44 / Praesepe)",
             short_name: "Beehive (M44)",
             kind: Landmark3DKind::OpenCluster,
-            ra_deg: 130.10,
-            dec_deg: 19.67,
-            dist_pc: 186.0,
+            ra_deg: 129.94,
+            dec_deg: 19.648,
+            dist_pc: 184.0,
             radius_pc: 5.5,
             priority: 82,
-            note: "Rich nearby open cluster in Cancer (~186 pc / 607 ly).",
+            note: "Rich nearby open cluster in Cancer (~184 pc / 600 ly).",
         },
         Landmark3D {
             id: "antares",
@@ -1166,10 +492,10 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             kind: Landmark3DKind::Nebula,
             ra_deg: 270.904,
             dec_deg: -24.387,
-            dist_pc: 1250.0,
+            dist_pc: 1238.0,
             radius_pc: 25.0,
             priority: 77,
-            note: "Giant emission nebula in the Sagittarius Arm (~1,250 pc / 4,075 ly).",
+            note: "Giant emission nebula in the Sagittarius Arm (~1,240 pc / 4,040 ly).",
         },
         Landmark3D {
             id: "carina_ngc3372",
@@ -1178,70 +504,70 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             kind: Landmark3DKind::Nebula,
             ra_deg: 161.265,
             dec_deg: -59.684,
-            dist_pc: 2350.0,
+            dist_pc: 2387.0,
             radius_pc: 35.0,
             priority: 75,
-            note: "Colossal star-forming complex in the Carina-Sagittarius Arm (~2,350 pc / 7,660 ly).",
+            note: "Colossal star-forming complex in the Carina-Sagittarius Arm (~2,390 pc / 7,790 ly).",
         },
         Landmark3D {
             id: "coma_mel111",
             name: "Coma Star Cluster (Mel 111)",
             short_name: "Coma Cluster",
             kind: Landmark3DKind::OpenCluster,
-            ra_deg: 186.25,
-            dec_deg: 26.0,
-            dist_pc: 86.0,
+            ra_deg: 186.709,
+            dec_deg: 25.806,
+            dist_pc: 85.5,
             radius_pc: 6.5,
             priority: 81,
-            note: "Second-nearest naked-eye open cluster (~86 pc / 280 ly) high above the Galactic plane.",
+            note: "Second-nearest naked-eye open cluster (~86 pc / 279 ly) high above the Galactic plane.",
         },
         Landmark3D {
             id: "ic2602",
             name: "Southern Pleiades (IC 2602)",
             short_name: "S. Pleiades",
             kind: Landmark3DKind::OpenCluster,
-            ra_deg: 160.74,
-            dec_deg: -64.40,
-            dist_pc: 152.0,
+            ra_deg: 160.371,
+            dec_deg: -64.425,
+            dist_pc: 150.7,
             radius_pc: 6.0,
             priority: 80,
-            note: "Bright young open cluster in Carina (~152 pc / 496 ly) around Theta Carinae.",
+            note: "Bright young open cluster in Carina (~151 pc / 492 ly) around Theta Carinae.",
         },
         Landmark3D {
             id: "alpha_persei",
             name: "Alpha Persei Cluster (Mel 20)",
             short_name: "α Persei Cluster",
             kind: Landmark3DKind::OpenCluster,
-            ra_deg: 51.08,
-            dec_deg: 49.0,
-            dist_pc: 175.0,
+            ra_deg: 51.451,
+            dec_deg: 49.029,
+            dist_pc: 174.3,
             radius_pc: 8.5,
             priority: 79,
-            note: "Young moving open cluster surrounding supergiant Mirfak (~175 pc / 570 ly).",
+            note: "Young moving open cluster surrounding supergiant Mirfak (~174 pc / 568 ly).",
         },
         Landmark3D {
             id: "ngc2516",
             name: "Southern Beehive (NGC 2516)",
             short_name: "NGC 2516",
             kind: Landmark3DKind::OpenCluster,
-            ra_deg: 119.52,
-            dec_deg: -60.75,
-            dist_pc: 409.0,
+            ra_deg: 119.472,
+            dec_deg: -60.751,
+            dist_pc: 408.4,
             radius_pc: 8.0,
             priority: 76,
-            note: "Rich southern open cluster (~409 pc / 1,334 ly) in Carina, often called the Diamond Cluster.",
+            note: "Rich southern open cluster (~408 pc / 1,332 ly) in Carina, often called the Diamond Cluster.",
         },
         Landmark3D {
             id: "double_cluster",
             name: "Double Cluster (h & χ Persei)",
             short_name: "Double Cluster",
             kind: Landmark3DKind::OpenCluster,
-            ra_deg: 35.0,
-            dec_deg: 57.13,
-            dist_pc: 2300.0,
+            ra_deg: 35.13,
+            dec_deg: 57.14,
+            dist_pc: 2258.0,
             radius_pc: 22.0,
             priority: 74,
-            note: "Famous twin supergiant-rich open clusters (~2,300 pc / 7,500 ly) in the Perseus Arm.",
+            note: "Famous twin supergiant-rich open clusters (~2,260 pc / 7,360 ly) in the Perseus Arm.",
         },
         Landmark3D {
             id: "helix_nebula",
@@ -1250,7 +576,7 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             kind: Landmark3DKind::Nebula,
             ra_deg: 337.411,
             dec_deg: -20.837,
-            dist_pc: 200.0,
+            dist_pc: 199.6,
             radius_pc: 1.5,
             priority: 73,
             note: "Nearest bright planetary nebula (~200 pc / 650 ly) — the 'Eye of God' in Aquarius.",
@@ -1262,7 +588,7 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             kind: Landmark3DKind::Nebula,
             ra_deg: 283.396,
             dec_deg: 33.029,
-            dist_pc: 787.0,
+            dist_pc: 787.5,
             radius_pc: 2.0,
             priority: 70,
             note: "Iconic glowing planetary nebula shell (~787 pc / 2,567 ly) in Lyra.",
@@ -1274,10 +600,10 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             kind: Landmark3DKind::Nebula,
             ra_deg: 314.70,
             dec_deg: 44.33,
-            dist_pc: 795.0,
+            dist_pc: 796.5,
             radius_pc: 22.0,
             priority: 72,
-            note: "Vast glowing H II star-forming complex (~795 pc / 2,590 ly) next to Deneb in Cygnus.",
+            note: "Vast glowing H II star-forming complex (~797 pc / 2,600 ly) next to Deneb in Cygnus.",
         },
         Landmark3D {
             id: "rosette_nebula",
@@ -1286,19 +612,19 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             kind: Landmark3DKind::Nebula,
             ra_deg: 97.98,
             dec_deg: 4.94,
-            dist_pc: 1550.0,
+            dist_pc: 1419.0,
             radius_pc: 20.0,
             priority: 71,
-            note: "Sculpted emission nebula & young star cluster (~1,550 pc / 5,055 ly) in Monoceros.",
+            note: "Sculpted emission nebula & young star cluster (~1,420 pc / 4,630 ly) in Monoceros.",
         },
         Landmark3D {
             id: "barnards_star",
             name: "Barnard's Star",
             short_name: "Barnard's Star",
             kind: Landmark3DKind::Star,
-            ra_deg: 269.452,
-            dec_deg: 4.693,
-            dist_pc: 1.83,
+            ra_deg: 269.448,
+            dec_deg: 4.744,
+            dist_pc: 1.828,
             radius_pc: 0.25,
             priority: 62,
             note: "Second-closest star system to Earth (~1.83 pc / 5.96 ly) — fastest proper-motion star in the sky.",
@@ -1356,12 +682,12 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
             name: "Polaris (α Ursae Minoris)",
             short_name: "Polaris",
             kind: Landmark3DKind::Star,
-            ra_deg: 37.954,
+            ra_deg: 37.962,
             dec_deg: 89.264,
-            dist_pc: 133.0,
+            dist_pc: 108.8,
             radius_pc: 2.5,
             priority: 68,
-            note: "North Star & nearest Cepheid variable supergiant (~133 pc / 433 ly).",
+            note: "North Star & nearest Cepheid variable supergiant (~109 pc / 355 ly in Gaia DR4, but 133 pc in Hipparcos: it is almost too bright for Gaia).",
         },
         Landmark3D {
             id: "deneb",
@@ -1391,7 +717,7 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
 }
 
 /// Match bright / famous stars against an embedded IAU Proper Name + Bayer designation table
-/// (works seamlessly for both Hipparcos and Gaia DR3 stars via J2000 ICRS direction).
+/// (works seamlessly for both Hipparcos and Gaia stars via J2000 ICRS direction).
 pub fn lookup_star_common_name(star: &Star3D) -> Option<(&'static str, &'static str)> {
     // (ra_deg, dec_deg, max_mag, name, bayer)
     const NAMED: &[(f64, f64, f32, &str, &str)] = &[
@@ -1501,7 +827,8 @@ pub fn lookup_star_common_name(star: &Star3D) -> Option<(&'static str, &'static 
         (67.154, 19.180, 4.5, "Ain", "ε Tau"),
         (64.948, 15.628, 4.8, "Prima Hyadum", "γ Tau"),
         (56.871, 24.105, 4.0, "Alcyone (Pleiades)", "η Tau"),
-        (269.452, 4.693, 10.5, "Barnard's Star", ""),
+        // It moves by 10 arcseconds a year. This is its place in Gaia DR4.
+        (269.448, 4.744, 10.5, "Barnard's Star", ""),
     ];
     if star.dist_pc <= 0.05 {
         return None;
@@ -1513,7 +840,7 @@ pub fn lookup_star_common_name(star: &Star3D) -> Option<(&'static str, &'static 
         (star.z * inv) as f64,
     ))
     .normalize();
-    // 0.045 deg (~160") catches high-proper-motion stars across J1991.25 -> J2016.0
+    // 0.045 deg (~160") catches high-proper-motion stars across J1991.25 -> J2017.5
     let cos_tol = 0.045_f64.to_radians().cos();
     let mut best: Option<(f64, (&'static str, &'static str))> = None;
     for &(ra, dec, max_mag, name, bayer) in NAMED {
@@ -1988,16 +1315,7 @@ pub(crate) fn append_tap_query_log(
 }
 
 /// Run an ESA Gaia DR3 query via `TAP/async` with polite retries, returning the validated body and row count.
-pub(crate) fn run_esa_tap_async_with_retries(
-    label: &str,
-    adql: &str,
-    maxrec: usize,
-    format: TapFormat,
-) -> Result<(Vec<u8>, usize)> {
-    run_esa_tap_async_with_retries_unless(label, adql, maxrec, format, |_| false)
-}
-
-/// The same, but errors for which `is_final` holds are returned at once.
+/// Errors for which `is_final` holds are returned at once.
 pub(crate) fn run_esa_tap_async_with_retries_unless(
     label: &str,
     adql: &str,
@@ -2015,16 +1333,6 @@ pub(crate) fn run_esa_tap_async_with_retries_unless(
         last = run();
     }
     last
-}
-
-/// Unconditional ESA Gaia DR3 `TAP/async` query runner (compatibility wrapper).
-pub(crate) fn run_esa_tap_resilient(
-    _client: &reqwest::blocking::Client,
-    adql: &str,
-    maxrec: usize,
-) -> Result<String> {
-    let (body, _) = run_esa_tap_async_with_retries("esa_tap", adql, maxrec, TapFormat::Csv)?;
-    Ok(String::from_utf8(body)?)
 }
 
 /// Map an MK spectral type string (e.g. `"B8Ia"`, `"A0Vvar"`, `"G2V"`, `"K2IIIp"`, `"M1-2Ia-ab"`)
@@ -2170,8 +1478,6 @@ fn parse_hipparcos_esa_csv(csv: &str) -> Vec<Star3D> {
 #[derive(Debug, Clone)]
 pub enum CatalogJobKind {
     AllSkyBright,
-    /// Only for the older cache backends. The default one has boxes there as well.
-    SolarNeighborhood,
     HipparcosBright,
 }
 
@@ -2179,7 +1485,6 @@ impl CatalogJobKind {
     pub fn cache_filename(&self) -> String {
         match self {
             CatalogJobKind::AllSkyBright => "allsky_g82.bin".to_string(),
-            CatalogJobKind::SolarNeighborhood => "local_65pc.bin".to_string(),
             CatalogJobKind::HipparcosBright => "hipparcos_bright.bin".to_string(),
         }
     }
@@ -2187,7 +1492,6 @@ impl CatalogJobKind {
     pub fn display_label(&self) -> String {
         match self {
             CatalogJobKind::AllSkyBright => "All-Sky Gaia DR3 (G < 8.2)".to_string(),
-            CatalogJobKind::SolarNeighborhood => "Solar Neighborhood (< 67 pc)".to_string(),
             CatalogJobKind::HipparcosBright => "Hipparcos Bright Stars (V < 5.0)".to_string(),
         }
     }
@@ -2195,7 +1499,6 @@ impl CatalogJobKind {
     pub fn layer_tag(&self) -> u8 {
         match self {
             CatalogJobKind::AllSkyBright => LAYER_ALLSKY,
-            CatalogJobKind::SolarNeighborhood => LAYER_LOCAL,
             CatalogJobKind::HipparcosBright => LAYER_CURATED,
         }
     }
@@ -2241,13 +1544,6 @@ pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Resul
             // IRSA is fastest for global magnitude-limited queries (~8s for ~76k stars)
             let q_irsa = "SELECT source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE phot_g_mean_mag < 8.2 AND parallax > 0.1 AND parallax_over_error > 5";
             let q_esa = "SELECT TOP 80000 source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE phot_g_mean_mag < 8.2 AND parallax > 0.1 AND parallax_over_error > 5";
-            run_tap_query(&client, IRSA_TAP_URL, q_irsa)
-                .or_else(|_| run_tap_query(&client, ESA_TAP_URL, q_esa))?
-        }
-        CatalogJobKind::SolarNeighborhood => {
-            // Strictly disjoint from AllSkyBright (G < 8.2) so zero nearby stars are double-drawn
-            let q_irsa = "SELECT source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaia_dr3_source WHERE parallax >= 15.0 AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.2 AND phot_g_mean_mag < 12.5";
-            let q_esa = "SELECT TOP 35000 source_id, ra, dec, parallax, parallax_error, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE parallax >= 15.0 AND parallax_over_error > 5 AND phot_g_mean_mag >= 8.2 AND phot_g_mean_mag < 12.5";
             run_tap_query(&client, IRSA_TAP_URL, q_irsa)
                 .or_else(|_| run_tap_query(&client, ESA_TAP_URL, q_esa))?
         }
@@ -2432,6 +1728,7 @@ impl View3D {
     /// Exact 5-plane frustum-vs-AABB intersection test (near, left, right, top, bottom).
     /// Eliminates false positives on large 320–640 pc cubes whose circumsphere extended in front
     /// of the camera even when the entire cube sat behind the camera!
+    #[cfg(test)]
     #[inline]
     pub fn aabb_in_frustum(&self, bounds: ((f64, f64), (f64, f64), (f64, f64))) -> bool {
         self.frustum_of(self.rect).touches(bounds)
@@ -2662,12 +1959,12 @@ impl ErrorBarMode {
     }
 }
 
-/// Visual representation for unloaded visible 40 pc Gaia DR3 voxels.
+/// How to mark stars that are visible from the camera but not downloaded yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingDataVizMode {
     /// Hide missing-data overlays completely (show only loaded stars).
     Off,
-    /// Translucent 3D hatched/tinted cubes showing exact unloaded 40 pc voxel bounds.
+    /// Translucent 3D hatched/tinted shapes showing the exact bounds of what is not loaded.
     TranslucentCubes,
     /// Fill the entire unloaded cube with magnitude-calibrated `?` glyphs.
     WholeCubeQuestionMarks,
@@ -2716,7 +2013,7 @@ pub const NIGHT_MAG_LIMITS: (f32, f32) = (4.0, 14.7);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gaia3DSettings {
-    /// Optional heliocentric Sun distance slice (`false` = continuous Full Milky Way with no hard outer wall).
+    /// Optional heliocentric Sun distance slice (`false` = no distance limit).
     pub use_dist_cutoff: bool,
     /// Minimum heliocentric distance from Solar System (parsecs) when `use_dist_cutoff` is enabled.
     pub min_dist_pc: f32,
@@ -2752,6 +2049,8 @@ pub struct Gaia3DSettings {
     pub night_mag_limit: Option<f32>,
     /// What very bright stars show around them in Realistic Night-Sky mode.
     pub night_glow: StarGlow,
+    /// Which eye [`StarGlow::Eye`] is about. Each number has another pattern.
+    pub night_eye_seed: u32,
     /// Multiplier for the light in that glow (`0.0` = bare dots).
     pub night_glow_strength: f32,
     /// Night-Sky image pixels per screen pixel in each direction. Below 1 is faster but blurred.
@@ -2771,9 +2070,9 @@ pub struct Gaia3DSettings {
     pub show_galactic_grid: bool,
     pub show_cutoff_rings: bool,
     pub show_m7_guide: bool,
-    /// Lazily stream & permanently cache 40 pc Gaia DR3 3D voxels visible around the camera (up to 4 concurrent TAP workers).
+    /// Download the stars that are visible from the camera, and keep them on disk.
     pub stream_visible_cells: bool,
-    /// Visual style for marking unloaded visible 40 pc voxels where faint stars (`G >= 8.2`) are missing.
+    /// Visual style for marking places whose stars are not loaded yet.
     pub missing_viz_mode: MissingDataVizMode,
     /// Opacity multiplier for the missing-data visualization overlay (`0.2..=2.0`, default `1.0`).
     pub missing_viz_opacity: f32,
@@ -2799,6 +2098,7 @@ impl Default for Gaia3DSettings {
             exposure_ev: 0.0,
             night_mag_limit: None,
             night_glow: StarGlow::Eye,
+            night_eye_seed: 1,
             night_glow_strength: 1.0,
             night_resolution: 1.0,
             brightness: 1.05,
@@ -2906,36 +2206,28 @@ pub struct Gaia3DFrameStats {
     pub clickable_landmarks: Vec<(usize, egui::Rect)>,
 }
 
-/// Active 3D Gaia spatial cache backend (live-switchable in the 3D Catalogs panel for A/B comparison).
+/// Where the stars of the 3D map come from. The panel switches between them live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheBackend3D {
-    /// Phase 3: Direct straight-to-HEALPix 3D frustum culling, streaming & rendering from `hpx_deep/`.
-    /// The default, and the only one with all stars.
-    DirectHpx,
-    /// Option-A scale-invariant M_G tiered Cartesian octree (`T0..T5`: `640..20 pc`, `1.5 mag` steps).
-    TieredMg,
-    /// Legacy untiered `40 pc` Cartesian cache (`data/gaia3d/cells/c40_*.bin`, `115 pc` bubble).
-    Legacy40pc,
-    /// Gaia DR4 from the files that `prototypes/dr4-store` makes, in a folder or on a server.
-    Dr4Store,
+    /// Gaia DR4 from the files that `prototypes/dr4-store` makes, on a server or in a folder. The default.
+    Dr4,
+    /// Gaia DR3, downloaded from ESA's archive into the boxes of [`crate::gaia_boxes`].
+    Dr3,
 }
 
 impl CacheBackend3D {
     pub fn cli_name(self) -> &'static str {
         match self {
-            CacheBackend3D::DirectHpx => "hpx",
-            CacheBackend3D::TieredMg => "tiered",
-            CacheBackend3D::Legacy40pc => "legacy",
-            CacheBackend3D::Dr4Store => "dr4",
+            CacheBackend3D::Dr4 => "dr4",
+            CacheBackend3D::Dr3 => "dr3",
         }
     }
 
     pub fn from_cli_name(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "hpx" | "direct" | "direct_hpx" | "healpix" => Some(CacheBackend3D::DirectHpx),
-            "tiered" | "mg" | "new" | "cart" => Some(CacheBackend3D::TieredMg),
-            "legacy" | "old" | "40pc" => Some(CacheBackend3D::Legacy40pc),
-            "dr4" => Some(CacheBackend3D::Dr4Store),
+            "dr4" => Some(CacheBackend3D::Dr4),
+            // `hpx` was its name before, and views copied from the retired caches showed DR3 too.
+            "dr3" | "hpx" | "tiered" | "legacy" => Some(CacheBackend3D::Dr3),
             _ => None,
         }
     }
@@ -2953,43 +2245,6 @@ fn view_penalty(view: &View3D, center: Vec3) -> f64 {
     let fwd_cos = if d_eye > 1e-3 { rel.dot(view.forward) / d_eye } else { 1.0 };
     let behind = if fwd_cos < 0.0 { 4.0 } else { 0.0 };
     (1.0 - fwd_cos.clamp(0.0, 1.0)) * 2.5 + behind
-}
-
-/// A download from ESA that fills the cache of one of the backends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FetchJob {
-    /// Boxes in `hpx_deep/`, for the default backend.
-    Boxes(BoxJob),
-    /// Chunks in `hpx_tiered/`, for the `TieredMg` backend.
-    Column(HpxColumnJob),
-}
-
-impl FetchJob {
-    fn patch(self) -> Patch {
-        match self {
-            FetchJob::Boxes(job) => job.patch,
-            FetchJob::Column(job) => Patch::Pixel(job.order, job.ipix),
-        }
-    }
-
-    fn display_label(self) -> String {
-        match self {
-            FetchJob::Boxes(job) => job.display_label(),
-            FetchJob::Column(job) => job.display_label(),
-        }
-    }
-
-    fn run(self, cache_dir: &Path) -> FetchOutcome {
-        match self {
-            FetchJob::Boxes(job) => FetchOutcome::Boxes(fetch_boxes(cache_dir, job)),
-            FetchJob::Column(job) => FetchOutcome::Column(fetch_column(cache_dir, job)),
-        }
-    }
-}
-
-enum FetchOutcome {
-    Boxes(BoxResult),
-    Column(HpxColumnResult),
 }
 
 /// Everything the set of visible bricks depends on. While it is unchanged, nothing is recomputed.
@@ -3079,7 +2334,7 @@ pub struct Gaia3DState {
     /// Star pinned by clicking in 3D view (for easy inspection & clipboard copy).
     pub selected_star: Option<Star3D>,
 
-    /// Base catalogs keyed by dataset ID (`"curated"`, `"hipparcos"`, `"allsky"`, `"local"`).
+    /// Base catalogs keyed by dataset ID (`"curated"`, `"hipparcos"`, `"allsky"`).
     pub datasets: HashMap<String, Vec<Star3D>>,
     /// Deduplicated base catalog stars, drawn in every view. Spatial chunks live in `bricks`.
     pub stars: Arc<StarBrick>,
@@ -3092,23 +2347,15 @@ pub struct Gaia3DState {
     pub initialized: bool,
     bright_patch_requested: bool,
 
-    // Phase-2 Curved HEALPix L1 -> Bit-Exact M_G Tiered Cartesian Octree streamer (T0..T5: 640..20 pc cubes)
     pub offline_mode: bool,
     last_cam_sig: (f64, f64, f64, f64, f64, f64),
     last_cam_move_time: f64,
     /// Sky-column queries still needed for the current view, most important first.
-    pub hpx_queue: Vec<FetchJob>,
-    /// Visible tiered cubes whose data is not on disk yet (`(cell, is_currently_fetching)`).
-    pub unloaded_visible_cells: Vec<(TieredCellKey, bool)>,
+    pub hpx_queue: Vec<BoxJob>,
     /// Column queries being fetched, including those waiting for an execution slot.
-    pub hpx_jobs_in_flight: HashSet<FetchJob>,
-    last_cell_launch_time: f64,
+    pub hpx_jobs_in_flight: HashSet<BoxJob>,
     hpx_failed_until: HashMap<Patch, f64>,
-    /// In-memory index of materialized `data/gaia3d/tiered_cells/t{tier}_{ix}_{iy}_{iz}.bin` files on disk.
-    known_disk_cells: HashSet<TieredCellKey>,
-    /// In-memory index of curved L1 `data/gaia3d/hpx_tiered/*.bin` and `*.split` files on disk.
-    pub hpx_index: HpxChunkIndex,
-    /// The same for `data/gaia3d/hpx_deep/*.bin`.
+    /// Boxes in `data/gaia3d/hpx_deep/`.
     pub box_index: BoxIndex,
     /// Visible boxes whose data is not on disk yet (`(box, is_currently_fetching)`).
     pub direct_hpx_unloaded_visible: Vec<(BoxKey, bool)>,
@@ -3123,18 +2370,7 @@ pub struct Gaia3DState {
     stream_sig: Option<StreamSignature>,
     /// Chunk geometry is a pure function of its key and costly to derive.
     frustums: BoxMap<Option<HpxFrustum3D>>,
-    cube_covers: HashMap<TieredCellKey, Arc<[HpxTieredKey]>>,
     cutoff_count: Option<(CutoffSignature, usize)>,
-
-    // Legacy 40 pc Cartesian cache backend (kept warm alongside TieredMg for 1-click A/B comparison!)
-    pub legacy_cell_queue: Vec<CellKey>,
-    pub legacy_unloaded_visible: Vec<(CellKey, bool)>,
-    pub legacy_batches_in_flight: HashSet<BatchKey>,
-    legacy_failed_until: HashMap<BatchKey, f64>,
-    legacy_truncated_batches: HashSet<BatchKey>,
-    legacy_known_disk_cells: HashSet<CellKey>,
-    pub legacy_inner_shell_done: bool,
-    pub legacy_mid_shell_done: bool,
 
     pub last_stats: Gaia3DFrameStats,
 
@@ -3147,10 +2383,8 @@ pub struct Gaia3DState {
     pub(crate) night_texture: Option<egui::TextureHandle>,
     tx: Sender<FetchResult>,
     rx: Receiver<FetchResult>,
-    hpx_tx: Sender<(FetchJob, FetchOutcome)>,
-    hpx_rx: Receiver<(FetchJob, FetchOutcome)>,
-    batch_tx: Sender<BatchFetchMsg>,
-    batch_rx: Receiver<BatchFetchMsg>,
+    hpx_tx: Sender<(BoxJob, BoxResult)>,
+    hpx_rx: Receiver<(BoxJob, BoxResult)>,
     egui_ctx: Option<egui::Context>,
 }
 
@@ -3158,7 +2392,6 @@ impl Gaia3DState {
     pub fn new(data_root: &Path, egui_ctx: Option<egui::Context>) -> Self {
         let (tx, rx) = unbounded();
         let (hpx_tx, hpx_rx) = unbounded();
-        let (batch_tx, batch_rx) = unbounded();
         let landmarks = all_3d_landmarks();
         let constellations = all_constellations();
         let sun_idx = landmarks.iter().position(|l| l.id == "solar_system");
@@ -3168,35 +2401,11 @@ impl Gaia3DState {
         let cache_dir = data_root.join("gaia3d");
         init_esa_auth_from_env_or_disk(&cache_dir);
         init_tap_query_log(&cache_dir);
-        let mut known_disk_cells = HashSet::new();
-        if let Ok(entries) = fs::read_dir(cache_dir.join("tiered_cells")) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if let Some(ck) = TieredCellKey::from_cache_filename(name) {
-                        known_disk_cells.insert(ck);
-                    }
-                }
-            }
-        }
-        let hpx_index = HpxChunkIndex::scan(&cache_dir);
         let box_index = BoxIndex::scan(&cache_dir);
-        let mut legacy_known_disk_cells = HashSet::new();
-        if let Ok(entries) = fs::read_dir(cache_dir.join("cells")) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if let Some(ck) = CellKey::from_cache_filename(name) {
-                        legacy_known_disk_cells.insert(ck);
-                    }
-                }
-            }
-        }
-        let legacy_inner_shell_done = cache_dir.join("cells").join(".inner_shell_220.done").exists();
-        let legacy_mid_shell_done = cache_dir.join("cells").join(".mid_shell_295.done").exists();
-
         let mut s = Self {
             cache_dir,
             dr4: Dr4State::new(Dr4Source::chosen(data_root)),
-            cache_backend: CacheBackend3D::DirectHpx,
+            cache_backend: CacheBackend3D::Dr4,
             camera: Camera3D::default(),
             animation: None,
             settings: Gaia3DSettings::default(),
@@ -3216,12 +2425,8 @@ impl Gaia3DState {
             last_cam_sig: (f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0),
             last_cam_move_time: -10.0,
             hpx_queue: Vec::new(),
-            unloaded_visible_cells: Vec::new(),
             hpx_jobs_in_flight: HashSet::new(),
-            last_cell_launch_time: -10.0,
             hpx_failed_until: HashMap::new(),
-            known_disk_cells,
-            hpx_index,
             box_index,
             direct_hpx_unloaded_visible: Vec::new(),
             bricks: BrickStore::default(),
@@ -3230,16 +2435,7 @@ impl Gaia3DState {
             stream_epoch: 0,
             stream_sig: None,
             frustums: BoxMap::default(),
-            cube_covers: HashMap::new(),
             cutoff_count: None,
-            legacy_cell_queue: Vec::new(),
-            legacy_unloaded_visible: Vec::new(),
-            legacy_batches_in_flight: HashSet::new(),
-            legacy_failed_until: HashMap::new(),
-            legacy_truncated_batches: HashSet::new(),
-            legacy_known_disk_cells,
-            legacy_inner_shell_done,
-            legacy_mid_shell_done,
             last_stats: Gaia3DFrameStats::default(),
             star_sprite: None,
             gpu_stars: None,
@@ -3250,8 +2446,6 @@ impl Gaia3DState {
             rx,
             hpx_tx,
             hpx_rx,
-            batch_tx,
-            batch_rx,
             egui_ctx,
         };
         s.rebuild_base_stars();
@@ -3316,17 +2510,8 @@ impl Gaia3DState {
 
     /// Open what only the current backend needs.
     fn prepare_backend(&mut self) {
-        match self.cache_backend {
-            CacheBackend3D::DirectHpx => {}
-            // They have no stars of their own within 67 pc.
-            CacheBackend3D::TieredMg | CacheBackend3D::Legacy40pc => {
-                self.request_job("local", CatalogJobKind::SolarNeighborhood);
-            }
-            CacheBackend3D::Dr4Store => {
-                if self.dr4.opening.is_none() {
-                    self.open_dr4();
-                }
-            }
+        if self.cache_backend == CacheBackend3D::Dr4 && self.dr4.opening.is_none() {
+            self.open_dr4();
         }
     }
 
@@ -3378,20 +2563,11 @@ impl Gaia3DState {
     pub fn retry_failed(&mut self) {
         self.failed_messages.clear();
         self.hpx_failed_until.clear();
-        self.legacy_failed_until.clear();
         self.initialized = false;
         self.ensure_default_loaded();
     }
 
-    /// Files on disk for the current backend's downloads.
-    pub fn hpx_disk_cached_chunks_count(&self) -> usize {
-        match self.cache_backend {
-            CacheBackend3D::DirectHpx => self.box_index.len(),
-            _ => self.hpx_index.len(),
-        }
-    }
-
-    /// Instantly switch between the new Tiered M_G octree (`tiered_cells/`) and Legacy 40 pc cache (`cells/`).
+    /// Switch between the releases of Gaia.
     pub fn set_cache_backend(&mut self, backend: CacheBackend3D) {
         if self.cache_backend == backend {
             return;
@@ -3407,13 +2583,11 @@ impl Gaia3DState {
         }
     }
 
-    /// Active backend's permanently cached cube/brick count on disk.
+    /// Boxes or cubes on disk for the current backend.
     pub fn disk_cached_cells_count(&self) -> usize {
         match self.cache_backend {
-            CacheBackend3D::DirectHpx => self.hpx_disk_cached_chunks_count(),
-            CacheBackend3D::TieredMg => self.known_disk_cells.len(),
-            CacheBackend3D::Legacy40pc => self.legacy_known_disk_cells.len(),
-            CacheBackend3D::Dr4Store => match self.dr4.downloads() {
+            CacheBackend3D::Dr3 => self.box_index.len(),
+            CacheBackend3D::Dr4 => match self.dr4.downloads() {
                 Some(downloads) => downloads.num_downloaded(),
                 None => self.dr4.open.as_ref().map_or(0, |o| o.index.num_leaves()),
             },
@@ -3482,31 +2656,19 @@ impl Gaia3DState {
 
     pub fn active_unloaded_count(&self) -> usize {
         match self.cache_backend {
-            CacheBackend3D::DirectHpx => self.direct_hpx_unloaded_visible.len(),
-            CacheBackend3D::TieredMg => self.unloaded_visible_cells.len(),
-            CacheBackend3D::Legacy40pc => self.legacy_unloaded_visible.len(),
-            CacheBackend3D::Dr4Store => self.dr4.unloaded_visible.len(),
+            CacheBackend3D::Dr3 => self.direct_hpx_unloaded_visible.len(),
+            CacheBackend3D::Dr4 => self.dr4.unloaded_visible.len(),
         }
     }
 
     pub fn active_streaming_unloaded_count(&self) -> usize {
         match self.cache_backend {
-            CacheBackend3D::DirectHpx => self
+            CacheBackend3D::Dr3 => self
                 .direct_hpx_unloaded_visible
                 .iter()
                 .filter(|(_, inf)| *inf)
                 .count(),
-            CacheBackend3D::TieredMg => self
-                .unloaded_visible_cells
-                .iter()
-                .filter(|(_, inf)| *inf)
-                .count(),
-            CacheBackend3D::Legacy40pc => self
-                .legacy_unloaded_visible
-                .iter()
-                .filter(|(_, inf)| *inf)
-                .count(),
-            CacheBackend3D::Dr4Store => {
+            CacheBackend3D::Dr4 => {
                 self.dr4.unloaded_visible.iter().filter(|(_, inf)| *inf).count()
             }
         }
@@ -3514,32 +2676,25 @@ impl Gaia3DState {
 
     pub fn active_queue_len(&self) -> usize {
         match self.cache_backend {
-            CacheBackend3D::DirectHpx | CacheBackend3D::TieredMg => self.hpx_queue.len(),
-            CacheBackend3D::Legacy40pc => self.legacy_cell_queue.len(),
-            CacheBackend3D::Dr4Store if !self.is_online() => 0,
-            CacheBackend3D::Dr4Store => self.dr4.downloads().map_or(0, |d| d.counts().1),
+            CacheBackend3D::Dr3 => self.hpx_queue.len(),
+            CacheBackend3D::Dr4 if !self.is_online() => 0,
+            CacheBackend3D::Dr4 => self.dr4.downloads().map_or(0, |d| d.counts().1),
         }
     }
 
     /// Active network fetch jobs currently running for the selected backend.
     pub fn active_tiered_jobs_count(&self) -> usize {
         match self.cache_backend {
-            CacheBackend3D::DirectHpx | CacheBackend3D::TieredMg => self.hpx_jobs_in_flight.len(),
-            CacheBackend3D::Legacy40pc => self.legacy_batches_in_flight.len(),
-            CacheBackend3D::Dr4Store => self.dr4.downloads().map_or(0, |d| d.counts().0),
+            CacheBackend3D::Dr3 => self.hpx_jobs_in_flight.len(),
+            CacheBackend3D::Dr4 => self.dr4.downloads().map_or(0, |d| d.counts().0),
         }
     }
 
     /// Total cubes/chunks covered by all in-flight jobs of the selected backend.
     pub fn in_flight_leaf_cells(&self) -> usize {
         match self.cache_backend {
-            CacheBackend3D::DirectHpx | CacheBackend3D::TieredMg => self.hpx_jobs_in_flight.len(),
-            CacheBackend3D::Legacy40pc => self
-                .legacy_batches_in_flight
-                .iter()
-                .map(|b| b.leaf_count())
-                .sum(),
-            CacheBackend3D::Dr4Store => self.active_streaming_unloaded_count(),
+            CacheBackend3D::Dr3 => self.hpx_jobs_in_flight.len(),
+            CacheBackend3D::Dr4 => self.active_streaming_unloaded_count(),
         }
     }
 
@@ -3553,118 +2708,10 @@ impl Gaia3DState {
         self.dr4.online.store(self.is_online(), Ordering::SeqCst);
         if offline {
             self.hpx_queue.clear();
-            self.legacy_cell_queue.clear();
         }
     }
 
-    /// Legacy 40 pc streaming bubble parameters (`(r_eye, r_pivot, pivot_weight)`), used ONLY when
-    /// `cache_backend == CacheBackend3D::Legacy40pc`.
-    pub fn legacy_streaming_bubble_radii(&self) -> (f64, f64, f64) {
-        let r_eye = 115.0_f64;
-        let t_piv = ((360.0 - self.camera.distance) / (360.0 - 260.0)).clamp(0.0, 1.0);
-        let pivot_weight = t_piv * t_piv * (3.0 - 2.0 * t_piv);
-        let r_pivot = if self.settings.use_focus_cutoff {
-            (self.settings.focus_radius_pc as f64 + CELL_HALF_PC).min(125.0)
-        } else {
-            (self.camera.distance * 0.65).clamp(55.0, 125.0)
-        };
-        (r_eye, r_pivot, pivot_weight)
-    }
-
-    fn choose_legacy_batch_for_cell(&self, cell: CellKey, now: f64) -> Option<BatchKey> {
-        if !self.legacy_inner_shell_done && BatchKey::cell_fits_inner_shell(cell) {
-            let shell = BatchKey::inner_shell();
-            let ok = !self.legacy_truncated_batches.contains(&shell)
-                && !self.legacy_failed_until.get(&shell).is_some_and(|&u| now < u)
-                && !self.legacy_batches_in_flight.iter().any(|&inf| inf.overlaps(shell));
-            if ok {
-                let mut uncached = 0usize;
-                for c in BatchKey::inner_shell_cells() {
-                    if !self.bricks.is_settled(&BrickKey::Legacy(c))
-                        && !self.legacy_known_disk_cells.contains(&c)
-                    {
-                        uncached += 1;
-                        if uncached >= 4 {
-                            return Some(shell);
-                        }
-                    }
-                }
-            }
-        }
-        if !self.legacy_mid_shell_done && BatchKey::cell_fits_mid_shell(cell) {
-            let shell = BatchKey::mid_shell();
-            let ok = !self.legacy_truncated_batches.contains(&shell)
-                && !self.legacy_failed_until.get(&shell).is_some_and(|&u| now < u)
-                && !self.legacy_batches_in_flight.iter().any(|&inf| inf.overlaps(shell));
-            if ok {
-                let mut uncached = 0usize;
-                for c in BatchKey::mid_shell_cells() {
-                    if !self.bricks.is_settled(&BrickKey::Legacy(c))
-                        && !self.legacy_known_disk_cells.contains(&c)
-                    {
-                        uncached += 1;
-                        if uncached >= 12 {
-                            return Some(shell);
-                        }
-                    }
-                }
-            }
-        }
-        for &span in &[8_i32, 4, 2, 1] {
-            let b = BatchKey::enclosing(cell, span);
-            if b.tap_bounding_query().is_none()
-                || self.legacy_truncated_batches.contains(&b)
-                || self.legacy_failed_until.get(&b).is_some_and(|&u| now < u)
-                || self.legacy_batches_in_flight.iter().any(|&inf| inf.overlaps(b))
-            {
-                continue;
-            }
-            if span > 1 {
-                let min_uncached = match span {
-                    8 => 24,
-                    4 => 6,
-                    _ => 2,
-                };
-                let mut uncached = 0usize;
-                for child in b.child_cells() {
-                    if self.bricks.is_settled(&BrickKey::Legacy(child))
-                        || self.legacy_known_disk_cells.contains(&child)
-                    {
-                        continue;
-                    }
-                    uncached += 1;
-                    if uncached >= min_uncached {
-                        break;
-                    }
-                }
-                if uncached < min_uncached {
-                    continue;
-                }
-            }
-            return Some(b);
-        }
-        None
-    }
-
-    fn launch_legacy_batch(&mut self, batch: BatchKey) {
-        if self.offline_mode {
-            return;
-        }
-        self.legacy_batches_in_flight.insert(batch);
-        self.failed_messages.remove(&batch.display_label());
-        let cache_dir = self.cache_dir.clone();
-        let tx = self.batch_tx.clone();
-        let ctx = self.egui_ctx.clone();
-        std::thread::spawn(move || {
-            let res = fetch_spatial_batch(&cache_dir, batch).map_err(|e| e.to_string());
-            let _ = tx.send(BatchFetchMsg { batch, result: res });
-            if let Some(c) = ctx {
-                c.request_repaint();
-            }
-        });
-    }
-
-    fn launch_fetch(&mut self, job: FetchJob) {
+    fn launch_fetch(&mut self, job: BoxJob) {
         if self.offline_mode {
             return;
         }
@@ -3674,7 +2721,7 @@ impl Gaia3DState {
         let tx = self.hpx_tx.clone();
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send((job, job.run(&cache_dir)));
+            let _ = tx.send((job, fetch_boxes(&cache_dir, job)));
             if let Some(c) = ctx {
                 c.request_repaint();
             }
@@ -3717,7 +2764,7 @@ impl Gaia3DState {
         let moving = self.note_camera_motion(now);
         let online = self.is_online();
         self.dr4.online.store(online, Ordering::SeqCst);
-        if self.cache_backend == CacheBackend3D::Dr4Store && online {
+        if self.cache_backend == CacheBackend3D::Dr4 && online {
             self.reopen_dr4_if_needed(now);
         }
         let c = &self.camera;
@@ -3738,19 +2785,16 @@ impl Gaia3DState {
             self.clear_visible_state();
             let view = self.camera.build_view(rect);
             match self.cache_backend {
-                CacheBackend3D::DirectHpx => self.refresh_direct_hpx(&view, sig.mag_limit),
-                CacheBackend3D::TieredMg => self.refresh_tiered_cubes(&view, sig.mag_limit),
-                CacheBackend3D::Legacy40pc => self.refresh_legacy_cells(&view, sig.mag_limit),
-                CacheBackend3D::Dr4Store => self.refresh_dr4(&view, sig.mag_limit),
+                CacheBackend3D::Dr3 => self.refresh_direct_hpx(&view, sig.mag_limit),
+                CacheBackend3D::Dr4 => self.refresh_dr4(&view, sig.mag_limit),
             }
             self.bricks.evict_beyond(MAX_STARS_IN_RAM);
         }
         if !online {
             self.hpx_queue.clear();
-            self.legacy_cell_queue.clear();
             return;
         }
-        if self.hpx_queue.is_empty() && self.legacy_cell_queue.is_empty() {
+        if self.hpx_queue.is_empty() {
             return;
         }
         // Wait until the camera rests, so flying past something does not queue queries for it.
@@ -3760,18 +2804,12 @@ impl Gaia3DState {
             self.repaint_after(SETTLE_S - idle_s + 0.01);
             return;
         }
-        match self.cache_backend {
-            CacheBackend3D::Legacy40pc => self.launch_queued_legacy_batches(now),
-            _ => self.launch_queued_fetches(now),
-        }
+        self.launch_queued_fetches(now);
     }
 
     fn clear_visible_state(&mut self) {
         self.hpx_queue.clear();
-        self.unloaded_visible_cells.clear();
         self.direct_hpx_unloaded_visible.clear();
-        self.legacy_cell_queue.clear();
-        self.legacy_unloaded_visible.clear();
         self.dr4.unloaded_visible.clear();
         self.disk_loads_pending = 0;
     }
@@ -3785,10 +2823,10 @@ impl Gaia3DState {
             if self.hpx_jobs_in_flight.len() >= max_jobs {
                 break;
             }
-            if self.hpx_jobs_in_flight.iter().any(|j| j.patch() == job.patch()) {
+            if self.hpx_jobs_in_flight.iter().any(|j| j.patch == job.patch) {
                 continue;
             }
-            if let Some(&until) = self.hpx_failed_until.get(&job.patch()).filter(|&&u| now < u) {
+            if let Some(&until) = self.hpx_failed_until.get(&job.patch).filter(|&&u| now < u) {
                 next_retry = next_retry.min(until);
                 continue;
             }
@@ -3805,54 +2843,10 @@ impl Gaia3DState {
         }
     }
 
-    fn launch_queued_legacy_batches(&mut self, now: f64) {
-        const MAX_CONCURRENT_BATCHES: usize = 4;
-        const SPACING_S: f64 = 0.30;
-        if self.legacy_batches_in_flight.len() >= MAX_CONCURRENT_BATCHES {
-            return;
-        }
-        let since_last = now - self.last_cell_launch_time;
-        if since_last < SPACING_S {
-            self.repaint_after(SPACING_S - since_last);
-            return;
-        }
-        let batch = self
-            .legacy_cell_queue
-            .iter()
-            .find_map(|&c| self.choose_legacy_batch_for_cell(c, now));
-        if let Some(batch) = batch {
-            self.last_cell_launch_time = now;
-            self.launch_legacy_batch(batch);
-            self.stream_epoch += 1;
-            self.repaint_after(SPACING_S);
-        } else if let Some(until) =
-            self.legacy_failed_until.values().copied().filter(|&u| u > now).reduce(f64::min)
-        {
-            self.repaint_after(until - now + 0.01);
-        }
-    }
-
     /// Hand the visible on-disk chunks to the background loader, most important first.
     fn request_loads(&mut self, loads: Vec<LoadRequest>, total: usize) {
         self.disk_loads_pending = total;
         self.loader.set_wanted(loads);
-    }
-
-    fn is_hpx_in_flight(&self, key: HpxTieredKey) -> bool {
-        self.hpx_jobs_in_flight
-            .iter()
-            .any(|job| matches!(job, FetchJob::Column(job) if job.covers(key)))
-    }
-
-    /// Queue the column queries that provide `missing` (most important first) and are not running.
-    fn plan_hpx_queue(&mut self, missing: impl IntoIterator<Item = HpxTieredKey>) {
-        let mut seen = HashSet::new();
-        let wanted: Vec<HpxTieredKey> = missing
-            .into_iter()
-            .filter(|&k| seen.insert(k) && !self.is_hpx_in_flight(k))
-            .collect();
-        let jobs = plan_column_jobs(&wanted, |k| self.hpx_index.is_split(k));
-        self.hpx_queue = jobs.into_iter().map(FetchJob::Column).collect();
     }
 
     /// Cubes of the DR4 stars to load for a view, most important first. The first number says how important.
@@ -3927,9 +2921,7 @@ impl Gaia3DState {
     }
 
     fn is_box_in_flight(&self, key: BoxKey) -> bool {
-        self.hpx_jobs_in_flight
-            .iter()
-            .any(|job| matches!(job, FetchJob::Boxes(job) if job.covers(key)))
+        self.hpx_jobs_in_flight.iter().any(|job| job.covers(key))
     }
 
     fn refresh_direct_hpx(&mut self, view: &View3D, vis_lim: f64) {
@@ -3952,7 +2944,7 @@ impl Gaia3DState {
         self.request_loads(loads, pending);
         let wanted: Vec<BoxKey> =
             missing.iter().filter(|(_, in_flight)| !in_flight).map(|(key, _)| *key).collect();
-        self.hpx_queue = plan_box_jobs(&wanted).into_iter().map(FetchJob::Boxes).collect();
+        self.hpx_queue = plan_box_jobs(&wanted);
         self.direct_hpx_unloaded_visible = missing;
     }
 
@@ -4009,7 +3001,7 @@ impl Gaia3DState {
                 let d_shell_min = radial_gap.max(0.05);
                 let max_d_sun_shell = d_far.min(d_shell_min + r_eye).max(d_shell_min);
                 let shell_m_g82 =
-                    (TIERED_MIN_G as f64) + 5.0 * (d_shell_min / max_d_sun_shell).log10();
+                    (BASE_CATALOG_G as f64) + 5.0 * (d_shell_min / max_d_sun_shell).log10();
                 if shell_m_g82 >= vis_lim {
                     continue;
                 }
@@ -4044,227 +3036,6 @@ impl Gaia3DState {
         }
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
         ranked
-    }
-
-    fn refresh_tiered_cubes(&mut self, view: &View3D, vis_lim: f64) {
-        let mut loads = Vec::new();
-        let mut pending = 0;
-        let mut unloaded = Vec::new();
-        let mut needed = Vec::new();
-        for (_, cell) in self.rank_visible_tiered_cubes(view, vis_lim) {
-            let cube_path = self.cache_dir.join(cell.cache_rel_path());
-            let source = if self.known_disk_cells.contains(&cell) {
-                BrickSource::File(cube_path)
-            } else {
-                let cover = self
-                    .cube_covers
-                    .entry(cell)
-                    .or_insert_with(|| covering_hpx_tiered_chunks_for_cell(cell).into());
-                let (mut found, mut missing) = (Vec::new(), Vec::new());
-                for &hk in cover.iter() {
-                    self.hpx_index.resolve(hk, &mut found, &mut missing);
-                }
-                if !missing.is_empty() {
-                    unloaded.push((cell, missing.iter().any(|&hk| self.is_hpx_in_flight(hk))));
-                    needed.extend(missing);
-                    continue;
-                }
-                found.sort_unstable();
-                found.dedup();
-                BrickSource::CubeFromChunks {
-                    chunk_paths: found.iter().map(|hk| hk.bin_path(&self.cache_dir)).collect(),
-                    cube_path,
-                }
-            };
-            pending += 1;
-            if loads.len() < MAX_LOAD_REQUESTS {
-                loads.push(LoadRequest { key: BrickKey::Cube(cell), source });
-            }
-        }
-        self.request_loads(loads, pending);
-        self.unloaded_visible_cells = unloaded;
-        self.plan_hpx_queue(needed);
-    }
-
-    /// Every visible, magnitude-relevant tiered cube that is not in memory yet, most important first.
-    /// Cubes already in memory are marked as seen.
-    fn rank_visible_tiered_cubes(
-        &mut self,
-        view: &View3D,
-        vis_lim: f64,
-    ) -> Vec<(f64, TieredCellKey)> {
-        let eye = view.eye;
-        let pivot = self.camera.target;
-        let (min_d, max_d) = if self.settings.use_dist_cutoff {
-            (self.settings.min_dist_pc as f64, self.settings.max_dist_pc as f64)
-        } else {
-            (0.0, CELL_MAX_CENTER_DIST_PC + 700.0)
-        };
-        let use_focus = self.settings.use_focus_cutoff;
-        let focus_r = self.settings.focus_radius_pc as f64;
-
-        let mut ranked: Vec<(f64, TieredCellKey)> = Vec::new();
-        for tier in 0..NUM_TIERS {
-            let spec = tier_spec(tier);
-            let size = spec.size_pc;
-
-            // Exact physics visibility radius from camera eye for this tier's brightest star M_lo!
-            let phys_r = match spec.mg_lo {
-                Some(m_lo) => 10.0_f64.powf((vis_lim - m_lo + 5.0) / 5.0),
-                None => CELL_MAX_CENTER_DIST_PC,
-            };
-            // Scale-invariant per-frame box cap (`12*L`, or `14*L` for Tier 0 = 8,960 pc past Sgr A*)
-            // bounds the enumeration even at extreme exposures (m_lim = 13.5).
-            let max_scan_r = if tier == 0 { 14.0 * size } else { 12.0 * size };
-            let r_eye_tier = phys_r.min(max_scan_r);
-            if r_eye_tier < 0.05 {
-                continue;
-            }
-
-            // Tight index bounds intersecting the camera physics sphere, the tier's valid Sun-distance
-            // sphere, the optional Sun-distance cutoff and the optional focus sphere.
-            let sun_r = if self.settings.use_dist_cutoff {
-                spec.max_sun_dist_pc.min(max_d)
-            } else {
-                spec.max_sun_dist_pc
-            };
-            let index_range = |eye_v: f64, pivot_v: f64| {
-                let mut lo = (eye_v - r_eye_tier - size).max(-sun_r);
-                let mut hi = (eye_v + r_eye_tier + size).min(sun_r);
-                if use_focus {
-                    lo = lo.max(pivot_v - focus_r);
-                    hi = hi.min(pivot_v + focus_r);
-                }
-                if lo > hi {
-                    1..=0
-                } else {
-                    (lo / size).floor() as i32..=(hi / size).floor() as i32
-                }
-            };
-            let (xs, ys, zs) = (
-                index_range(eye.x, pivot.x),
-                index_range(eye.y, pivot.y),
-                index_range(eye.z, pivot.z),
-            );
-            for ix in xs {
-                for iy in ys.clone() {
-                    for iz in zs.clone() {
-                        let cell = TieredCellKey { tier, ix, iy, iz };
-                        // Cheapest rejections first: this loop visits tens of thousands of cubes.
-                        if cell.min_dist_to_point(eye) > r_eye_tier
-                            || !view.aabb_in_frustum(cell.bounds_pc())
-                            || (use_focus && cell.min_dist_to_point(pivot) > focus_r)
-                        {
-                            continue;
-                        }
-                        // Exact physics brightness gate combining M_lo(tier) AND G >= 8.2!
-                        let m_brightest = cell.brightest_possible_app_mag_from(eye);
-                        if m_brightest >= vis_lim || self.bricks.touch(&BrickKey::Cube(cell)) {
-                            continue;
-                        }
-                        let Some(q) = cell.tap_bounding_query() else {
-                            continue;
-                        };
-                        if q.d_far_pc < min_d || q.d_near_pc > max_d {
-                            continue;
-                        }
-                        ranked.push((m_brightest + view_penalty(view, cell.center_pc()), cell));
-                    }
-                }
-            }
-        }
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-        ranked
-    }
-
-    fn refresh_legacy_cells(&mut self, view: &View3D, vis_lim: f64) {
-        let eye = view.eye;
-        let pivot = self.camera.target;
-        let (r_eye, r_pivot, pivot_weight) = self.legacy_streaming_bubble_radii();
-        let mut candidates: HashSet<CellKey> = HashSet::new();
-        let mut add_box = |center: Vec3, radius_pc: f64| {
-            let range = |v: f64| {
-                ((v - radius_pc) / CELL_SIZE_PC).floor() as i32
-                    ..=((v + radius_pc) / CELL_SIZE_PC).floor() as i32
-            };
-            for ix in range(center.x) {
-                for iy in range(center.y) {
-                    for iz in range(center.z) {
-                        candidates.insert(CellKey { ix, iy, iz });
-                    }
-                }
-            }
-        };
-        add_box(eye, r_eye + CELL_CIRCUMRADIUS_PC);
-        if pivot_weight > 0.001 {
-            add_box(pivot, r_pivot + CELL_CIRCUMRADIUS_PC);
-        }
-
-        let (min_d, max_d) = if self.settings.use_dist_cutoff {
-            (self.settings.min_dist_pc as f64, self.settings.max_dist_pc as f64)
-        } else {
-            (0.0, CELL_MAX_CENTER_DIST_PC + 500.0)
-        };
-        let focus_r = self.settings.focus_radius_pc as f64;
-
-        let mut ranked: Vec<(f64, CellKey)> = Vec::new();
-        for cell in candidates {
-            let center = cell.center_pc();
-            let d_eye = center.sub(eye).norm();
-            let d_pivot = center.sub(pivot).norm();
-            if self.settings.use_focus_cutoff && d_pivot > focus_r + CELL_CIRCUMRADIUS_PC {
-                continue;
-            }
-            if d_eye > r_eye + CELL_CIRCUMRADIUS_PC
-                && !(pivot_weight > 0.001 && d_pivot <= r_pivot + CELL_CIRCUMRADIUS_PC)
-            {
-                continue;
-            }
-            if !view.aabb_in_frustum(cell.bounds_pc()) {
-                continue;
-            }
-            let d_sun = center.norm().max(1.0);
-            let d_cam_min = (d_eye - CELL_CIRCUMRADIUS_PC).max(1.0);
-            if 8.2 + 5.0 * (d_cam_min / d_sun).log10() >= vis_lim
-                || self.bricks.touch(&BrickKey::Legacy(cell))
-            {
-                continue;
-            }
-            let Some(q) = cell.tap_bounding_query() else {
-                continue;
-            };
-            if q.d_far_pc < min_d || q.d_near_pc > max_d {
-                continue;
-            }
-            let fwd_cos = if d_eye > 1e-3 {
-                center.sub(eye).dot(view.forward) / d_eye
-            } else {
-                1.0
-            };
-            ranked.push((d_pivot.min(d_eye) + (1.0 - fwd_cos.clamp(0.0, 1.0)) * 80.0, cell));
-        }
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        let mut loads = Vec::new();
-        let mut pending = 0;
-        for (_, cell) in ranked {
-            if self.legacy_known_disk_cells.contains(&cell) {
-                pending += 1;
-                if loads.len() < MAX_LOAD_REQUESTS {
-                    loads.push(LoadRequest {
-                        key: BrickKey::Legacy(cell),
-                        source: BrickSource::File(self.cache_dir.join(cell.cache_rel_path())),
-                    });
-                }
-                continue;
-            }
-            let in_flight = self.legacy_batches_in_flight.iter().any(|b| b.contains_cell(cell));
-            self.legacy_unloaded_visible.push((cell, in_flight));
-            if !in_flight {
-                self.legacy_cell_queue.push(cell);
-            }
-        }
-        self.request_loads(loads, pending);
     }
 
     fn request_job(&mut self, key: &str, job: CatalogJobKind) {
@@ -4323,33 +3094,19 @@ impl Gaia3DState {
                 }
             }
         }
-        while let Ok((job, outcome)) = self.hpx_rx.try_recv() {
+        while let Ok((job, result)) = self.hpx_rx.try_recv() {
             self.hpx_jobs_in_flight.remove(&job);
             self.stream_epoch += 1;
-            let error = match outcome {
-                FetchOutcome::Boxes(result) => {
-                    for key in result.boxes {
-                        self.box_index.insert(key);
-                    }
-                    result.error
-                }
-                FetchOutcome::Column(result) => {
-                    for key in result.split {
-                        self.hpx_index.insert_split(key);
-                    }
-                    for key in result.chunks {
-                        self.hpx_index.insert(key);
-                    }
-                    result.error
-                }
-            };
+            for key in result.boxes {
+                self.box_index.insert(key);
+            }
             let lbl = job.display_label();
-            match error {
+            match result.error {
                 None => {
                     self.failed_messages.remove(&lbl);
                 }
                 Some(e) => {
-                    self.hpx_failed_until.insert(job.patch(), now + 45.0);
+                    self.hpx_failed_until.insert(job.patch, now + 45.0);
                     self.failed_messages.insert(lbl.clone(), format!("{}: {}", lbl, e));
                 }
             }
@@ -4377,14 +3134,10 @@ impl Gaia3DState {
             match loaded.bricks {
                 Ok(bricks) => {
                     match loaded.key {
-                        // A coarser chunk fetched in the meantime already contains these stars.
                         // A larger box fetched in the meantime already contains these stars.
                         BrickKey::Box(k) if !self.box_index.is_largest(k) => continue,
                         BrickKey::Box(k) => self.bricks.remove_boxes_within(k),
-                        BrickKey::Cube(c) => {
-                            self.known_disk_cells.insert(c);
-                        }
-                        BrickKey::Legacy(_) | BrickKey::Dr4(_) => {}
+                        BrickKey::Dr4(_) => {}
                     }
                     self.bricks.insert(loaded.key, bricks);
                 }
@@ -4398,57 +3151,19 @@ impl Gaia3DState {
                 Err(LoadError::File(unreadable)) => self.forget_cache_file(&unreadable),
             }
         }
-        while let Ok(msg) = self.batch_rx.try_recv() {
-            self.legacy_batches_in_flight.remove(&msg.batch);
-            self.stream_epoch += 1;
-            let lbl = msg.batch.display_label();
-            match msg.result {
-                Ok(BatchOutcome::TruncatedNeedsSplit) => {
-                    self.legacy_truncated_batches.insert(msg.batch);
-                    self.failed_messages.remove(&lbl);
-                    if let Some(ctx) = &self.egui_ctx {
-                        ctx.request_repaint();
-                    }
-                }
-                Ok(BatchOutcome::PopulatedDiskCells(cells)) => {
-                    self.failed_messages.remove(&lbl);
-                    if msg.batch.is_inner_shell() {
-                        self.legacy_inner_shell_done = true;
-                    } else if msg.batch.is_mid_shell() {
-                        self.legacy_mid_shell_done = true;
-                    }
-                    for cell in cells {
-                        self.legacy_known_disk_cells.insert(cell);
-                    }
-                    if let Some(ctx) = &self.egui_ctx {
-                        ctx.request_repaint();
-                    }
-                }
-                Err(e) => {
-                    self.legacy_failed_until.insert(msg.batch, now + 45.0);
-                    self.failed_messages.insert(lbl.clone(), format!("{}: {}", lbl, e));
-                }
-            }
-        }
         if changed {
             self.rebuild_base_stars();
         }
         changed
     }
 
-    /// Drop an unreadable cache file from the index, so its data is fetched or rebuilt again.
+    /// Drop an unreadable cache file from the index, so its data is fetched again.
     fn forget_cache_file(&mut self, path: &Path) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             return;
         };
-        if let Some((key, false)) = HpxTieredKey::from_filename(name) {
-            self.hpx_index.remove(key);
-        } else if let Some(key) = BoxKey::from_filename(name) {
+        if let Some(key) = BoxKey::from_filename(name) {
             self.box_index.remove(key);
-        } else if let Some(cell) = TieredCellKey::from_cache_filename(name) {
-            self.known_disk_cells.remove(&cell);
-        } else if let Some(cell) = CellKey::from_cache_filename(name) {
-            self.legacy_known_disk_cells.remove(&cell);
         }
     }
 
@@ -4459,25 +3174,18 @@ impl Gaia3DState {
         let mut flat = Vec::new();
         let mut seen_gaia_ids: HashSet<u64> = HashSet::new();
 
-        // All-Sky (G < 8.2) & Solar Neighborhood Shell 0 (< 66.7 pc, 8.2 <= G < 12.5). The default
-        // backend has boxes with all of the latter, and DR4 comes with all stars.
-        let catalogs: &[&str] = match self.cache_backend {
-            CacheBackend3D::DirectHpx => &["allsky"],
-            CacheBackend3D::TieredMg | CacheBackend3D::Legacy40pc => &["allsky", "local"],
-            CacheBackend3D::Dr4Store => &[],
-        };
-        for &key in catalogs {
-            if let Some(v) = self.datasets.get(key) {
-                for &s in v {
-                    if s.catalog_id == 0 || seen_gaia_ids.insert(s.catalog_id) {
-                        flat.push(s);
-                    }
+        // All-Sky (G < 8.2) for the boxes of DR3, which leave these stars out. DR4 comes with all stars.
+        let uses_allsky = self.cache_backend == CacheBackend3D::Dr3;
+        if let Some(v) = self.datasets.get("allsky").filter(|_| uses_allsky) {
+            for &s in v {
+                if s.catalog_id == 0 || seen_gaia_ids.insert(s.catalog_id) {
+                    flat.push(s);
                 }
             }
         }
         self.loader.reset(BaseStars {
             gaia_ids: seen_gaia_ids,
-            has_all_brighter_than: (has_allsky && !catalogs.is_empty()).then_some(8.2),
+            has_all_brighter_than: (has_allsky && uses_allsky).then_some(BASE_CATALOG_G),
         });
         self.bricks.clear();
         self.stream_epoch += 1;
@@ -4513,7 +3221,7 @@ impl Gaia3DState {
             let in_dr3 = strips(&mut allsky.map(|s| (s.x, s.y, s.z, s.g_mag)));
             // The 2D map shows DR3 with every backend.
             let in_dr4 = match (&self.dr4.open, self.cache_backend) {
-                (Some(open), CacheBackend3D::Dr4Store) => {
+                (Some(open), CacheBackend3D::Dr4) => {
                     Some(strips(&mut open.index.bright.iter().map(|s| (s.x, s.y, s.z, s.g))))
                 }
                 _ => None,
@@ -4651,7 +3359,7 @@ impl Gaia3DState {
     }
 
     /// Preset 3: View from Earth — placed at the Solar System (0.02 pc) with Realistic Night-Sky
-    /// linear HDR photometry (0.0 EV) and a clean unobstructed sky (toggle constellations with `[K]`).
+    /// linear HDR photometry (+2 EV) and a clean unobstructed sky (toggle constellations with `[K]`).
     pub fn apply_preset_view_from_earth(&mut self, now: f64) {
         self.selected_landmark = None;
         self.animation = Some(Camera3DAnimation::new(
@@ -4664,7 +3372,7 @@ impl Gaia3DState {
             1.0,
         ));
         self.settings.realistic_photometry = true;
-        self.settings.exposure_ev = 0.0;
+        self.settings.exposure_ev = 2.0;
         self.settings.night_glow_strength = 1.0;
         self.settings.show_constellations = false;
         self.settings.show_galactic_grid = false;
@@ -4676,6 +3384,14 @@ impl Gaia3DState {
         self.settings.min_dist_pc = 0.0;
         self.settings.max_dist_pc = 5000.0;
         self.settings.use_focus_cutoff = false;
+    }
+
+    /// What the 3D map shows at first: the night sky from Earth, without flying there.
+    pub fn start_on_earth(&mut self) {
+        self.apply_preset_view_from_earth(0.0);
+        if let Some(flight) = self.animation.take() {
+            flight.apply(&mut self.camera, f64::INFINITY);
+        }
     }
 
     /// One-click preset: fly straight to M7 (Ptolemy's Cluster) and set a clean distance shell around it.
@@ -5085,13 +3801,6 @@ fn hash_unit_f64(seed: u64) -> f64 {
     ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
-#[allow(dead_code)]
-#[inline]
-fn smoothstep_desc(outer: f64, inner: f64, x: f64) -> f64 {
-    let t = ((outer - x) / (outer - inner).max(1e-6)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 /// Draws many `?` glyphs from a handful of pre-laid-out ones.
 ///
 /// egui never frees the glyph atlas entries of a font size once it has been used, so drawing with
@@ -5114,117 +3823,42 @@ impl QuestionMarkStamp {
     }
 }
 
-/// Unified cube descriptor shared by all missing-data visualizers for BOTH `TieredMg` and `Legacy40pc`.
+/// A cube of DR4 that is not loaded, for all ways to mark it.
 #[derive(Clone, Copy)]
 struct UnloadedBox {
     bounds: ((f64, f64), (f64, f64), (f64, f64)),
     center: Vec3,
     size_pc: f64,
     seed: u64,
-    /// `None` for `Legacy40pc`.
-    range: Option<MissingStars>,
+    abs_mag: (f32, f32),
     brightest_app_mag: f64,
     in_flight: bool,
 }
 
-/// Which stars a box that is not loaded can have.
-#[derive(Clone, Copy)]
-struct MissingStars {
-    /// Distances from the Sun in pc, absolute magnitudes, and magnitudes seen from the Sun.
-    sun_dist: (f32, f32),
-    abs_mag: (f32, f32),
-    g: (f32, f32),
-}
-
-impl MissingStars {
-    fn of_tier(tier: u8) -> Self {
-        let spec = tier_spec(tier);
-        Self {
-            sun_dist: (spec.min_sun_dist_pc as f32, spec.max_sun_dist_pc as f32),
-            abs_mag: (spec.mg_lo.map_or(-5.5, |lo| lo as f32), spec.mg_hi as f32),
-            g: (TIERED_MIN_G, TIERED_MAX_G),
-        }
-    }
-}
-
 fn collect_unloaded_boxes(state: &Gaia3DState, eye: Vec3) -> Vec<UnloadedBox> {
-    match state.cache_backend {
-        CacheBackend3D::DirectHpx => Vec::new(),
-        CacheBackend3D::Dr4Store => {
-            let Some(open) = &state.dr4.open else {
-                return Vec::new();
-            };
-            let unloaded = state.dr4.unloaded_visible.iter();
-            let boxes = unloaded.filter_map(|&(cube, in_flight)| {
-                let brightest = open.index.brightest(cube, state.dr4.distances)?;
-                let (origin, size_pc) = cube.origin_and_size();
-                let bounds = cube.aabb();
-                Some(UnloadedBox {
-                    bounds,
-                    center: origin.add(Vec3::new(size_pc, size_pc, size_pc).scale(0.5)),
-                    size_pc,
-                    seed: splitmix64(splitmix64(cube.first) ^ cube.level as u64),
-                    range: Some(MissingStars {
-                        sun_dist: (0.0, f32::INFINITY),
-                        abs_mag: (brightest as f32, cube.faintest_abs_mag() as f32),
-                        g: (f32::NEG_INFINITY, DR4_FAINTEST_G),
-                    }),
-                    brightest_app_mag: brightest
-                        + 5.0 * distance_range(bounds, eye).0.max(0.05).log10()
-                        - 5.0,
-                    in_flight,
-                })
-            });
-            boxes.collect()
-        }
-        CacheBackend3D::TieredMg => state
-            .unloaded_visible_cells
-            .iter()
-            .map(|&(cell, in_flight)| UnloadedBox {
-                bounds: cell.bounds_pc(),
-                center: cell.center_pc(),
-                size_pc: cell.size_pc(),
-                seed: splitmix64(
-                    splitmix64(
-                        splitmix64(
-                            splitmix64(cell.tier as u64)
-                                ^ (cell.ix as i64 as u64).wrapping_mul(0x517cc1b727220a95),
-                        ) ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
-                    ) ^ (cell.iz as i64 as u64).wrapping_mul(0xbf58476d1ce4e5b9),
-                ),
-                range: Some(MissingStars::of_tier(cell.tier)),
-                brightest_app_mag: cell.brightest_possible_app_mag_from(eye),
-                in_flight,
-            })
-            .collect(),
-        CacheBackend3D::Legacy40pc => state
-            .legacy_unloaded_visible
-            .iter()
-            .map(|&(cell, in_flight)| {
-                let center = cell.center_pc();
-                let d_eye = center.sub(eye).norm().max(1.0);
-                let d_sun = center.norm().max(1.0);
-                UnloadedBox {
-                    bounds: cell.bounds_pc(),
-                    center,
-                    size_pc: CELL_SIZE_PC,
-                    seed: splitmix64(
-                        splitmix64(
-                            splitmix64(cell.ix as i64 as u64)
-                                ^ (cell.iy as i64 as u64).wrapping_mul(0x9e3779b97f4a7c15),
-                        ) ^ (cell.iz as i64 as u64).wrapping_mul(0xbf58476d1ce4e5b9),
-                    ),
-                    range: None,
-                    brightest_app_mag: 8.2 + 5.0 * (d_eye / d_sun).log10(),
-                    in_flight,
-                }
-            })
-            .collect(),
-    }
+    let Some(open) = state.dr4.open.as_ref().filter(|_| state.cache_backend == CacheBackend3D::Dr4) else {
+        return Vec::new();
+    };
+    let unloaded = state.dr4.unloaded_visible.iter();
+    let boxes = unloaded.filter_map(|&(cube, in_flight)| {
+        let brightest = open.index.brightest(cube, state.dr4.distances)?;
+        let (origin, size_pc) = cube.origin_and_size();
+        let bounds = cube.aabb();
+        Some(UnloadedBox {
+            bounds,
+            center: origin.add(Vec3::new(size_pc, size_pc, size_pc).scale(0.5)),
+            size_pc,
+            seed: splitmix64(splitmix64(cube.first) ^ cube.level as u64),
+            abs_mag: (brightest as f32, cube.faintest_abs_mag() as f32),
+            brightest_app_mag: brightest + 5.0 * distance_range(bounds, eye).0.max(0.05).log10() - 5.0,
+            in_flight,
+        })
+    });
+    boxes.collect()
 }
 
 /// Dispatch unloaded-block missing-data visualization according to `settings.missing_viz_mode`
-/// and active `cache_backend` (curved spherical frustums for `DirectHpx`, cubes for Cartesian backends).
+/// and the active `cache_backend` (curved spherical frustums for DR3, cubes for DR4).
 fn draw_unloaded_block_placeholders(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -5232,7 +3866,7 @@ fn draw_unloaded_block_placeholders(
     state: &mut Gaia3DState,
     pivot: Vec3,
 ) {
-    if state.cache_backend == CacheBackend3D::DirectHpx {
+    if state.cache_backend == CacheBackend3D::Dr3 {
         match state.settings.missing_viz_mode {
             MissingDataVizMode::Off => {}
             MissingDataVizMode::TranslucentCubes => {
@@ -5253,7 +3887,7 @@ fn draw_unloaded_block_placeholders(
     match state.settings.missing_viz_mode {
         MissingDataVizMode::Off => {}
         MissingDataVizMode::TranslucentCubes => {
-            draw_missing_translucent_cubes(painter, view, state, pivot);
+            draw_missing_translucent_cubes(painter, view, state);
         }
         MissingDataVizMode::WholeCubeQuestionMarks => {
             draw_missing_question_marks(painter, view, state, pivot, false);
@@ -5288,7 +3922,7 @@ fn patch_for_mark(key: BoxKey, random: u64) -> (u8, u64) {
     }
 }
 
-/// Phase 3 Mode 1 (`DirectHpx`): Translucent curved 3D spherical HEALPix frustums with curved
+/// Mode 1 for DR3: Translucent curved 3D spherical HEALPix frustums with curved
 /// subdivided diamond caps, 4 radial edges, interior-wall flip, and guaranteed blue in-flight priority.
 fn draw_missing_curved_hpx_frustums(
     painter: &egui::Painter,
@@ -5467,7 +4101,7 @@ fn draw_missing_curved_hpx_frustums(
     }
 }
 
-/// Phase 3 Modes 2 & 3 (`DirectHpx`): Volume-uniform deterministic `?` glyphs sampled inside each
+/// Modes 2 & 3 for DR3: Volume-uniform deterministic `?` glyphs sampled inside each
 /// curved HEALPix brick `(dx, dy) ∈ [0, 1)²`, `d = (d_near³ + u_r (d_far³ - d_near³))^(1/3)`.
 fn draw_missing_curved_hpx_question_marks(
     painter: &egui::Painter,
@@ -5551,7 +4185,7 @@ fn draw_missing_curved_hpx_question_marks(
 
             let u_m = hash_unit_f64(s.wrapping_add(0x2545f4914f6cdd1d)) as f32;
             let dm_sun = 5.0 * d_sun.max(0.1).log10() - 5.0;
-            let m_lo_from_g82 = TIERED_MIN_G - dm_sun;
+            let m_lo_from_g82 = BASE_CATALOG_G - dm_sun;
             let m_lo_eff = tier
                 .mg_lo
                 .map_or(m_lo_from_g82.max(-5.5), |lo| (lo as f32).max(m_lo_from_g82));
@@ -5615,7 +4249,7 @@ fn draw_missing_curved_hpx_question_marks(
     }
 }
 
-/// Phase 3 Mode 4 (`DirectHpx`): Soft volumetric "Fog of War" mist puffs sampled volume-uniformly
+/// Mode 4 for DR3: Soft volumetric "Fog of War" mist puffs sampled volume-uniformly
 /// inside each curved HEALPix brick, with puff radius scaled to the brick's local linear width.
 fn draw_missing_curved_hpx_fog_of_war(
     ctx: &egui::Context,
@@ -5746,7 +4380,6 @@ fn draw_missing_translucent_cubes(
     painter: &egui::Painter,
     view: &View3D,
     state: &Gaia3DState,
-    pivot: Vec3,
 ) {
     const MAX_CUBES: usize = 160;
     let settings = &state.settings;
@@ -5758,7 +4391,6 @@ fn draw_missing_translucent_cubes(
     } else {
         settings.viz_mag_limit as f64 + 0.60
     };
-    let (r_eye, r_pivot, pivot_weight) = state.legacy_streaming_bubble_radii();
 
     let mut boxes = collect_unloaded_boxes(state, eye);
     // Guarantee every actively downloading (blue) cube is kept inside MAX_CUBES!
@@ -5786,20 +4418,9 @@ fn draw_missing_translucent_cubes(
         ([1, 3, 7, 5], [1.0, 0.0, 0.0]),  // +X
     ];
 
-    for (d_eye, bx) in ordered {
-        let bubble_fade = if bx.range.is_some() {
-            1.0_f32
-        } else {
-            let w_eye = smoothstep_desc(r_eye, r_eye * 0.58, d_eye);
-            let w_piv = if pivot_weight > 0.001 {
-                pivot_weight * smoothstep_desc(r_pivot, r_pivot * 0.58, bx.center.sub(pivot).norm())
-            } else {
-                0.0
-            };
-            w_eye.max(w_piv) as f32
-        };
+    for (_, bx) in ordered {
         let mag_fade = ((vis_lim - bx.brightest_app_mag) / 2.2).clamp(0.0, 1.0) as f32;
-        let strength = (bubble_fade * mag_fade * opacity_mult).clamp(0.0, 1.4);
+        let strength = (mag_fade * opacity_mult).clamp(0.0, 1.4);
         if strength <= 0.015 {
             continue;
         }
@@ -5893,8 +4514,7 @@ fn draw_missing_translucent_cubes(
     }
 }
 
-/// Modes 2 & 3: Deterministic 3D `?` glyphs sampled inside each unloaded cube (works for BOTH
-/// `TieredMg` using the tier's true `[M_lo, M_hi)` band AND `Legacy40pc` using `G >= 8.2`!).
+/// Modes 2 & 3: Deterministic 3D `?` glyphs sampled inside each unloaded cube.
 fn draw_missing_question_marks(
     painter: &egui::Painter,
     view: &View3D,
@@ -5914,7 +4534,6 @@ fn draw_missing_question_marks(
     let max_d = settings.max_dist_pc;
     let use_focus = settings.use_focus_cutoff;
     let focus_r2 = settings.focus_radius_pc * settings.focus_radius_pc;
-    let (r_eye, r_pivot, pivot_weight) = state.legacy_streaming_bubble_radii();
     let eye = view.eye;
     let rect = view.rect.expand(12.0);
     let boxes = collect_unloaded_boxes(state, eye);
@@ -5928,7 +4547,6 @@ fn draw_missing_question_marks(
         let is_in_flight = bx.in_flight;
         let size = bx.size_pc;
         let ((x0, _), (y0, _), (z0, _)) = bx.bounds;
-        let (min_sun_d, max_sun_d) = bx.range.map_or((66.7_f32, 12_500.0_f32), |r| r.sun_dist);
 
         let sample_count = if only_visible_parts { 14usize } else { 6usize };
         for k in 0..sample_count {
@@ -5947,10 +4565,7 @@ fn draw_missing_question_marks(
             let pz = pz64 as f32;
 
             let d_sun = (px * px + py * py + pz * pz).sqrt();
-            if d_sun < min_sun_d
-                || d_sun > max_sun_d
-                || (settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d))
-            {
+            if settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d) {
                 continue;
             }
             if use_focus {
@@ -5962,22 +4577,6 @@ fn draw_missing_question_marks(
                 }
             }
 
-            let bubble_fade = if bx.range.is_some() {
-                1.0_f32
-            } else {
-                let pv = Vec3::new(px64, py64, pz64);
-                let w_eye = smoothstep_desc(r_eye, r_eye * 0.62, pv.sub(eye).norm());
-                let w_piv = if pivot_weight > 0.001 {
-                    pivot_weight * smoothstep_desc(r_pivot, r_pivot * 0.62, pv.sub(pivot).norm())
-                } else {
-                    0.0
-                };
-                w_eye.max(w_piv) as f32
-            };
-            if bubble_fade <= 0.004 {
-                continue;
-            }
-
             let Some((sx, sy, _)) = view.project_f32(px, py, pz) else {
                 continue;
             };
@@ -5987,19 +4586,13 @@ fn draw_missing_question_marks(
             }
 
             let u = hash_unit_f64(s.wrapping_add(0x2545f4914f6cdd1d)) as f32;
-            let app_mag = if let Some(r) = bx.range {
-                let dm_sun = 5.0 * d_sun.max(0.1).log10() - 5.0;
-                let m_lo_eff = r.abs_mag.0.max(r.g.0 - dm_sun);
-                let m_hi_eff = r.abs_mag.1.min(r.g.1 - dm_sun);
-                if m_hi_eff <= m_lo_eff + 0.01 {
-                    continue;
-                }
-                let sample_mg = m_lo_eff + (m_hi_eff - m_lo_eff) * u * u;
-                view.app_mag(sample_mg, px, py, pz)
-            } else {
-                let sample_mg = 8.2 + 2.2 * u * u - 5.0 * d_sun.log10() + 5.0;
-                view.app_mag(sample_mg, px, py, pz)
-            };
+            let dm_sun = 5.0 * d_sun.max(0.1).log10() - 5.0;
+            let (brightest, faintest) = (bx.abs_mag.0, bx.abs_mag.1.min(DR4_FAINTEST_G - dm_sun));
+            if faintest <= brightest + 0.01 {
+                continue;
+            }
+            let sample_mg = brightest + (faintest - brightest) * u * u;
+            let app_mag = view.app_mag(sample_mg, px, py, pz);
 
             let (font_px, alpha_u8) = if only_visible_parts {
                 let cutoff = if realistic { m_lim } else { settings.viz_mag_limit };
@@ -6008,7 +4601,7 @@ fn draw_missing_question_marks(
                     continue;
                 }
                 let vis_ramp = (excess / 1.8).clamp(0.0, 1.0);
-                let a = ((1.0 - (-0.55 * excess).exp()) * vis_ramp * bubble_fade * opacity_mult * 195.0)
+                let a = ((1.0 - (-0.55 * excess).exp()) * vis_ramp * opacity_mult * 195.0)
                     .round()
                     .clamp(0.0, 225.0) as u8;
                 let px_sz = (6.8 + 1.15 * excess * size_mult.sqrt()).clamp(6.8, 15.0);
@@ -6018,7 +4611,7 @@ fn draw_missing_question_marks(
                 if excess <= 0.0 {
                     continue;
                 }
-                let a = ((1.0 - (-0.42 * excess).exp()) * bubble_fade * opacity_mult * 215.0)
+                let a = ((1.0 - (-0.42 * excess).exp()) * opacity_mult * 215.0)
                     .round()
                     .clamp(0.0, 225.0) as u8;
                 let px_sz = (7.5 + 1.35 * excess).clamp(7.5, 16.0);
@@ -6032,7 +4625,6 @@ fn draw_missing_question_marks(
                 let lum = ((viz_lim + 0.5) - app_mag).clamp(0.2, 13.5);
                 let a = (((0.18 + 0.085 * lum) * brightness).clamp(0.08, 0.85)
                     * vis_fade
-                    * bubble_fade
                     * opacity_mult
                     * 255.0)
                     .round()
@@ -6079,7 +4671,6 @@ fn draw_missing_fog_of_war(
     let max_d = settings.max_dist_pc;
     let use_focus = settings.use_focus_cutoff;
     let focus_r2 = settings.focus_radius_pc * settings.focus_radius_pc;
-    let (r_eye, r_pivot, pivot_weight) = state.legacy_streaming_bubble_radii();
     let eye = view.eye;
     let focal = view.focal_px as f32;
     let rect = view.rect.expand(160.0);
@@ -6094,7 +4685,6 @@ fn draw_missing_fog_of_war(
             continue;
         }
         let ((x0, _), (y0, _), (z0, _)) = bx.bounds;
-        let (min_sun_d, max_sun_d) = bx.range.map_or((66.7_f32, 12_500.0_f32), |r| r.sun_dist);
 
         for k in 0..PUFFS_PER_CELL {
             let s = splitmix64(bx.seed ^ (k as u64).wrapping_mul(0x94d049bb133111eb));
@@ -6109,10 +4699,7 @@ fn draw_missing_fog_of_war(
             let pz = pz64 as f32;
 
             let d_sun = (px * px + py * py + pz * pz).sqrt();
-            if d_sun < min_sun_d
-                || d_sun > max_sun_d
-                || (settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d))
-            {
+            if settings.use_dist_cutoff && (d_sun < min_d || d_sun > max_d) {
                 continue;
             }
             if use_focus {
@@ -6124,22 +4711,6 @@ fn draw_missing_fog_of_war(
                 }
             }
 
-            let bubble_fade = if bx.range.is_some() {
-                1.0_f32
-            } else {
-                let pv = Vec3::new(px64, py64, pz64);
-                let w_eye = smoothstep_desc(r_eye, r_eye * 0.58, pv.sub(eye).norm());
-                let w_piv = if pivot_weight > 0.001 {
-                    pivot_weight * smoothstep_desc(r_pivot, r_pivot * 0.58, pv.sub(pivot).norm())
-                } else {
-                    0.0
-                };
-                w_eye.max(w_piv) as f32
-            };
-            if bubble_fade <= 0.005 {
-                continue;
-            }
-
             let Some((sx, sy, cz)) = view.project_f32(px, py, pz) else {
                 continue;
             };
@@ -6148,7 +4719,7 @@ fn draw_missing_fog_of_war(
             }
 
             let rad = ((0.65 * size as f32) * focal / cz.max(5.0)).clamp(10.0, 150.0);
-            let alpha = (bubble_fade * mag_fade * opacity_mult * 34.0)
+            let alpha = (mag_fade * opacity_mult * 34.0)
                 .round()
                 .clamp(0.0, 88.0) as u8;
             if alpha == 0 {
@@ -6473,7 +5044,7 @@ fn draw_3d_hud(
     stats: &Gaia3DFrameStats,
 ) {
     let mut lines = Vec::new();
-    let release = if state.cache_backend == CacheBackend3D::Dr4Store { "DR4" } else { "DR3" };
+    let release = if state.cache_backend == CacheBackend3D::Dr4 { "DR4" } else { "DR3" };
     let cutoff_str = if state.settings.use_focus_cutoff && state.settings.use_dist_cutoff {
         format!(
             "3D GAIA {release}  •  Slice {}–{}  •  Focus ≤ {}  •  {} stars",
@@ -6496,11 +5067,11 @@ fn draw_3d_hud(
             stats.stars_in_cutoff,
         )
     } else {
-        format!("3D GAIA {release}  •  Full Milky Way  •  {} stars", stats.stars_in_cutoff)
+        format!("3D GAIA {release}  •  No distance limit  •  {} stars", stats.stars_in_cutoff)
     };
     lines.push((cutoff_str, egui::Color32::from_rgb(135, 220, 255)));
 
-    if state.cache_backend == CacheBackend3D::Dr4Store {
+    if state.cache_backend == CacheBackend3D::Dr4 {
         let warn = egui::Color32::from_rgb(255, 206, 115);
         if let Some(stars) = &state.dr4.opening {
             let millions = stars.load(Ordering::Relaxed) / 1_000_000;
@@ -6510,9 +5081,11 @@ fn draw_3d_hud(
             lines.push((format!("Gaia DR4: {e}"), warn));
         }
     }
-    if !state.loading_keys.is_empty() {
+    // With DR4, only the 2D map needs the bright stars of DR3.
+    let is_dr4 = state.cache_backend == CacheBackend3D::Dr4;
+    if state.loading_keys.iter().any(|key| !(is_dr4 && key == "allsky")) {
         lines.push((
-            format!("Streaming {} Gaia DR3 catalog(s)...", state.loading_keys.len()),
+            "Loading the brightest stars...".to_string(),
             egui::Color32::from_rgb(255, 206, 115),
         ));
     }
@@ -6654,24 +5227,17 @@ mod tests {
     use crate::esa_tap::GaiaRow;
     use crate::gaia_box_jobs::store_boxes;
     use crate::gaia_boxes::{star_from_row, tier_and_shell};
-    use crate::gaia_hpx::{hpx_source_id_range, source_id_to_hpx_ipix};
-    use crate::gaia_hpx_columns::store_column;
-
-    /// Tier and shell of the chunk with this star in the cache of the `TieredMg` backend.
-    fn tier_and_old_shell(r: &GaiaRow) -> Option<(u8, u8)> {
-        let (tier, shell) = tier_and_shell(r)?;
-        // The shells from 67 pc on are the same.
-        (tier < NUM_TIERS && (3..17).contains(&shell)).then(|| (tier, shell - 3))
-    }
+    use crate::gaia_hpx::hpx_source_id_range;
+    use crate::wcs::vec_to_radec_deg;
 
     #[test]
     fn test_m7_galactic_coordinates_and_cutoff() {
         let landmarks = all_3d_landmarks();
         let m7 = landmarks.iter().find(|l| l.id == "m7").expect("M7 exists");
         let pos = m7.pos_pc();
-        // M7 sits at l ≈ 355.9°, b ≈ -4.5°, d ≈ 280 pc -> X ≈ +278, Y ≈ -20, Z ≈ -22 pc
-        assert!((pos.norm() - 280.0).abs() < 0.1);
-        assert!(pos.x > 270.0 && pos.x < 281.0, "M7 X should be ~278 pc, got {}", pos.x);
+        // M7 sits at l ≈ 355.9°, b ≈ -4.5°, d ≈ 276 pc -> X ≈ +275, Y ≈ -20, Z ≈ -22 pc
+        assert!((pos.norm() - m7.dist_pc).abs() < 0.1);
+        assert!(pos.x > 270.0 && pos.x < 281.0, "M7 X should be ~275 pc, got {}", pos.x);
         assert!(pos.y > -30.0 && pos.y < -10.0, "M7 Y should be ~-20 pc, got {}", pos.y);
         assert!(pos.z > -30.0 && pos.z < -15.0, "M7 Z should be ~-22 pc, got {}", pos.z);
 
@@ -6686,7 +5252,7 @@ mod tests {
         assert!(df - 280.0 > 280.0 - dn, "1/(ϖ-σ) far tail should be slightly wider than near tail");
 
         let mut cfg = Gaia3DSettings::default();
-        assert!(cfg.star_passes_cutoff(&bg_bulge, pos), "With use_dist_cutoff=false, full Milky Way passes");
+        assert!(cfg.star_passes_cutoff(&bg_bulge, pos), "With use_dist_cutoff=false, every star passes");
         cfg.use_dist_cutoff = true;
         cfg.min_dist_pc = 245.0;
         cfg.max_dist_pc = 315.0;
@@ -6700,6 +5266,20 @@ mod tests {
         cfg.focus_radius_pc = 35.0;
         assert!(cfg.star_passes_cutoff(&m7_star, pos));
         assert!(!cfg.star_passes_cutoff(&opposite_280pc, pos));
+    }
+
+    #[test]
+    fn test_named_stars_are_found_where_dr4_has_them() {
+        for (ra, dec, dist, g, name) in [
+            (269.4477, 4.7439, 1.8282, 8.23, "Barnard's Star"),
+            (37.9624, 89.2639, 108.809, 1.87, "Polaris"),
+        ] {
+            let star = Star3D::from_icrs(1, ra, dec, dist, 0.02, g, 1.0, LAYER_DR4);
+            assert_eq!(lookup_star_common_name(&star).map(|n| n.0), Some(name));
+            let landmarks = all_3d_landmarks();
+            let landmark = landmarks.iter().find(|l| l.name.starts_with(name)).unwrap();
+            assert!(landmark.pos_pc().sub(star.pos()).norm() < 1e-3 * dist);
+        }
     }
 
     #[test]
@@ -6822,64 +5402,6 @@ mod tests {
     }
 
     #[test]
-    fn test_spatial_cell_bounding_cone_encloses_entire_cube() {
-        // Test cells near 100 pc, M7 (~280 pc), M6 (~487 pc), and 1000 pc
-        let test_positions = [
-            Vec3::new(95.0, 25.0, -15.0),
-            Vec3::new(278.4, -20.2, -21.9), // M7
-            Vec3::new(480.0, -35.0, -10.0), // near M6
-            Vec3::new(0.0, 1000.0, 120.0),
-        ];
-        for p in test_positions {
-            let cell = CellKey::from_pos(p);
-            assert_eq!(CellKey::from_dataset_key(&cell.dataset_key()), Some(cell));
-            let q = cell
-                .tap_bounding_query()
-                .expect("Cell in [68, 1500] pc must yield valid TAP bounding query");
-            let cone_dir = radec_deg_to_vec(q.ra_deg, q.dec_deg);
-            let cos_rad = q.radius_deg.to_radians().cos();
-            let ((x0, x1), (y0, y1), (z0, z1)) = cell.bounds_pc();
-            // Sample 3x3x3 grid across entire cube (all 8 corners, 12 edges, 6 face centers, center)
-            for ix in 0..=2 {
-                for iy in 0..=2 {
-                    for iz in 0..=2 {
-                        let x = x0 + (x1 - x0) * (ix as f64 * 0.5);
-                        let y = y0 + (y1 - y0) * (iy as f64 * 0.5);
-                        let z = z0 + (z1 - z0) * (iz as f64 * 0.5);
-                        let v = Vec3::new(x, y, z);
-                        let d = v.norm();
-                        if d <= 66.7 {
-                            continue;
-                        }
-                        let icrs_u = galactic_to_icrs(v.normalize()).normalize();
-                        let dot = icrs_u.dot(cone_dir);
-                        assert!(
-                            dot >= cos_rad,
-                            "Cube point {:?} outside bounding cone (dot={} < cos={})",
-                            v,
-                            dot,
-                            cos_rad
-                        );
-                        let plx = 1000.0 / d;
-                        assert!(
-                            plx >= q.min_plx && plx <= q.max_plx,
-                            "Cube point {:?} plx={:.4} outside [{:.4}, {:.4}]",
-                            v,
-                            plx,
-                            q.min_plx,
-                            q.max_plx
-                        );
-                    }
-                }
-            }
-        }
-        // Cell right at Solar System origin must be skipped (covered by local_65pc)
-        assert!(CellKey::from_pos(Vec3::new(5.0, 5.0, 5.0))
-            .tap_bounding_query()
-            .is_none());
-    }
-
-    #[test]
     fn test_empty_cell_cache_and_source_id_dedup() {
         let tmp = std::env::temp_dir().join("roman_star_map_empty_cell_test.bin");
         save_stars_cache(&tmp, &[]).unwrap();
@@ -6891,15 +5413,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gaia3d_dedup_test_{}", std::process::id()));
         let cell_star =
             |id| Star3D::from_icrs(id, 268.463, -34.793, 280.0, 0.03, 10.5, 0.2, LAYER_CELL);
-        let cell = CellKey::from_pos(cell_star(900001).pos());
-        let cell_path = dir.join("gaia3d").join(cell.cache_rel_path());
-        save_stars_cache(&cell_path, &[cell_star(900001), cell_star(900002)]).unwrap();
+        let star = cell_star(900001);
+        // Its absolute magnitude is 3.3.
+        let box_key = BoxKey::at(3, star.pos().normalize(), 280.0).unwrap();
+        let stars = [cell_star(900001), cell_star(900002)];
+        save_stars_cache(&box_key.path(&dir.join("gaia3d")), &stars).unwrap();
 
         let mut st = Gaia3DState::new(&dir, None);
-        st.initialized = true;
         st.set_offline_mode(true);
-        st.set_cache_backend(CacheBackend3D::Legacy40pc);
-        st.datasets.insert("local".to_string(), vec![cell_star(900001)]);
+        st.set_cache_backend(CacheBackend3D::Dr3);
+        st.initialized = true;
+        st.datasets.insert("allsky".to_string(), vec![star]);
         st.rebuild_base_stars();
         st.camera.target = cell_star(900001).pos();
         st.camera.distance = 60.0;
@@ -6912,230 +5436,18 @@ mod tests {
     }
 
     #[test]
-    fn test_octree_batch_bounding_cone_partition_and_split() {
-        // 1. Verify 2x2x2 (80 pc) around M7 (~280 pc) and 4x4x4 (160 pc) around M6 (~487 pc)
-        let m7_cell = CellKey::from_pos(Vec3::new(278.4, -20.2, -21.9));
-        let b2 = BatchKey::enclosing(m7_cell, 2);
-        assert!(b2.contains_cell(m7_cell));
-        assert_eq!(b2.child_cells().len(), 8);
-
-        let m6_cell = CellKey::from_pos(Vec3::new(480.0, -35.0, -10.0));
-        let b4 = BatchKey::enclosing(m6_cell, 4);
-        assert!(b4.contains_cell(m6_cell));
-        assert_eq!(b4.child_cells().len(), 64);
-        assert!(b4.overlaps(BatchKey::enclosing(m6_cell, 2)));
-
-        for batch in [b2, b4] {
-            let q = batch
-                .tap_bounding_query()
-                .expect("Outer octree super-block must yield a valid bounding TAP query");
-            let cone_dir = radec_deg_to_vec(q.ra_deg, q.dec_deg);
-            let cos_rad = q.radius_deg.to_radians().cos();
-            let ((x0, x1), (y0, y1), (z0, z1)) = batch.bounds_pc();
-            for ix in 0..=2 {
-                for iy in 0..=2 {
-                    for iz in 0..=2 {
-                        let v = Vec3::new(
-                            x0 + (x1 - x0) * (ix as f64 * 0.5),
-                            y0 + (y1 - y0) * (iy as f64 * 0.5),
-                            z0 + (z1 - z0) * (iz as f64 * 0.5),
-                        );
-                        let d = v.norm();
-                        let icrs_u = galactic_to_icrs(v.normalize()).normalize();
-                        assert!(
-                            icrs_u.dot(cone_dir) >= cos_rad,
-                            "Batch {:?} point {:?} fell outside bounding cone",
-                            batch,
-                            v
-                        );
-                        let plx = 1000.0 / d;
-                        assert!(
-                            plx >= q.min_plx && plx <= q.max_plx,
-                            "Batch {:?} plx={:.4} outside [{:.4}, {:.4}]",
-                            batch,
-                            plx,
-                            q.min_plx,
-                            q.max_plx
-                        );
-                    }
-                }
-            }
-        }
-
-        // 2. Partitioning puts every interior star in its unique child leaf and drops outside-box stars
-        let mut fake_stars = Vec::new();
-        for (idx, child) in b2.child_cells().into_iter().enumerate() {
-            let c = child.center_pc();
-            let d = c.norm();
-            let (ra, dec) = vec_to_radec_deg(galactic_to_icrs(c.normalize()));
-            fake_stars.push(Star3D::from_icrs(
-                1000 + idx as u64,
-                ra,
-                dec,
-                d,
-                0.02,
-                11.0,
-                0.7,
-                LAYER_CELL,
-            ));
-        }
-        // Add an outside-box star that fell inside the bounding cone
-        let outside = Star3D::from_icrs(9999, 10.0, 20.0, 900.0, 0.05, 12.0, 0.8, LAYER_CELL);
-        fake_stars.push(outside);
-        let partitioned = b2.partition_stars(fake_stars);
-        assert_eq!(partitioned.len(), 8);
-        let kept_total: usize = partitioned.iter().map(|(_, v)| v.len()).sum();
-        assert_eq!(kept_total, 8, "Each of the 8 child leaves should receive its exact 1 star; outside star discarded");
-
-        // 3. Verify 8x8x8 (512 cells) at d ~ 700 pc + truncation fallback 8 -> 4 -> 2 -> 1
-        let far_cell = CellKey::from_pos(Vec3::new(720.0, 120.0, -40.0));
-        let b8 = BatchKey::enclosing(far_cell, 8);
-        assert_eq!(b8.leaf_count(), 512);
-        let q8 = b8
-            .tap_bounding_query()
-            .expect("8x8x8 super-block at ~730 pc must produce valid bounding query");
-        let cone8 = radec_deg_to_vec(q8.ra_deg, q8.dec_deg);
-        let cos8 = q8.radius_deg.to_radians().cos();
-        let ((x0, x1), (y0, y1), (z0, z1)) = b8.bounds_pc();
-        for &x in &[x0, x1] {
-            for &y in &[y0, y1] {
-                for &z in &[z0, z1] {
-                    let v = Vec3::new(x, y, z);
-                    let u = galactic_to_icrs(v.normalize()).normalize();
-                    assert!(u.dot(cone8) >= cos8);
-                    let plx = 1000.0 / v.norm();
-                    assert!(plx >= q8.min_plx && plx <= q8.max_plx);
-                }
-            }
-        }
-
-        // 4. Verify <220 pc all-sky spherical parallax shell & Shell 2 geometry invariants (legacy)
-        let inner_cells = BatchKey::inner_shell_cells();
-        assert!(
-            inner_cells.len() > 250 && inner_cells.len() < 550,
-            "Inner 67–220 pc shell should cover ~300–450 leaf cubes, got {}",
-            inner_cells.len()
-        );
-        let near_cell = CellKey::from_pos(Vec3::new(115.0, 20.0, -10.0));
-        assert!(BatchKey::cell_fits_inner_shell(near_cell));
-
-        // 5. Exhaustive mathematical proof for Shell 2 (220 < d_far <= 295 pc):
-        //    - Strictly disjoint from Shell 1 (zero duplicate cubes)
-        //    - Every single corner of EVERY cube in Shell 2 lies strictly inside [MID_SHELL_MIN_PLX, MID_SHELL_MAX_PLX]
-        //      and every M_G <= 6.5 star at every corner has G < MID_SHELL_MAX_G!
-        let inner_set: HashSet<CellKey> = inner_cells.into_iter().collect();
-        let mid_cells = BatchKey::mid_shell_cells();
-        assert!(
-            mid_cells.len() > 500 && mid_cells.len() < 1200,
-            "Mid 220–295 pc shell should cover ~600–900 leaf cubes, got {}",
-            mid_cells.len()
-        );
-        for c in &mid_cells {
-            assert!(
-                !inner_set.contains(c),
-                "Shell 2 cube {:?} must be strictly disjoint from Shell 1!",
-                c
-            );
-            let ((x0, x1), (y0, y1), (z0, z1)) = c.bounds_pc();
-            for &x in &[x0, x1] {
-                for &y in &[y0, y1] {
-                    for &z in &[z0, z1] {
-                        let d = Vec3::new(x, y, z).norm();
-                        let plx = 1000.0 / d;
-                        assert!(
-                            plx >= MID_SHELL_MIN_PLX && plx <= MID_SHELL_MAX_PLX,
-                            "Shell 2 cube {:?} corner ({},{},{}) d={:.2}pc plx={:.4} outside [{:.4}, {:.4}]!",
-                            c, x, y, z, d, plx, MID_SHELL_MIN_PLX, MID_SHELL_MAX_PLX
-                        );
-                        let g_at_mg65 = (6.5 + 5.0 * d.log10() - 5.0) as f32;
-                        assert!(
-                            g_at_mg65 < MID_SHELL_MAX_G,
-                            "Shell 2 cube {:?} corner G(M_G=6.5)={:.3} >= {:.2}!",
-                            c, g_at_mg65, MID_SHELL_MAX_G
-                        );
-                    }
-                }
-            }
-        }
-        let m7_home = CellKey::from_pos(Vec3::new(260.0, -10.0, -10.0));
-        assert!(BatchKey::cell_fits_mid_shell(m7_home));
-    }
-
-    #[test]
-    fn test_offline_mode_tracks_unloaded_blocks_without_network_fetches() {
-        assert_eq!(
-            CellKey::from_cache_filename("c40_-10_7_1.bin"),
-            Some(CellKey {
-                ix: -10,
-                iy: 7,
-                iz: 1
-            })
-        );
-        assert_eq!(CellKey::from_cache_filename("other.bin"), None);
-
-        let mut st = Gaia3DState::new(Path::new("__nonexistent_offline_test__"), None);
-        st.set_offline_mode(true);
-        st.initialized = true;
-        st.set_cache_backend(CacheBackend3D::TieredMg);
-        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
-
-        // 1. Flying near M7 (~280 pc) while offline: must flag unloaded tiered cubes & launch ZERO jobs
-        st.camera.target = Vec3::new(278.4, -20.2, -21.9);
-        st.camera.distance = 65.0;
-        st.update_visible_cell_streaming(rect, 1.0);
-        st.update_visible_cell_streaming(rect, 2.0);
-        assert!(
-            !st.unloaded_visible_cells.is_empty(),
-            "Unloaded tiered M_G cubes around M7 must be flagged while offline"
-        );
-        assert!(
-            st.hpx_jobs_in_flight.is_empty(),
-            "Offline mode must never launch network TAP jobs"
-        );
-        // Should include nearby fine dwarf tiers (T4/T5) AND coarser giant tiers (T1/T2)
-        assert!(st.unloaded_visible_cells.iter().any(|(c, _)| c.tier >= 4));
-        assert!(st.unloaded_visible_cells.iter().any(|(c, _)| c.tier <= 2));
-
-        // 2. View from Earth at 0.0 EV (naked eye): allsky G < 8.2 already covers every visible star -> ZERO '?' blocks!
-        st.apply_preset_view_from_earth(2.0);
-        st.animation = None;
-        st.camera.target = Vec3::new(0.0, 0.0, 0.0);
-        st.camera.distance = 0.02;
-        st.update_visible_cell_streaming(rect, 3.0);
-        assert!(
-            st.unloaded_visible_cells.is_empty(),
-            "View from Earth at 0.0 EV needs no unloaded tiered cubes (allsky G<8.2 covers m_lim=6.5)"
-        );
-
-        // 3. Zoomed out 3,000 pc above the Galactic plane at m_lim=11.0:
-        //    must flag Tier 0 (640 pc) supergiant cubes and ZERO Tier 5 (20 pc) dwarf cubes!
-        st.settings.realistic_photometry = false;
-        st.settings.viz_mag_limit = 11.0;
-        st.camera.target = Vec3::new(0.0, 0.0, 0.0);
-        st.camera.distance = 3000.0;
-        st.camera.pitch = 1.2;
-        st.update_visible_cell_streaming(rect, 4.0);
-        assert!(
-            st.unloaded_visible_cells.iter().any(|(c, _)| c.tier == 0),
-            "Wide 3,000 pc view must surface Tier 0 (640 pc) bright supergiant cubes"
-        );
-        assert!(
-            !st.unloaded_visible_cells.iter().any(|(c, _)| c.tier == 5),
-            "Wide 3,000 pc view must NOT request Tier 5 (20 pc) faint dwarf cubes!"
-        );
-    }
-
-    #[test]
     fn test_direct_hpx_offline_and_split_traversal() {
-        assert_eq!(
-            CacheBackend3D::from_cli_name("hpx"),
-            Some(CacheBackend3D::DirectHpx)
-        );
-        assert_eq!(CacheBackend3D::DirectHpx.cli_name(), "hpx");
+        for name in ["dr3", "hpx", "tiered", "legacy"] {
+            assert_eq!(CacheBackend3D::from_cli_name(name), Some(CacheBackend3D::Dr3));
+        }
+        for backend in [CacheBackend3D::Dr3, CacheBackend3D::Dr4] {
+            assert_eq!(CacheBackend3D::from_cli_name(backend.cli_name()), Some(backend));
+        }
 
         let mut st = Gaia3DState::new(Path::new("__nonexistent_direct_hpx_test__"), None);
+        assert_eq!(st.cache_backend, CacheBackend3D::Dr4, "DR4 is the default");
+        st.set_cache_backend(CacheBackend3D::Dr3);
         st.initialized = true;
-        assert_eq!(st.cache_backend, CacheBackend3D::DirectHpx, "Direct HPX is the default");
         st.set_offline_mode(true);
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
 
@@ -7145,7 +5457,7 @@ mod tests {
         st.update_visible_cell_streaming(rect, 1.0);
         assert!(
             !st.direct_hpx_unloaded_visible.is_empty(),
-            "DirectHpx near M7 must flag unloaded curved HEALPix bricks"
+            "DR3 near M7 must flag unloaded curved HEALPix bricks"
         );
         assert!(st.hpx_jobs_in_flight.is_empty());
         assert!(st.direct_hpx_unloaded_visible.iter().any(|(key, _)| key.tier >= 4));
@@ -7164,13 +5476,14 @@ mod tests {
 
         // 2. View from Earth at 0.0 EV (naked eye): ZERO unloaded bricks!
         st.apply_preset_view_from_earth(2.0);
+        st.settings.exposure_ev = 0.0;
         st.animation = None;
         st.camera.target = Vec3::new(0.0, 0.0, 0.0);
         st.camera.distance = 0.02;
         st.update_visible_cell_streaming(rect, 3.0);
         assert!(
             st.direct_hpx_unloaded_visible.is_empty(),
-            "DirectHpx from Earth at 0.0 EV needs zero bricks (allsky G<8.2 covers m_lim=6.5)"
+            "DR3 from Earth at 0.0 EV needs zero bricks (allsky G<8.2 covers m_lim=6.5)"
         );
 
         // 3. Zoomed out 3,000 pc above the Galactic plane at m_lim=11.0:
@@ -7183,7 +5496,7 @@ mod tests {
         st.update_visible_cell_streaming(rect, 4.0);
         assert!(
             st.direct_hpx_unloaded_visible.iter().any(|(key, _)| key.tier == 0),
-            "Wide 3,000 pc DirectHpx view must surface Tier 0 bricks"
+            "Wide 3,000 pc DR3 view must surface Tier 0 bricks"
         );
         // Dwarfs only right around the camera, however far that is from the Sun.
         let eye = st.camera.build_view(rect).eye;
@@ -7194,18 +5507,18 @@ mod tests {
     }
 
     #[test]
-    fn test_direct_hpx_vs_tiered_star_equivalence_m7() {
-        check_backend_equivalence("M7 close-up", Vec3::new(278.4, -20.2, -21.9), 65.0, -0.8, 0.25, 11.0);
+    fn test_dr3_view_draws_exactly_the_visible_stars_m7() {
+        check_drawn_stars("M7 close-up", Vec3::new(278.4, -20.2, -21.9), 65.0, -0.8, 0.25, 11.0);
     }
 
     #[test]
-    fn test_direct_hpx_vs_tiered_star_equivalence_m6() {
-        check_backend_equivalence("M6 mid-range", Vec3::new(480.0, -35.0, -10.0), 140.0, -0.4, 0.35, 11.5);
+    fn test_dr3_view_draws_exactly_the_visible_stars_m6() {
+        check_drawn_stars("M6 mid-range", Vec3::new(480.0, -35.0, -10.0), 140.0, -0.4, 0.35, 11.5);
     }
 
     #[test]
-    fn test_direct_hpx_vs_tiered_star_equivalence_solar_wide() {
-        check_backend_equivalence("Solar wide", Vec3::new(0.0, 0.0, 0.0), 260.0, -0.2, 0.30, 10.5);
+    fn test_dr3_view_draws_exactly_the_visible_stars_solar_wide() {
+        check_drawn_stars("Solar wide", Vec3::new(0.0, 0.0, 0.0), 260.0, -0.2, 0.30, 10.5);
     }
 
     /// Rows of a made-up archive: 750 stars around M7, M6, Lagoon & the Sun.
@@ -7249,62 +5562,22 @@ mod tests {
             let inside = |r: &&GaiaRow| (first..=last).contains(&r.source_id);
             archive.iter().filter(inside).copied().collect()
         };
-        let jobs: Vec<FetchJob> = if st.cache_backend == CacheBackend3D::DirectHpx {
-            let missing: Vec<BoxKey> = st.direct_hpx_unloaded_visible.iter().map(|m| m.0).collect();
-            plan_box_jobs(&missing).into_iter().map(FetchJob::Boxes).collect()
-        } else {
-            let (mut found, mut gaps) = (Vec::new(), Vec::new());
-            for &(cell, _) in &st.unloaded_visible_cells {
-                for key in covering_hpx_tiered_chunks_for_cell(cell) {
-                    st.hpx_index.resolve(key, &mut found, &mut gaps);
-                }
-            }
-            plan_column_jobs(&gaps, |_| false).into_iter().map(FetchJob::Column).collect()
-        };
+        let missing: Vec<BoxKey> = st.direct_hpx_unloaded_visible.iter().map(|m| m.0).collect();
+        let jobs = plan_box_jobs(&missing);
         use rayon::prelude::*;
         let (cache_dir, tx) = (st.cache_dir.clone(), st.hpx_tx.clone());
         jobs.par_iter().for_each(|&job| {
-            let outcome = match job {
-                FetchJob::Boxes(job) => {
-                    let result = store_boxes(&cache_dir, job, &|job: BoxJob, _: &mut usize| {
-                        Ok(Some(match job.patch {
-                            Patch::AllSky => archive.to_vec(),
-                            Patch::Pixel(order, ipix) => within(order, ipix),
-                        }))
-                    });
-                    assert_eq!(result.error, None);
-                    FetchOutcome::Boxes(result)
-                }
-                FetchJob::Column(job) => {
-                    let result = store_column(&cache_dir, job, &|q: HpxColumnJob, _: &mut usize| {
-                        Ok(Some(within(q.order, q.ipix)))
-                    });
-                    assert_eq!(result.error, None);
-                    FetchOutcome::Column(result)
-                }
-            };
-            tx.send((job, outcome)).unwrap();
+            let result = store_boxes(&cache_dir, job, &|job: BoxJob, _: &mut usize| {
+                Ok(Some(match job.patch {
+                    Patch::AllSky => archive.to_vec(),
+                    Patch::Pixel(order, ipix) => within(order, ipix),
+                }))
+            });
+            assert_eq!(result.error, None);
+            tx.send((job, result)).unwrap();
         });
         st.poll_background(1.0);
         jobs.len()
-    }
-
-    /// Write chunks of the archive as earlier versions of the app may have cached them.
-    fn write_old_files(st: &mut Gaia3DState, archive: &[GaiaRow], keys: Vec<HpxTieredKey>) {
-        use rayon::prelude::*;
-        keys.par_iter().for_each(|key| {
-            let stars: Vec<Star3D> = archive
-                .iter()
-                .filter(|r| tier_and_old_shell(r) == Some((key.tier, key.shell)))
-                .filter(|r| source_id_to_hpx_ipix(r.source_id, key.order) == key.ipix)
-                .map(star_from_row)
-                .collect();
-            save_stars_cache(&key.bin_path(&st.cache_dir), &stars).unwrap();
-        });
-        for key in keys {
-            st.hpx_index.insert(key);
-        }
-        st.stream_epoch += 1;
     }
 
     fn empty_state(name: &str, backend: CacheBackend3D) -> Gaia3DState {
@@ -7350,7 +5623,7 @@ mod tests {
         let archive = made_up_archive(20.0);
         let all: Vec<Star3D> = archive.iter().map(star_from_row).collect();
         let name = format!("filling {:.0}", target.norm());
-        let mut st = empty_state(&name, CacheBackend3D::DirectHpx);
+        let mut st = empty_state(&name, CacheBackend3D::Dr3);
         st.camera.target = target;
         st.camera.distance = distance;
         st.settings.viz_mag_limit = mag_limit;
@@ -7429,7 +5702,7 @@ mod tests {
 
     /// Compare what several views show with all stars of a source.
     fn check_dr4_views(name: &str, make_source: impl FnOnce(&Path) -> (Vec<Star3D>, Dr4Source)) {
-        let mut st = empty_state(name, CacheBackend3D::DirectHpx);
+        let mut st = empty_state(name, CacheBackend3D::Dr3);
         let (all, source) = make_source(&st.cache_dir);
         st.dr4.source = source;
         st.set_offline_mode(false);
@@ -7440,7 +5713,7 @@ mod tests {
         // The bright DR3 stars must not be drawn on top.
         let dr3 = Star3D { catalog_id: 3, layer: LAYER_ALLSKY, ..all[0] };
         st.datasets.insert("allsky".to_string(), vec![dr3]);
-        st.set_cache_backend(CacheBackend3D::Dr4Store);
+        st.set_cache_backend(CacheBackend3D::Dr4);
         st.wait_for_dr4();
         let mut clock = 0.0;
         while st.dr4.open.is_none() && clock < 100.0 {
@@ -7488,7 +5761,7 @@ mod tests {
 
     #[test]
     fn test_dr4_marks_what_is_not_downloaded_and_pauses() {
-        let mut st = empty_state("dr4 marks", CacheBackend3D::DirectHpx);
+        let mut st = empty_state("dr4 marks", CacheBackend3D::Dr3);
         let files = st.cache_dir.join("packed");
         crate::dr4_packed::write_test_files(&files);
         crate::dr4_packed::write_octree(&files, &st.cache_dir.join("made")).unwrap();
@@ -7497,7 +5770,7 @@ mod tests {
         st.dr4.source = Dr4Source::Server(server.url.clone());
         st.camera.distance = 300.0;
         assert!(st.offline_mode);
-        st.set_cache_backend(CacheBackend3D::Dr4Store);
+        st.set_cache_backend(CacheBackend3D::Dr4);
         st.wait_for_dr4();
         st.update_visible_cell_streaming(rect, 1.0);
         assert!(st.dr4.problem().unwrap().contains("paused") && st.dr4.opening.is_none());
@@ -7538,30 +5811,17 @@ mod tests {
 
     #[test]
     fn test_missing_dr4_store_is_reported_and_not_created() {
-        let mut st = empty_state("no dr4", CacheBackend3D::DirectHpx);
+        let mut st = empty_state("no dr4", CacheBackend3D::Dr3);
         let store = st.cache_dir.join("stars.db");
         st.dr4.source = Dr4Source::Sqlite(store.clone());
-        st.set_cache_backend(CacheBackend3D::Dr4Store);
+        st.set_cache_backend(CacheBackend3D::Dr4);
         st.wait_for_dr4();
         assert!(st.dr4.error.as_ref().unwrap().contains("does not exist"));
         st.update_visible_cell_streaming(test_viewport(), 1.0);
         assert!(!store.exists() && st.active_queue_len() == 0);
     }
 
-    #[test]
-    fn test_only_the_older_backends_use_the_local_catalog() {
-        let mut st = empty_state("local catalog", CacheBackend3D::DirectHpx);
-        let star = Star3D::from_icrs(77, 10.0, 20.0, 50.0, 0.05, 9.0, 0.5, LAYER_LOCAL);
-        st.datasets.insert("local".to_string(), vec![star]);
-        st.rebuild_base_stars();
-        assert_eq!(st.stars.stars.len(), 0);
-        st.set_cache_backend(CacheBackend3D::TieredMg);
-        assert_eq!(st.stars.stars.len(), 1);
-        st.set_cache_backend(CacheBackend3D::DirectHpx);
-        assert_eq!(st.stars.stars.len(), 0);
-    }
-
-    fn check_backend_equivalence(
+    fn check_drawn_stars(
         label: &str,
         target: Vec3,
         dist: f64,
@@ -7569,78 +5829,45 @@ mod tests {
         pitch: f64,
         m_lim: f32,
     ) {
-        // All of them pass the `TieredMg` backend's limit.
         let archive = made_up_archive(15.15);
-        let pool: Vec<Star3D> = archive
-            .iter()
-            .filter(|r| tier_and_old_shell(r).is_some())
-            .map(star_from_row)
-            .collect();
+        let all: Vec<Star3D> = archive.iter().map(star_from_row).collect();
         let rect = test_viewport();
-        {
-            let load_view = |backend: CacheBackend3D| -> Gaia3DState {
-                let mut st = empty_state(label, backend);
-                st.camera.target = target;
-                st.camera.distance = dist;
-                st.camera.yaw = yaw;
-                st.camera.pitch = pitch;
-                st.settings.viz_mag_limit = m_lim;
-                // Part of the sky is already cached one order finer, as by earlier app versions.
-                let finer = (0..6u8).flat_map(|tier| {
-                    (4..=5u8).flat_map(move |shell| {
-                        (0..192u64)
-                            .filter(|ipix| ipix / 16 % 2 == 0)
-                            .map(move |ipix| HpxTieredKey { tier, shell, order: 2, ipix })
-                    })
+        let mut st = empty_state(label, CacheBackend3D::Dr3);
+        st.camera.target = target;
+        st.camera.distance = dist;
+        st.camera.yaw = yaw;
+        st.camera.pitch = pitch;
+        st.settings.viz_mag_limit = m_lim;
+        st.update_visible_cell_streaming(rect, 1.0);
+        download_missing(&mut st, &archive);
+        load_everything_on_disk(&mut st, rect);
+        assert_eq!(st.active_unloaded_count(), 0, "'{}': all data was provided", label);
+        let _ = fs::remove_dir_all(&st.cache_dir);
+
+        let view = st.camera.build_view(rect);
+        // Lists, not sets: a star loaded twice must not go unnoticed.
+        let expected = ids_on_screen(&view, m_lim, all.iter());
+        assert!(!expected.is_empty(), "Pose '{}' should have visible stars", label);
+        assert_eq!(ids_on_screen(&view, m_lim, st.loaded_stars()), expected, "'{}'", label);
+
+        // Culling whole bricks and faint brick tails must not lose a single drawn star.
+        for realistic in [false, true] {
+            st.settings.realistic_photometry = realistic;
+            st.settings.exposure_ev = 3.0;
+            for jitter_scale in [0.0, 1.0, 20.0] {
+                st.settings.transverse_jitter_experiment = jitter_scale > 0.0;
+                st.settings.transverse_jitter_scale = jitter_scale;
+                let ctx = egui::Context::default();
+                let mut drawn = 0;
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    let painter = ctx.layer_painter(egui::LayerId::background());
+                    drawn = render_gaia_3d_viewport(ctx, &painter, rect, &mut st, None).stars_drawn;
                 });
-                if backend == CacheBackend3D::TieredMg {
-                    write_old_files(&mut st, &archive, finer.collect());
-                }
-                st.update_visible_cell_streaming(rect, 1.0);
-                download_missing(&mut st, &archive);
-                load_everything_on_disk(&mut st, rect);
-                assert_eq!(st.active_unloaded_count(), 0, "'{}': all data was provided", label);
-                let _ = fs::remove_dir_all(&st.cache_dir);
-                st
-            };
-            let mut st_hpx = load_view(CacheBackend3D::DirectHpx);
-            let mut st_cart = load_view(CacheBackend3D::TieredMg);
-
-            // Compare the EXACT set of stars inside the camera frustum with app_mag <= m_lim!
-            let view = st_hpx.camera.build_view(rect);
-            // Lists, not sets: a star loaded twice must not go unnoticed.
-            let expected = ids_on_screen(&view, m_lim, pool.iter());
-            assert!(!expected.is_empty(), "Pose '{}' should have visible stars", label);
-            for st in [&st_hpx, &st_cart] {
-                // The cubes have no stars fainter than the old tiers or nearer than 67 pc.
-                let old_tiers =
-                    st.loaded_stars().filter(|s| pool.iter().any(|p| p.catalog_id == s.catalog_id));
-                let ids = ids_on_screen(&view, m_lim, old_tiers);
-                assert_eq!(ids, expected, "'{}': {}", label, st.cache_backend.cli_name());
+                let all = count_without_culling(&st, &st.camera.build_view(rect));
+                assert!(drawn > 0);
+                assert_eq!(drawn, all, "'{label}' {realistic} {jitter_scale}");
             }
-
-            // Culling whole bricks and faint brick tails must not lose a single drawn star.
-            for realistic in [false, true] {
-                for st in [&mut st_hpx, &mut st_cart] {
-                    st.settings.realistic_photometry = realistic;
-                    st.settings.exposure_ev = 3.0;
-                    for jitter_scale in [0.0, 1.0, 20.0] {
-                        st.settings.transverse_jitter_experiment = jitter_scale > 0.0;
-                        st.settings.transverse_jitter_scale = jitter_scale;
-                        let ctx = egui::Context::default();
-                        let mut drawn = 0;
-                        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                            let painter = ctx.layer_painter(egui::LayerId::background());
-                            drawn =
-                                render_gaia_3d_viewport(ctx, &painter, rect, st, None).stars_drawn;
-                        });
-                        let all = count_without_culling(st, &st.camera.build_view(rect));
-                        assert!(drawn > 0);
-                        assert_eq!(drawn, all, "'{label}' {realistic} {jitter_scale}");
-                    }
-                    st.settings.transverse_jitter_experiment = false;
-                }
-            }
+            st.settings.transverse_jitter_experiment = false;
         }
     }
 
