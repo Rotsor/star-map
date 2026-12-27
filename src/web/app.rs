@@ -1,0 +1,396 @@
+//! The window of the page: the map, and the same panel and status bar as in the desktop app.
+
+use super::gpu::{self, StarGpu};
+use super::state::Gaia3DState;
+use super::view::palette;
+use crate::gaia3d::{Camera3D, Camera3DAnimation};
+use crate::gaia3d_ui::{self, layer_card, row_from_right};
+use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+use egui::{Color32, RichText};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use wasm_bindgen::prelude::*;
+
+/// The panel starts closed on screens narrower than this, in points.
+const NARROW: f32 = 760.0;
+/// How long a view has to stay the same before the address of the page follows.
+const SETTLE_S: f64 = 0.5;
+const WARN: Color32 = Color32::from_rgb(255, 196, 102);
+const BAD: Color32 = Color32::from_rgb(255, 145, 125);
+const DIM: Color32 = Color32::from_rgb(155, 175, 200);
+
+pub fn main() {
+    console_error_panic_hook::set_once();
+    // Web workers run this too, but only need the functions in `worker.rs`.
+    let Some(window) = web_sys::window() else { return };
+    let document = window.document().expect("a page");
+    let message = document.get_element_by_id("message");
+    let canvas = document.get_element_by_id("map").and_then(|c| c.dyn_into().ok());
+    let canvas: web_sys::HtmlCanvasElement = canvas.expect("a canvas with the id 'map'");
+    let setup = WgpuSetupCreateNew {
+        instance_descriptor: wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::BROWSER_WEBGPU,
+            ..Default::default()
+        },
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        device_descriptor: Arc::new(gpu::device_descriptor),
+        ..Default::default()
+    };
+    let options = eframe::WebOptions {
+        wgpu_options: WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() },
+        ..Default::default()
+    };
+    wasm_bindgen_futures::spawn_local(async move {
+        let create: eframe::AppCreator<'static> = Box::new(|cc| Ok(Box::new(App::new(cc)?)));
+        let result = eframe::WebRunner::new().start(canvas, options, create).await;
+        let Some(message) = message else { return };
+        match result {
+            Ok(()) => message.remove(),
+            Err(e) => message.set_text_content(Some(&format!(
+                "The star map could not start WebGPU on this device. {}",
+                super::loader::error_text(&e)
+            ))),
+        }
+    });
+}
+
+struct App {
+    gaia3d: Gaia3DState,
+    sidebar_open: bool,
+    toast: Option<(String, f64)>,
+    pasted: String,
+    viewport: egui::Vec2,
+    link: Link,
+    /// Whether to tell scripts on the page how the map is doing, with `?stats` in the address.
+    stats: bool,
+}
+
+/// The view in the page's address, so that a link, a bookmark or a reload leads back to it.
+struct Link {
+    /// What the address says.
+    written: String,
+    /// The current view, and since when.
+    current: (String, f64),
+    /// The user has changed the address.
+    changed: Rc<Cell<bool>>,
+}
+
+fn location() -> Option<web_sys::Location> {
+    Some(web_sys::window()?.location())
+}
+
+fn read_fragment() -> String {
+    let hash = location().and_then(|l| l.hash().ok()).unwrap_or_default();
+    hash.trim_start_matches('#').to_owned()
+}
+
+/// Change the address without adding to the browser's history.
+fn write_fragment(fragment: &str) {
+    if let Some(history) = web_sys::window().and_then(|w| w.history().ok()) {
+        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&format!("#{fragment}")));
+    }
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
+        let ctx = &cc.egui_ctx;
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(11, 14, 23);
+        visuals.window_fill = Color32::from_rgb(13, 17, 28);
+        visuals.extreme_bg_color = Color32::from_rgb(6, 8, 14);
+        visuals.faint_bg_color = Color32::from_rgb(18, 23, 36);
+        ctx.set_theme(egui::Theme::Dark);
+        ctx.set_visuals_of(egui::Theme::Dark, visuals.clone());
+        ctx.set_visuals_of(egui::Theme::Light, visuals);
+
+        let render_state = cc.wgpu_render_state.as_ref().ok_or("There is no WebGPU")?;
+        let gpu = StarGpu::new(render_state, ctx.clone(), u32::MAX, &palette());
+        let mut gaia3d = Gaia3DState::new(ctx.clone(), gpu);
+        gaia3d.start_on_earth();
+
+        let changed = Rc::new(Cell::new(true));
+        let (flag, repaint) = (changed.clone(), ctx.clone());
+        let listener = Closure::<dyn FnMut()>::new(move || {
+            flag.set(true);
+            repaint.request_repaint();
+        });
+        if let Some(window) = web_sys::window() {
+            let listener = listener.as_ref().unchecked_ref();
+            let _ = window.add_event_listener_with_callback("hashchange", listener);
+        }
+        // It lives as long as the page.
+        listener.forget();
+        let search = location().and_then(|l| l.search().ok()).unwrap_or_default();
+        // egui does not know the size of the window before the first frame.
+        let width = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|w| w.as_f64());
+        Ok(Self {
+            gaia3d,
+            sidebar_open: width.is_none_or(|w| w as f32 >= NARROW),
+            toast: None,
+            pasted: String::new(),
+            viewport: egui::Vec2::ZERO,
+            link: Link { written: String::new(), current: (String::new(), 0.0), changed },
+            stats: search.contains("stats"),
+        })
+    }
+
+    fn toast(&mut self, text: &str, now: f64) {
+        self.toast = Some((text.to_string(), now + 2.5));
+    }
+
+    fn view_text(&self) -> String {
+        gaia3d_ui::format_view(&self.gaia3d, self.gaia3d.offline_mode, self.viewport, 1.0)
+    }
+
+    /// The current view for the address of the page.
+    fn fragment(&self) -> String {
+        let text = self.view_text();
+        // What belongs to this window rather than to the view.
+        let own = ["mode=", "cache=", "offline=", "size=", "dpi="];
+        let shared = text.split_whitespace().filter(|t| !own.iter().any(|o| t.starts_with(o)));
+        shared.collect::<Vec<_>>().join("&")
+    }
+
+    /// Go to a view from a link or from the desktop app.
+    fn apply(&mut self, text: &str) -> bool {
+        let view = text.rsplit('#').next().unwrap_or_default().replace('&', " ");
+        if !gaia3d_ui::is_3d_view_config(&view) {
+            return false;
+        }
+        let (applied, _) = gaia3d_ui::apply_view(&mut self.gaia3d, &view);
+        applied
+    }
+
+    fn follow_address(&mut self) {
+        if self.link.changed.take() {
+            let fragment = read_fragment();
+            if fragment != self.link.written {
+                self.apply(&fragment);
+                self.link.written = fragment;
+            }
+        }
+    }
+
+    fn update_address(&mut self, ctx: &egui::Context, now: f64) {
+        let fragment = self.fragment();
+        if self.link.current.0 != fragment {
+            // Without a view in the address, the page starts with the default one.
+            let is_first = self.link.current.0.is_empty() && self.link.written.is_empty();
+            if is_first {
+                self.link.written = fragment.clone();
+            }
+            self.link.current = (fragment, now);
+        }
+        if self.link.current.0 != self.link.written {
+            let rest = SETTLE_S - (now - self.link.current.1);
+            if rest > 0.0 {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(rest + 0.01));
+            } else {
+                self.link.written = self.link.current.0.clone();
+                write_fragment(&self.link.written);
+            }
+        }
+    }
+
+    fn copy_view(&mut self, ctx: &egui::Context, now: f64) {
+        let fragment = self.fragment();
+        write_fragment(&fragment);
+        self.link.written = fragment;
+        ctx.copy_text(location().and_then(|l| l.href().ok()).unwrap_or_default());
+        self.toast("Copied a link to this view!", now);
+    }
+
+    fn sidebar(&mut self, ctx: &egui::Context, now: f64) {
+        let width = ctx.screen_rect().width();
+        egui::SidePanel::left("sidebar")
+            .resizable(true)
+            .default_width(336.0_f32.min(width * 0.9))
+            .width_range(285.0_f32.min(width * 0.9)..=460.0_f32.min(width * 0.9).max(286.0))
+            .show(ctx, |ui| {
+                // Only the user may resize it, not content that is too wide.
+                let area = ui.max_rect();
+                ui.expand_to_include_rect(area);
+                let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(area));
+                ui.add_space(5.0);
+                row_from_right(ui, |ui| {
+                    if ui.small_button("Overview [0]").clicked() {
+                        self.fly_to_overview(now);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let title = RichText::new("★ STAR MAP EXPLORER").size(16.0).strong();
+                        ui.label(title.color(Color32::from_rgb(255, 212, 112)));
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add_space(4.0);
+                    gaia3d_ui::view_cards(ui, &mut self.gaia3d, now);
+                    self.data_card(ui, now);
+                    ui.add_space(8.0);
+                });
+            });
+    }
+
+    fn fly_to_overview(&mut self, now: f64) {
+        let to = Camera3D::default();
+        let camera = &self.gaia3d.camera;
+        let flight =
+            Camera3DAnimation::new(camera, to.target, to.distance, to.yaw, to.pitch, now, 0.9);
+        self.gaia3d.animation = Some(flight);
+    }
+
+    /// Where the stars are from, and how far loading them is.
+    fn data_card(&mut self, ui: &mut egui::Ui, now: f64) {
+        layer_card(ui, false, Color32::from_rgb(130, 160, 200), |ui| {
+            row_from_right(ui, |ui| {
+                let offline = self.gaia3d.offline_mode;
+                let (label, color) = if offline {
+                    ("▶ Resume Net", WARN)
+                } else {
+                    ("⏸ Pause All", Color32::from_rgb(190, 210, 235))
+                };
+                let help = "Pause or resume all downloads. Stars that this browser has kept still load";
+                if ui.small_button(RichText::new(label).color(color)).on_hover_text(help).clicked() {
+                    self.gaia3d.set_offline_mode(!offline);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let title = RichText::new("GAIA DR4").strong().size(10.5);
+                    ui.label(title.color(Color32::from_rgb(165, 185, 215)));
+                });
+            });
+            gaia3d_ui::distances_row(ui, &mut self.gaia3d);
+
+            let g = &self.gaia3d;
+            let (jobs, missing) = (g.active_tiered_jobs_count(), g.active_unloaded_count());
+            let (text, color) = if g.offline_mode {
+                (format!("⏸ OFFLINE • {missing} missing ('?')"), WARN)
+            } else if jobs > 0 {
+                (format!("⏳ {} cubes rem", g.active_queue_len()), Color32::from_rgb(120, 225, 255))
+            } else if missing > 0 {
+                (format!("⚠ {missing} missing ('?')"), WARN)
+            } else {
+                ("✔ Complete for this view".to_string(), Color32::from_rgb(135, 195, 165))
+            };
+            let mono = |text: String, color| RichText::new(text).monospace().size(9.5).color(color);
+            ui.label(mono(text, color));
+            let millions = g.loaded_star_count() as f64 / 1e6;
+            let megabytes = g.downloaded as f64 / 1e6;
+            let numbers = format!("{millions:.2} M stars loaded • {megabytes:.0} MB downloaded");
+            ui.label(mono(numbers, DIM));
+            if g.is_full {
+                let text = "This view has more stars than fit on the graphics card. Zoom in, or show fewer";
+                ui.label(RichText::new(text).size(9.5).color(BAD));
+            }
+            if let Some(problem) = g.dr4.problem() {
+                ui.label(RichText::new(problem).size(9.5).color(BAD));
+            }
+            ui.add_space(4.0);
+            row_from_right(ui, |ui| {
+                let apply = ui.small_button("Apply").clicked();
+                let edit = egui::TextEdit::singleline(&mut self.pasted);
+                ui.add(edit.hint_text("Paste a 3D view or link...").desired_width(f32::INFINITY));
+                if apply {
+                    let text = std::mem::take(&mut self.pasted);
+                    let applied = self.apply(&text);
+                    self.toast(if applied { "Applied the pasted view!" } else { "That is no 3D view" }, now);
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let small = |text| RichText::new(text).size(9.5).color(DIM);
+                ui.label(small("Star data:"));
+                let gaia = "https://www.cosmos.esa.int/web/gaia";
+                ui.hyperlink_to(RichText::new("ESA/Gaia/DPAC").size(9.5), gaia);
+                ui.label(small("and Hipparcos,"));
+                let license = "https://creativecommons.org/licenses/by-nc/3.0/igo/";
+                ui.hyperlink_to(RichText::new("CC BY-NC 3.0 IGO").size(9.5), license);
+                ui.label(small(". Rearranged for this map, with some distances estimated."));
+            });
+        });
+    }
+
+    /// How the map is doing, for test scripts.
+    fn publish_stats(&self, now: f64) {
+        let g = &self.gaia3d;
+        let stats = serde_json::json!({
+            "time": now,
+            "open": g.dr4.open.is_some(),
+            "drawn": g.last_stats.stars_drawn,
+            "in_cutoff": g.last_stats.stars_in_cutoff,
+            "loaded": g.loaded_star_count(),
+            "cubes": g.disk_cached_cells_count(),
+            "shells": g.num_shells(),
+            "queue": g.active_queue_len(),
+            "jobs": g.active_tiered_jobs_count(),
+            "missing": g.active_unloaded_count(),
+            "downloaded": g.downloaded,
+            "frames": g.gpu.frames,
+            "star_bytes": g.gpu.star_bytes(),
+            "viewport": [self.viewport.x, self.viewport.y],
+            "hovered": g.last_stats.hovered_star.map(|s| s.identity_and_copy_text().0),
+            "pinned": g.selected_star.map(|s| s.identity_and_copy_text().0),
+            "problem": g.dr4.problem(),
+        });
+        if let Some(window) = web_sys::window() {
+            let _ = js_sys::Reflect::set(&window, &"starMapStats".into(), &stats.to_string().into());
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let now = ctx.input(|i| i.time);
+        self.follow_address();
+        if let Some(flight) = self.gaia3d.animation.take() {
+            if flight.apply(&mut self.gaia3d.camera, now) {
+                self.gaia3d.animation = Some(flight);
+                ctx.request_repaint();
+            }
+        }
+        let mut copy_view = false;
+        if !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
+                self.fly_to_overview(now);
+            }
+            copy_view =
+                gaia3d_ui::hotkeys(ctx, &mut self.gaia3d, &mut self.sidebar_open, &mut self.toast, now);
+        }
+
+        egui::TopBottomPanel::bottom("status").exact_height(26.0).show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                if ui.small_button(if self.sidebar_open { "◀ Panel" } else { "▶ Panel" }).clicked() {
+                    self.sidebar_open = !self.sidebar_open;
+                }
+                let offline = self.gaia3d.offline_mode;
+                let clicks =
+                    gaia3d_ui::status_bar(ui, &mut self.gaia3d, offline, &mut self.toast, now);
+                copy_view |= clicks.copy_view;
+                if clicks.toggle_offline {
+                    self.gaia3d.set_offline_mode(!offline);
+                }
+            });
+        });
+        if self.sidebar_open {
+            self.sidebar(ctx, now);
+        }
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            self.viewport = ui.available_size();
+            gaia3d_ui::map(ui, &mut self.gaia3d, now);
+        });
+        if let Some((_, until)) = &self.toast {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.01)));
+            if now >= *until {
+                self.toast = None;
+            }
+        }
+        if copy_view {
+            self.copy_view(ctx, now);
+        }
+        self.update_address(ctx, now);
+        if self.stats {
+            self.publish_stats(now);
+        }
+    }
+}

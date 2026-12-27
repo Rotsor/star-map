@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<!-- `cargo xtask web` fills in PROGRAM and STARS: folders whose names change with their contents. So a browser
+     that has kept some of the files never mixes them with those of another version. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="description" content="Fly through the stars that ESA's Gaia mission measured, in 3D">
+<link rel="icon" href="data:,">
+<link rel="modulepreload" href="PROGRAM/star-map.js">
+<title>Star Map Explorer</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05070d; color: #b8c4d8; }
+  body { font: 16px/1.5 system-ui, sans-serif; }
+  #map { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
+  #message { position: absolute; inset: 0; display: grid; place-content: center; padding: 2em; text-align: center; }
+</style>
+</head>
+<body>
+<canvas id="map"></canvas>
+<div id="message">Loading the star map…</div>
+<script>
+  // The first files are needed in any case, so start with them while the program is still loading.
+  async function getStarFile(name) {
+    const response = await fetch(`STARS/${name}`);
+    if (!response.ok) throw new Error(`The server answered ${response.status}`);
+    return response.arrayBuffer();
+  }
+  const early = new Map();
+  if (navigator.gpu) {
+    for (const name of ["cubes.bin", "stars0.bin"]) {
+      const file = getStarFile(name);
+      // `loadStarFile` reports errors.
+      file.catch(() => {});
+      early.set(name, file);
+    }
+  }
+  function loadStarFile(name) {
+    const file = early.get(name) ?? getStarFile(name);
+    early.delete(name);
+    return file;
+  }
+  function makeStarWorker() {
+    return new Worker("PROGRAM/worker.js", { type: "module" });
+  }
+</script>
+<script type="module">
+  import init from "./PROGRAM/star-map.js";
+  const show = text => { document.getElementById("message").textContent = text; };
+  if (!navigator.gpu) {
+    show("This star map needs WebGPU, which this browser does not offer. " +
+      "Current versions of Chrome, Edge, Safari and Firefox do on most devices.");
+  } else {
+    // Compressed when it was built, so that this does not depend on the web server.
+    const program = fetch("PROGRAM/star-map_bg.wasm.gz").then(response => {
+      if (!response.ok) throw new Error(`The server answered ${response.status}`);
+      const unpacked = response.body.pipeThrough(new DecompressionStream("gzip"));
+      return new Response(unpacked, { headers: { "Content-Type": "application/wasm" } });
+    });
+    init({ module_or_path: program }).catch(e => {
+      // wasm-bindgen's way to return to the browser's event loop, not an error.
+      if (String(e).includes("Using exceptions for control flow")) return;
+      show("The star map could not be loaded. " + e);
+    });
+  }
+</script>
+</body>
+</html>

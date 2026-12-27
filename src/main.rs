@@ -1,22 +1,48 @@
+/// Marks items that only the desktop app has. The web version (see [`web`]) is made from the same files.
+/// What is inside is not indented, so that code can move in and out without changing every line.
+macro_rules! desktop {
+    ($($item:item)*) => { $( #[cfg(not(target_arch = "wasm32"))] $item )* };
+}
+
+// Shared with the web version, which does not need all of it.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod constellations;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod data_end;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod dr4_packed;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod dr4_store;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod eye_pattern;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod gaia3d;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod gaia3d_ui;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod night_sky;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod wcs;
+mod web;
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    web::main();
+}
+
+desktop! {
 mod app;
 mod bench3d;
 mod catalog;
-mod constellations;
-mod data_end;
-mod dr4_packed;
 mod dr4_server;
 mod dr4_source;
-mod dr4_store;
 mod esa_tap;
-mod eye_pattern;
-mod gaia3d;
 mod gaia_box_jobs;
 mod gaia_boxes;
 mod gaia_hpx;
 mod hips;
 mod landmarks;
 mod night_gpu;
-mod night_sky;
 mod renderer;
 mod roman_tiles;
 mod star_bricks;
@@ -25,7 +51,6 @@ mod star_render;
 mod star_verify;
 mod star_vram;
 mod tap_probe;
-mod wcs;
 
 use anyhow::Result;
 use catalog::{all_sky_surveys, all_wcs_targets};
@@ -97,6 +122,12 @@ fn main() -> Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--index-dr4") {
         let dir = args.get(i + 1).ok_or_else(|| anyhow::anyhow!("--index-dr4 needs a folder"))?;
         return dr4_packed::write_octree(std::path::Path::new(dir), &data_root.join("gaia3d"));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--export-web") {
+        let (Some(dir), Some(out)) = (args.get(i + 1), args.get(i + 2)) else {
+            anyhow::bail!("--export-web needs the folder with the packed files and one to write to");
+        };
+        return web::export::run(&data_root, Path::new(dir), Path::new(out));
     }
     if args.iter().any(|a| a == "--measure-dr4") {
         return bench3d::measure_dr4(&data_root);
@@ -190,6 +221,8 @@ USAGE:
                                                   SQLite store (*.db), instead of the default server
     roman-star-map --check-dr4 [--against <...>]  Check random parts of Gaia DR4, or compare them star by star with another source
     roman-star-map --index-dr4 <folder>           Write octree.bin next to packed files, which a web server needs
+    roman-star-map --export-web <packed> <folder> Make the start files of the web version from a folder of packed files
+                                                  (see docs/web.md)
     roman-star-map --measure-dr4                  How many bytes of the packed files the views of --bench-3d need
     roman-star-map --verify-boxes [place]         Live check: downloaded boxes vs. direct ESA queries, star by star
     roman-star-map --download-views               Download all stars that --verify-gpu-stars shows, or with --tour those of --bench-3d
@@ -415,4 +448,5 @@ fn run_verify_alignment(data_root: &Path, target_id: &str) -> Result<()> {
     out.save(&out_path)?;
     println!("Saved alignment verification image to {:?}", out_path);
     Ok(())
+}
 }

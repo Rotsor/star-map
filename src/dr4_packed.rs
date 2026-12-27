@@ -7,22 +7,27 @@
 //! which kinds of distances its stars have, nor how far they spread. So the app chooses what to load by
 //! [`Dr4Index`], which is made from the files once and can lie next to them as [`OCTREE_FILE`].
 
+#[cfg(any(test, target_arch = "wasm32"))]
+use crate::{dr4_store::cells_near, wcs::Vec3};
+use crate::dr4_store::{is_valid_cell, Dr4Cube, Dr4Version, DETAIL};
+use anyhow::{ensure, Context, Result};
+use std::ops::Range;
+
+desktop! {
 use crate::dr4_store::{
-    is_valid_cell, push_cell, scan_threads, star, BrightStar, Cells, CellSummary, Dr4Cube, Dr4Distances, Dr4Index,
-    Dr4Version, DETAIL,
+    push_cell, scan_threads, star, BrightStar, CellSummary, Cells, Dr4Distances, Dr4Index,
 };
 use crate::gaia3d::Star3D;
-use anyhow::{ensure, Context, Result};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::fs::File;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+}
 
 /// Bytes per star in a block of `render.bin`.
-const RENDER: usize = 14;
+pub const RENDER: usize = 14;
 const ENTRY_BYTES: usize = 40;
 /// The [`Dr4Index`] of the packed files. The packer does not write it, `--index-dr4` does.
 pub const OCTREE_FILE: &str = "octree.bin";
@@ -46,13 +51,15 @@ impl Part {
 }
 
 /// One entry of `index.bin`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Block {
-    first_cell: u64,
+    pub first_cell: u64,
     /// Where it starts in the two files, and its compressed bytes there.
-    offsets: [u64; 2],
-    bytes: [u32; 2],
+    pub offsets: [u64; 2],
+    pub bytes: [u32; 2],
     pub stars: u32,
+    /// Absolute magnitude of its brightest star, as stored.
+    pub brightest: u32,
 }
 
 impl Block {
@@ -121,6 +128,7 @@ impl Contents {
                     offsets: [u64_at(8), u64_at(16)],
                     bytes: [u32_at(24), u32_at(28)],
                     stars: u32_at(32),
+                    brightest: u32_at(36),
                 }
             })
             .collect();
@@ -162,8 +170,29 @@ impl Contents {
         let start = self.blocks.partition_point(|b| b.first_cell < cube.first);
         start.saturating_sub(1)..end
     }
+
+    /// The blocks that may have a star with this magnitude, as stored, whose position is known to `tolerance`
+    /// parsecs along each axis. They are few, although some cells have many blocks.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn blocks_near(&self, mag: u16, position: Vec3, tolerance: f64) -> Vec<usize> {
+        let mut found = Vec::new();
+        for cell in cells_near(mag, position, tolerance) {
+            // Whether the block and the next one start with this cell, so that it is alone in the block.
+            let starts = |b: usize| self.blocks.get(b).is_some_and(|b| b.first_cell == cell);
+            let may_have = |&b: &usize| {
+                // In a cell, the brightest stars come first.
+                (!starts(b) || self.blocks[b].brightest <= mag as u32)
+                    && !(starts(b + 1) && starts(b + 2) && self.blocks[b + 1].brightest < mag as u32)
+            };
+            found.extend(self.blocks_of(Dr4Cube { first: cell, level: 0 }).filter(may_have));
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
 }
 
+desktop! {
 /// Where the compressed blocks come from.
 pub trait ReadBlocks: Send + Sync {
     /// The bytes of neighbouring blocks, one after the other.
@@ -233,17 +262,21 @@ fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
         Ok(slot.as_mut().unwrap().decompress(data, limit)?)
     })
 }
+} // desktop!
+
+#[cfg(target_arch = "wasm32")]
+use crate::web::decompress;
 
 /// A decompressed block of `render.bin`. Its columns stay as they are, because often only a few of its cells
 /// are needed.
-struct RenderBlock {
+pub struct RenderBlock {
     data: Vec<u8>,
     runs: usize,
     stars: usize,
 }
 
 impl RenderBlock {
-    fn new(compressed: &[u8], block: &Block) -> Result<Self> {
+    pub fn new(compressed: &[u8], block: &Block) -> Result<Self> {
         let stars = block.stars as usize;
         let data = decompress(compressed, 4 + stars * (12 + RENDER))?;
         ensure!(data.len() >= 4, "a block is damaged");
@@ -261,7 +294,7 @@ impl RenderBlock {
     }
 
     /// The cells in this block, and which of its stars they have.
-    fn runs(&self) -> impl Iterator<Item = (u64, Range<usize>)> + '_ {
+    pub fn runs(&self) -> impl Iterator<Item = (u64, Range<usize>)> + '_ {
         let mut at = 0;
         self.data[4..4 + self.runs * 12].chunks_exact(12).map(move |h| {
             let stars = u32::from_le_bytes(h[8..].try_into().unwrap()) as usize;
@@ -278,14 +311,14 @@ impl RenderBlock {
         &self.data[start..start + self.stars]
     }
 
-    fn columns(&self) -> [&[u8]; RENDER] {
+    pub fn columns(&self) -> [&[u8]; RENDER] {
         std::array::from_fn(|b| self.column(b))
     }
 }
 
 /// Calls `found` with number and magnitude of the stars in a run. The files have the step from one to the next.
 #[inline]
-fn for_each_mag(columns: &[&[u8]; RENDER], run: Range<usize>, mut found: impl FnMut(usize, u16)) {
+pub fn for_each_mag(columns: &[&[u8]; RENDER], run: Range<usize>, mut found: impl FnMut(usize, u16)) {
     let mut mag = 0u16;
     for i in run {
         mag = mag.wrapping_add(u16::from_le_bytes([columns[8][i], columns[9][i]]));
@@ -306,11 +339,36 @@ pub fn check_block(block: &Block, part: Part, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn detail_block(compressed: &[u8], block: &Block) -> Result<Vec<u8>> {
+pub fn detail_block(compressed: &[u8], block: &Block) -> Result<Vec<u8>> {
     let bytes = block.stars as usize * DETAIL;
     let data = decompress(compressed, bytes)?;
     ensure!(data.len() == bytes, "a block does not match index.bin");
     Ok(data)
+}
+
+desktop! {
+/// Write a block like the packer does. The stars are sorted by cell and magnitude, and their records have the
+/// magnitude itself.
+pub fn encode_render_block(stars: &[(u64, [u8; RENDER])], level: i32) -> Result<Vec<u8>> {
+    let runs: Vec<_> = stars.chunk_by(|a, b| a.0 == b.0).collect();
+    let mut out = (runs.len() as u32).to_le_bytes().to_vec();
+    for run in &runs {
+        out.extend(run[0].0.to_le_bytes());
+        out.extend((run.len() as u32).to_le_bytes());
+    }
+    let mut steps = Vec::with_capacity(stars.len());
+    for run in &runs {
+        let mut last = 0;
+        for (_, star) in *run {
+            let mut star = *star;
+            let mag = u16::from_le_bytes([star[8], star[9]]);
+            star[8..10].copy_from_slice(&(mag - last).to_le_bytes());
+            last = mag;
+            steps.push(star);
+        }
+    }
+    (0..RENDER).for_each(|b| out.extend(steps.iter().map(|s| s[b])));
+    Ok(zstd::bulk::compress(&out, level)?)
 }
 
 /// The packed files, wherever they are.
@@ -435,6 +493,7 @@ pub fn write_octree(dir: &Path, cache_dir: &Path) -> Result<()> {
     println!("{} is ready. A server needs it next to the other files.", file.display());
     Ok(())
 }
+} // desktop!
 
 /// Write [`crate::dr4_store::test_stars`] like the packer does, but with smaller blocks, so that some cells
 /// have several of them.
@@ -453,27 +512,11 @@ pub fn write_test_files(dir: &Path) -> Vec<Star3D> {
     let blocks = records.chunks(700);
     let num_blocks = blocks.len();
     for block in blocks {
-        let runs: Vec<_> = block.chunk_by(|a, b| a.0 == b.0).collect();
-        let mut r = (runs.len() as u32).to_le_bytes().to_vec();
-        for run in &runs {
-            r.extend(run[0].0.to_le_bytes());
-            r.extend((run.len() as u32).to_le_bytes());
-        }
-        let mut steps = Vec::new();
-        for run in &runs {
-            let mut last = 0;
-            for (_, star, _) in *run {
-                let mut star = *star;
-                let step = mag(&star) - last;
-                last = mag(&star);
-                star[8..10].copy_from_slice(&step.to_le_bytes());
-                steps.push(star);
-            }
-        }
-        (0..RENDER).for_each(|b| r.extend(steps.iter().map(|s| s[b])));
+        let stars: Vec<_> = block.iter().map(|(cell, r, _)| (*cell, *r)).collect();
+        let r = encode_render_block(&stars, 3).unwrap();
         let mut d = Vec::new();
         (0..DETAIL).for_each(|b| d.extend(block.iter().map(|(_, _, s)| s[b])));
-        let (r, d) = (zstd::bulk::compress(&r, 3).unwrap(), zstd::bulk::compress(&d, 3).unwrap());
+        let d = zstd::bulk::compress(&d, 3).unwrap();
         index.extend(block[0].0.to_le_bytes());
         index.extend((render.len() as u64).to_le_bytes());
         index.extend((detail.len() as u64).to_le_bytes());

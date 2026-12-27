@@ -1,15 +1,26 @@
-use crate::constellations::{all_constellations, Constellation};
-use crate::esa_tap::{execution_slots, run_async_query, TapFormat};
+use crate::constellations::Constellation;
+use crate::dr4_store::distance_range;
+use crate::night_sky::StarGlow;
+#[cfg(target_arch = "wasm32")]
+pub use crate::web::{
+    draw_realistic_error_bars, render_night_sky, render_star_sprites, Gaia3DState, StarHit,
+};
+use crate::wcs::{galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, Vec3};
+use std::collections::HashMap;
+use std::f64::consts::PI;
+use std::sync::Arc;
+
+desktop! {
 use crate::dr4_server::Downloads;
 use crate::dr4_source::{Dr4Source, OpenDr4};
-use crate::dr4_store::{distance_range, Dr4Cube, Dr4Distances, NUM_DR4_TIERS};
+use crate::constellations::all_constellations;
+use crate::dr4_store::{Dr4Cube, Dr4Distances, NUM_DR4_TIERS};
+use crate::esa_tap::{execution_slots, run_async_query, TapFormat};
 use crate::gaia_box_jobs::{fetch_boxes, plan_box_jobs, BoxJob, BoxResult, Patch};
 use crate::gaia_boxes::{
     box_tier, BoxIndex, BoxKey, BoxMap, BASE_CATALOG_G, NEARBY_SHELLS, NUM_BOX_SHELLS, NUM_BOX_TIERS,
 };
 use crate::gaia_hpx::{hpx_dxdy_to_galactic, HpxFrustum3D};
-use crate::night_sky::StarGlow;
-use crate::star_render::SPRITE_PAD;
 use crate::star_bricks::{
     BaseStars, BrickKey, BrickLoader, BrickSource, BrickStore, LoadError, LoadRequest, StarBrick,
     MAX_STARS_IN_RAM,
@@ -19,18 +30,19 @@ use crate::star_render::{
     draw_realistic_error_bars, render_night_sky, render_star_sprites, StarCounter, StarHit,
 };
 use crate::star_vram::StarVram;
-use crate::wcs::{galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, Vec3};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use std::collections::{HashMap, HashSet};
-use std::f64::consts::PI;
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+}
 
+/// Data Viz stars centered up to this many points outside the viewport are drawn, as they can reach in.
+pub const SPRITE_PAD: f32 = 28.0;
 pub const PC_TO_LY: f64 = 3.261563777;
 const CACHE_MAGIC: &[u8; 4] = b"G3D3";
 const STAR_RECORD_BYTES: usize = 41;
@@ -263,7 +275,7 @@ impl Landmark3DKind {
     pub fn glyph(self) -> &'static str {
         match self {
             Landmark3DKind::SolarSystem => "☀",
-            Landmark3DKind::OpenCluster => "✦",
+            Landmark3DKind::OpenCluster => "★",
             Landmark3DKind::Nebula => "◇",
             Landmark3DKind::Star => "★",
             Landmark3DKind::GalacticCenter => "◎",
@@ -897,6 +909,7 @@ pub fn curated_bright_stars() -> Vec<Star3D> {
         .collect()
 }
 
+desktop! {
 // =========================================================================
 // BINARY CACHE (`G3D3`, includes Gaia source_id / HIP ID & parallax_error)
 // =========================================================================
@@ -1576,6 +1589,8 @@ pub fn download_default_gaia3d_sync(data_root: &Path) -> Result<()> {
     Ok(())
 }
 
+} // desktop!
+
 // =========================================================================
 // 3D ORBIT CAMERA & ANIMATION
 // =========================================================================
@@ -2187,6 +2202,7 @@ impl Gaia3DSettings {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct FetchResult {
     key: String,
     label: String,
@@ -2233,19 +2249,20 @@ impl CacheBackend3D {
     }
 }
 
-/// Seconds until the next attempt to open the DR4 files on a server that does not answer.
-const DR4_RETRY_S: f64 = 10.0;
-/// Most disk loads handed to the background loader at once. More follow as these finish.
-const MAX_LOAD_REQUESTS: usize = 256;
-
 /// Load-order handicap (in magnitudes) for chunks away from the view center or behind the camera.
-fn view_penalty(view: &View3D, center: Vec3) -> f64 {
+pub fn view_penalty(view: &View3D, center: Vec3) -> f64 {
     let rel = center.sub(view.eye);
     let d_eye = rel.norm();
     let fwd_cos = if d_eye > 1e-3 { rel.dot(view.forward) / d_eye } else { 1.0 };
     let behind = if fwd_cos < 0.0 { 4.0 } else { 0.0 };
     (1.0 - fwd_cos.clamp(0.0, 1.0)) * 2.5 + behind
 }
+
+desktop! {
+/// Seconds until the next attempt to open the DR4 files on a server that does not answer.
+const DR4_RETRY_S: f64 = 10.0;
+/// Most disk loads handed to the background loader at once. More follow as these finish.
+const MAX_LOAD_REQUESTS: usize = 256;
 
 /// Everything the set of visible bricks depends on. While it is unchanged, nothing is recomputed.
 #[derive(Clone, Copy, PartialEq)]
@@ -2313,6 +2330,12 @@ impl Dr4State {
 
     fn downloads(&self) -> Option<&Downloads> {
         self.open.as_ref()?.reader.downloads()
+    }
+
+    /// What to show while the index is read or made.
+    fn opening_text(&self) -> Option<String> {
+        let millions = self.opening.as_ref()?.load(Ordering::Relaxed) / 1_000_000;
+        Some(format!("Opening Gaia DR4: looked at {millions} million stars..."))
     }
 
     /// What is wrong with the source, if anything.
@@ -3275,6 +3298,11 @@ impl Gaia3DState {
         self.stars = Arc::new(StarBrick::new(flat));
     }
 
+}
+} // desktop!
+
+/// Flights and presets, the same on the desktop and on the web.
+impl Gaia3DState {
     pub fn fly_to_landmark(&mut self, idx: usize, now: f64) {
         if let Some(lm) = self.landmarks.get(idx).cloned() {
             self.selected_landmark = Some(idx);
@@ -3867,6 +3895,7 @@ fn draw_unloaded_block_placeholders(
     state: &mut Gaia3DState,
     pivot: Vec3,
 ) {
+    #[cfg(not(target_arch = "wasm32"))]
     if state.cache_backend == CacheBackend3D::Dr3 {
         match state.settings.missing_viz_mode {
             MissingDataVizMode::Off => {}
@@ -3902,6 +3931,7 @@ fn draw_unloaded_block_placeholders(
     }
 }
 
+desktop! {
 #[inline]
 fn box_seed(key: BoxKey) -> u64 {
     splitmix64(
@@ -4375,6 +4405,8 @@ fn draw_missing_curved_hpx_fog_of_war(
         painter.add(egui::Shape::mesh(mesh));
     }
 }
+
+} // desktop!
 
 /// Mode 1: Translucent 3D hatched/tinted cubes showing exact unloaded cube bounds.
 fn draw_missing_translucent_cubes(
@@ -5074,9 +5106,8 @@ fn draw_3d_hud(
 
     if state.cache_backend == CacheBackend3D::Dr4 {
         let warn = egui::Color32::from_rgb(255, 206, 115);
-        if let Some(stars) = &state.dr4.opening {
-            let millions = stars.load(Ordering::Relaxed) / 1_000_000;
-            lines.push((format!("Opening Gaia DR4: looked at {millions} million stars..."), warn));
+        if let Some(text) = state.dr4.opening_text() {
+            lines.push((text, warn));
         }
         if let Some(e) = state.dr4.problem() {
             lines.push((format!("Gaia DR4: {e}"), warn));
@@ -5140,7 +5171,7 @@ fn draw_3d_hud(
             let plus = (d_far - st.dist_pc) * unit_scale;
             let minus = (st.dist_pc - d_near) * unit_scale;
             format!(
-                " (+{:.1} / -{:.1} {}, {:.0}σ | ϖ={:.2}±{:.2} mas, {:.1}%)",
+                " (+{:.1} / -{:.1} {}, {:.0}σ | parallax {:.2}±{:.2} mas, {:.1}%)",
                 plus,
                 minus,
                 unit_lbl,
@@ -5201,9 +5232,12 @@ fn draw_3d_hud(
     }
 
     // Bottom-right subtle control hint
-    let hint = "Left-Drag: Orbit  •  Right/Shift-Drag: Pan  •  Scroll: Zoom  •  Click Star: Pin  •  [C]: Copy Star  •  [N]: Night-Sky  •  [V]: 2D";
+    let mut hint = "Left-Drag: Orbit  •  Right/Shift-Drag: Pan  •  Scroll: Zoom  •  Click Star: Pin  •  [C]: Copy Star  •  [N]: Night-Sky".to_string();
+    if cfg!(not(target_arch = "wasm32")) {
+        hint += "  •  [V]: 2D";
+    }
     let g_hint = painter.layout_no_wrap(
-        hint.to_string(),
+        hint,
         egui::FontId::proportional(10.5),
         egui::Color32::from_rgba_unmultiplied(150, 168, 196, 175),
     );

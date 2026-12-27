@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-pub type Aabb = ((f64, f64), (f64, f64), (f64, f64));
+pub use crate::dr4_store::Aabb;
 
 /// Star budget of the store: about 0.6 GB at 48 bytes per star.
 pub const MAX_STARS_IN_RAM: usize = 12_000_000;
