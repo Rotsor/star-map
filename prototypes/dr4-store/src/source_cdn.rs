@@ -1,0 +1,401 @@
+//! Reads chosen columns and `source_id` ranges straight out of ESA's DR4 Parquet files with HTTP range
+//! requests. Nothing is saved to disk.
+//!
+//! The files tile the sky in HEALPix regions, are sorted by `source_id`, and store every column in
+//! pages of 20,000 stars that can be fetched and decoded one by one.
+
+use crate::model::{Row, COLUMNS};
+use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
+use parquet::column::reader::{get_typed_column_reader, ColumnReader};
+use parquet::data_type::{DataType, DoubleType, FloatType, Int64Type};
+use parquet::errors::ParquetError;
+use parquet::file::page_index::column_index::ColumnIndexMetaData;
+use parquet::file::reader::{ChunkReader, FileReader, Length, SerializedFileReader};
+use parquet::file::serialized_reader::ReadOptionsBuilder;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const BASE: &str = "https://cdn.gea.esac.esa.int/Gaia/gdr4/GaiaSource/";
+/// Holds the footer and the page indexes in nearly every file.
+const TAIL_BYTES: u64 = 768 * 1024;
+const PARALLEL_RANGES: usize = 5;
+
+#[derive(Debug, Clone)]
+pub struct SkyFile {
+    pub path: String,
+    pub bytes: u64,
+    pub order: u8,
+    pub ipix: u64,
+}
+
+pub fn client() -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(120))
+        .build()?)
+}
+
+/// List of all files, downloaded once (about 200 KB).
+pub fn catalog(client: &reqwest::blocking::Client, cache: &Path) -> Result<Vec<SkyFile>> {
+    let local = cache.join("_data_file_sizes.txt");
+    let text = match std::fs::read_to_string(&local) {
+        Ok(t) => t,
+        Err(_) => {
+            let t = client
+                .get(format!("{BASE}_data_file_sizes.txt"))
+                .send()?
+                .error_for_status()?
+                .text()?;
+            std::fs::create_dir_all(cache)?;
+            std::fs::write(&local, &t)?;
+            t
+        }
+    };
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| l.contains(".parquet")) {
+        let mut it = line.split_whitespace();
+        let (path, bytes) = (it.next().unwrap(), it.next().context("file size")?.parse()?);
+        let path = path.trim_start_matches("./").to_string();
+        // `region=A1311`: base pixel in hex, then one base-4 digit per order.
+        let region = path
+            .split("region=")
+            .nth(1)
+            .and_then(|r| r.split('/').next())
+            .context("region")?;
+        let ipix = u64::from_str_radix(&region[..1], 16)?;
+        let ipix = region[1..]
+            .bytes()
+            .fold(ipix, |p, d| p * 4 + (d - b'0') as u64);
+        let order = region.len() as u8 - 1;
+        out.push(SkyFile {
+            path,
+            bytes,
+            order,
+            ipix,
+        });
+    }
+    let sphere: f64 = {
+        let mut regions: Vec<_> = out.iter().map(|f| (f.order, f.ipix)).collect();
+        regions.sort_unstable();
+        regions.dedup();
+        regions
+            .iter()
+            .map(|r| 0.25f64.powi(r.0 as i32) / 12.0)
+            .sum()
+    };
+    anyhow::ensure!(
+        (sphere - 1.0).abs() < 1e-9,
+        "files cover {sphere} of the sky"
+    );
+    Ok(out)
+}
+
+struct Shared {
+    client: reqwest::blocking::Client,
+    url: String,
+    len: u64,
+    chunks: Mutex<Vec<(u64, Bytes)>>,
+    requests: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// A file on the CDN. Ranges that were announced with `prefetch` are served from memory.
+#[derive(Clone)]
+struct Remote(Arc<Shared>);
+
+impl Remote {
+    fn open(client: &reqwest::blocking::Client, url: String) -> Result<Self> {
+        let (start, len, data) = get_range(client, &url, &format!("bytes=-{TAIL_BYTES}"))?;
+        Ok(Remote(Arc::new(Shared {
+            client: client.clone(),
+            url,
+            len,
+            requests: AtomicU64::new(1),
+            bytes: AtomicU64::new(data.len() as u64),
+            chunks: Mutex::new(vec![(start, data)]),
+        })))
+    }
+
+    fn fetch(&self, start: u64, end: u64) -> Result<()> {
+        let (_, _, data) = get_range(
+            &self.0.client,
+            &self.0.url,
+            &format!("bytes={start}-{}", end - 1),
+        )?;
+        anyhow::ensure!(data.len() as u64 == end - start, "short range");
+        self.0.requests.fetch_add(1, Relaxed);
+        self.0.bytes.fetch_add(data.len() as u64, Relaxed);
+        self.0.chunks.lock().unwrap().push((start, data));
+        Ok(())
+    }
+
+    fn prefetch(&self, ranges: Vec<(u64, u64)>) -> Result<()> {
+        let queue = Mutex::new(ranges);
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..PARALLEL_RANGES)
+                .map(|_| {
+                    s.spawn(|| -> Result<()> {
+                        loop {
+                            let next = queue.lock().unwrap().pop();
+                            match next {
+                                Some((a, b)) if self.cached(a, (b - a) as usize).is_none() => {
+                                    self.fetch(a, b)?
+                                }
+                                Some(_) => {}
+                                None => return Ok(()),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            workers.into_iter().try_for_each(|w| w.join().unwrap())
+        })
+    }
+
+    fn cached(&self, start: u64, len: usize) -> Option<Bytes> {
+        self.0.chunks.lock().unwrap().iter().find_map(|(at, data)| {
+            let from = start.checked_sub(*at)? as usize;
+            (from + len <= data.len()).then(|| data.slice(from..from + len))
+        })
+    }
+
+    fn release_data(&self) {
+        self.0.chunks.lock().unwrap().truncate(1);
+    }
+}
+
+fn get_range(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    range: &str,
+) -> Result<(u64, u64, Bytes)> {
+    let mut last = anyhow!("no attempt");
+    for attempt in 0..4u64 {
+        std::thread::sleep(Duration::from_millis(500 * attempt * attempt));
+        let got = client
+            .get(url)
+            .header("Range", range)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| {
+                let h = r
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                Ok((r.status(), h, r.bytes()?))
+            });
+        match got {
+            Ok((status, Some(h), data)) if status.as_u16() == 206 => {
+                // `bytes 100-199/5000`
+                let (span, len) = h
+                    .trim_start_matches("bytes ")
+                    .split_once('/')
+                    .context("content-range")?;
+                return Ok((span.split('-').next().unwrap().parse()?, len.parse()?, data));
+            }
+            Ok((status, ..)) => last = anyhow!("{url}: no partial content (HTTP {status})"),
+            Err(e) => last = e.into(),
+        }
+    }
+    Err(last)
+}
+
+impl Length for Remote {
+    fn len(&self) -> u64 {
+        self.0.len
+    }
+}
+
+impl ChunkReader for Remote {
+    type T = std::io::Cursor<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        let len = (self.0.len - start).min(64 * 1024) as usize;
+        Ok(std::io::Cursor::new(self.get_bytes(start, len)?))
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        if let Some(b) = self.cached(start, length) {
+            return Ok(b);
+        }
+        self.fetch(start, start + length as u64)
+            .map_err(|e| ParquetError::General(e.to_string()))?;
+        Ok(self.cached(start, length).unwrap())
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Cost {
+    pub requests: u64,
+    pub bytes: u64,
+    /// Stars in the pages that had to be decoded.
+    pub rows_read: u64,
+}
+
+fn read_column<T: DataType>(
+    reader: ColumnReader,
+    skip: usize,
+    n: usize,
+    null: T::T,
+) -> Result<Vec<T::T>>
+where
+    T::T: Copy,
+{
+    let mut col = get_typed_column_reader::<T>(reader);
+    anyhow::ensure!(col.skip_records(skip)? == skip, "skip past end");
+    let (mut out, mut values, mut defs) = (Vec::with_capacity(n), Vec::new(), Vec::new());
+    while out.len() < n {
+        values.clear();
+        defs.clear();
+        let (records, _, _) =
+            col.read_records(n - out.len(), Some(&mut defs), None, &mut values)?;
+        anyhow::ensure!(records > 0, "column ended early");
+        if defs.is_empty() {
+            out.extend_from_slice(&values);
+        } else {
+            let mut v = values.iter();
+            out.extend(
+                defs.iter()
+                    .map(|d| if *d > 0 { *v.next().unwrap() } else { null }),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Stream the stars of `file` with IDs in any of the (sorted) `ranges` to `sink`, one row group at a time.
+pub fn read_file(
+    client: &reqwest::blocking::Client,
+    file: &SkyFile,
+    ranges: &[(u64, u64)],
+    mut sink: impl FnMut(Vec<Row>) -> Result<()>,
+) -> Result<Cost> {
+    let remote = Remote::open(client, format!("{BASE}{}", file.path))?;
+    let options = ReadOptionsBuilder::new().with_page_index().build();
+    let reader = SerializedFileReader::new_with_options(remote.clone(), options)?;
+    let meta = reader.metadata();
+    let schema = meta.file_metadata().schema_descr();
+    let cols: Vec<usize> = COLUMNS
+        .iter()
+        .map(|name| {
+            schema
+                .columns()
+                .iter()
+                .position(|c| c.name() == *name)
+                .with_context(|| format!("column {name}"))
+        })
+        .collect::<Result<_>>()?;
+    let mut rows_read = 0;
+    for g in 0..meta.num_row_groups() {
+        let group_rows = meta.row_group(g).num_rows() as usize;
+        let index = meta.page_index_for_row_group(g);
+        let Some(ColumnIndexMetaData::INT64(ids)) = index.column_index(cols[0]) else {
+            return Err(anyhow!("{} has no source_id page index", file.path));
+        };
+        let wanted: Vec<usize> = (0..ids.num_pages() as usize)
+            .filter(|&p| {
+                let (a, b) = (
+                    *ids.min_value(p).unwrap_or(&i64::MAX) as u64,
+                    *ids.max_value(p).unwrap_or(&0) as u64,
+                );
+                ranges.iter().any(|r| b >= r.0 && a <= r.1)
+            })
+            .collect();
+        let (Some(&first), Some(&last)) = (wanted.first(), wanted.last()) else {
+            continue;
+        };
+        let pages = |c: usize| index.page_locations(c).context("page locations");
+        let row_at = |p: usize| -> Result<usize> {
+            Ok(pages(cols[0])?
+                .get(p)
+                .map_or(group_rows, |l| l.first_row_index as usize))
+        };
+        let (r0, r1) = (row_at(first)?, row_at(last + 1)?);
+        // Pages between two wanted ones are read too: one longer request beats two.
+        let mut fetch = Vec::new();
+        for &c in &cols {
+            let hit = pages(c)?.iter().enumerate().filter(|(p, l)| {
+                let end = pages(c)
+                    .unwrap()
+                    .get(p + 1)
+                    .map_or(group_rows, |n| n.first_row_index as usize);
+                end > r0 && (l.first_row_index as usize) < r1
+            });
+            let (mut a, mut b) = (u64::MAX, 0);
+            for (_, l) in hit {
+                a = a.min(l.offset as u64);
+                b = b.max(l.offset as u64 + l.compressed_page_size as u64);
+            }
+            fetch.push((a, b));
+        }
+        remote.prefetch(fetch)?;
+        let group = reader.get_row_group(g)?;
+        let n = r1 - r0;
+        rows_read += n as u64;
+        let f64s = |i: usize| {
+            read_column::<DoubleType>(group.get_column_reader(cols[i])?, r0, n, f64::NAN)
+        };
+        let f32s =
+            |i: usize| read_column::<FloatType>(group.get_column_reader(cols[i])?, r0, n, f32::NAN);
+        let id = read_column::<Int64Type>(group.get_column_reader(cols[0])?, r0, n, 0)?;
+        let (ra, dec, plx, err, poe) = (f64s(1)?, f64s(2)?, f64s(3)?, f32s(4)?, f32s(5)?);
+        let (gmag, col, dist, bias) = (f32s(6)?, f32s(7)?, f32s(8)?, f64s(9)?);
+        let (ebp, ag) = (f32s(10)?, f32s(11)?);
+        remote.release_data();
+        let rows = (0..n)
+            .filter(|&i| ranges.iter().any(|r| (r.0..=r.1).contains(&(id[i] as u64))))
+            .map(|i| Row {
+                source_id: id[i] as u64,
+                ra: ra[i],
+                dec: dec[i],
+                parallax: plx[i],
+                parallax_error: err[i],
+                parallax_over_error: poe[i],
+                g: gmag[i],
+                bp_rp: col[i],
+                distance_gspphot: dist[i],
+                parallax_bias: bias[i],
+                ebpminrp: ebp[i],
+                ag: ag[i],
+            })
+            .collect();
+        sink(rows)?;
+    }
+    Ok(Cost {
+        requests: remote.0.requests.load(Relaxed),
+        bytes: remote.0.bytes.load(Relaxed),
+        rows_read,
+    })
+}
+
+/// Files that hold any of the IDs.
+pub fn files_for<'a>(files: &'a [SkyFile], ranges: &[(u64, u64)]) -> Vec<&'a SkyFile> {
+    let hit = |f: &&SkyFile| {
+        let (a, b) = crate::sky::id_range(f.order, f.ipix);
+        ranges.iter().any(|r| a <= r.1 && b >= r.0)
+    };
+    files.iter().filter(hit).collect()
+}
+
+/// All stars with IDs in the given ranges, from however many files that takes.
+pub fn read_ranges(
+    client: &reqwest::blocking::Client,
+    files: &[SkyFile],
+    ranges: &[(u64, u64)],
+) -> Result<(Vec<Row>, Cost)> {
+    let (mut rows, mut total) = (Vec::new(), Cost::default());
+    for f in files_for(files, ranges) {
+        let c = read_file(client, f, ranges, |r| {
+            rows.extend(r);
+            Ok(())
+        })?;
+        total.requests += c.requests;
+        total.bytes += c.bytes;
+        total.rows_read += c.rows_read;
+    }
+    Ok((rows, total))
+}

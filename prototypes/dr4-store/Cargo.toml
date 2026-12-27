@@ -1,0 +1,22 @@
+[package]
+name = "dr4-store"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone prototype: populate a voxel star store from Gaia DR4, offline or lazily. Not used by the app."
+
+# Keeps this crate out of the app's build.
+[workspace]
+
+[dependencies]
+anyhow = "1.0.105"
+bytes = "1.12.2"
+cdshealpix = "0.10"
+crossbeam-channel = "0.5.17"
+parquet = { version = "60.3.0", default-features = false, features = ["zstd"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde_json = "1.0.157"
+zstd = "0.14.6"
+
+[profile.release]
+opt-level = 3
