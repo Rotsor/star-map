@@ -24,7 +24,7 @@ A vastly zoomable (`450,000×+` continuous zoom) native GPU Rust desktop **2D Sk
 
 ### 3D Gaia DR3 Star Map (`[V]` or `--3d`)
 - **Real Gaia DR3 + Hipparcos 3D Coordinates & Colors**: Streams and caches (`data/gaia3d/`, compact `G3D3` binary cache) real Gaia DR3 all-sky bright stars (`G < 8.2`), a deduplicated **Hipparcos bright-star supplement (`V < 5.0`)** filling every Gaia-saturated bright star, and deep cluster cones (starting with **M7 — Ptolemy's Cluster / NGC 6475** and on-demand streaming for Pleiades, Hyades, M6, Orion, Beehive) in heliocentric Galactic Cartesian coordinates.
-- **All Stars You Could See From Anywhere**: Wherever you move the camera, the map shows every Gaia star that is bright enough *from there* and whose distance is known to better than 20% (`parallax_over_error > 5`), however faint it looks from Earth. Places whose stars are not downloaded yet are marked with `?`. Stars stream from the ESA Gaia Archive in patches of sky, many boxes per query. [CACHE_3D.md](CACHE_3D.md) explains how they are stored. `Gaia DR4` in the `GAIA 3D CATALOGS` panel shows a local store of the newer data release instead, if there is one in `data/dr4/`. A background loader keeps up to 12 million stars in RAM and drops the ones you have not looked at for longest. The GPU keeps these stars in video memory and projects them itself, so a view with 1.3 million visible stars takes about 3 ms per frame on an RTX 4070 Ti SUPER. Signing in to a free ESA account (`🔑 ESA Login`) allows 5 queries at a time instead of 4.
+- **All Stars You Could See From Anywhere**: Wherever you move the camera, the map shows every Gaia star that is bright enough *from there* and whose distance is known to better than 20% (`parallax_over_error > 5`), however faint it looks from Earth. Places whose stars are not downloaded yet are marked with `?`. Stars stream from the ESA Gaia Archive in patches of sky, many boxes per query. [CACHE_3D.md](CACHE_3D.md) explains how they are stored. `Gaia DR4` in the `GAIA 3D CATALOGS` panel shows the newer data release instead, from packed files in `data/dr4/packed/`, in another folder or on a web server. A background loader keeps up to 12 million stars in RAM and drops the ones you have not looked at for longest. The GPU keeps these stars in video memory and projects them itself, so a view with 1.3 million visible stars takes about 3 ms per frame on an RTX 4070 Ti SUPER. Signing in to a free ESA account (`🔑 ESA Login`) allows 5 queries at a time instead of 4.
 - **Distance Cutoff Controls**: Heliocentric `Min` / `Max` distance shell sliders (`pc` or `ly`) + optional **Focus Sphere Cutoff** around your orbit pivot to strip away foreground and Milky Way bulge stars and isolate clusters like **M7** (`245–315 pc`) in 3D space.
 - **Parallax Uncertainty & Error Bars (`[P]`)**: Displays exact asymmetric radial distance bounds ($d = 1000 / (\varpi \pm k\sigma_\varpi)$) along the Solar System → Star sightline on hover or across all visible stars (`1σ / 2σ / 3σ / 5σ`), plus a live **`Max σ_ϖ/ϖ (%)`** precision filter.
 - **Transverse $\sigma_r$ Jitter Experiment (`[J]`)**: Optional toggle that adds independent deterministic Gaussian offsets perpendicular to the Sun–star line matching each star's own 1σ radial parallax uncertainty, letting you visually test how much of a cluster's radial "Finger of God" elongation is caused by parallax error.
@@ -74,8 +74,12 @@ cargo run --release -- --verify-gpu-stars
 
 # Time to fill an empty temporary cache from the live ESA archive for three views, one of them 2,000 pc away (several minutes)
 cargo run --release -- --bench-populate hpx
-# Index the local Gaia DR4 store and compare random parts of it, star by star (no network)
-cargo run --release -- --check-dr4
+# Read Gaia DR4 from packed files in another folder, or from a web server that has them
+cargo run --release -- --dr4-source https://example.org/gaia-dr4
+# Prepare a folder with packed files for a web server
+cargo run --release -- --index-dr4 <folder>
+# Check random parts of Gaia DR4, also star by star against another folder, server or SQLite store
+cargo run --release -- --check-dr4 [--against <source>]
 # Download boxes at five places and compare them star by star with direct ESA queries
 cargo run --release -- --verify-boxes
 # Download everything that --verify-gpu-stars shows, or with --tour what the benchmarks show (hundreds of queries; best with

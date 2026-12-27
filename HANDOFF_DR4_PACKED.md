@@ -2,6 +2,8 @@
 
 Written 2026-12-27. State of the code: `main` at `9f428ae`, plus the new default below.
 
+**Done on 2026-12-27**, on the branch `claude/dr4-packed-files-1c7fa8`. [CACHE_3D.md](CACHE_3D.md) describes the result. This file keeps the format, the reasons and the results of the checks at the end. Still open: whether to remove the SQLite reader, and the two ways to save downloads below.
+
 ## The task
 
 The user's words: "the plan is to wait for DR4 packed files, and switch to those, with option to read them from files, or from a HTTP server, with a configured URL; there's no HTTP server for now".
@@ -138,3 +140,37 @@ For the server:
 - 7.5% of the DR4 stars have no distance and are not in the files.
 - 46% of the stars in the files have only a rough guess as their distance (`+ Guesses`).
 - A public server needs attribution to ESA. The store's docs say that Gaia data is under CC BY-NC 3.0 IGO.
+
+## Results of the checks (2026-12-27)
+
+| Check | Result |
+|---|---|
+| Same stars as `stars-dust.db` | Passed. 2,400 random cubes, 55.9 million stars over the three choices of distances, bit for bit. The whole index is the same too, with the numbers of stars above. |
+| Same stars from a server | Passed, with the real files over HTTP and the same 2,400 cubes. |
+| Failures, no ranges, pausing, new versions, full cache | Tests in `src/dr4_server.rs` and `src/gaia3d.rs`, with a small server that misbehaves. |
+| Tests | 100 passed, 1 ignored. |
+| `--verify-gpu-stars`, and with `dr4` | Passed, 26 views each. |
+| `--bench-3d-switch` without an index | Longest frame 64 ms. |
+| Making the index | 5 to 6 s, 58 s from SQLite. |
+
+Time to load the views of `--bench-3d-window dr4 --preload` in ms, two runs each, alternating. "Before" reads `stars.db`. Median frame times are about the same.
+
+| Stage | Before | Packed |
+|---|---:|---:|
+| solar neighborhood | 2695, 1305 | 646, 550 |
+| M7 close-up | 4344, 2546 | 1102, 843 |
+| Lagoon | 2534, 2070 | 1007, 868 |
+| 3000 pc overview | 2947, 2676 | 420, 364 |
+| faintest limit | 4008, 4461 | 1878, 1718 |
+| +6 EV to mag 13 | 1974, 2736 | 1148, 1074 |
+
+From a server limited to 100 Mbit/s and 30 ms per request, starting with an empty cache: the view around the Sun took 8.9 s, then M7 18.7 s and 2,000 pc away 3.8 s. The first stars came after 0.3 s.
+
+**Ways to save downloads**, neither of them built:
+
+1. Load `detail.bin` after `render.bin`, or only when needed. That is 43% less before all stars are visible, and needs no new packing.
+2. Keep stars with rough guesses apart from the others when packing. With `+ Spectrum`, that would save roughly 40 to 65% for M7, M6 and the night sky, and 15 to 30% in the other views, estimated from the numbers of stars. This needs packing again.
+
+Skipping the faint blocks of large cells would save only 2 to 15%.
+
+`manifest.json` does not say how large the cells are, so the app assumes 2,560 and 80 pc. If files are ever packed with others, that has to be added.

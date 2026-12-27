@@ -12,10 +12,13 @@
 //! `--bench-populate` measures the other half: how long the live archive takes to fill an empty cache
 //! for three views.
 
+use crate::dr4_packed::{Block, Part};
+use crate::dr4_source::Dr4Reader;
 use crate::dr4_store::Dr4Distances;
 use crate::gaia3d::{render_gaia_3d_viewport, CacheBackend3D, Gaia3DState};
 use crate::wcs::Vec3;
 use anyhow::{anyhow, Context, Result};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
@@ -372,8 +375,8 @@ pub fn run_switch(data_root: &Path, _backend: &str) -> Result<()> {
     .map_err(|e| anyhow!("eframe error: {}", e))
 }
 
-/// Fill an empty scratch cache from the live ESA archive for three views, and report how fast missing
-/// chunks arrive. Only the small base catalogs are copied over from `data_root`.
+/// Fill an empty scratch cache from the live ESA archive, or for `dr4` from the server in `--dr4-source`, for
+/// three views, and report how fast missing chunks arrive. Only the small base catalogs are copied over from `data_root`.
 pub fn run_populate(data_root: &Path, backend: &str) -> Result<()> {
     const TIME_LIMIT_S: f64 = 90.0;
     let backend = CacheBackend3D::from_cli_name(backend)
@@ -389,7 +392,12 @@ pub fn run_populate(data_root: &Path, backend: &str) -> Result<()> {
     let mut state = Gaia3DState::new(&scratch, None);
     state.set_cache_backend(backend);
     state.ensure_default_loaded();
-    println!("Populate bench: backend={}, empty cache, live ESA archive", backend.cli_name());
+    state.wait_for_dr4();
+    let source = match backend {
+        CacheBackend3D::Dr4Store => state.dr4.source.to_string(),
+        _ => "live ESA archive".to_string(),
+    };
+    println!("Populate bench: backend={}, empty cache, {source}", backend.cli_name());
     let clock = Instant::now();
     for (label, target, dist) in [
         ("solar neighborhood", Vec3::new(0.0, 0.0, 0.0), 240.0),
@@ -421,14 +429,72 @@ pub fn run_populate(data_root: &Path, backend: &str) -> Result<()> {
             most_missing - left,
             most_missing,
             seconds,
-            state.hpx_disk_cached_chunks_count()
+            state.disk_cached_cells_count()
         );
     }
     let log = std::fs::read_to_string(scratch.join("gaia3d").join("tap_query.log"));
     println!("{} queries completed", log.map_or(0, |l| l.matches("status=OK").count()));
-    for e in state.failed_messages.values() {
+    for e in state.failed_messages.values().chain(&state.dr4.problem()) {
         println!("error: {}", e);
     }
     let _ = std::fs::remove_dir_all(&scratch);
+    Ok(())
+}
+
+/// `--measure-dr4`: how much of the packed files each view of the tour needs. The second row of each view
+/// is for the whole turn of the camera there.
+pub fn measure_dr4(data_root: &Path) -> Result<()> {
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0));
+    let mut state = Gaia3DState::new(data_root, None);
+    state.set_offline_mode(true);
+    state.set_cache_backend(CacheBackend3D::Dr4Store);
+    state.ensure_default_loaded();
+    state.wait_for_dr4();
+    if let Some(e) = &state.dr4.error {
+        return Err(anyhow!("{e}"));
+    }
+    let open = state.dr4.open.clone().context("DR4 is not open")?;
+    let Dr4Reader::Packed(files) = &open.reader else {
+        return Err(anyhow!("only packed files can be measured"));
+    };
+    for distances in Dr4Distances::CHOICES {
+        state.set_dr4_distances(distances);
+        println!(
+            "{:<12} {:<20} {:>7} {:>7} {:>9} {:>9} | {:>9} {:>9}",
+            distances.label(), "", "cubes", "blocks", "stars", "chosen", "render MB", "detail MB"
+        );
+        for stage in stages() {
+            stage.aim(&mut state);
+            let mut turn = BTreeSet::new();
+            for i in 0..=FRAMES_PER_STAGE {
+                state.camera.yaw = -0.78 + stage.yaw_step * i as f64;
+                let view = state.camera.build_view(rect);
+                let cubes = state.dr4_cubes_in_view(&view, state.settings.streaming_mag_limit());
+                turn.extend(cubes.into_iter().map(|(_, cube)| cube));
+                if i != 0 && i != FRAMES_PER_STAGE {
+                    continue;
+                }
+                let blocks: BTreeSet<usize> =
+                    turn.iter().flat_map(|&cube| files.contents.blocks_of(cube)).collect();
+                let blocks: Vec<&Block> = blocks.iter().map(|&b| &files.contents.blocks[b]).collect();
+                let megabytes = |part| {
+                    let bytes = |b: &&Block| b.range(part).end - b.range(part).start;
+                    blocks.iter().map(bytes).sum::<u64>() as f64 / 1e6
+                };
+                let chosen: u64 = turn.iter().map(|&c| open.index.stars_in(c, distances)).sum();
+                println!(
+                    "{:<12} {:<20} {:>7} {:>7} {:>9} {:>9} | {:>9.1} {:>9.1}",
+                    "",
+                    if i == 0 { stage.label } else { "  whole turn" },
+                    turn.len(),
+                    blocks.len(),
+                    blocks.iter().map(|b| b.stars as u64).sum::<u64>(),
+                    chosen,
+                    megabytes(Part::Render),
+                    megabytes(Part::Detail)
+                );
+            }
+        }
+    }
     Ok(())
 }

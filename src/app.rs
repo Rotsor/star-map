@@ -1,4 +1,5 @@
-use crate::dr4_store::{Dr4Distances, DR4_SOURCES};
+use crate::dr4_source::Dr4Source;
+use crate::dr4_store::{Dr4Distances, Dr4Version, DR4_SOURCES};
 use crate::catalog::{
     all_sky_surveys, all_wcs_targets, chandra_xray_survey, decaps_dr2_survey, desi_dr10_survey,
     euclid_ero_survey, euclid_showcases, hubble_epo_survey, hubble_showcases,
@@ -104,6 +105,10 @@ pub struct StarMapApp {
     goto_dec_str: String,
     goto_error: Option<String>,
     paste_view_str: String,
+    /// For settings that the app saves.
+    data_root: PathBuf,
+    /// Text field for where to read Gaia DR4 from.
+    dr4_source_input: String,
     esa_login_open: bool,
     esa_user_input: String,
     esa_pass_input: String,
@@ -148,6 +153,9 @@ impl StarMapApp {
         let hips = HipsManager::new(data_root.join("cache").join("hips"), Some(cc.egui_ctx.clone()));
         let roman = RomanTileManager::new(&data_root, Some(cc.egui_ctx.clone()));
         let mut gaia3d = Gaia3DState::new(&data_root, Some(cc.egui_ctx.clone()));
+        let source = &gaia3d.dr4.source;
+        let is_default = *source == Dr4Source::default_for(&data_root);
+        let dr4_source_input = if is_default { String::new() } else { source.to_string() };
         gaia3d.enable_gpu_stars(cc);
         // Pre-load Hipparcos + Gaia DR3 bright-star dedup patch so 2D Gaia maps patch saturated stars immediately
         gaia3d.ensure_bright_patch_loaded();
@@ -207,6 +215,8 @@ impl StarMapApp {
             goto_dec_str: String::new(),
             goto_error: None,
             paste_view_str: String::new(),
+            data_root,
+            dr4_source_input,
             esa_login_open: false,
             esa_user_input: String::new(),
             esa_pass_input: String::new(),
@@ -1582,7 +1592,7 @@ impl StarMapApp {
                         cur_backend == crate::gaia3d::CacheBackend3D::Dr4Store,
                         egui::RichText::new("Gaia DR4").size(10.0),
                     )
-                    .on_hover_text("Gaia DR4 from the local store data/dr4/stars.db, to compare with DR3. Downloads nothing.")
+                    .on_hover_text("Gaia DR4 from the packed files in a folder or on a web server, to compare with DR3")
                     .clicked()
                 {
                     self.gaia3d.set_cache_backend(crate::gaia3d::CacheBackend3D::Dr4Store);
@@ -1622,7 +1632,7 @@ impl StarMapApp {
                 crate::gaia3d::CacheBackend3D::DirectHpx => ("Direct HPX (T0–T8)", "sky patches"),
                 crate::gaia3d::CacheBackend3D::TieredMg => ("M_G Octree (T0–T5)", "sky columns"),
                 crate::gaia3d::CacheBackend3D::Legacy40pc => ("Legacy 40 pc Cache", "cubes"),
-                crate::gaia3d::CacheBackend3D::Dr4Store => ("Gaia DR4 store", "cubes"),
+                crate::gaia3d::CacheBackend3D::Dr4Store => ("Gaia DR4", "cubes"),
             };
             let cell_status = if self.offline_mode {
                 format!(
@@ -1829,7 +1839,7 @@ impl StarMapApp {
         });
     }
 
-    /// How much of Gaia DR4 the local store has, and which of its stars to show.
+    /// Where to read Gaia DR4 from, and which of its stars to show.
     fn dr4_card(&mut self, ui: &mut egui::Ui) {
         let small = |text: String| egui::RichText::new(text).size(9.5);
         let mut chosen = self.gaia3d.dr4.distances;
@@ -1844,15 +1854,39 @@ impl StarMapApp {
             }
         });
         self.gaia3d.set_dr4_distances(chosen);
+        ui.horizontal(|ui| {
+            ui.label(small("From:".to_string()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let apply = ui.small_button("Open").clicked();
+                let hint = self.gaia3d.dr4.source.to_string();
+                let field = egui::TextEdit::singleline(&mut self.dr4_source_input).hint_text(hint);
+                let field = ui.add(field.desired_width(ui.available_width())).on_hover_text(
+                    "A folder with the packed files of Gaia DR4, or the address of a web server that has them (https://...). Leave it empty for the usual folder, data/dr4/packed. Saved for the next start.",
+                );
+                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if apply || entered {
+                    match Dr4Source::choose(&self.dr4_source_input, &self.data_root) {
+                        Ok(source) => self.gaia3d.set_dr4_source(source),
+                        Err(e) => self.gaia3d.dr4.error = Some(format!("{e:#}")),
+                    }
+                }
+            });
+        });
         let dr4 = &self.gaia3d.dr4;
-        let text = match (&dr4.index, &dr4.opening, &dr4.error) {
-            (_, Some(_), _) => "Looking at the store...".to_string(),
+        let text = match (&dr4.open, &dr4.opening, dr4.problem()) {
+            (_, Some(_), _) => "Opening...".to_string(),
             (_, _, Some(e)) => format!("⚠ {e}"),
-            (Some(index), ..) => format!(
-                "{:.0} million stars • {:.0}% of Gaia DR4 imported",
-                index.num_stars(dr4.distances) as f64 / 1e6,
-                100.0 * index.sources as f64 / DR4_SOURCES as f64
-            ),
+            (Some(open), ..) => {
+                let stars = open.index.num_stars(dr4.distances) as f64 / 1e6;
+                match open.index.version {
+                    // A store that is still being filled lacks parts of the sky.
+                    Dr4Version::Sqlite { sources, .. } => format!(
+                        "{stars:.0} million stars • {:.0}% of Gaia DR4 imported",
+                        100.0 * sources as f64 / DR4_SOURCES as f64
+                    ),
+                    Dr4Version::Packed { .. } => format!("{stars:.0} million stars"),
+                }
+            }
             _ => String::new(),
         };
         ui.label(small(text).monospace());

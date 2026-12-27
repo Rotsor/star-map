@@ -3,6 +3,9 @@ mod bench3d;
 mod catalog;
 mod constellations;
 mod data_end;
+mod dr4_packed;
+mod dr4_server;
+mod dr4_source;
 mod dr4_store;
 mod esa_tap;
 mod gaia3d;
@@ -107,7 +110,17 @@ fn main() -> Result<()> {
     }
 
     if args.iter().any(|a| a == "--check-dr4") {
-        return dr4_store::run_check(&gaia3d::dr4_store_path(&data_root), &gaia3d::dr4_index_path(&data_root.join("gaia3d")));
+        let against = args.iter().position(|a| a == "--against").and_then(|i| args.get(i + 1));
+        let against = against.and_then(|text| dr4_source::Dr4Source::parse(text));
+        let source = dr4_source::Dr4Source::chosen(&data_root);
+        return dr4_source::run_check(&source, against.as_ref(), &data_root.join("gaia3d"));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--index-dr4") {
+        let dir = args.get(i + 1).ok_or_else(|| anyhow::anyhow!("--index-dr4 needs a folder"))?;
+        return dr4_packed::write_octree(std::path::Path::new(dir), &data_root.join("gaia3d"));
+    }
+    if args.iter().any(|a| a == "--measure-dr4") {
+        return bench3d::measure_dr4(&data_root);
     }
     if let Some(i) = args.iter().position(|a| a == "--verify-boxes") {
         let only = args.get(i + 1).filter(|a| !a.starts_with("--"));
@@ -197,8 +210,11 @@ USAGE:
     roman-star-map --verify-hpx-tiered            Large-scale live ESA Phase-2 bit-exact verification (HEALPix -> T0..T5)
     roman-star-map --verify-hpx-columns           Live check: a few ESA sky-column queries vs. the local cache, bit for bit
     roman-star-map --verify-hpx-tiered-local      Fast 1M+ star local dual-pipeline bit-exact proof (zero network)
-    roman-star-map --check-dr4                    Index the local Gaia DR4 store and compare random parts of it star by star
-    roman-star-map --dr4-store <file>             Use this Gaia DR4 store instead of <data>/dr4/stars.db
+    roman-star-map --dr4-source <folder or URL>   Read Gaia DR4 from packed files in a folder or on a web server, or from a
+                                                  SQLite store (*.db), instead of <data>/dr4/packed
+    roman-star-map --check-dr4 [--against <...>]  Check random parts of Gaia DR4, or compare them star by star with another source
+    roman-star-map --index-dr4 <folder>           Write octree.bin next to packed files, which a web server needs
+    roman-star-map --measure-dr4                  How many bytes of the packed files the views of --bench-3d need
     roman-star-map --verify-boxes [place]         Live check: downloaded boxes vs. direct ESA queries, star by star
     roman-star-map --download-views               Download all stars that --verify-gpu-stars shows, or with --tour those of --bench-3d
     roman-star-map --bench-3d [hpx|tiered|legacy|dr4] Headless 3D frame-time benchmark over the local cache (zero network)

@@ -12,7 +12,8 @@ use crate::star_render::Jitter;
 use crate::gaia3d::{
     load_stars_cache, save_stars_cache, CacheBackend3D, CellKey, Gaia3DSettings, Star3D,
 };
-use crate::dr4_store::{load_cube, Dr4Cube, Dr4Distances, NUM_DR4_TIERS};
+use crate::dr4_source::OpenDr4;
+use crate::dr4_store::{Dr4Cube, Dr4Distances, NUM_DR4_TIERS};
 use crate::gaia_boxes::BoxKey;
 use crate::gaia_hpx_tiered::filter_stars_for_tiered_cell;
 use crate::gaia_tiered::TieredCellKey;
@@ -30,7 +31,7 @@ pub const MAX_STARS_IN_RAM: usize = 12_000_000;
 /// Bricks seen this recently are never evicted, so a view larger than the budget cannot thrash.
 const KEEP_FRAMES: u64 = 240;
 const LOADER_THREADS: usize = 4;
-/// More stars than this at one place of the DR4 store are divided into several bricks.
+/// More DR4 stars than this at one place are divided into several bricks.
 const MAX_STARS_PER_BRICK: usize = 8_000;
 const MAG_STEP: usize = 64;
 
@@ -340,8 +341,8 @@ pub enum BrickSource {
     File(PathBuf),
     /// Assemble a Cartesian cube from HEALPix chunk files and save it as `cube_path`.
     CubeFromChunks { chunk_paths: Vec<PathBuf>, cube_path: PathBuf },
-    /// Read a cube from the DR4 store.
-    Dr4 { store: Arc<PathBuf>, last_batch: i64, distances: Dr4Distances },
+    /// Read a cube of the DR4 stars.
+    Dr4 { dr4: Arc<OpenDr4>, distances: Dr4Distances },
 }
 
 #[derive(Debug, Clone)]
@@ -352,8 +353,15 @@ pub struct LoadRequest {
 
 pub struct LoadedBrick {
     pub key: BrickKey,
-    /// The stars, or the cache file that could not be read.
-    pub bricks: Result<Vec<StarBrick>, PathBuf>,
+    pub bricks: Result<Vec<StarBrick>, LoadError>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum LoadError {
+    /// This cache file could not be read.
+    File(PathBuf),
+    /// Why DR4 stars could not be read.
+    Dr4(String),
 }
 
 /// What the base catalogs already draw, so that bricks never draw it twice.
@@ -476,7 +484,7 @@ fn run_worker(shared: &Shared, tx: &Sender<(u64, LoadedBrick)>, repaint: Option<
         };
         let bricks = load(&req).map(|mut stars| {
             stars.retain(|s| !base.contain(s));
-            // The files of the other layouts are small enough, but a single cell of the DR4 store can
+            // The files of the other layouts are small enough, but a single cell of DR4 can
             // have more than 100,000 stars.
             let max_stars = if let BrickKey::Dr4(_) = req.key { MAX_STARS_PER_BRICK } else { usize::MAX };
             let mut bricks = Vec::new();
@@ -492,26 +500,27 @@ fn run_worker(shared: &Shared, tx: &Sender<(u64, LoadedBrick)>, repaint: Option<
     }
 }
 
-/// Read or assemble the stars of one request. Fails with the path of an unreadable cache file.
-fn load(req: &LoadRequest) -> Result<Vec<Star3D>, PathBuf> {
+/// Read or assemble the stars of one request.
+fn load(req: &LoadRequest) -> Result<Vec<Star3D>, LoadError> {
     match (&req.source, req.key) {
         (BrickSource::CubeFromChunks { chunk_paths, cube_path }, BrickKey::Cube(cell)) => {
             let mut stars = Vec::new();
             for path in chunk_paths {
                 // Neighbouring cubes share chunks, so keep only this cube's stars of each one.
-                stars.extend(filter_stars_for_tiered_cell(cell, chunk_cached(path)?.iter().copied()));
+                let chunk = chunk_cached(path).map_err(LoadError::File)?;
+                stars.extend(filter_stars_for_tiered_cell(cell, chunk.iter().copied()));
             }
             let stars = filter_stars_for_tiered_cell(cell, stars);
             // Without the file, the cube is simply assembled again next time.
             let _ = save_stars_cache(cube_path, &stars);
             Ok(stars)
         }
-        (BrickSource::Dr4 { store, last_batch, distances }, BrickKey::Dr4(cube)) => {
-            load_cube(store, cube, *last_batch, *distances).map_err(|_| store.to_path_buf())
+        (BrickSource::Dr4 { dr4, distances }, BrickKey::Dr4(cube)) => {
+            dr4.reader.load(cube, *distances).map_err(|e| LoadError::Dr4(format!("{e:#}")))
         }
         (BrickSource::Dr4 { .. }, _) => Ok(Vec::new()),
         (BrickSource::CubeFromChunks { cube_path: path, .. } | BrickSource::File(path), _) => {
-            load_stars_cache(path).map_err(|_| path.clone())
+            load_stars_cache(path).map_err(|_| LoadError::File(path.clone()))
         }
     }
 }
@@ -661,6 +670,6 @@ mod tests {
         done.sort_by_key(|d| d.key);
         assert_eq!(done.len(), 2);
         assert_eq!(done[0].bricks.as_ref().unwrap()[0].stars.len(), 48);
-        assert_eq!(done[1].bricks.as_ref().err(), Some(&dir.join("missing.bin")));
+        assert_eq!(done[1].bricks.as_ref().err(), Some(&LoadError::File(dir.join("missing.bin"))));
     }
 }
