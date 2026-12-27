@@ -1,3 +1,4 @@
+use crate::dr4_store::{Dr4Distances, DR4_SOURCES};
 use crate::catalog::{
     all_sky_surveys, all_wcs_targets, chandra_xray_survey, decaps_dr2_survey, desi_dr10_survey,
     euclid_ero_survey, euclid_showcases, hubble_epo_survey, hubble_showcases,
@@ -252,7 +253,7 @@ impl StarMapApp {
             let c = &self.gaia3d.camera;
             let s = &self.gaia3d.settings;
             return format!(
-                "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} res={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} cache={} offline={} size={}x{} dpi={:.2}",
+                "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} res={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} cache={} dr4d={} offline={} size={}x{} dpi={:.2}",
                 c.target.x,
                 c.target.y,
                 c.target.z,
@@ -274,6 +275,7 @@ impl StarMapApp {
                 s.focus_radius_pc,
                 s.missing_viz_mode.config_key(),
                 self.gaia3d.cache_backend.cli_name(),
+                self.gaia3d.dr4.distances as u8,
                 if self.offline_mode { 1 } else { 0 },
                 self.last_viewport_size.x.round() as u32,
                 self.last_viewport_size.y.round() as u32,
@@ -353,6 +355,12 @@ impl StarMapApp {
                         "cache" => {
                             if let Some(b) = crate::gaia3d::CacheBackend3D::from_cli_name(v) {
                                 self.gaia3d.set_cache_backend(b);
+                            }
+                        }
+                        "dr4d" => {
+                            let i = v.parse::<usize>().ok();
+                            if let Some(&d) = i.and_then(|i| Dr4Distances::CHOICES.get(i)) {
+                                self.gaia3d.set_dr4_distances(d);
                             }
                         }
                         "offline" => {
@@ -1482,7 +1490,7 @@ impl StarMapApp {
         Self::layer_card(ui, false, egui::Color32::from_rgb(130, 160, 200), |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("GAIA DR3 3D CATALOGS")
+                    egui::RichText::new("GAIA 3D CATALOGS")
                         .strong()
                         .size(10.5)
                         .color(egui::Color32::from_rgb(165, 185, 215)),
@@ -1549,21 +1557,36 @@ impl StarMapApp {
                 {
                     self.gaia3d.set_cache_backend(crate::gaia3d::CacheBackend3D::Legacy40pc);
                 }
+                if ui
+                    .selectable_label(
+                        cur_backend == crate::gaia3d::CacheBackend3D::Dr4Store,
+                        egui::RichText::new("Gaia DR4").size(10.0),
+                    )
+                    .on_hover_text("Gaia DR4 from the local store data/dr4/stars.db, to compare with DR3. Downloads nothing.")
+                    .clicked()
+                {
+                    self.gaia3d.set_cache_backend(crate::gaia3d::CacheBackend3D::Dr4Store);
+                }
             });
+            if cur_backend == crate::gaia3d::CacheBackend3D::Dr4Store {
+                self.dr4_card(ui);
+            }
             let n_all = self.gaia3d.datasets.get("allsky").map(|v| v.len()).unwrap_or(0);
             let n_loc = self.gaia3d.datasets.get("local").map(|v| v.len()).unwrap_or(0);
             let n_hip = self.gaia3d.hipparcos_patched_count;
             // Only the older cache backends have a separate catalog there.
-            let nearby = if cur_backend == crate::gaia3d::CacheBackend3D::DirectHpx {
+            use crate::gaia3d::CacheBackend3D::{Dr4Store, DirectHpx};
+            let nearby = if matches!(cur_backend, DirectHpx | Dr4Store) {
                 String::new()
             } else {
                 format!("<67 pc: {}  •  ", n_loc)
             };
+            let gaia = match cur_backend {
+                Dr4Store => String::new(),
+                _ => format!("All-Sky (G<8.2): {}  •  ", n_all),
+            };
             ui.label(
-                egui::RichText::new(format!(
-                    "All-Sky (G<8.2): {}  •  {}Hipparcos: +{}",
-                    n_all, nearby, n_hip
-                ))
+                egui::RichText::new(format!("{}{}Hipparcos: +{}", gaia, nearby, n_hip))
                 .monospace()
                 .size(10.0)
                 .color(egui::Color32::from_rgb(155, 175, 200)),
@@ -1579,6 +1602,7 @@ impl StarMapApp {
                 crate::gaia3d::CacheBackend3D::DirectHpx => ("Direct HPX (T0–T8)", "sky patches"),
                 crate::gaia3d::CacheBackend3D::TieredMg => ("M_G Octree (T0–T5)", "sky columns"),
                 crate::gaia3d::CacheBackend3D::Legacy40pc => ("Legacy 40 pc Cache", "cubes"),
+                crate::gaia3d::CacheBackend3D::Dr4Store => ("Gaia DR4 store", "cubes"),
             };
             let cell_status = if self.offline_mode {
                 format!(
@@ -1652,7 +1676,8 @@ impl StarMapApp {
                         .color(egui::Color32::from_rgb(132, 194, 170)),
                     );
                 }
-                crate::gaia3d::CacheBackend3D::Legacy40pc => {}
+                crate::gaia3d::CacheBackend3D::Legacy40pc
+                | crate::gaia3d::CacheBackend3D::Dr4Store => {}
             }
             // Optional ESA Gaia Archive Account sign-in (dedicated 5-slot async queue, 120m timeout)
             ui.horizontal(|ui| {
@@ -1782,6 +1807,35 @@ impl StarMapApp {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_contents);
         });
+    }
+
+    /// How much of Gaia DR4 the local store has, and which of its stars to show.
+    fn dr4_card(&mut self, ui: &mut egui::Ui) {
+        let small = |text: String| egui::RichText::new(text).size(9.5);
+        let mut chosen = self.gaia3d.dr4.distances;
+        ui.horizontal(|ui| {
+            ui.label(small("Distances:".to_string()));
+            for (d, help) in Dr4Distances::CHOICES.into_iter().zip([
+                "Only stars whose parallax is known to better than 20%, the same rule as for DR3",
+                "Also stars whose distance Gaia estimated from their spectrum and brightness",
+                "Also stars with uncertain parallaxes. Their distances are rough guesses!",
+            ]) {
+                ui.selectable_value(&mut chosen, d, small(d.label().to_string())).on_hover_text(help);
+            }
+        });
+        self.gaia3d.set_dr4_distances(chosen);
+        let dr4 = &self.gaia3d.dr4;
+        let text = match (&dr4.index, &dr4.opening, &dr4.error) {
+            (_, Some(_), _) => "Looking at the store...".to_string(),
+            (_, _, Some(e)) => format!("⚠ {e}"),
+            (Some(index), ..) => format!(
+                "{:.0} million stars • {:.0}% of Gaia DR4 imported",
+                index.num_stars(dr4.distances) as f64 / 1e6,
+                100.0 * index.sources as f64 / DR4_SOURCES as f64
+            ),
+            _ => String::new(),
+        };
+        ui.label(small(text).monospace());
     }
 
     fn layer_card(

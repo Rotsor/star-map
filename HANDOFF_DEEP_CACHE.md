@@ -177,3 +177,13 @@ What the checks turned up, and what changed because of it:
 - The user's app may be running from the main checkout's `target/release`. Never kill it.
 - Do not delete or convert the old cache.
 - Commit to the session's own branch. Push only when the user says so.
+
+## Gaia DR4 next to DR3 (2026-12-27)
+
+The user asked for drawing from the new DR4 store as well, with DR3 kept until DR4 has proven itself. It is the layout `dr4`, described in [CACHE_3D.md](CACHE_3D.md). Checked with the complete store (2,813 files, 2.0 billion sources):
+
+- `--check-dr4`: index made in 43 s, 9 MB. 2,000 random leaves with 26 million stars match it.
+- `--verify-gpu-stars dr4`: all 23 views ok. The same check for DR3 still passes.
+- Speed with everything loaded: Data Viz views as fast as DR3 or faster, night sky about the same. Loading a view the first time is slower than for DR3, about 1 to 3 s (up to 10 s near M7 with `+ Guesses`).
+
+Not done: nothing compares the DR4 stars with ESA inside the app. Parts that are not imported get no `?`, only the percentage in the panel. A sign for places where Gaia's data ends is still open, the user has not chosen one.

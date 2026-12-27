@@ -1,5 +1,6 @@
 use crate::constellations::{all_constellations, Constellation};
 use crate::esa_tap::{execution_slots, run_async_query, TapFormat};
+use crate::dr4_store::{distance_range, Dr4Distances, Dr4Index, NUM_DR4_TIERS};
 use crate::gaia_box_jobs::{fetch_boxes, plan_box_jobs, BoxJob, BoxResult, Patch};
 use crate::gaia_boxes::{
     box_tier, BoxIndex, BoxKey, BoxMap, NEARBY_SHELLS, NUM_BOX_SHELLS, NUM_BOX_TIERS,
@@ -60,8 +61,13 @@ pub const LAYER_ALLSKY: u8 = 0;
 pub const LAYER_LOCAL: u8 = 1;
 pub const LAYER_CURATED: u8 = 3;
 pub const LAYER_CELL: u8 = 4;
-/// How much longer than those of [`LAYER_CELL`] stars of the other layers stay visible in Data Viz mode, in
-/// magnitudes.
+/// Stars from the Gaia DR4 store, and those of them within 67 pc.
+pub const LAYER_DR4: u8 = 5;
+pub const LAYER_DR4_NEARBY: u8 = 6;
+/// Stand in for the parallax error of stars whose distance is not from a parallax.
+pub const DISTANCE_FROM_SPECTRUM: f32 = -1.0;
+pub const DISTANCE_GUESSED: f32 = -2.0;
+/// How much longer stars that [`Star3D::fades_late`] stay visible in Data Viz mode, in magnitudes.
 pub const NEARBY_EXTRA_MAG: f32 = 0.6;
 
 /// 3D spatial voxel grid constants for lazy on-demand Gaia DR3 streaming.
@@ -749,7 +755,8 @@ pub struct Star3D {
     pub y: f32,
     pub z: f32,
     pub dist_pc: f32,
-    /// Gaia DR3 parallax 1-sigma uncertainty in milliarcseconds (mas).
+    /// Gaia parallax 1-sigma uncertainty in milliarcseconds (mas), or [`DISTANCE_FROM_SPECTRUM`] or
+    /// [`DISTANCE_GUESSED`] if the distance is not from a parallax.
     pub plx_err_mas: f32,
     pub abs_mag: f32,
     pub g_mag: f32,
@@ -800,13 +807,29 @@ impl Star3D {
             if self.layer == LAYER_CURATED {
                 "Hipparcos Star".to_string()
             } else {
-                "Gaia DR3 Star".to_string()
+                format!("Gaia {} Star", self.release())
             }
         } else if self.layer == LAYER_CURATED {
             format!("HIP {}", self.catalog_id)
         } else {
-            format!("Gaia DR3 {}", self.catalog_id)
+            format!("Gaia {} {}", self.release(), self.catalog_id)
         }
+    }
+
+    /// The data release that a Gaia star is from. The same ID can mean another star in each.
+    fn release(&self) -> &'static str {
+        if matches!(self.layer, LAYER_DR4 | LAYER_DR4_NEARBY) {
+            "DR4"
+        } else {
+            "DR3"
+        }
+    }
+
+    /// In Data Viz mode, stars of the base catalogs and within 67 pc stay visible [`NEARBY_EXTRA_MAG`]
+    /// longer than others.
+    #[inline]
+    pub fn fades_late(&self) -> bool {
+        !matches!(self.layer, LAYER_CELL | LAYER_DR4)
     }
 
     /// Human-readable display identity and concise copyable text:
@@ -835,7 +858,11 @@ impl Star3D {
     /// Relative parallax uncertainty (`sigma_plx / plx`, e.g. `0.02` = 2%).
     #[inline]
     pub fn parallax_rel_err(&self) -> f32 {
-        if self.plx_err_mas <= 0.0 {
+        if self.plx_err_mas < 0.0 {
+            // Its parallax is too uncertain to use, so any limit on the error excludes the star.
+            return 1.0;
+        }
+        if self.plx_err_mas == 0.0 {
             return 0.0;
         }
         (self.plx_err_mas / self.parallax_mas()).clamp(0.0, 1.0)
@@ -2882,6 +2909,8 @@ pub enum CacheBackend3D {
     TieredMg,
     /// Legacy untiered `40 pc` Cartesian cache (`data/gaia3d/cells/c40_*.bin`, `115 pc` bubble).
     Legacy40pc,
+    /// Gaia DR4 from the local store that `prototypes/dr4-store` fills. It never downloads anything.
+    Dr4Store,
 }
 
 impl CacheBackend3D {
@@ -2890,6 +2919,7 @@ impl CacheBackend3D {
             CacheBackend3D::DirectHpx => "hpx",
             CacheBackend3D::TieredMg => "tiered",
             CacheBackend3D::Legacy40pc => "legacy",
+            CacheBackend3D::Dr4Store => "dr4",
         }
     }
 
@@ -2898,6 +2928,7 @@ impl CacheBackend3D {
             "hpx" | "direct" | "direct_hpx" | "healpix" => Some(CacheBackend3D::DirectHpx),
             "tiered" | "mg" | "new" | "cart" => Some(CacheBackend3D::TieredMg),
             "legacy" | "old" | "40pc" => Some(CacheBackend3D::Legacy40pc),
+            "dr4" => Some(CacheBackend3D::Dr4Store),
             _ => None,
         }
     }
@@ -2913,6 +2944,17 @@ fn view_penalty(view: &View3D, center: Vec3) -> f64 {
     let fwd_cos = if d_eye > 1e-3 { rel.dot(view.forward) / d_eye } else { 1.0 };
     let behind = if fwd_cos < 0.0 { 4.0 } else { 0.0 };
     (1.0 - fwd_cos.clamp(0.0, 1.0)) * 2.5 + behind
+}
+
+/// The Gaia DR4 star store: `dr4/stars.db` in the data folder, or the file after `--dr4-store`.
+pub fn dr4_store_path(data_root: &Path) -> PathBuf {
+    let args: Vec<String> = std::env::args().collect();
+    let given = args.iter().position(|a| a == "--dr4-store").and_then(|i| args.get(i + 1));
+    given.map_or_else(|| data_root.join("dr4").join("stars.db"), PathBuf::from)
+}
+
+pub fn dr4_index_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("dr4_index.bin")
 }
 
 /// A download from ESA that fills the cache of one of the backends.
@@ -2976,8 +3018,29 @@ struct CutoffSignature {
     focus: Option<(f32, [f64; 3])>,
 }
 
+/// The local Gaia DR4 store and what is known about it.
+pub struct Dr4State {
+    store: Arc<PathBuf>,
+    pub index: Option<Arc<Dr4Index>>,
+    pub distances: Dr4Distances,
+    pub error: Option<String>,
+    /// Stars looked at so far, while the index is made.
+    pub opening: Option<Arc<AtomicU64>>,
+    tx: Sender<Result<Dr4Index, String>>,
+    rx: Receiver<Result<Dr4Index, String>>,
+}
+
+impl Dr4State {
+    fn new(store: PathBuf) -> Self {
+        let (tx, rx) = unbounded();
+        let distances = Dr4Distances::Parallax;
+        Self { store: Arc::new(store), index: None, distances, error: None, opening: None, tx, rx }
+    }
+}
+
 pub struct Gaia3DState {
     pub cache_dir: PathBuf,
+    pub dr4: Dr4State,
     pub cache_backend: CacheBackend3D,
     pub camera: Camera3D,
     pub animation: Option<Camera3DAnimation>,
@@ -3104,6 +3167,7 @@ impl Gaia3DState {
 
         let mut s = Self {
             cache_dir,
+            dr4: Dr4State::new(dr4_store_path(data_root)),
             cache_backend: CacheBackend3D::DirectHpx,
             camera: Camera3D::default(),
             animation: None,
@@ -3222,13 +3286,53 @@ impl Gaia3DState {
         self.bright_patch_requested = true;
         self.request_job("allsky", CatalogJobKind::AllSkyBright);
         self.request_job("hipparcos", CatalogJobKind::HipparcosBright);
-        self.request_local_catalog();
+        self.prepare_backend();
     }
 
-    /// The older backends have no stars of their own within 67 pc.
-    fn request_local_catalog(&mut self) {
-        if self.cache_backend != CacheBackend3D::DirectHpx {
-            self.request_job("local", CatalogJobKind::SolarNeighborhood);
+    /// Open what only the current backend needs.
+    fn prepare_backend(&mut self) {
+        match self.cache_backend {
+            CacheBackend3D::DirectHpx => {}
+            // They have no stars of their own within 67 pc.
+            CacheBackend3D::TieredMg | CacheBackend3D::Legacy40pc => {
+                self.request_job("local", CatalogJobKind::SolarNeighborhood);
+            }
+            CacheBackend3D::Dr4Store => self.open_dr4(),
+        }
+    }
+
+    /// Read the index of the DR4 store in the background. It is made first if files were added to the store,
+    /// which takes a few seconds for each billion stars.
+    fn open_dr4(&mut self) {
+        if self.dr4.opening.is_some() {
+            return;
+        }
+        let progress = Arc::new(AtomicU64::new(0));
+        self.dr4.opening = Some(progress.clone());
+        self.dr4.error = None;
+        let (store, file) = (self.dr4.store.clone(), dr4_index_path(&self.cache_dir));
+        let (tx, ctx) = (self.dr4.tx.clone(), self.egui_ctx.clone());
+        std::thread::spawn(move || {
+            let index = Dr4Index::open(&store, &file, &progress).map_err(|e| e.to_string());
+            let _ = tx.send(index);
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// For benchmarks and checks: wait until the index of the DR4 store is read.
+    pub fn wait_for_dr4(&mut self) {
+        while self.dr4.opening.is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+            self.poll_background(0.0);
+        }
+    }
+
+    pub fn set_dr4_distances(&mut self, distances: Dr4Distances) {
+        if self.dr4.distances != distances {
+            self.dr4.distances = distances;
+            self.rebuild_base_stars();
         }
     }
 
@@ -3256,7 +3360,7 @@ impl Gaia3DState {
         self.cache_backend = backend;
         self.last_cam_sig.0 = f64::NAN;
         if self.initialized {
-            self.request_local_catalog();
+            self.prepare_backend();
         }
         self.rebuild_base_stars();
         if let Some(ctx) = &self.egui_ctx {
@@ -3270,6 +3374,7 @@ impl Gaia3DState {
             CacheBackend3D::DirectHpx => self.hpx_disk_cached_chunks_count(),
             CacheBackend3D::TieredMg => self.known_disk_cells.len(),
             CacheBackend3D::Legacy40pc => self.legacy_known_disk_cells.len(),
+            CacheBackend3D::Dr4Store => self.dr4.index.as_ref().map_or(0, |i| i.num_leaves()),
         }
     }
 
@@ -3277,7 +3382,7 @@ impl Gaia3DState {
         self.bricks.brick_count(self.cache_backend)
     }
 
-    pub fn ram_loaded_per_tier(&self) -> [usize; NUM_BOX_TIERS as usize] {
+    pub fn ram_loaded_per_tier(&self) -> [usize; NUM_DR4_TIERS as usize] {
         self.bricks.bricks_per_tier(self.cache_backend)
     }
 
@@ -3338,6 +3443,7 @@ impl Gaia3DState {
             CacheBackend3D::DirectHpx => self.direct_hpx_unloaded_visible.len(),
             CacheBackend3D::TieredMg => self.unloaded_visible_cells.len(),
             CacheBackend3D::Legacy40pc => self.legacy_unloaded_visible.len(),
+            CacheBackend3D::Dr4Store => 0,
         }
     }
 
@@ -3358,6 +3464,7 @@ impl Gaia3DState {
                 .iter()
                 .filter(|(_, inf)| *inf)
                 .count(),
+            CacheBackend3D::Dr4Store => 0,
         }
     }
 
@@ -3365,6 +3472,7 @@ impl Gaia3DState {
         match self.cache_backend {
             CacheBackend3D::DirectHpx | CacheBackend3D::TieredMg => self.hpx_queue.len(),
             CacheBackend3D::Legacy40pc => self.legacy_cell_queue.len(),
+            CacheBackend3D::Dr4Store => 0,
         }
     }
 
@@ -3373,6 +3481,7 @@ impl Gaia3DState {
         match self.cache_backend {
             CacheBackend3D::DirectHpx | CacheBackend3D::TieredMg => self.hpx_jobs_in_flight.len(),
             CacheBackend3D::Legacy40pc => self.legacy_batches_in_flight.len(),
+            CacheBackend3D::Dr4Store => 0,
         }
     }
 
@@ -3385,6 +3494,7 @@ impl Gaia3DState {
                 .iter()
                 .map(|b| b.leaf_count())
                 .sum(),
+            CacheBackend3D::Dr4Store => 0,
         }
     }
 
@@ -3576,6 +3686,7 @@ impl Gaia3DState {
                 CacheBackend3D::DirectHpx => self.refresh_direct_hpx(&view, sig.mag_limit),
                 CacheBackend3D::TieredMg => self.refresh_tiered_cubes(&view, sig.mag_limit),
                 CacheBackend3D::Legacy40pc => self.refresh_legacy_cells(&view, sig.mag_limit),
+                CacheBackend3D::Dr4Store => self.refresh_dr4(&view, sig.mag_limit),
             }
             self.bricks.evict_beyond(MAX_STARS_IN_RAM);
         }
@@ -3686,6 +3797,43 @@ impl Gaia3DState {
             .collect();
         let jobs = plan_column_jobs(&wanted, |k| self.hpx_index.is_split(k));
         self.hpx_queue = jobs.into_iter().map(FetchJob::Column).collect();
+    }
+
+    fn refresh_dr4(&mut self, view: &View3D, vis_lim: f64) {
+        let Some(index) = self.dr4.index.clone() else {
+            return;
+        };
+        let (settings, pivot) = (&self.settings, self.camera.target);
+        let extra = if settings.realistic_photometry { 0.0 } else { NEARBY_EXTRA_MAG as f64 };
+        let shown = view.frustum_of(view.rect.expand(SPRITE_PAD));
+        let keep = |aabb| {
+            let (near, far) = distance_range(aabb, Vec3::new(0.0, 0.0, 0.0));
+            (!settings.use_dist_cutoff
+                || (far >= settings.min_dist_pc as f64 && near <= settings.max_dist_pc as f64))
+                && (!settings.use_focus_cutoff
+                    || distance_range(aabb, pivot).0 <= settings.focus_radius_pc as f64)
+        };
+        let mut ranked = Vec::new();
+        let limits = (vis_lim, vis_lim + extra);
+        index.visible(view.eye, &shown, self.dr4.distances, limits, keep, |app_mag, cube| {
+            if !self.bricks.touch(&BrickKey::Dr4(cube)) {
+                let ((x0, x1), (y0, y1), (z0, z1)) = cube.aabb();
+                let center = Vec3::new(x0 + x1, y0 + y1, z0 + z1).scale(0.5);
+                ranked.push((app_mag + view_penalty(view, center), cube));
+            }
+        });
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let pending = ranked.len();
+        let loads = ranked.into_iter().take(MAX_LOAD_REQUESTS).map(|(_, cube)| LoadRequest {
+            key: BrickKey::Dr4(cube),
+            source: BrickSource::Dr4 {
+                store: self.dr4.store.clone(),
+                last_batch: index.last_batch(),
+                distances: self.dr4.distances,
+            },
+        });
+        let loads = loads.collect();
+        self.request_loads(loads, pending);
     }
 
     fn is_box_in_flight(&self, key: BoxKey) -> bool {
@@ -4116,10 +4264,18 @@ impl Gaia3DState {
                 }
             }
         }
+        while let Ok(index) = self.dr4.rx.try_recv() {
+            self.dr4.opening = None;
+            match index {
+                Ok(index) => self.dr4.index = Some(Arc::new(index)),
+                Err(e) => self.dr4.error = Some(e),
+            }
+            changed = true;
+        }
         for loaded in self.loader.finished() {
             self.stream_epoch += 1;
-            match loaded.brick {
-                Ok(brick) => {
+            match loaded.bricks {
+                Ok(bricks) => {
                     match loaded.key {
                         // A coarser chunk fetched in the meantime already contains these stars.
                         // A larger box fetched in the meantime already contains these stars.
@@ -4128,9 +4284,14 @@ impl Gaia3DState {
                         BrickKey::Cube(c) => {
                             self.known_disk_cells.insert(c);
                         }
-                        BrickKey::Legacy(_) => {}
+                        BrickKey::Legacy(_) | BrickKey::Dr4(_) => {}
                     }
-                    self.bricks.insert(loaded.key, brick);
+                    self.bricks.insert(loaded.key, bricks);
+                }
+                // Asking again and again would not help.
+                Err(store) if matches!(loaded.key, BrickKey::Dr4(_)) => {
+                    self.dr4.index = None;
+                    self.dr4.error = Some(format!("Cannot read {}", store.display()));
                 }
                 Err(unreadable) => self.forget_cache_file(&unreadable),
             }
@@ -4197,9 +4358,13 @@ impl Gaia3DState {
         let mut seen_gaia_ids: HashSet<u64> = HashSet::new();
 
         // All-Sky (G < 8.2) & Solar Neighborhood Shell 0 (< 66.7 pc, 8.2 <= G < 12.5). The default
-        // backend has boxes with all of the latter.
-        let with_local = self.cache_backend != CacheBackend3D::DirectHpx;
-        for key in ["allsky", "local"].into_iter().filter(|&key| with_local || key != "local") {
+        // backend has boxes with all of the latter, and the DR4 store has all stars.
+        let catalogs: &[&str] = match self.cache_backend {
+            CacheBackend3D::DirectHpx => &["allsky"],
+            CacheBackend3D::TieredMg | CacheBackend3D::Legacy40pc => &["allsky", "local"],
+            CacheBackend3D::Dr4Store => &[],
+        };
+        for &key in catalogs {
             if let Some(v) = self.datasets.get(key) {
                 for &s in v {
                     if s.catalog_id == 0 || seen_gaia_ids.insert(s.catalog_id) {
@@ -4210,7 +4375,7 @@ impl Gaia3DState {
         }
         self.loader.reset(BaseStars {
             gaia_ids: seen_gaia_ids,
-            has_all_brighter_than: has_allsky.then_some(8.2),
+            has_all_brighter_than: (has_allsky && !catalogs.is_empty()).then_some(8.2),
         });
         self.bricks.clear();
         self.stream_epoch += 1;
@@ -4228,20 +4393,29 @@ impl Gaia3DState {
         let mut patched_count = 0usize;
 
         if let Some(bright) = bright_source {
-            // Bucket bright Gaia DR3 stars (G < 6.8) into 181 Galactic-Z latitude strips for O(1) dedup
-            let mut gaia_strips: Vec<Vec<(f32, f32, f32, f32)>> = vec![Vec::new(); 181];
-            if let Some(allsky) = self.datasets.get("allsky") {
-                for s in allsky {
-                    if s.g_mag < 6.8 && s.dist_pc > 0.05 {
-                        let inv = 1.0 / s.dist_pc;
-                        let ux = s.x * inv;
-                        let uy = s.y * inv;
-                        let uz = s.z * inv;
+            // Bucket bright Gaia stars (G < 6.8) into 181 Galactic-Z latitude strips for O(1) dedup
+            type Strips = Vec<Vec<(f32, f32, f32, f32)>>;
+            let strips = |stars: &mut dyn Iterator<Item = (f32, f32, f32, f32)>| {
+                let mut strips: Strips = vec![Vec::new(); 181];
+                for (x, y, z, g) in stars {
+                    let dist = (x * x + y * y + z * z).sqrt();
+                    if g < 6.8 && dist > 0.05 {
+                        let (ux, uy, uz) = (x / dist, y / dist, z / dist);
                         let bin = (((uz + 1.0) * 90.0).floor() as isize).clamp(0, 180) as usize;
-                        gaia_strips[bin].push((ux, uy, uz, s.g_mag));
+                        strips[bin].push((ux, uy, uz, g));
                     }
                 }
-            }
+                strips
+            };
+            let allsky = self.datasets.get("allsky").into_iter().flatten();
+            let in_dr3 = strips(&mut allsky.map(|s| (s.x, s.y, s.z, s.g_mag)));
+            // The 2D map shows DR3 with every backend.
+            let in_dr4 = match (&self.dr4.index, self.cache_backend) {
+                (Some(index), CacheBackend3D::Dr4Store) => {
+                    Some(strips(&mut index.bright.iter().map(|s| (s.x, s.y, s.z, s.g))))
+                }
+                _ => None,
+            };
             // Match within 90 arcsec (0.025 deg, covers 25yr Hipparcos->Gaia proper motion) & similar mag
             let cos_tol: f32 = (0.025_f64.to_radians().cos()) as f32;
 
@@ -4254,23 +4428,20 @@ impl Gaia3DState {
                 let uy = hs.y * inv;
                 let uz = hs.z * inv;
 
-                let mut in_gaia = false;
-                if has_allsky {
+                let found_in = |strips: &Strips| {
                     let bin = (((uz + 1.0) * 90.0).floor() as isize).clamp(0, 180) as usize;
-                    let b0 = bin.saturating_sub(1);
-                    let b1 = (bin + 1).min(180);
-                    'strip_loop: for b in b0..=b1 {
-                        for &(gx, gy, gz, gmag) in &gaia_strips[b] {
-                            if gmag < hs.g_mag + 2.0 && (ux * gx + uy * gy + uz * gz) >= cos_tol {
-                                in_gaia = true;
-                                break 'strip_loop;
-                            }
-                        }
-                    }
-                }
-                if !in_gaia {
+                    strips[bin.saturating_sub(1)..=(bin + 1).min(180)].iter().flatten().any(
+                        |&(gx, gy, gz, gmag)| {
+                            gmag < hs.g_mag + 2.0 && (ux * gx + uy * gy + uz * gz) >= cos_tol
+                        },
+                    )
+                };
+                let in_dr3 = found_in(&in_dr3);
+                if !in_dr4.as_ref().map_or(in_dr3, found_in) {
                     flat.push(hs);
                     patched_count += 1;
+                }
+                if !in_dr3 {
                     // Store ICRS unit vector for 2D Gaia sky-map patching
                     let icrs_u = galactic_to_icrs(Vec3::new(ux as f64, uy as f64, uz as f64)).normalize();
                     missing_2d.push(BrightStar2D {
@@ -4851,7 +5022,7 @@ struct UnloadedBox {
 
 fn collect_unloaded_boxes(state: &Gaia3DState, eye: Vec3) -> Vec<UnloadedBox> {
     match state.cache_backend {
-        CacheBackend3D::DirectHpx => Vec::new(),
+        CacheBackend3D::DirectHpx | CacheBackend3D::Dr4Store => Vec::new(),
         CacheBackend3D::TieredMg => state
             .unloaded_visible_cells
             .iter()
@@ -6165,9 +6336,10 @@ fn draw_3d_hud(
     stats: &Gaia3DFrameStats,
 ) {
     let mut lines = Vec::new();
+    let release = if state.cache_backend == CacheBackend3D::Dr4Store { "DR4" } else { "DR3" };
     let cutoff_str = if state.settings.use_focus_cutoff && state.settings.use_dist_cutoff {
         format!(
-            "3D GAIA DR3  •  Slice {}–{}  •  Focus ≤ {}  •  {} stars",
+            "3D GAIA {release}  •  Slice {}–{}  •  Focus ≤ {}  •  {} stars",
             state.settings.format_dist(state.settings.min_dist_pc as f64),
             state.settings.format_dist(state.settings.max_dist_pc as f64),
             state.settings.format_dist(state.settings.focus_radius_pc as f64),
@@ -6175,22 +6347,32 @@ fn draw_3d_hud(
         )
     } else if state.settings.use_focus_cutoff {
         format!(
-            "3D GAIA DR3  •  Focus ≤ {}  •  {} stars",
+            "3D GAIA {release}  •  Focus ≤ {}  •  {} stars",
             state.settings.format_dist(state.settings.focus_radius_pc as f64),
             stats.stars_in_cutoff,
         )
     } else if state.settings.use_dist_cutoff {
         format!(
-            "3D GAIA DR3  •  Slice {}–{}  •  {} stars",
+            "3D GAIA {release}  •  Slice {}–{}  •  {} stars",
             state.settings.format_dist(state.settings.min_dist_pc as f64),
             state.settings.format_dist(state.settings.max_dist_pc as f64),
             stats.stars_in_cutoff,
         )
     } else {
-        format!("3D GAIA DR3  •  Full Milky Way  •  {} stars", stats.stars_in_cutoff)
+        format!("3D GAIA {release}  •  Full Milky Way  •  {} stars", stats.stars_in_cutoff)
     };
     lines.push((cutoff_str, egui::Color32::from_rgb(135, 220, 255)));
 
+    if state.cache_backend == CacheBackend3D::Dr4Store {
+        let warn = egui::Color32::from_rgb(255, 206, 115);
+        if let Some(stars) = &state.dr4.opening {
+            let millions = stars.load(Ordering::Relaxed) / 1_000_000;
+            lines.push((format!("Indexing the DR4 store: {millions} million stars..."), warn));
+        }
+        if let Some(e) = &state.dr4.error {
+            lines.push((format!("DR4 store: {e}"), warn));
+        }
+    }
     if !state.loading_keys.is_empty() {
         lines.push((
             format!("Streaming {} Gaia DR3 catalog(s)...", state.loading_keys.len()),
@@ -6249,6 +6431,10 @@ fn draw_3d_hud(
                 st.plx_err_mas,
                 st.parallax_rel_err() * 100.0,
             )
+        } else if st.plx_err_mas == DISTANCE_FROM_SPECTRUM {
+            " (estimated from its spectrum)".to_string()
+        } else if st.plx_err_mas == DISTANCE_GUESSED {
+            " (rough guess!)".to_string()
         } else {
             String::new()
         };
@@ -7064,6 +7250,70 @@ mod tests {
             assert!(st.loaded_stars().any(|s| s.dist_pc < 20.0));
             assert!(!st.datasets.contains_key("local"));
         }
+    }
+
+    #[test]
+    fn test_dr4_view_shows_exactly_the_visible_stars_of_the_store() {
+        let mut st = empty_state("dr4", CacheBackend3D::DirectHpx);
+        let store = st.cache_dir.join("stars.db");
+        let all = crate::dr4_store::write_test_store(&store);
+        st.dr4.store = Arc::new(store);
+        // One bright star is in both catalogs, and the other is missing in Gaia.
+        let (x, y, z) = (all[0].x, all[0].y, all[0].z);
+        let hip = |id, x, y, z| Star3D { catalog_id: id, x, y, z, layer: LAYER_CURATED, ..all[0] };
+        st.datasets.insert("hipparcos".to_string(), vec![hip(1, x, y, z), hip(2, -x, y, z)]);
+        // The bright DR3 stars must not be drawn on top.
+        let dr3 = Star3D { catalog_id: 3, layer: LAYER_ALLSKY, ..all[0] };
+        st.datasets.insert("allsky".to_string(), vec![dr3]);
+        st.set_cache_backend(CacheBackend3D::Dr4Store);
+        st.wait_for_dr4();
+        assert_eq!(st.dr4.error, None);
+        let base: Vec<u64> = st.stars.stars.iter().map(|s| s.catalog_id).collect();
+        assert_eq!(base, [2]);
+        assert_eq!(st.missing_bright_2d.len(), 1, "the 2D map goes by DR3");
+
+        let rect = test_viewport();
+        for (target, distance, limit) in [
+            (Vec3::new(0.0, 0.0, 0.0), 30.0, 12.0),
+            (Vec3::new(0.0, 0.0, 0.0), 400.0, 11.0),
+            (Vec3::new(1300.0, -400.0, 50.0), 150.0, 12.5),
+        ] {
+            let mut seen = 0;
+            for distances in Dr4Distances::CHOICES {
+                st.set_dr4_distances(distances);
+                st.camera.target = target;
+                st.camera.distance = distance;
+                st.settings.viz_mag_limit = limit;
+                load_everything_on_disk(&mut st, rect);
+                let view = st.camera.build_view(rect);
+                let wanted = all.iter().filter(|s| s.catalog_id % 3 <= distances as u64);
+                let expected = ids_on_screen(&view, limit, wanted);
+                let stars = st.loaded_stars().filter(|s| s.layer != LAYER_CURATED);
+                assert_eq!(ids_on_screen(&view, limit, stars), expected);
+                assert!(expected.len() > seen, "only {} stars", expected.len());
+                seen = expected.len();
+            }
+        }
+        assert!(st.loaded_stars().any(|s| s.catalog_designation().starts_with("Gaia DR4 ")));
+        // Only the first kind of stars has a parallax to show, and to limit the error of.
+        st.settings.max_plx_rel_err_pct = 19.0;
+        for s in st.loaded_stars().filter(|s| s.layer != LAYER_CURATED && s.catalog_id % 3 > 0) {
+            assert_eq!(s.dist_bounds_sigma(1.0), (s.dist_pc, s.dist_pc));
+            assert!(!st.settings.star_passes_cutoff(s, st.camera.target));
+        }
+        let _ = fs::remove_dir_all(&st.cache_dir);
+    }
+
+    #[test]
+    fn test_missing_dr4_store_is_reported_and_not_created() {
+        let mut st = empty_state("no dr4", CacheBackend3D::DirectHpx);
+        let store = st.cache_dir.join("stars.db");
+        st.dr4.store = Arc::new(store.clone());
+        st.set_cache_backend(CacheBackend3D::Dr4Store);
+        st.wait_for_dr4();
+        assert!(st.dr4.error.as_ref().unwrap().contains("does not exist"));
+        st.update_visible_cell_streaming(test_viewport(), 1.0);
+        assert!(!store.exists() && st.active_queue_len() == 0);
     }
 
     #[test]

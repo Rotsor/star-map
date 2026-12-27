@@ -11,7 +11,7 @@
 //!
 //! If anything fails, [`StarVram::failure`] says why and the caller goes back to the CPU path.
 
-use crate::gaia3d::{Star3D, LAYER_CELL};
+use crate::gaia3d::Star3D;
 use crate::night_gpu::{NightGpu, NightImage, MAX_DOT_PX};
 use crate::night_sky::{GlowQuad, Optics, DOT_REACH};
 use crate::star_bricks::StarBrick;
@@ -126,7 +126,7 @@ void main() {
 
 fn pack(star: &Star3D) -> PackedStar {
     let [r, g, b] = star.color_rgb;
-    let streamed = if star.layer == LAYER_CELL { 255 } else { 0 };
+    let streamed = if star.fades_late() { 0 } else { 255 };
     let color = f32::from_bits(u32::from_ne_bytes([r, g, b, streamed]));
     [star.x, star.y, star.z, star.abs_mag, star.parallax_rel_err(), color]
 }

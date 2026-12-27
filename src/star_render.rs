@@ -9,7 +9,7 @@
 
 use crate::gaia3d::{
     transverse_jitter_offset, ErrorBarMode, Gaia3DFrameStats, Gaia3DSettings, Gaia3DState, Star3D,
-    View3D, LAYER_CELL, NEARBY_EXTRA_MAG,
+    View3D, NEARBY_EXTRA_MAG,
 };
 use crate::night_gpu::NightImage;
 use crate::night_sky::{self, exposed_flux, unit_luminance_color, GlowQuad, Optics, PointLight};
@@ -107,8 +107,7 @@ fn visible_bricks(
 /// Number of leading stars of a brick that can appear brighter than `mag_limit`.
 fn count_visible(view: &View3D, brick: &StarBrick, mag_limit: f32) -> usize {
     let nearest = min_distance(view, brick.aabb).max(0.05) as f32;
-    let fades_late = brick.stars.first().is_some_and(|s| s.layer != LAYER_CELL);
-    let extra = if fades_late { NEARBY_EXTRA_MAG } else { 0.0 };
+    let extra = if brick.fades_late { NEARBY_EXTRA_MAG } else { 0.0 };
     brick.count_brighter_than(mag_limit + extra + 5.0 - 5.0 * nearest.log10() + 0.01)
 }
 
@@ -160,7 +159,7 @@ fn sprite_look(star: &Star3D, app_mag: f32, settings: &Gaia3DSettings) -> Option
     let viz_lim = settings.viz_mag_limit;
     // Smoothly fade faint stars past `viz_mag_limit` (streamed chunks fade gently so loaded
     // regions never show hard borders; Realistic HDR handles this physically).
-    let vis_fade = if star.layer == LAYER_CELL {
+    let vis_fade = if !star.fades_late() {
         ((viz_lim + 0.6 - app_mag) / 2.2).clamp(0.0, 1.0)
     } else if app_mag > viz_lim + 0.2 {
         (viz_lim + 0.6 + NEARBY_EXTRA_MAG - app_mag).clamp(0.0, 1.0)
@@ -711,6 +710,7 @@ fn show_night_sky_from_cpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gaia3d::LAYER_CELL;
     use crate::gaia3d::Camera3D;
 
     #[test]

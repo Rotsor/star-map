@@ -11,7 +11,8 @@
 use crate::gaia3d::{
     load_stars_cache, save_stars_cache, CacheBackend3D, CellKey, Gaia3DSettings, Star3D,
 };
-use crate::gaia_boxes::{BoxKey, NUM_BOX_TIERS};
+use crate::dr4_store::{load_cube, Dr4Cube, Dr4Distances, NUM_DR4_TIERS};
+use crate::gaia_boxes::BoxKey;
 use crate::gaia_hpx_tiered::filter_stars_for_tiered_cell;
 use crate::gaia_tiered::TieredCellKey;
 use crate::wcs::Vec3;
@@ -28,6 +29,8 @@ pub const MAX_STARS_IN_RAM: usize = 12_000_000;
 /// Bricks seen this recently are never evicted, so a view larger than the budget cannot thrash.
 const KEEP_FRAMES: u64 = 240;
 const LOADER_THREADS: usize = 4;
+/// More stars than this at one place of the DR4 store are divided into several bricks.
+const MAX_STARS_PER_BRICK: usize = 8_000;
 
 pub fn sort_brightest_first(stars: &mut [Star3D]) {
     stars.sort_unstable_by(|a, b| {
@@ -40,6 +43,7 @@ pub enum BrickKey {
     Box(BoxKey),
     Cube(TieredCellKey),
     Legacy(CellKey),
+    Dr4(Dr4Cube),
 }
 
 impl BrickKey {
@@ -48,6 +52,7 @@ impl BrickKey {
             BrickKey::Box(_) => CacheBackend3D::DirectHpx,
             BrickKey::Cube(_) => CacheBackend3D::TieredMg,
             BrickKey::Legacy(_) => CacheBackend3D::Legacy40pc,
+            BrickKey::Dr4(_) => CacheBackend3D::Dr4Store,
         }
     }
 
@@ -56,6 +61,7 @@ impl BrickKey {
             BrickKey::Box(k) => Some(k.tier),
             BrickKey::Cube(k) => Some(k.tier),
             BrickKey::Legacy(_) => None,
+            BrickKey::Dr4(k) => Some(k.tier()),
         }
     }
 }
@@ -66,6 +72,8 @@ pub struct StarBrick {
     pub id: u64,
     pub stars: Vec<Star3D>,
     pub aabb: Aabb,
+    /// Some of its stars stay visible longer in Data Viz mode, see [`Star3D::fades_late`].
+    pub fades_late: bool,
 }
 
 impl StarBrick {
@@ -81,7 +89,28 @@ impl StarBrick {
             }
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        Self { id, stars, aabb: ((lo[0], hi[0]), (lo[1], hi[1]), (lo[2], hi[2])) }
+        let fades_late = stars.iter().any(Star3D::fades_late);
+        Self { id, stars, aabb: ((lo[0], hi[0]), (lo[1], hi[1]), (lo[2], hi[2])), fades_late }
+    }
+
+    /// Divide stars into bricks of at most `max_stars` stars that are close together. In a small brick,
+    /// fewer faint stars need a look because the camera could be next to them.
+    fn divide(mut stars: Vec<Star3D>, max_stars: usize, out: &mut Vec<StarBrick>) {
+        if stars.len() <= max_stars {
+            out.push(StarBrick::new(stars));
+            return;
+        }
+        let axes: [fn(&Star3D) -> f32; 3] = [|s| s.x, |s| s.y, |s| s.z];
+        let extent = |f: &fn(&Star3D) -> f32| {
+            let range = stars.iter().map(f).fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
+            range.1 - range.0
+        };
+        let longest = axes.into_iter().max_by(|a, b| extent(a).total_cmp(&extent(b))).unwrap();
+        let middle = stars.len() / 2;
+        stars.select_nth_unstable_by(middle, |a, b| longest(a).total_cmp(&longest(b)));
+        let rest = stars.split_off(middle);
+        Self::divide(stars, max_stars, out);
+        Self::divide(rest, max_stars, out);
     }
 
     /// False if the user's distance or focus cutoff excludes every star of this brick.
@@ -113,7 +142,7 @@ impl StarBrick {
 }
 
 struct Slot {
-    brick: Arc<StarBrick>,
+    parts: Vec<Arc<StarBrick>>,
     last_seen: u64,
 }
 
@@ -149,20 +178,23 @@ impl BrickStore {
         }
     }
 
-    pub fn insert(&mut self, key: BrickKey, brick: StarBrick) {
+    /// `bricks` together hold all stars of `key`.
+    pub fn insert(&mut self, key: BrickKey, bricks: Vec<StarBrick>) {
         self.remove(&key);
-        if brick.stars.is_empty() {
+        let parts: Vec<_> =
+            bricks.into_iter().filter(|b| !b.stars.is_empty()).map(Arc::new).collect();
+        if parts.is_empty() {
             self.empty.insert(key);
         } else {
-            self.stars_total += brick.stars.len();
-            self.slots.insert(key, Slot { brick: Arc::new(brick), last_seen: self.frame });
+            self.stars_total += parts.iter().map(|b| b.stars.len()).sum::<usize>();
+            self.slots.insert(key, Slot { parts, last_seen: self.frame });
         }
     }
 
     fn remove(&mut self, key: &BrickKey) {
         self.empty.remove(key);
         if let Some(slot) = self.slots.remove(key) {
-            self.stars_total -= slot.brick.stars.len();
+            self.stars_total -= slot.parts.iter().map(|b| b.stars.len()).sum::<usize>();
         }
     }
 
@@ -193,22 +225,21 @@ impl BrickStore {
         visible_prefix: impl Fn(&StarBrick) -> usize,
     ) -> Vec<(Arc<StarBrick>, usize)> {
         let frame = self.frame;
-        self.slots
-            .iter_mut()
-            .filter(|(k, _)| k.backend() == backend)
-            .filter_map(|(_, slot)| {
-                let n = visible_prefix(&slot.brick);
-                if n == 0 {
-                    return None;
+        let mut out = Vec::new();
+        for (_, slot) in self.slots.iter_mut().filter(|(k, _)| k.backend() == backend) {
+            for brick in &slot.parts {
+                let n = visible_prefix(brick);
+                if n > 0 {
+                    slot.last_seen = frame;
+                    out.push((brick.clone(), n));
                 }
-                slot.last_seen = frame;
-                Some((slot.brick.clone(), n))
-            })
-            .collect()
+            }
+        }
+        out
     }
 
     pub fn bricks(&self, backend: CacheBackend3D) -> impl Iterator<Item = &Arc<StarBrick>> {
-        self.slots.iter().filter(move |(k, _)| k.backend() == backend).map(|(_, s)| &s.brick)
+        self.slots.iter().filter(move |(k, _)| k.backend() == backend).flat_map(|(_, s)| &s.parts)
     }
 
     pub fn star_count(&self, backend: CacheBackend3D) -> usize {
@@ -216,11 +247,11 @@ impl BrickStore {
     }
 
     pub fn brick_count(&self, backend: CacheBackend3D) -> usize {
-        self.bricks(backend).count()
+        self.slots.keys().filter(|k| k.backend() == backend).count()
     }
 
-    pub fn bricks_per_tier(&self, backend: CacheBackend3D) -> [usize; NUM_BOX_TIERS as usize] {
-        let mut out = [0; NUM_BOX_TIERS as usize];
+    pub fn bricks_per_tier(&self, backend: CacheBackend3D) -> [usize; NUM_DR4_TIERS as usize] {
+        let mut out = [0; NUM_DR4_TIERS as usize];
         for k in self.slots.keys().filter(|k| k.backend() == backend) {
             if let Some(t) = k.tier() {
                 out[t as usize] += 1;
@@ -263,6 +294,8 @@ pub enum BrickSource {
     File(PathBuf),
     /// Assemble a Cartesian cube from HEALPix chunk files and save it as `cube_path`.
     CubeFromChunks { chunk_paths: Vec<PathBuf>, cube_path: PathBuf },
+    /// Read a cube from the DR4 store.
+    Dr4 { store: Arc<PathBuf>, last_batch: i64, distances: Dr4Distances },
 }
 
 #[derive(Debug, Clone)]
@@ -273,8 +306,8 @@ pub struct LoadRequest {
 
 pub struct LoadedBrick {
     pub key: BrickKey,
-    /// The brick, or the cache file that could not be read.
-    pub brick: Result<StarBrick, PathBuf>,
+    /// The stars, or the cache file that could not be read.
+    pub bricks: Result<Vec<StarBrick>, PathBuf>,
 }
 
 /// What the base catalogs already draw, so that bricks never draw it twice.
@@ -395,11 +428,16 @@ fn run_worker(shared: &Shared, tx: &Sender<(u64, LoadedBrick)>, repaint: Option<
                 q = shared.wake.wait(q).unwrap();
             }
         };
-        let brick = load(&req).map(|mut stars| {
+        let bricks = load(&req).map(|mut stars| {
             stars.retain(|s| !base.contain(s));
-            StarBrick::new(stars)
+            // The files of the other layouts are small enough, but a single cell of the DR4 store can
+            // have more than 100,000 stars.
+            let max_stars = if let BrickKey::Dr4(_) = req.key { MAX_STARS_PER_BRICK } else { usize::MAX };
+            let mut bricks = Vec::new();
+            StarBrick::divide(stars, max_stars, &mut bricks);
+            bricks
         });
-        if tx.send((generation, LoadedBrick { key: req.key, brick })).is_err() {
+        if tx.send((generation, LoadedBrick { key: req.key, bricks })).is_err() {
             return;
         }
         if let Some(ctx) = repaint {
@@ -422,6 +460,10 @@ fn load(req: &LoadRequest) -> Result<Vec<Star3D>, PathBuf> {
             let _ = save_stars_cache(cube_path, &stars);
             Ok(stars)
         }
+        (BrickSource::Dr4 { store, last_batch, distances }, BrickKey::Dr4(cube)) => {
+            load_cube(store, cube, *last_batch, *distances).map_err(|_| store.to_path_buf())
+        }
+        (BrickSource::Dr4 { .. }, _) => Ok(Vec::new()),
         (BrickSource::CubeFromChunks { cube_path: path, .. } | BrickSource::File(path), _) => {
             load_stars_cache(path).map_err(|_| path.clone())
         }
@@ -462,6 +504,26 @@ mod tests {
     use crate::gaia3d::LAYER_CELL;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn test_dividing_keeps_all_stars_in_small_separate_bricks() {
+        let mut all = stars(1_000, 1);
+        for (i, s) in all.iter_mut().enumerate() {
+            (s.x, s.y, s.z) = ((i * 37 % 1000) as f32, (i * 11 % 100) as f32, 5.0);
+        }
+        let mut bricks = Vec::new();
+        StarBrick::divide(all, 100, &mut bricks);
+        assert!(bricks.iter().all(|b| (50..=100).contains(&b.stars.len())));
+        let mut ids: Vec<u64> =
+            bricks.iter().flat_map(|b| b.stars.iter().map(|s| s.catalog_id)).collect();
+        ids.sort_unstable();
+        assert!(ids.into_iter().eq(1..=1_000));
+        assert!(bricks.iter().all(|b| b.aabb.0 .1 - b.aabb.0 .0 < 130.0), "bricks are compact");
+        // Stars at one place can be divided too.
+        let mut bricks = Vec::new();
+        StarBrick::divide(vec![stars(1, 1)[0]; 1_000], 100, &mut bricks);
+        assert_eq!(bricks.len(), 16);
+    }
+
     fn stars(n: usize, first_id: u64) -> Vec<Star3D> {
         (0..n)
             .map(|i| {
@@ -495,15 +557,15 @@ mod tests {
     fn test_eviction_drops_unseen_bricks_first_and_never_visible_ones() {
         let mut store = BrickStore::default();
         for i in 0..5 {
-            store.insert(hpx(2, i), StarBrick::new(stars(100, i * 1000)));
+            store.insert(hpx(2, i), vec![StarBrick::new(stars(100, i * 1000))]);
         }
-        store.insert(hpx(2, 9), StarBrick::new(Vec::new()));
+        store.insert(hpx(2, 9), vec![StarBrick::new(Vec::new())]);
         assert!(store.is_settled(&hpx(2, 9)), "empty bricks must not be requested again");
         assert_eq!(store.evict_beyond(200), 0, "recently seen bricks stay, even over budget");
         for _ in 0..=KEEP_FRAMES {
             store.begin_frame();
         }
-        let keep = store.slots[&hpx(2, 1)].brick.stars[0].catalog_id;
+        let keep = store.slots[&hpx(2, 1)].parts[0].stars[0].catalog_id;
         let seen = store.visible_bricks(CacheBackend3D::DirectHpx, |b| {
             b.stars.iter().filter(|s| s.catalog_id == keep).count()
         });
@@ -517,9 +579,9 @@ mod tests {
     #[test]
     fn test_coarser_chunk_replaces_finer_bricks_of_the_same_pixel() {
         let mut store = BrickStore::default();
-        store.insert(hpx(2, 36), StarBrick::new(stars(10, 1)));
-        store.insert(hpx(2, 37), StarBrick::new(Vec::new()));
-        store.insert(hpx(2, 40), StarBrick::new(stars(10, 100)));
+        store.insert(hpx(2, 36), vec![StarBrick::new(stars(10, 1))]);
+        store.insert(hpx(2, 37), vec![StarBrick::new(Vec::new())]);
+        store.insert(hpx(2, 40), vec![StarBrick::new(stars(10, 100))]);
         store.remove_boxes_within(BoxKey { tier: 3, shell: 4, order: 1, ipix: 9, part: 0 });
         assert!(!store.is_settled(&hpx(2, 36)) && !store.is_settled(&hpx(2, 37)));
         assert!(store.is_settled(&hpx(2, 40)));
@@ -549,7 +611,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         done.sort_by_key(|d| d.key);
         assert_eq!(done.len(), 2);
-        assert_eq!(done[0].brick.as_ref().unwrap().stars.len(), 48);
-        assert_eq!(done[1].brick.as_ref().err(), Some(&dir.join("missing.bin")));
+        assert_eq!(done[0].bricks.as_ref().unwrap()[0].stars.len(), 48);
+        assert_eq!(done[1].bricks.as_ref().err(), Some(&dir.join("missing.bin")));
     }
 }

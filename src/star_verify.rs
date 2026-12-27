@@ -7,7 +7,7 @@ use crate::bench3d::for_each_tour_view;
 use crate::gaia_boxes::BoxKey;
 use crate::gaia_box_jobs::plan_box_jobs;
 use crate::gaia3d::{
-    render_gaia_3d_viewport, ErrorBarMode, Gaia3DSettings, Gaia3DState, Star3D,
+    render_gaia_3d_viewport, CacheBackend3D, ErrorBarMode, Gaia3DSettings, Gaia3DState, Star3D,
     NIGHT_MAG_LIMITS,
 };
 use crate::night_sky::StarGlow;
@@ -345,7 +345,7 @@ fn download_view(state: &mut Gaia3DState, label: &str, clock: Instant) {
     );
 }
 
-pub fn run(data_root: &Path) -> Result<()> {
+pub fn run(data_root: &Path, backend: CacheBackend3D) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
         vsync: false,
@@ -362,6 +362,8 @@ pub fn run(data_root: &Path) -> Result<()> {
             let mut state = Gaia3DState::new(&data_root, Some(cc.egui_ctx.clone()));
             state.set_offline_mode(true);
             state.ensure_default_loaded();
+            state.set_cache_backend(backend);
+            state.wait_for_dr4();
             state.enable_gpu_stars(cc);
             Ok(Box::new(Verify {
                 state,

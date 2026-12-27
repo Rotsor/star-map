@@ -95,6 +95,28 @@ Two things can make a query fail:
 - **RAM:** a box becomes a `StarBrick` with stars sorted by absolute magnitude, so drawing can stop at the first star too faint to be seen. Above 12 million stars, the boxes not seen for longest are dropped. Boxes in view are never dropped, so the densest views need more: a view of the whole sky down to `G` 14.7 has 20 million stars in RAM.
 - **Video memory:** 24 bytes per star, uploaded once ([src/star_vram.rs](src/star_vram.rs)).
 
+## Gaia DR4, side by side
+
+`CacheBackend3D::Dr4Store` (`Gaia DR4` in the panel, `cache=dr4` in `--view`) draws a local store of Gaia DR4 instead, to compare it with DR3. DR3 stays the default until DR4 has proven itself. The two share no data, and this mode downloads nothing.
+
+**The store** is `data/dr4/stars.db`, a SQLite database that the separate program `dr4-store` fills from ESA's bulk files. The app only reads it, also while it is being filled. Each star is in one *cell*: a tier of absolute magnitude (11 tiers, 1.5 mag each) and a cube of that tier's size (2,560 pc for the brightest, 80 pc from tier 5 on). Keys are the tier followed by the Morton code of the cube, so any cube of an octree is one range of keys. A star takes 12 bytes to draw and 12 more for its ID, parallax error and `G`.
+
+**The index.** Most of the millions of cells hold only a few stars, too few to check and draw one by one. So the app reads the whole store once and writes `data/gaia3d/dr4_index.bin`: an octree per tier, whose leaves are the largest cubes with at most 16,000 stars, each with its brightest star. A leaf is loaded and drawn like a DR3 box. Where only few stars of the chosen kinds are inside, a larger cube is loaded instead, and a single cell with more than 8,000 stars is divided in memory. The index is made again when files were added to the store, which takes about 45 s for the complete store. Code: [src/dr4_store.rs](src/dr4_store.rs).
+
+**Which stars.** The store has all stars for which any distance can be given, and marks where it comes from. The panel offers three choices:
+
+| Choice | Adds stars whose distance comes from |
+|---|---|
+| `Parallax` (default) | a parallax with `parallax_over_error ≥ 5`, the same rule as for DR3 |
+| `+ Spectrum` | Gaia's own estimate from spectrum and brightness, `distance_gspphot` |
+| `+ Guesses` | an uncertain parallax. These are stand-ins, not good enough for science. |
+
+The complete store has 257 million, 1,011 million and 1,856 million stars for these choices. Stars without a good parallax get no error bar, the line for a star says where its distance comes from, and any limit on the parallax error hides them.
+
+**Differences from the DR3 mode:** the stars brighter than `G` 8.2 come from the store as well, so `allsky_g82.bin` is not drawn. Hipparcos stars are added where DR4 has none. Parts of the sky that are not imported yet are empty, without `?`. The panel says how much is imported.
+
+`--check-dr4` makes the index and compares 2,000 random leaves with it. `--verify-gpu-stars dr4` and `--bench-3d-window dr4` work like for DR3. `--dr4-store <file>` uses a store in another place.
+
 ## Older layouts
 
 The backends `TieredMg` and `Legacy40pc`, and the `--verify-hpx-*` commands, use `hpx_tiered/` and other folders with the old limit `G < 15.2`. Within 67 pc they use `local_65pc.bin` (`G < 12.5`). Their `?` marks stop at the same limits, so far from the Sun they do not say what is missing. The default backend reads none of these files, and it does not delete them.

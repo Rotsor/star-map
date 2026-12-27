@@ -16,6 +16,8 @@ rayon = "1.10"
 anyhow = "1"
 crossbeam-channel = "0.5"
 bytemuck = "1"
+# Reads the Gaia DR4 star store. The same version as in prototypes/dr4-store.
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [profile.release]
 opt-level = 3

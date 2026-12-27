@@ -12,9 +12,10 @@
 //! `--bench-populate` measures the other half: how long the live archive takes to fill an empty cache
 //! for three views.
 
+use crate::dr4_store::Dr4Distances;
 use crate::gaia3d::{render_gaia_3d_viewport, CacheBackend3D, Gaia3DState};
 use crate::wcs::Vec3;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use std::path::Path;
 use std::time::Instant;
 
@@ -126,6 +127,13 @@ impl Tour {
         state.set_offline_mode(true);
         state.set_cache_backend(backend);
         state.ensure_default_loaded();
+        state.wait_for_dr4();
+        let args: Vec<String> = std::env::args().collect();
+        // Which DR4 stars to show: 0, 1 or 2, like `dr4d=` in `--view`.
+        let choice = args.iter().position(|a| a == "--dr4-distances").and_then(|i| args.get(i + 1));
+        if let Some(i) = choice.and_then(|v| v.parse::<usize>().ok()) {
+            state.set_dr4_distances(*Dr4Distances::CHOICES.get(i).context("no such choice")?);
+        }
         println!(
             "Startup: {:.0} ms with {} files",
             start.elapsed().as_secs_f64() * 1e3,
@@ -139,7 +147,10 @@ impl Tour {
         );
         Ok(Self {
             state,
-            stages: stages(),
+            stages: stages()
+                .into_iter()
+                .map(|s| Stage { preload: s.preload || args.iter().any(|a| a == "--preload"), ..s })
+                .collect(),
             frame: 0,
             viewport: egui::Rect::NOTHING,
             upd_ms: Vec::new(),
@@ -158,6 +169,7 @@ impl Tour {
         st.aim(state);
         if st.preload {
             let yaw = state.camera.yaw;
+            let start = Instant::now();
             for _ in 0..FRAMES_PER_STAGE {
                 state.camera.yaw += st.yaw_step;
                 state.update_visible_cell_streaming(self.viewport, 1.0);
@@ -168,6 +180,7 @@ impl Tour {
                 }
             }
             state.camera.yaw = yaw;
+            println!("  loaded in {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
         }
     }
 

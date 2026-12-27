@@ -2,6 +2,7 @@ mod app;
 mod bench3d;
 mod catalog;
 mod constellations;
+mod dr4_store;
 mod esa_tap;
 mod gaia3d;
 mod gaia_box_jobs;
@@ -104,6 +105,9 @@ fn main() -> Result<()> {
         return tap_probe::run(std::path::Path::new(file));
     }
 
+    if args.iter().any(|a| a == "--check-dr4") {
+        return dr4_store::run_check(&gaia3d::dr4_store_path(&data_root), &gaia3d::dr4_index_path(&data_root.join("gaia3d")));
+    }
     if let Some(i) = args.iter().position(|a| a == "--verify-boxes") {
         let only = args.get(i + 1).filter(|a| !a.starts_with("--"));
         return gaia_box_jobs::run_live_check(&data_root, only.map(String::as_str));
@@ -112,8 +116,9 @@ fn main() -> Result<()> {
         return star_verify::download_views(&data_root);
     }
 
-    if args.iter().any(|a| a == "--verify-gpu-stars") {
-        return star_verify::run(&data_root);
+    if let Some(i) = args.iter().position(|a| a == "--verify-gpu-stars") {
+        let backend = args.get(i + 1).and_then(|a| gaia3d::CacheBackend3D::from_cli_name(a));
+        return star_verify::run(&data_root, backend.unwrap_or(gaia3d::CacheBackend3D::DirectHpx));
     }
 
     if args.iter().any(|a| a == "--verify-alignment") {
@@ -190,11 +195,14 @@ USAGE:
     roman-star-map --verify-hpx-tiered            Large-scale live ESA Phase-2 bit-exact verification (HEALPix -> T0..T5)
     roman-star-map --verify-hpx-columns           Live check: a few ESA sky-column queries vs. the local cache, bit for bit
     roman-star-map --verify-hpx-tiered-local      Fast 1M+ star local dual-pipeline bit-exact proof (zero network)
+    roman-star-map --check-dr4                    Index the local Gaia DR4 store and compare random parts of it star by star
+    roman-star-map --dr4-store <file>             Use this Gaia DR4 store instead of <data>/dr4/stars.db
     roman-star-map --verify-boxes [place]         Live check: downloaded boxes vs. direct ESA queries, star by star
     roman-star-map --download-views               Download all stars that --verify-gpu-stars shows, or with --tour those of --bench-3d
-    roman-star-map --bench-3d [hpx|tiered|legacy] Headless 3D frame-time benchmark over the local cache (zero network)
-    roman-star-map --bench-3d-window [hpx|...]    The same benchmark in a real window, including the GPU
-    roman-star-map --verify-gpu-stars             Check that stars look the same projected on the GPU and on the CPU
+    roman-star-map --bench-3d [hpx|tiered|legacy|dr4] Headless 3D frame-time benchmark over the local cache (zero network)
+    roman-star-map --bench-3d-window [hpx|...]    The same benchmark in a real window, including the GPU. Add --preload to wait
+                                                  for all stars before each stage, and --dr4-distances <0|1|2> to choose DR4 stars
+    roman-star-map --verify-gpu-stars [hpx|dr4]   Check that stars look the same projected on the GPU and on the CPU
     roman-star-map --probe-esa <file>             Time ESA queries for patches of sky (format: src/tap_probe.rs)
     roman-star-map --bench-populate [hpx|tiered]  Time to fill an empty cache from the live ESA archive for three views
     roman-star-map --download [all|pillars|hubble|<id>] [--tier preview|highres|ultrares]
