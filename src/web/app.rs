@@ -1,6 +1,7 @@
 //! The window of the page: the map, and the same panel and status bar as in the desktop app.
 
 use super::gpu::{self, StarGpu};
+use super::keys::Keys;
 use super::state::Gaia3DState;
 use super::view::palette;
 use crate::gaia3d::{Camera3D, Camera3DAnimation};
@@ -62,6 +63,7 @@ struct App {
     pasted: String,
     viewport: egui::Vec2,
     link: Link,
+    keys: Keys,
     /// Whether to tell scripts on the page how the map is doing, with `?stats` in the address.
     stats: bool,
 }
@@ -133,6 +135,7 @@ impl App {
             pasted: String::new(),
             viewport: egui::Vec2::ZERO,
             link: Link { written: String::new(), current: (String::new(), 0.0), changed },
+            keys: Keys::listen(ctx),
             stats: search.contains("stats"),
         })
     }
@@ -262,6 +265,7 @@ impl App {
                 });
             });
             gaia3d_ui::distances_row(ui, &mut self.gaia3d);
+            gaia3d_ui::dust_row(ui, &mut self.gaia3d);
 
             let g = &self.gaia3d;
             let (jobs, missing) = (g.active_tiered_jobs_count(), g.active_unloaded_count());
@@ -319,11 +323,13 @@ impl App {
         let stats = serde_json::json!({
             "time": now,
             "open": g.dr4.open.is_some(),
+            "without_dust": g.dr4.is_without_dust(),
+            "dust_free_files": g.dr4.open.as_ref().is_some_and(|open| open.dust_free),
             "drawn": g.last_stats.stars_drawn,
             "in_cutoff": g.last_stats.stars_in_cutoff,
             "loaded": g.loaded_star_count(),
             "cubes": g.disk_cached_cells_count(),
-            "shells": g.num_shells(),
+            "index_pages": g.loaded_pages(),
             "queue": g.active_queue_len(),
             "jobs": g.active_tiered_jobs_count(),
             "missing": g.active_unloaded_count(),
@@ -342,6 +348,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        self.keys.complete(input);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let now = ctx.input(|i| i.time);
         self.follow_address();

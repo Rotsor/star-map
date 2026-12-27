@@ -1,12 +1,11 @@
 //! What to draw of the loaded stars, for [`crate::gaia3d::render_gaia_3d_viewport`]. `src/star_render.rs` does
 //! the same in the desktop app.
 
-use super::decode::{pack, BrickHeader, Identity, LooseStar};
+use super::decode::{pack, BrickHeader, Identity, PlacedStar};
 use super::gpu::{
-    Frame, Found, GpuBrick, Layer, NightImage, FADES_LATE, HAS_ERRORS, IS_CUBE, MODE_COUNT, MODE_NIGHT,
-    MODE_SPRITES,
+    Frame, Found, GpuBrick, Layer, NightImage, FADES_LATE, HAS_ERRORS, MODE_COUNT, MODE_NIGHT, MODE_SPRITES,
 };
-use super::start_files::HipparcosStar;
+use super::hipparcos::HipparcosStar;
 use super::state::{star_key, Brick, Gaia3DState, StarKey};
 use crate::dr4_store::{abs_mag, bp_rp, distance_range, kind_of, Aabb, Dr4Cube, NEARBY_PC};
 use crate::gaia3d::{
@@ -42,20 +41,23 @@ pub struct StarHit {
 pub struct PickedStar {
     /// Its catalog number is 0 as long as it is unknown.
     pub star: Star3D,
-    pub position: Vec3,
     /// How it is stored in video memory.
     pub words: [u32; 4],
-    /// Step of positions there, or 0 if there is nothing to look up.
-    pub brick_step: f64,
+    /// The chunk that it is in, unless there is nothing to look up.
+    pub chunk: Option<Dr4Cube>,
     offset: (f32, f32, f32),
 }
 
 impl PickedStar {
     /// The star with everything that is known about it.
-    pub fn identified(&self, identities: &HashMap<StarKey, Option<Identity>>) -> Star3D {
+    pub fn identified(&self, identities: &HashMap<StarKey, Option<Identity>>, without_dust: bool) -> Star3D {
         let mut star = self.star;
         if let Some(Some(known)) = identities.get(&star_key(&star)) {
             (star.catalog_id, star.g_mag) = (known.source_id, known.g_mag);
+            // It may have been picked before the user changed this.
+            let (mag, color) = known.looks[without_dust as usize];
+            (star.abs_mag, star.bp_rp) = (abs_mag(mag) as f32, bp_rp(color));
+            star.color_rgb = bp_rp_to_rgb(star.bp_rp);
             if star.plx_err_mas >= 0.0 {
                 star.plx_err_mas = known.plx_err_mas;
             }
@@ -67,9 +69,8 @@ impl PickedStar {
 /// Which stars are in a brick.
 #[derive(Clone, Copy)]
 enum BrickId {
-    /// Number in [`Gaia3DState::shells`].
-    Bright(usize),
-    Cube(Dr4Cube),
+    Hipparcos,
+    Chunk(Dr4Cube),
 }
 
 /// The bricks of the last frames, which the graphics card names by their numbers.
@@ -98,21 +99,33 @@ pub fn palette() -> [[u8; 4]; 256] {
     })
 }
 
+/// The records for the graphics card are added to `out`.
 pub fn hipparcos_brick(stars: &[HipparcosStar], out: &mut Vec<u8>) -> BrickHeader {
-    let loose = stars.iter().map(|s| {
+    const STEPS: f64 = ((1u32 << 24) - 1) as f64;
+    let (mut lo, mut hi) = ([0f64; 3], [0f64; 3]);
+    for s in stars {
+        for (i, v) in s.position.into_iter().enumerate() {
+            (lo[i], hi[i]) = (lo[i].min(v as f64), hi[i].max(v as f64));
+        }
+    }
+    let step = ((0..3).map(|i| hi[i] - lo[i]).fold(0.0, f64::max) / STEPS).max(1e-9);
+    let place = |s: &HipparcosStar| {
         let position = Vec3::new(s.position[0] as f64, s.position[1] as f64, s.position[2] as f64);
         let abs_mag = s.g_mag as f64 - 5.0 * position.norm().max(0.01).log10() + 5.0;
-        LooseStar {
-            position,
+        PlacedStar {
+            steps: std::array::from_fn(|i| {
+                ((s.position[i] as f64 - lo[i]) / step).round().clamp(0.0, STEPS) as u32
+            }),
             mag: ((abs_mag + 20.0) * 1000.0).round() as u16,
             color: ((s.bp_rp + 1.0) * 36.0).clamp(1.0, 255.0) as u8,
             // A distance from a parallax.
             quality: 1 << 6,
             err: (s.plx_err_mas / HIPPARCOS_ERR_STEP).round() as u16,
-            shell: 0,
         }
-    });
-    pack(None, loose.collect(), HIPPARCOS_ERR_STEP, true, out)
+    };
+    let mut placed: Vec<PlacedStar> = stars.iter().map(place).collect();
+    placed.sort_by_key(|s| s.mag);
+    pack(&placed, lo, step, HIPPARCOS_ERR_STEP, true, out)
 }
 
 impl Gaia3DState {
@@ -123,10 +136,10 @@ impl Gaia3DState {
 
     /// Everything that is drawn at the moment, wherever it is.
     fn bricks(&self) -> impl Iterator<Item = (BrickId, &Brick)> {
-        let shells = self.num_shells();
-        let bright = self.shells.iter().enumerate().filter(move |(_, (shell, _))| *shell < shells);
-        let bright = bright.map(|(i, (_, brick))| (BrickId::Bright(i), brick));
-        bright.chain(self.cubes.iter().map(|(cube, brick)| (BrickId::Cube(*cube), brick)))
+        let distances = self.dr4.distances as usize;
+        let chunks = self.shown_chunks().filter(move |(_, brick)| brick.header.kind <= distances);
+        let hipparcos = self.hipparcos_brick.iter().map(|brick| (BrickId::Hipparcos, brick));
+        hipparcos.chain(chunks.map(|(cube, brick)| (BrickId::Chunk(*cube), brick)))
     }
 
     /// The first stars of all bricks for which `count` says how many are needed.
@@ -153,9 +166,6 @@ impl Gaia3DState {
             let mut flags = 0;
             if brick.is_hipparcos {
                 flags |= FADES_LATE;
-            }
-            if matches!(id, BrickId::Cube(_)) {
-                flags |= IS_CUBE;
             }
             if h.has_errors {
                 flags |= HAS_ERRORS;
@@ -186,7 +196,6 @@ impl Gaia3DState {
             max_kind: self.dr4.distances as u32,
             jitter_scale: self.jitter_scale(),
             jitter_seed: (s.transverse_jitter_seed ^ s.transverse_jitter_seed >> 32) as u32,
-            num_shells: self.num_shells() as u32,
             mode,
             // Far away from all stars.
             pointer_px: [-1e6; 2],
@@ -249,12 +258,12 @@ impl Gaia3DState {
         let bricks = self.frames.bricks.iter().find(|(number, _)| *number == found.frame);
         let picked = found.picked.and_then(|picked| {
             let id = *bricks?.1.get(picked.brick)?;
-            let brick = match id {
-                BrickId::Bright(i) => &self.shells.get(i)?.1,
-                BrickId::Cube(cube) => self.cubes.get(&cube)?,
+            let (brick, chunk) = match id {
+                BrickId::Hipparcos => (self.hipparcos_brick.as_ref()?, None),
+                BrickId::Chunk(cube) => (self.chunks.get(&cube)?, Some(cube)),
             };
             let [x, y, z] = picked.offset;
-            Some(self.read_star(brick, picked.star, (x, y, z)))
+            Some(self.read_star(brick, chunk, picked.star, (x, y, z)))
         });
         self.hovered = picked.map(|picked| {
             let before = self.hovered.take();
@@ -265,7 +274,13 @@ impl Gaia3DState {
     }
 
     /// Turn a star in video memory back into one like in the desktop app.
-    fn read_star(&self, brick: &Brick, words: [u32; 4], offset: (f32, f32, f32)) -> PickedStar {
+    fn read_star(
+        &self,
+        brick: &Brick,
+        chunk: Option<Dr4Cube>,
+        words: [u32; 4],
+        offset: (f32, f32, f32),
+    ) -> PickedStar {
         let h = &brick.header;
         let at = |i: usize| h.corner[i] + (words[i] & 0xff_ffff) as f64 * h.step;
         let position = Vec3::new(at(0), at(1), at(2));
@@ -291,7 +306,7 @@ impl Gaia3DState {
                     color_rgb: bp_rp_to_rgb(s.bp_rp),
                     layer: LAYER_CURATED,
                 };
-                return PickedStar { star, position, words, brick_step: 0.0, offset };
+                return PickedStar { star, words, chunk: None, offset };
             }
         }
         let distance = position.norm();
@@ -315,13 +330,13 @@ impl Gaia3DState {
             color_rgb: bp_rp_to_rgb(bp_rp),
             layer: if distance <= NEARBY_PC { LAYER_DR4_NEARBY } else { LAYER_DR4 },
         };
-        PickedStar { star, position, words, brick_step: h.step, offset }
+        PickedStar { star, words, chunk, offset }
     }
 
     fn hit(&self, pointer: Option<egui::Pos2>) -> Option<StarHit> {
         pointer?;
         let (picked, _) = self.hovered.as_ref()?;
-        Some(StarHit { star: picked.identified(&self.identities), offset: picked.offset })
+        Some(StarHit { star: picked.identified(&self.identities, self.dr4.is_without_dust()), offset: picked.offset })
     }
 
     /// Error bars of all visible stars, if the user wants them.

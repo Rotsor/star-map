@@ -55,7 +55,7 @@ pub struct Frame {
     pub max_kind: u32,
     pub jitter_scale: f32,
     pub jitter_seed: u32,
-    pub num_shells: u32,
+    pub unused_2: u32,
     pub mode: u32,
     pub pointer_px: [f32; 2],
     pub num_bricks: u32,
@@ -99,7 +99,6 @@ pub struct GpuBrick {
 }
 
 pub const FADES_LATE: u32 = 1;
-pub const IS_CUBE: u32 = 2;
 pub const HAS_ERRORS: u32 = 4;
 
 /// `Result` in `cull.wgsl`.

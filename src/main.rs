@@ -11,6 +11,8 @@ mod controls;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod data_end;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod dr4_chunks;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod dr4_packed;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod dr4_store;
@@ -124,11 +126,11 @@ fn main() -> Result<()> {
         let dir = args.get(i + 1).ok_or_else(|| anyhow::anyhow!("--index-dr4 needs a folder"))?;
         return dr4_packed::write_octree(std::path::Path::new(dir), &data_root.join("gaia3d"));
     }
-    if let Some(i) = args.iter().position(|a| a == "--export-web") {
+    if let Some(i) = args.iter().position(|a| a == "--export-hipparcos") {
         let (Some(dir), Some(out)) = (args.get(i + 1), args.get(i + 2)) else {
-            anyhow::bail!("--export-web needs the folder with the packed files and one to write to");
+            anyhow::bail!("--export-hipparcos needs the folder with the DR4 files and a file to write");
         };
-        return web::export::run(&data_root, Path::new(dir), Path::new(out));
+        return web::hipparcos::export(&data_root, Path::new(dir), Path::new(out));
     }
     if args.iter().any(|a| a == "--measure-dr4") {
         return bench3d::measure_dr4(&data_root);
@@ -218,13 +220,13 @@ USAGE:
     roman-star-map --2d                           Launch in the 2D sky map
     roman-star-map --cpu-stars                    Project 3D stars on the CPU: slower, for graphics driver trouble
     roman-star-map --download-gaia3d              Pre-download real Gaia DR3 3D base catalogs (All-Sky, Hipparcos)
-    roman-star-map --dr4-source <folder or URL>   Read Gaia DR4 from packed files in a folder or on a web server, or from a
+    roman-star-map --dr4-source <folder or URL>   Read Gaia DR4 from files in a folder or on a web server, or from a
                                                   SQLite store (*.db), instead of the default server
     roman-star-map --check-dr4 [--against <...>]  Check random parts of Gaia DR4, or compare them star by star with another source
     roman-star-map --index-dr4 <folder>           Write octree.bin next to packed files, which a web server needs
-    roman-star-map --export-web <packed> <folder> Make the start files of the web version from a folder of packed files
+    roman-star-map --export-hipparcos <folder> <file> Write web/hipparcos.json, the stars that Gaia DR4 in <folder> lacks
                                                   (see docs/web.md)
-    roman-star-map --measure-dr4                  How many bytes of the packed files the views of --bench-3d need
+    roman-star-map --measure-dr4                  How many bytes of the DR4 files the views of --bench-3d need
     roman-star-map --verify-boxes [place]         Live check: downloaded boxes vs. direct ESA queries, star by star
     roman-star-map --download-views               Download all stars that --verify-gpu-stars shows, or with --tour those of --bench-3d
     roman-star-map --bench-3d [dr3|dr4]          Headless 3D frame-time benchmark over the local cache (zero network)

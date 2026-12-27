@@ -1,11 +1,16 @@
 //! The packed Gaia DR4 files on a web server that knows nothing about stars: any one that can send parts of
-//! files will do. Next to the four files of the packer it needs [`OCTREE_FILE`], which `--index-dr4` makes.
+//! files will do. It has either chunk files (see [`crate::dr4_chunks`]), or the four files of the older packer
+//! and [`OCTREE_FILE`], which `--index-dr4` makes.
 //!
 //! [`Downloads`] fetches blocks on threads of its own and keeps them on disk, so stars are always read from
 //! there, with or without a network. Files of different versions are kept apart by the checksum in their
 //! manifest, and nothing is kept that does not match `index.bin`.
 
-use crate::dr4_packed::{check_block, own_index_path, Contents, Manifest, Packed, Part, ReadBlocks, OCTREE_FILE};
+use crate::dr4_chunks::{ROOT_FILE, WITHOUT_DUST};
+use crate::dr4_packed::{
+    own_index_path, read_chunk_index, Contents, Manifest, Packed, Part, ReadBlocks, OCTREE_FILE,
+};
+use crate::dr4_source::Dr4Map;
 use crate::dr4_store::{Dr4Cube, Dr4Index};
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::blocking::{Client, Response};
@@ -20,10 +25,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-/// They mostly wait for the server.
-const THREADS: usize = 8;
-/// Neighbouring blocks to ask for in one request, about 1.4 MB of `render.bin`.
+/// They mostly wait for the server. Views need hundreds of requests.
+const THREADS: usize = 32;
+/// Only this many ask a server again after all of them have failed, until one gets an answer.
+const PROBES: usize = 4;
+/// Neighbouring blocks to ask for in one request, about 1.4 MB of `render.bin`. Chunks are a quarter as large.
 const MAX_BLOCKS: usize = 16;
+const MAX_CHUNKS: usize = 4 * MAX_BLOCKS;
 /// Downloaded blocks to keep on disk, for all versions together. The ones not used for longest go first.
 const MAX_CACHE_BYTES: u64 = 10_000_000_000;
 /// Wait this long after a failure, and twice as long after each further one.
@@ -31,6 +39,18 @@ const RETRY_AFTER: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 1
 const MAX_RETRY_AFTER: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 60_000 });
 /// A server that ignores ranges sends files from their start. More than this is never read for nothing.
 const MAX_SKIPPED_BYTES: u64 = 4_000_000;
+
+/// The server answers, but has no star files at this address.
+#[derive(Debug)]
+pub struct NotThere(String);
+
+impl std::fmt::Display for NotThere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotThere {}
 
 struct Server {
     /// Without a slash at the end.
@@ -60,6 +80,9 @@ impl Server {
         }
         let response = request.send().map_err(|e| anyhow::Error::from(e.without_url()).context(file.to_string()))?;
         let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            bail!(NotThere(format!("{file}: the server answers {status}")));
+        }
         ensure!(status.is_success(), "{file}: the server answers {status}");
         let encoding = response.headers().get(CONTENT_ENCODING);
         ensure!(encoding.is_none_or(|e| e == "identity"), "{file}: the server changes the file");
@@ -283,7 +306,7 @@ fn retry_after(failures: u32) -> Duration {
 
 impl Queue {
     /// Join `blocks`, most important first, to runs of neighbours. Leaves out those being downloaded.
-    fn plan(&mut self, blocks: impl IntoIterator<Item = usize>) {
+    fn plan(&mut self, blocks: impl IntoIterator<Item = usize>, most: usize) {
         let is_active = |b: &usize| self.active.iter().any(|run| run.contains(b));
         let order: Vec<usize> = blocks.into_iter().filter(|b| !is_active(b)).collect();
         let mut left: HashSet<usize> = order.iter().copied().collect();
@@ -295,7 +318,7 @@ impl Queue {
                 continue;
             }
             let mut end = first + 1;
-            while !alone(first) && end - first < MAX_BLOCKS && !alone(end) && left.remove(&end) {
+            while !alone(first) && end - first < most && !alone(end) && left.remove(&end) {
                 end += 1;
             }
             self.wanted.push(first..end);
@@ -307,6 +330,9 @@ impl Queue {
         let now = Instant::now();
         if let Some(wait) = self.paused_until.and_then(|t| t.checked_duration_since(now)) {
             return Err(Some(wait));
+        }
+        if self.paused_until.is_some() && self.active.len() >= PROBES {
+            return Err(None);
         }
         let wait = |run: &Run| {
             let until = run.clone().filter_map(|b| self.failed.get(&b)).map(|(until, _)| *until).max();
@@ -339,9 +365,8 @@ impl Queue {
                     *until = now + retry_after(*times);
                 }
                 self.failures_in_a_row += 1;
-                let rounds = self.failures_in_a_row / THREADS as u32;
-                if rounds > 0 {
-                    self.paused_until = Some(now + retry_after(rounds));
+                if let Some(more) = self.failures_in_a_row.checked_sub(THREADS as u32) {
+                    self.paused_until = Some(now + retry_after(1 + more / PROBES as u32));
                 }
                 self.error = Some(format!("{e:#}"));
             }
@@ -399,6 +424,8 @@ impl Shared {
                 self.same_version.store(false, Ordering::SeqCst);
             }
             self.queue().finish(&run, result);
+            // Others may have waited for the server to work again.
+            self.wake.notify_all();
             self.note_change();
         }
     }
@@ -428,7 +455,8 @@ impl Shared {
                 let block = &self.contents.blocks[i];
                 let range = block.range(part);
                 let data = &data[(range.start - start) as usize..(range.end - start) as usize];
-                let saved = check_block(block, part, data).and_then(|()| self.cache.save(part, i, data));
+                let checked = self.contents.check_block(i, part, data);
+                let saved = checked.and_then(|()| self.cache.save(part, i, data));
                 result = result.and(saved.with_context(|| part.file_name()));
             }
             result?;
@@ -463,7 +491,8 @@ impl Downloads {
         let Shared { cache, contents, .. } = &*self.shared;
         let missing = |cube: &Dr4Cube| contents.blocks_of(*cube).filter(|&b| !cache.has_all(b..b + 1));
         let mut queue = self.shared.queue();
-        queue.plan(cubes.iter().flat_map(missing));
+        let most = if cubes.iter().any(|c| c.chunk_number().is_some()) { MAX_CHUNKS } else { MAX_BLOCKS };
+        queue.plan(cubes.iter().flat_map(missing), most);
         let active: HashSet<usize> = queue.active.iter().flat_map(|run| run.clone()).collect();
         drop(queue);
         self.shared.wake.notify_all();
@@ -519,46 +548,15 @@ impl Downloads {
 
 const MAX_MANIFEST_BYTES: u64 = 100_000;
 const MAX_OCTREE_BYTES: u64 = 200_000_000;
+const MAX_ROOT_BYTES: u64 = 20_000_000;
 
-/// Open the packed files on a server. Their lists are kept on disk, so what was downloaded before can be
-/// seen without a network.
-pub fn open_server(
-    url: &str,
+/// The list of blocks, and the index that `--index-dr4` made.
+fn open_octree(
+    server: &Server,
+    manifest: Manifest,
+    dir: &Path,
     cache_dir: &Path,
-    allowed: Arc<AtomicBool>,
-    repaint: Option<egui::Context>,
-) -> Result<(Packed, Dr4Index, Downloads)> {
-    open_with_limit(url, cache_dir, allowed, repaint, MAX_CACHE_BYTES)
-}
-
-fn open_with_limit(
-    url: &str,
-    cache_dir: &Path,
-    allowed: Arc<AtomicBool>,
-    repaint: Option<egui::Context>,
-    limit: u64,
-) -> Result<(Packed, Dr4Index, Downloads)> {
-    let server = Server::new(url, allowed)?;
-    let root = cache_dir.join("dr4_server");
-    std::fs::create_dir_all(&root)?;
-    // The last manifest that this server sent.
-    let hash = server.url.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-    let known_manifest = root.join(format!("{hash:016x}.json"));
-    let sent = server.get("manifest.json", MAX_MANIFEST_BYTES);
-    let same_version = sent.is_ok();
-    let manifest = match sent {
-        Ok(manifest) => {
-            Manifest::read(&manifest)?;
-            save(&known_manifest, &manifest)?;
-            manifest
-        }
-        // Fine for now: this is looked at again before the first block is downloaded.
-        Err(e) => std::fs::read(&known_manifest).map_err(|_| e)?,
-    };
-    let manifest = Manifest::read(&manifest)?;
-    let dir = root.join(format!("{:016x}", manifest.checksum));
-    std::fs::create_dir_all(&dir)?;
-
+) -> Result<(Contents, Dr4Map)> {
     let file = dir.join("index.bin");
     let contents = match std::fs::read(&file).map_err(Into::into).and_then(|b| Contents::read(manifest, &b)) {
         Ok(contents) => contents,
@@ -584,6 +582,74 @@ fn open_with_limit(
             save(&file, &bytes)?;
             index
         }
+    };
+    Ok((contents, Dr4Map::Octree(index)))
+}
+
+/// The index of chunk files. All of it, so that places seen before can be shown without a network.
+fn open_chunk_index(server: &Server, manifest: Manifest, dir: &Path) -> Result<(Contents, Dr4Map)> {
+    let files = [dir.join(ROOT_FILE), dir.join("index.bin")];
+    let known = || read_chunk_index(&manifest, &std::fs::read(&files[0])?, &std::fs::read(&files[1])?);
+    let index = match known() {
+        Ok(index) => index,
+        Err(_) => {
+            let root = server.get(ROOT_FILE, MAX_ROOT_BYTES)?;
+            let pages = server.get("index.bin", manifest.index_bytes())?;
+            let index = read_chunk_index(&manifest, &root, &pages)?;
+            save(&files[0], &root)?;
+            save(&files[1], &pages)?;
+            index
+        }
+    };
+    Ok((Contents::of_chunks(manifest, &index), Dr4Map::Chunks(index)))
+}
+
+/// Open the packed files on a server. Their lists are kept on disk, so what was downloaded before can be
+/// seen without a network.
+pub fn open_server(
+    url: &str,
+    cache_dir: &Path,
+    allowed: Arc<AtomicBool>,
+    repaint: Option<egui::Context>,
+) -> Result<(Packed, Dr4Map, Downloads)> {
+    open_with_limit(url, cache_dir, allowed, repaint, MAX_CACHE_BYTES)
+}
+
+fn open_with_limit(
+    url: &str,
+    cache_dir: &Path,
+    allowed: Arc<AtomicBool>,
+    repaint: Option<egui::Context>,
+    limit: u64,
+) -> Result<(Packed, Dr4Map, Downloads)> {
+    let server = Server::new(url, allowed)?;
+    let root = cache_dir.join("dr4_server");
+    std::fs::create_dir_all(&root)?;
+    // The last manifest that this server sent.
+    let hash = server.url.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    let known_manifest = root.join(format!("{hash:016x}.json"));
+    let sent = server.get("manifest.json", MAX_MANIFEST_BYTES);
+    let same_version = sent.is_ok();
+    let manifest = match sent {
+        Ok(manifest) => {
+            // Some servers send a page instead of saying that there is no such file.
+            Manifest::read(&manifest).map_err(|e| NotThere(format!("{e:#}")))?;
+            save(&known_manifest, &manifest)?;
+            manifest
+        }
+        // The app can do without these files.
+        Err(e) if e.is::<NotThere>() && server.url.ends_with(WITHOUT_DUST) => return Err(e),
+        // Fine for now: this is looked at again before the first block is downloaded.
+        Err(e) => std::fs::read(&known_manifest).map_err(|_| e)?,
+    };
+    let manifest = Manifest::read(&manifest)?;
+    let dir = root.join(format!("{:016x}", manifest.checksum));
+    std::fs::create_dir_all(&dir)?;
+
+    let (contents, index) = if manifest.has_chunks() {
+        open_chunk_index(&server, manifest, &dir)?
+    } else {
+        open_octree(&server, manifest, &dir, cache_dir)?
     };
     let contents = Arc::new(contents);
     let cache = Arc::new(Cache::open(&root, &contents, limit)?);
@@ -731,7 +797,7 @@ mod tests {
     use super::test_server::{Behavior, TestServer};
     use super::*;
     use anyhow::anyhow;
-    use crate::dr4_packed::{open_folder, write_octree, write_test_files};
+    use crate::dr4_packed::{open_folder, write_octree, write_test_chunks, write_test_files};
     use crate::dr4_store::Dr4Distances;
     use std::sync::atomic::AtomicU64;
 
@@ -742,14 +808,22 @@ mod tests {
         online: Arc<AtomicBool>,
     }
 
-    /// Files for a server in the folder `files`.
     fn set_up(name: &str) -> Setup {
+        set_up_as(name, false)
+    }
+
+    /// Files for a server in the folder `files`.
+    fn set_up_as(name: &str, chunks: bool) -> Setup {
         let dir = std::env::temp_dir().join(format!("dr4_server_{}_{}", name, std::process::id()));
         // An earlier run may have left files, and process IDs are used again.
         let _ = std::fs::remove_dir_all(&dir);
         let files = dir.join("files");
-        write_test_files(&files);
-        write_octree(&files, &dir.join("made")).unwrap();
+        if chunks {
+            write_test_chunks(&files);
+        } else {
+            write_test_files(&files);
+            write_octree(&files, &dir.join("made")).unwrap();
+        }
         let (folder, index) = open_folder(&files, &dir.join("made"), &AtomicU64::new(0)).unwrap();
         let mut cubes = index.random_cubes(10_000);
         cubes.sort();
@@ -757,7 +831,7 @@ mod tests {
         Setup { dir, folder, cubes, online: Arc::new(AtomicBool::new(true)) }
     }
 
-    type Opened = (Packed, Dr4Index, Downloads);
+    type Opened = (Packed, Dr4Map, Downloads);
 
     impl Setup {
         fn files(&self) -> PathBuf {
@@ -828,6 +902,37 @@ mod tests {
     }
 
     #[test]
+    fn test_chunks_from_a_server_are_the_same_as_in_the_folder() {
+        let s = set_up_as("chunks", true);
+        assert!(s.cubes.len() > 600);
+        let server = TestServer::start(&s.files(), Behavior::default());
+        let (packed, _, downloads) = s.open(&server).unwrap();
+        server.set_behavior(Behavior { fail_every: 5, ..Default::default() });
+        s.download_all(&downloads);
+        s.compare(&packed);
+        assert!(server.requests() < s.cubes.len(), "neighbours are downloaded together");
+        // Without a network, all of it is still there.
+        s.online.store(false, Ordering::SeqCst);
+        drop(downloads);
+        let before = server.requests();
+        let (packed, _, downloads) = s.open(&server).unwrap();
+        assert!(s.cubes.iter().all(|&c| downloads.has(c)));
+        s.compare(&packed);
+        assert_eq!(server.requests(), before);
+        // Files that are not what they should be are noticed when they are opened. Single wrong numbers in the
+        // index are not always.
+        for (file, at) in [("root.bin", 40), ("index.bin", 2), ("manifest.json", 60)] {
+            let path = s.files().join(file);
+            let good = std::fs::read(&path).unwrap();
+            let mut bad = good.clone();
+            bad[at] ^= 0x55;
+            std::fs::write(&path, bad).unwrap();
+            assert!(open_folder(&s.files(), &s.dir, &AtomicU64::new(0)).is_err(), "{file}");
+            std::fs::write(&path, good).unwrap();
+        }
+    }
+
+    #[test]
     fn test_slow_and_failing_server_gives_the_same_stars() {
         let s = set_up("failing");
         let server = TestServer::start(&s.files(), Behavior::default());
@@ -860,7 +965,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let requests = server.requests() - before;
-        assert!((6..150).contains(&requests), "{requests} requests");
+        assert!(requests < 150, "{requests} requests");
+        // But they do not give up. On a busy computer, this takes a while.
+        let start = Instant::now();
+        while server.requests() - before < 6 {
+            assert!(start.elapsed() < Duration::from_secs(10), "only {requests} requests");
+            downloads.set_wanted(&s.cubes);
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(downloads.error().is_some());
         // When the server is back, everything arrives, and the error is gone.
         server.set_behavior(Behavior::default());
@@ -1010,13 +1122,13 @@ mod tests {
         let mut queue = Queue::default();
         queue.active.push(50..52);
         let blocks = [7, 100, 8, 9, 50, 51, 52, 6, 8].into_iter().chain(200..240);
-        queue.plan(blocks.clone());
+        queue.plan(blocks.clone(), MAX_BLOCKS);
         assert_eq!(queue.wanted, [7..10, 100..101, 52..53, 6..7, 200..216, 216..232, 232..240]);
         // A block that fails again and again is tried alone, and later than the others.
         for _ in 0..2 {
             queue.finish(&(8..9), Err(anyhow!("no")));
         }
-        queue.plan(blocks);
+        queue.plan(blocks, MAX_BLOCKS);
         assert_eq!(queue.wanted[..4], [7..8, 100..101, 8..9, 9..10]);
         let order: Vec<Run> = std::iter::from_fn(|| queue.next().ok()).collect();
         assert!(order[..4] == [7..8, 100..101, 9..10, 52..53] && order.last() != Some(&(8..9)));

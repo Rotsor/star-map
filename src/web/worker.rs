@@ -35,18 +35,18 @@ fn for_js<T>(result: Result<T>) -> Result<T, JsError> {
 }
 
 #[wasm_bindgen]
-pub fn load_cubes(job: &str, render: &[u8], detail: Option<Vec<u8>>) -> Result<js_sys::Array, JsError> {
+pub fn load_chunks(job: &str, render: &[u8], detail: Option<Vec<u8>>) -> Result<js_sys::Array, JsError> {
     for_js((|| {
-        let (bricks, stars) = decode::load_cubes(&serde_json::from_str(job)?, render, detail.as_deref())?;
+        let (bricks, stars) = decode::load_chunks(&serde_json::from_str(job)?, render, detail.as_deref())?;
         answer(&bricks, Some(&stars))
     })())
 }
 
 #[wasm_bindgen]
-pub fn load_shell(shell: u8, file: &[u8]) -> Result<js_sys::Array, JsError> {
+pub fn load_pages(job: &str, index: &[u8]) -> Result<js_sys::Array, JsError> {
     for_js((|| {
-        let (header, bricks, stars) = decode::load_shell(shell, file)?;
-        answer(&(header, bricks), Some(&stars))
+        let pages: Vec<(usize, u32)> = serde_json::from_str(job)?;
+        answer(&(), Some(&decode::load_pages(&pages, index)?))
     })())
 }
 

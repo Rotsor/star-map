@@ -1,27 +1,22 @@
-//! The 3D map as a web page. It shows Gaia DR4 from the packed files on a web server, like the desktop app
+//! The 3D map as a web page. It shows Gaia DR4 from the chunk files on a web server, like the desktop app
 //! does by default. See `docs/web.md`.
 //!
 //! - `web/index.html` is the page, and `cargo xtask web` builds it.
-//! - [`start_files`] are small files that the page needs first. `--export-web` of the desktop app makes them.
-//! - [`decode`] turns blocks of the packed files into stars for the graphics card, in web workers
+//! - [`hipparcos`] has the few stars that Gaia lacks.
+//! - [`decode`] turns chunks of [`crate::dr4_chunks`] into stars for the graphics card, in web workers
 //!   (`web/worker.js`) that [`loader`] gives work to.
 //! - [`state`] decides what to load for the current view, and [`view`] what to draw of it.
 //! - [`gpu`] has the stars in video memory and draws them with WebGPU. Its shaders do most of the work.
+//! - [`keys`] makes hotkeys work in all keyboard layouts.
 //! - [`app`] is the window with its panels. Most of that is shared with the desktop app.
 //!
-//! The desktop app contains only the export and the parts that its tests can check.
+//! The desktop app contains only the parts that its tests can check, and the export of Hipparcos stars.
 
 #[cfg(any(test, target_arch = "wasm32"))]
 mod decode;
-mod start_files;
-
-#[cfg(not(target_arch = "wasm32"))]
-pub mod export;
-
-#[cfg(test)]
-fn decompress(data: &[u8], bytes: usize) -> anyhow::Result<Vec<u8>> {
-    Ok(zstd::bulk::decompress(data, bytes)?)
-}
+pub mod hipparcos;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod keys;
 
 #[cfg(target_arch = "wasm32")]
 mod app;

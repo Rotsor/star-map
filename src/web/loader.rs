@@ -39,6 +39,8 @@ struct Message<'a> {
     kind: &'a str,
     job: &'a str,
     files: [Option<&'a [Part]>; 2],
+    /// Checksum of the version that they are from.
+    version: &'a str,
     offline: bool,
 }
 
@@ -64,7 +66,13 @@ pub enum Failure {
 }
 
 type Inbox = Rc<RefCell<VecDeque<JsValue>>>;
-type Files = Rc<RefCell<Vec<(&'static str, Result<js_sys::ArrayBuffer, String>)>>>;
+type Files = Rc<RefCell<Vec<(&'static str, Result<js_sys::ArrayBuffer, FileError>)>>>;
+
+pub struct FileError {
+    pub text: String,
+    /// The server answers, but does not have the file.
+    pub is_missing: bool,
+}
 
 pub struct Loader {
     workers: Vec<Worker>,
@@ -102,7 +110,7 @@ impl Loader {
         }
     }
 
-    /// Start the workers, for this version of the packed files. They keep parts of them in the browser's cache.
+    /// Start the workers, for this version of the DR4 files. They keep parts of them in the browser's cache.
     pub fn start_workers(&mut self, version: &str) -> Result<()> {
         let cores = web_sys::window().map_or(4.0, |w| w.navigator().hardware_concurrency());
         // The page itself, the browser and the graphics driver need some too.
@@ -134,42 +142,33 @@ impl Loader {
         self.running.len() >= self.workers.len() * (JOBS_PER_WORKER + extra as usize)
     }
 
-    fn post(&mut self, message: &JsValue, transfer: Option<&js_sys::ArrayBuffer>) -> Result<u32> {
+    fn post(&mut self, message: &JsValue) -> Result<u32> {
         let id = self.next_id;
         self.next_id += 1;
         let jobs_of = |w: usize| self.running.values().filter(|&&v| v == w).count();
         let worker = (0..self.workers.len()).min_by_key(|&w| jobs_of(w));
         let worker = worker.ok_or_else(|| anyhow!("the web workers are not running"))?;
         set(message, "id", &id.into());
-        let list: js_sys::Array = transfer.into_iter().collect();
         self.workers[worker]
-            .post_message_with_transfer(message, &list)
+            .post_message(message)
             .map_err(|e| anyhow!("{}", error_text(&e)))?;
         self.running.insert(id, worker);
         Ok(id)
     }
 
-    /// Hand over a job with the parts it needs of `render.bin` and `detail.bin`. Returns its number.
+    /// Hand over a job with the parts it needs of one or two files. Returns its number.
     pub fn start(
         &mut self,
         kind: &str,
         job: &impl Serialize,
         files: [Option<&[Part]>; 2],
+        version: &str,
         offline: bool,
     ) -> Result<u32> {
         let job = serde_json::to_string(job)?;
-        let message = serde_json::to_string(&Message { id: 0, kind, job: &job, files, offline })?;
+        let message = serde_json::to_string(&Message { id: 0, kind, job: &job, files, version, offline })?;
         let message = js_sys::JSON::parse(&message).map_err(|e| anyhow!("{}", error_text(&e)))?;
-        self.post(&message, None)
-    }
-
-    /// Let a worker unpack a file with bright stars.
-    pub fn start_shell(&mut self, shell: u8, file: &js_sys::ArrayBuffer) -> Result<u32> {
-        let message = js_sys::Object::new();
-        set(&message, "kind", &"shell".into());
-        set(&message, "job", &shell.to_string().into());
-        set(&message, "file", file);
-        self.post(&message, Some(file))
+        self.post(&message)
     }
 
     /// The job will still be returned, as [`Failure::Canceled`] or finished.
@@ -200,18 +199,21 @@ impl Loader {
         Some(Done { id, downloaded, result })
     }
 
-    /// Download one of the [`super::start_files`]. [`Self::next_file`] will return it.
+    /// Download one of the files that the page needs first. [`Self::next_file`] will return it.
     pub fn fetch(&self, name: &'static str) {
         let (files, ctx) = (self.files.clone(), self.ctx.clone());
         wasm_bindgen_futures::spawn_local(async move {
             let file = JsFuture::from(load_star_file(name)).await;
-            let file = file.map(|f| f.unchecked_into()).map_err(|e| error_text(&e));
+            let file = file.map(|f| f.unchecked_into()).map_err(|e| FileError {
+                text: error_text(&e),
+                is_missing: get(&e, "isMissing").is_truthy(),
+            });
             files.borrow_mut().push((name, file));
             ctx.request_repaint();
         });
     }
 
-    pub fn next_file(&self) -> Option<(&'static str, Result<js_sys::ArrayBuffer, String>)> {
+    pub fn next_file(&self) -> Option<(&'static str, Result<js_sys::ArrayBuffer, FileError>)> {
         self.files.borrow_mut().pop()
     }
 }

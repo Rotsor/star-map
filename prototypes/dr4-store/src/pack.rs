@@ -27,13 +27,13 @@ pub struct Packed {
 }
 
 /// Bytes of equal significance next to each other compress better.
-fn shuffle<const N: usize>(records: impl Iterator<Item = [u8; N]> + Clone, out: &mut Vec<u8>) {
+pub fn shuffle<const N: usize>(records: impl Iterator<Item = [u8; N]> + Clone, out: &mut Vec<u8>) {
     for b in 0..N {
         out.extend(records.clone().map(|r| r[b]));
     }
 }
 
-fn unshuffle<const N: usize>(data: &[u8]) -> Vec<[u8; N]> {
+pub fn unshuffle<const N: usize>(data: &[u8]) -> Vec<[u8; N]> {
     let n = data.len() / N;
     (0..n)
         .map(|i| std::array::from_fn(|b| data[b * n + i]))
@@ -185,19 +185,15 @@ pub fn pack(db: &Path, dir: &Path, jobs: usize) -> Result<Packed> {
     })
 }
 
-/// Makes `tasks` chunks on `jobs` threads, each with its own worker, and writes them in order.
-pub fn write_packed<W: FnMut(usize) -> Result<Chunk>>(
-    dir: &Path,
+/// Runs `tasks` on `jobs` threads, each with its own worker, and hands over the results in order.
+pub fn in_order<T: Send, W: FnMut(usize) -> Result<T>>(
     jobs: usize,
     tasks: usize,
     worker: &(impl Fn() -> Result<W> + Sync),
-) -> Result<Packed> {
-    /// How far tasks may run ahead of the writer, to bound memory.
+    mut use_result: impl FnMut(usize, T) -> Result<()>,
+) -> Result<()> {
+    /// How far tasks may run ahead, to bound memory.
     const AHEAD: usize = 64;
-    std::fs::create_dir_all(dir)?;
-    let file = |n: &str| -> Result<_> { Ok(BufWriter::new(std::fs::File::create(dir.join(n))?)) };
-    let (mut rf, mut df, mut xf) = (file("render.bin")?, file("detail.bin")?, file("index.bin")?);
-    let mut sum = Packed::default();
     let (next, written) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (tx, rx) = crossbeam_channel::unbounded();
     std::thread::scope(|s| -> Result<()> {
@@ -225,47 +221,112 @@ pub fn write_packed<W: FnMut(usize) -> Result<Chunk>>(
         }
         drop(tx);
         let mut early = BTreeMap::new();
-        let mut write_all = || -> Result<()> {
+        let mut use_all = || -> Result<()> {
             for (i, got) in &rx {
                 early.insert(i, got?);
-                while let Some(c) = early.remove(&written.load(Relaxed)) {
-                    sum.cells += c.cells;
-                    sum.checksum = sum.checksum.wrapping_add(c.checksum);
-                    for (cell, stars, brightest, r, d) in c.blocks {
-                        let mut entry = Vec::with_capacity(ENTRY_BYTES);
-                        entry.extend(cell.0.to_le_bytes());
-                        entry.extend((sum.render_bytes as u64).to_le_bytes());
-                        entry.extend((sum.detail_bytes as u64).to_le_bytes());
-                        entry.extend((r.len() as u32).to_le_bytes());
-                        entry.extend((d.len() as u32).to_le_bytes());
-                        entry.extend(stars.to_le_bytes());
-                        entry.extend((brightest as u32).to_le_bytes());
-                        rf.write_all(&r)?;
-                        df.write_all(&d)?;
-                        xf.write_all(&entry)?;
-                        sum.stars += stars as usize;
-                        sum.blocks += 1;
-                        sum.render_bytes += r.len();
-                        sum.detail_bytes += d.len();
-                        sum.index_bytes += entry.len();
-                    }
-                    let n = written.fetch_add(1, Relaxed) + 1;
-                    if n % (tasks / 20).max(1) == 0 {
-                        println!(
-                            "PROGRESS packed {n} of {tasks} parts, {:.0} million stars",
-                            sum.stars as f64 / 1e6
-                        );
-                    }
+                while let Some(result) = early.remove(&written.load(Relaxed)) {
+                    use_result(written.load(Relaxed), result)?;
+                    written.fetch_add(1, Relaxed);
                 }
             }
             Ok(())
         };
-        let result = write_all();
-        // Let waiting workers run out if writing failed.
+        let result = use_all();
+        // Let waiting workers run out if something failed.
         next.store(tasks, Relaxed);
         written.store(usize::MAX, Relaxed);
         drop(rx);
         result
+    })
+}
+
+/// Reads all stars of packed files. Returns their number, the sum of their [`Star::identity`], and ID,
+/// position and magnitude of the picked ones.
+pub fn scan(
+    dir: &Path,
+    jobs: usize,
+    is_picked: fn(u64) -> bool,
+) -> Result<(u64, u64, Vec<(u64, [f64; 3], u16)>)> {
+    const RUN: usize = 64;
+    let index = std::fs::read(dir.join("index.bin"))?;
+    let entries: Vec<&[u8]> = index.chunks_exact(ENTRY_BYTES).collect();
+    let files = [std::fs::File::open(dir.join("render.bin"))?, std::fs::File::open(dir.join("detail.bin"))?];
+    let total = std::sync::Mutex::new((0, 0u64, Vec::new()));
+    let grid = crate::model::Grid { base_pc: 2560.0, min_pc: 80.0 };
+    crate::build::parallel(entries.len().div_ceil(RUN), jobs, |i| {
+        let run = &entries[i * RUN..((i + 1) * RUN).min(entries.len())];
+        let u64_at = |e: &[u8], i: usize| u64::from_le_bytes(e[i..i + 8].try_into().unwrap());
+        let u32_at = |e: &[u8], i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap()) as usize;
+        let read = |k: usize| {
+            let bytes = run.iter().map(|e| u32_at(e, 24 + 4 * k)).sum();
+            crate::chunks::read_at(&files[k], u64_at(run[0], 8 + 8 * k), bytes)
+        };
+        let (render, detail) = (read(0)?, read(1)?);
+        let (mut render, mut detail) = (&render[..], &detail[..]);
+        let (mut count, mut sum, mut picked) = (0, 0u64, Vec::new());
+        for e in run {
+            let (r, rest) = render.split_at(u32_at(e, 24));
+            render = rest;
+            let (d, rest) = detail.split_at(u32_at(e, 28));
+            detail = rest;
+            for s in decode(r, d)? {
+                count += 1;
+                let look = s.render[10..14].try_into().unwrap();
+                sum = sum.wrapping_add(crate::chunks::Star::identity(s.mag, look, &s.detail));
+                if is_picked(s.source_id) {
+                    picked.push((s.source_id, crate::model::position(s.cell, &s.render, &grid), s.mag));
+                }
+            }
+        }
+        let mut total = total.lock().unwrap();
+        total.0 += count;
+        total.1 = total.1.wrapping_add(sum);
+        total.2.extend(picked);
+        Ok(())
+    })?;
+    Ok(total.into_inner().unwrap())
+}
+
+/// Makes `tasks` chunks on `jobs` threads, each with its own worker, and writes them in order.
+pub fn write_packed<W: FnMut(usize) -> Result<Chunk>>(
+    dir: &Path,
+    jobs: usize,
+    tasks: usize,
+    worker: &(impl Fn() -> Result<W> + Sync),
+) -> Result<Packed> {
+    std::fs::create_dir_all(dir)?;
+    let file = |n: &str| -> Result<_> { Ok(BufWriter::new(std::fs::File::create(dir.join(n))?)) };
+    let (mut rf, mut df, mut xf) = (file("render.bin")?, file("detail.bin")?, file("index.bin")?);
+    let mut sum = Packed::default();
+    in_order(jobs, tasks, worker, |i, c| {
+        sum.cells += c.cells;
+        sum.checksum = sum.checksum.wrapping_add(c.checksum);
+        for (cell, stars, brightest, r, d) in c.blocks {
+            let mut entry = Vec::with_capacity(ENTRY_BYTES);
+            entry.extend(cell.0.to_le_bytes());
+            entry.extend((sum.render_bytes as u64).to_le_bytes());
+            entry.extend((sum.detail_bytes as u64).to_le_bytes());
+            entry.extend((r.len() as u32).to_le_bytes());
+            entry.extend((d.len() as u32).to_le_bytes());
+            entry.extend(stars.to_le_bytes());
+            entry.extend((brightest as u32).to_le_bytes());
+            rf.write_all(&r)?;
+            df.write_all(&d)?;
+            xf.write_all(&entry)?;
+            sum.stars += stars as usize;
+            sum.blocks += 1;
+            sum.render_bytes += r.len();
+            sum.detail_bytes += d.len();
+            sum.index_bytes += entry.len();
+        }
+        if (i + 1) % (tasks / 20).max(1) == 0 {
+            println!(
+                "PROGRESS packed {} of {tasks} parts, {:.0} million stars",
+                i + 1,
+                sum.stars as f64 / 1e6
+            );
+        }
+        Ok(())
     })?;
     for f in [&mut rf, &mut df, &mut xf] {
         f.flush()?;

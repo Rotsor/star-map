@@ -459,7 +459,7 @@ impl StarMapApp {
     }
 
     fn handle_hotkeys(&mut self, ctx: &egui::Context, now: f64) {
-        if ctx.wants_keyboard_input() {
+        if ctx.wants_keyboard_input() || ctx.input(|i| crate::controls::has_command(&i.modifiers)) {
             return;
         }
         let toggle_3d = ctx.input(|i| i.key_pressed(egui::Key::V) && !i.modifiers.ctrl && !i.modifiers.command);
@@ -1035,6 +1035,7 @@ impl StarMapApp {
     fn dr4_card(&mut self, ui: &mut egui::Ui) {
         let small = |text: String| egui::RichText::new(text).size(9.5);
         gaia3d_ui::distances_row(ui, &mut self.gaia3d);
+        gaia3d_ui::dust_row(ui, &mut self.gaia3d);
         ui.horizontal(|ui| {
             ui.label(small("From:".to_string()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1042,7 +1043,7 @@ impl StarMapApp {
                 let hint = self.gaia3d.dr4.source.to_string();
                 let field = egui::TextEdit::singleline(&mut self.dr4_source_input).hint_text(hint);
                 let field = ui.add(field.desired_width(ui.available_width())).on_hover_text(
-                    "A folder with the packed files of Gaia DR4, or the address of a web server that has them (https://...). Leave it empty for the default server. Saved for the next start.",
+                    "A folder with the chunk files or packed files of Gaia DR4, or the address of a web server that has them (https://...). Leave it empty for the default server. Saved for the next start.",
                 );
                 let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if apply || entered {
@@ -1059,13 +1060,13 @@ impl StarMapApp {
             (_, _, Some(e)) => format!("⚠ {e}"),
             (Some(open), ..) => {
                 let stars = open.index.num_stars(dr4.distances) as f64 / 1e6;
-                match open.index.version {
+                match open.index.version() {
                     // A store that is still being filled lacks parts of the sky.
                     Dr4Version::Sqlite { sources, .. } => format!(
                         "{stars:.0} million stars • {:.0}% of Gaia DR4 imported",
                         100.0 * sources as f64 / DR4_SOURCES as f64
                     ),
-                    Dr4Version::Packed { .. } => format!("{stars:.0} million stars"),
+                    Dr4Version::Packed { .. } | Dr4Version::Chunks { .. } => format!("{stars:.0} million stars"),
                 }
             }
             _ => String::new(),

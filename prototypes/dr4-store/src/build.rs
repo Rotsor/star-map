@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 /// Rows of `gaiadr4.gaia_source`.
-const ALL_ROWS: u64 = 2_000_033_276;
+pub const ALL_ROWS: u64 = 2_000_033_276;
 /// Bytes before each run of stars in one cell: cell and number of stars.
 const RUN_BYTES: usize = 12;
 
@@ -31,7 +31,7 @@ pub struct Options<'a> {
 }
 
 /// Runs `work` for 0..n on `jobs` threads, until one fails.
-fn parallel(n: usize, jobs: usize, work: impl Fn(usize) -> Result<()> + Sync) -> Result<()> {
+pub fn parallel(n: usize, jobs: usize, work: impl Fn(usize) -> Result<()> + Sync) -> Result<()> {
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         let threads: Vec<_> = (0..jobs)

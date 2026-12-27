@@ -81,9 +81,9 @@ cargo run --release -- --verify-gpu-stars
 
 # Time to fill an empty temporary cache from the live ESA archive for three views, one of them 2,000 pc away (several minutes)
 cargo run --release -- --bench-populate dr3
-# Read Gaia DR4 from packed files in a folder, or from another web server that has them
+# Read Gaia DR4 from files in a folder, or from another web server that has them
 cargo run --release -- --dr4-source https://example.org/gaia-dr4
-# Prepare a folder with packed files for a web server
+# Prepare a folder with the older packed files for a web server. Chunk files need no preparation
 cargo run --release -- --index-dr4 <folder>
 # Check random parts of Gaia DR4, also star by star against another folder, server or SQLite store
 cargo run --release -- --check-dr4 [--against <source>]

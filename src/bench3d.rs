@@ -441,8 +441,8 @@ pub fn run_populate(data_root: &Path, backend: &str) -> Result<()> {
     Ok(())
 }
 
-/// `--measure-dr4`: how much of the packed files each view of the tour needs. The second row of each view
-/// is for the whole turn of the camera there.
+/// `--measure-dr4`: how much of the DR4 files each view of the tour needs. The second row of each view is for
+/// the whole turn of the camera there. Neighbouring blocks count as one run.
 pub fn measure_dr4(data_root: &Path) -> Result<()> {
     let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0));
     let mut state = Gaia3DState::new(data_root, None);
@@ -453,17 +453,38 @@ pub fn measure_dr4(data_root: &Path) -> Result<()> {
     if let Some(e) = &state.dr4.error {
         return Err(anyhow!("{e}"));
     }
-    let open = state.dr4.open.clone().context("DR4 is not open")?;
-    let Dr4Reader::Packed(files) = &open.reader else {
-        return Err(anyhow!("only packed files can be measured"));
-    };
-    for distances in Dr4Distances::CHOICES {
+    let looks: &[bool] = if state.dr4.knows_dust() { &[false, true] } else { &[false] };
+    let choices = Dr4Distances::CHOICES.into_iter().flat_map(|d| looks.iter().map(move |&l| (d, l)));
+    for (distances, without_dust) in choices {
         state.set_dr4_distances(distances);
+        state.set_without_dust(without_dust);
+        state.wait_for_dr4();
+        let open = state.dr4.open.clone().context("DR4 is not open")?;
+        let Dr4Reader::Packed(files) = &open.reader else {
+            return Err(anyhow!("only files in a folder can be measured"));
+        };
+        if without_dust {
+            println!("Without dust:");
+        }
         println!(
-            "{:<12} {:<20} {:>7} {:>7} {:>9} {:>9} | {:>9} {:>9}",
-            distances.label(), "", "cubes", "blocks", "stars", "chosen", "render MB", "detail MB"
+            "{:<12} {:<20} {:>7} {:>7} {:>7} {:>9} {:>9} | {:>9} {:>9}",
+            distances.label(), "", "cubes", "blocks", "runs", "stars", "chosen", "render MB", "detail MB"
         );
-        for stage in stages() {
+        let night = |label, exposure_ev| {
+            let sun = Vec3::new(0.0, 0.0, 0.0);
+            Stage {
+                label,
+                target: sun,
+                dist: 0.02,
+                exposure_ev: Some(exposure_ev),
+                night_mag_limit: None,
+                mag_limit: 11.0,
+                yaw_step: 0.05,
+                preload: true,
+            }
+        };
+        let nights = [night("first view, +2 EV", 2.0), night("night sky +8 EV", 8.0)];
+        for stage in nights.into_iter().chain(stages()) {
             stage.aim(&mut state);
             let mut turn = BTreeSet::new();
             for i in 0..=FRAMES_PER_STAGE {
@@ -476,6 +497,7 @@ pub fn measure_dr4(data_root: &Path) -> Result<()> {
                 }
                 let blocks: BTreeSet<usize> =
                     turn.iter().flat_map(|&cube| files.contents.blocks_of(cube)).collect();
+                let runs = blocks.iter().filter(|&&b| b == 0 || !blocks.contains(&(b - 1))).count();
                 let blocks: Vec<&Block> = blocks.iter().map(|&b| &files.contents.blocks[b]).collect();
                 let megabytes = |part| {
                     let bytes = |b: &&Block| b.range(part).end - b.range(part).start;
@@ -483,11 +505,12 @@ pub fn measure_dr4(data_root: &Path) -> Result<()> {
                 };
                 let chosen: u64 = turn.iter().map(|&c| open.index.stars_in(c, distances)).sum();
                 println!(
-                    "{:<12} {:<20} {:>7} {:>7} {:>9} {:>9} | {:>9.1} {:>9.1}",
+                    "{:<12} {:<20} {:>7} {:>7} {:>7} {:>9} {:>9} | {:>9.1} {:>9.1}",
                     "",
                     if i == 0 { stage.label } else { "  whole turn" },
                     turn.len(),
                     blocks.len(),
+                    runs,
                     blocks.iter().map(|b| b.stars as u64).sum::<u64>(),
                     chosen,
                     megabytes(Part::Render),

@@ -9,6 +9,8 @@
 //! Most of the millions of cells hold a handful of stars. So [`Dr4Index`] is made once from all stars:
 //! an octree for each tier, whose leaves are the largest cubes with at most [`MAX_STARS_PER_LEAF`] stars.
 //! Leaves are what the 3D map loads and draws.
+//!
+//! The newer files of [`crate::dr4_chunks`] have no cells. There, a [`Dr4Cube`] can also name a chunk.
 
 use crate::gaia3d::{
     bp_rp_to_rgb, Star3D, ViewFrustum, DISTANCE_FROM_SPECTRUM, DISTANCE_GUESSED, LAYER_DR4,
@@ -92,32 +94,6 @@ pub fn is_valid_cell(key: u64) -> bool {
     Dr4Cube { first: key, level: 0 }.tier() < NUM_DR4_TIERS
 }
 
-/// Keys of the cells that may have a star with this magnitude, as stored, whose position is known to
-/// `tolerance` parsecs along each axis. Mostly it is one.
-#[cfg(any(test, target_arch = "wasm32"))]
-pub fn cells_near(mag: u16, position: Vec3, tolerance: f64) -> Vec<u64> {
-    // Tiers go by a magnitude that was not rounded yet.
-    let tier = |m: u16| (((abs_mag(m) + 0.5) / 1.5).floor() + 1.0).clamp(0.0, (NUM_DR4_TIERS - 1) as f64) as u8;
-    let mut found = Vec::new();
-    for tier in tier(mag.saturating_sub(1))..=tier(mag.saturating_add(1)) {
-        let half = 1i64 << (AXIS_BITS - 1);
-        let at = |v: f64| ((v / cell_size(tier)).floor() as i64 + half).clamp(0, 2 * half - 1) as u64;
-        let along = |v: f64| at(v - tolerance)..=at(v + tolerance);
-        for x in along(position.x) {
-            for y in along(position.y) {
-                for z in along(position.z) {
-                    let spread = |v: u64, axis: u32| {
-                        (0..AXIS_BITS).fold(0, |k, b| k | (v >> b & 1) << (3 * b + axis))
-                    };
-                    let place = spread(x, 0) | spread(y, 1) | spread(z, 2);
-                    found.push((tier as u64) << (3 * AXIS_BITS) | place);
-                }
-            }
-        }
-    }
-    found
-}
-
 /// Every third bit of a Morton code.
 #[inline]
 fn axis_of(code: u64, axis: u32) -> u64 {
@@ -131,7 +107,26 @@ pub struct Dr4Cube {
     pub level: u8,
 }
 
+/// [`Dr4Cube::level`] of a chunk.
+const CHUNK: u8 = u8::MAX;
+
 impl Dr4Cube {
+    /// The key of a chunk of [`crate::dr4_chunks`]. It has a number instead of a place. The same number means
+    /// other stars in the files for views without dust, so the key tells them apart.
+    pub fn chunk(tier: u8, number: u32, dust_free: bool) -> Self {
+        let first = (tier as u64) << (3 * AXIS_BITS) | (dust_free as u64) << 32 | number as u64;
+        Self { first, level: CHUNK }
+    }
+
+    /// Whether this is a chunk of the files for views without dust.
+    pub fn is_dust_free(self) -> bool {
+        self.level == CHUNK && self.first >> 32 & 1 == 1
+    }
+
+    pub fn chunk_number(self) -> Option<u32> {
+        (self.level == CHUNK).then_some(self.first as u32)
+    }
+
     pub fn whole_tier(tier: u8) -> Self {
         Self { first: (tier as u64) << (3 * AXIS_BITS), level: AXIS_BITS as u8 }
     }
@@ -225,6 +220,8 @@ pub enum Dr4Version {
     },
     /// From `manifest.json`.
     Packed { checksum: u64, stars: u64, blocks: u64 },
+    /// Also from `manifest.json`, but of chunk files. They have an index of their own, not a [`Dr4Index`].
+    Chunks { checksum: u64, stars: u64, chunks: u64 },
 }
 
 impl Dr4Version {
@@ -232,7 +229,7 @@ impl Dr4Version {
     fn magic(self) -> &'static [u8] {
         match self {
             Self::Sqlite { .. } => MAGIC_SQLITE,
-            Self::Packed { .. } => MAGIC_PACKED,
+            Self::Packed { .. } | Self::Chunks { .. } => MAGIC_PACKED,
         }
     }
 
@@ -242,6 +239,7 @@ impl Dr4Version {
                 [files, last_batch as u64, sources, record as u64]
             }
             Self::Packed { checksum, stars, blocks } => [checksum, stars, blocks, 0],
+            Self::Chunks { checksum, stars, chunks } => [checksum, stars, chunks, 1],
         }
     }
 }
@@ -364,22 +362,26 @@ pub fn bp_rp(stored: u8) -> f32 {
 }
 
 pub fn star(render: &[u8], detail: &[u8], origin: Vec3, size: f64) -> Star3D {
-    let p = position(render, origin, size);
+    star_at(position(render, origin, size), stored_mag(render), render[10], render[11], detail)
+}
+
+/// A star from its position and the numbers that the files have for it.
+pub fn star_at(p: Vec3, mag: u16, color: u8, quality: u8, detail: &[u8]) -> Star3D {
     let distance = p.norm();
     let number = |i: usize| u16::from_le_bytes([detail[i], detail[i + 1]]);
-    let bp_rp = bp_rp(render[10]);
+    let bp_rp = bp_rp(color);
     Star3D {
         catalog_id: u64::from_le_bytes(detail[..8].try_into().unwrap()),
         x: p.x as f32,
         y: p.y as f32,
         z: p.z as f32,
         dist_pc: distance as f32,
-        plx_err_mas: match kind_of(render[11]) {
+        plx_err_mas: match kind_of(quality) {
             0 => number(8) as f32 / 10_000.0,
             1 => DISTANCE_FROM_SPECTRUM,
             _ => DISTANCE_GUESSED,
         },
-        abs_mag: abs_mag(stored_mag(render)) as f32,
+        abs_mag: abs_mag(mag) as f32,
         g_mag: number(10) as f32 / 1000.0,
         bp_rp,
         color_rgb: bp_rp_to_rgb(bp_rp),
@@ -521,14 +523,6 @@ impl Dr4Index {
             bright
         };
         self.nodes == other.nodes && self.roots == other.roots && sorted(self) == sorted(other)
-    }
-
-    /// Calls `found` with all leaves that have stars, and the absolute magnitude of the brightest one.
-    pub fn each_cube(&self, distances: Dr4Distances, mut found: impl FnMut(Dr4Cube, f64)) {
-        let i = distances as usize;
-        for n in self.nodes.iter().filter(|n| n.num_children == 0 && n.content.stars[i] > 0) {
-            found(n.cube, abs_mag(n.content.brightest[i]));
-        }
     }
 
     pub fn num_leaves(&self) -> usize {

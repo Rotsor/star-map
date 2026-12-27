@@ -8,13 +8,14 @@ Make the packed files for all stars once from ESA's bulk files, then only serve 
 >
 > - All 2,813 files were read: 2,000,033,276 rows, exactly the size of ESA's table.
 > - 1,856,279,490 stars are in the packed files. The other 143,753,786 (7.2%) have no usable distance.
+> - **The current format is now [chunk files](chunks.md)**, made from the same cache in 10 minutes. This page describes the packed files that came before them. Which stars there are, and at what distance, is the same.
 > - The second version, `packed-2`, no longer puts distant stars next to the Sun, except among the guesses. See [False stars near the Sun](#false-stars-near-the-sun).
 
-The results are in `data/dr4/` of the main checkout, which git ignores:
+The results are in `data/dr4/` of the main checkout (`data.bak/dr4/` since 2026-12-27), which git ignores. The chunk files are in `D:/dr4-cache/chunks-1`:
 
 | | Size | |
 |---|---:|---|
-| `packed-2/` | 34.5 GB | **the current packed files** |
+| `packed-2/` | 34.5 GB | the newest packed files |
 | `gaia-columns/` | 99 GB | the needed columns of ESA's files, to build again without a download |
 | `packed/` | 34.5 GB | the first version, with false stars near the Sun. The app opens it by default. |
 | `stars-dust.db` | 71.5 GB | the SQLite store that `packed/` was made from |

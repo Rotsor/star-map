@@ -1,6 +1,6 @@
 # Proposal: chunks that need no special cases
 
-**Status (2026-12-27):** a proposal. The numbers come from a simulation with all 1.86 billion stars of the packed files. Nothing of it is built.
+**Status (2026-12-27): built, with changes.** [chunks.md](chunks.md) describes the result and what is different. This page stays as it was proposed. Its numbers come from a simulation with all 1.86 billion stars of the packed files.
 
 ## Why the web version needed extra files
 

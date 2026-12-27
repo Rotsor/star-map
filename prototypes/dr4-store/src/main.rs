@@ -2,6 +2,8 @@
 //! See README.md for the commands and `docs/dr4/` in the repository for the two designs.
 
 mod build;
+mod chunks;
+mod layouts;
 mod lazy;
 mod model;
 mod pack;
@@ -26,6 +28,13 @@ dr4-store files   [--sky L,B | --region R]                     list ESA's files,
 dr4-store fetch   --cache DIR (--all yes | --region R | --sky L,B) [--jobs 4]          keep the needed columns of ESA's files
 dr4-store build   --cache DIR --out DIR (--all yes | --region R | --sky L,B) [--jobs 12] [--parts 1024]
                                                                make packed files straight from the cache
+dr4-store chunks  --cache DIR --out DIR (--all yes | --region R | --sky L,B) [--jobs 12] [--bands middle|seen|free]
+                                                               make chunk files straight from the cache; their order
+                                                               can suit views with or without dust, or both
+dr4-store verify-chunks --out DIR [--against DIR]               read chunk files back, compare with packed files
+dr4-store layout-sample --packed DIR --out F                    take 1 star in 16 from packed files ...
+dr4-store layouts --packed DIR --sample F [--size 4096]         ... to compare ways to cut them into chunks
+dr4-store layouts-dust --sample F [--size 2048]                 ... or ways to find stars without their dust
 dr4-store offline --db F (--region R[,R..] | --sky L,B | --all yes) [--jobs 3]      stream whole files into the store
 dr4-store lazy    --db F --strategy S (--at L,B,PC --abs M | --like F --count N [--seed N]) [--source tap|cdn]
                   fetch only what the cells need; --like picks random cells of another store
@@ -95,6 +104,20 @@ fn main() -> Result<()> {
             report(build::build(&chosen_files(&a, &all)?, &options)?);
             Ok(())
         }
+        "chunks" => {
+            let all = source_cdn::catalog(&source_cdn::client()?, &cache_dir())?;
+            let options = chunks::Options {
+                bands: chunks::Bands::parse(a.get("bands").unwrap_or("middle"))?,
+                cache: Path::new(a.need("cache")?),
+                out: Path::new(a.need("out")?),
+                jobs: a.num("jobs", 12)?,
+                whole_sky: a.get("all") == Some("yes"),
+            };
+            chunks::build(&chosen_files(&a, &all)?, &options)
+        }
+        "verify-chunks" => {
+            chunks::verify(Path::new(a.need("out")?), a.get("against").map(Path::new), a.num("jobs", 12)?)
+        }
         "pack" => {
             let t = Instant::now();
             report(pack::pack(
@@ -106,6 +129,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         "verify" => pack::verify(Path::new(a.need("out")?), a.num("jobs", 12)?),
+        "layout-sample" => layouts::sample(Path::new(a.need("packed")?), Path::new(a.need("out")?)),
+        "layouts" => layouts::compare(Path::new(a.need("packed")?), Path::new(a.need("sample")?), &[a.num("size", 4096)?]),
+        "layouts-dust" => layouts::compare_dust(Path::new(a.need("sample")?), a.num("size", 2048)?),
         "compare" => compare(&a),
         "reach" => reach(&a),
         "simulate" => simulate::run(&Store::open_existing(Path::new(a.need("db")?))?),

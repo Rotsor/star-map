@@ -2,6 +2,7 @@
 //! controls. The desktop app and the web version share it.
 
 use crate::gaia3d::Gaia3DState;
+use std::collections::HashSet;
 use egui::{pos2, vec2, Color32, Key, PointerButton, Pos2, Rect, Stroke, TouchId, TouchPhase, Vec2};
 
 /// Flying speed with the keyboard, in distances between the camera and the pivot per second.
@@ -37,12 +38,14 @@ const FLY: Rows = &[
     ("W  S", "Fly to where you look, or back"),
     ("A  D", "Fly left or right"),
     ("E  Q", "Fly up or down"),
+    ("Other layouts", "The keys to fly with are at the same places on all keyboards, whatever their labels say"),
     ("Shift + these", "Ten times faster. The speed also grows with the distance to the pivot"),
 ];
 const KEYS: Rows = &[
     ("0", "Overview from outside"),
     ("M", "Fly to the star cluster M7 and hide everything around it"),
     ("N", "Switch between Realistic Night-Sky and Data Viz"),
+    ("X", "Take away the dust in front of the stars, or bring it back"),
     ("K", "Constellations"),
     ("L", "Landmarks"),
     ("G", "Galactic grid"),
@@ -64,6 +67,8 @@ pub struct Controls {
     pub show_list: bool,
     /// Whether the user has a touch screen, going by the last input. It shows the stick and the lever.
     pub is_touch: bool,
+    /// Keys that are held down, by their places on the keyboard.
+    held: HashSet<Key>,
     /// Those on the map.
     fingers: Vec<Finger>,
 }
@@ -263,11 +268,16 @@ pub fn steer(ui: &egui::Ui, gaia3d: &mut Gaia3DState, response: &egui::Response)
     let (stick, lever) = gaia3d.controls.pushed(map);
     let along = stick.normalized() * speed_of(stick.length()) as f32;
     let mut fly = [along.x as f64, lever.signum() as f64 * speed_of(lever.abs()), along.y as f64];
+    ctx.input(|i| gaia3d.controls.follow_keys(i));
     if !ctx.wants_keyboard_input() {
+        let held = &gaia3d.controls.held;
         ctx.input(|i| {
+            if has_command(&i.modifiers) {
+                return;
+            }
             let boost = if i.modifiers.shift { FAST } else { 1.0 };
             for (speed, plus, minus) in [(0, Key::D, Key::A), (1, Key::E, Key::Q), (2, Key::W, Key::S)] {
-                let push = i.key_down(plus) as i32 - i.key_down(minus) as i32;
+                let push = held.contains(&plus) as i32 - held.contains(&minus) as i32;
                 fly[speed] += push as f64 * boost;
             }
         });
@@ -299,6 +309,31 @@ pub fn steer(ui: &egui::Ui, gaia3d: &mut Gaia3DState, response: &egui::Response)
         [one] if one.does == Does::Look => Some(one.at),
         _ if is_touching => None,
         _ => response.hover_pos(),
+    }
+}
+
+/// Whether a key is meant for the browser or the system, like Ctrl + L, and is no hotkey.
+pub fn has_command(modifiers: &egui::Modifiers) -> bool {
+    modifiers.ctrl || modifiers.command || modifiers.alt
+}
+
+impl Controls {
+    /// The keys to fly with are where W, A, S, D, E and Q are on an American keyboard, whatever their labels
+    /// say. So they are always next to each other.
+    fn follow_keys(&mut self, input: &egui::InputState) {
+        for event in &input.events {
+            let egui::Event::Key { key, physical_key, pressed, .. } = event else { continue };
+            let place = physical_key.unwrap_or(*key);
+            if *pressed {
+                self.held.insert(place);
+            } else {
+                self.held.remove(&place);
+            }
+        }
+        // Nobody says so if a key is released in another window, or in the 2D map.
+        if !input.focused || input.keys_down.is_empty() {
+            self.held.clear();
+        }
     }
 }
 
@@ -370,6 +405,29 @@ mod tests {
         let (gesture, pushed) = touch(&[(a, Move, lever.center() + vec2(0.0, STICK))]);
         assert_eq!((gesture.turn, pushed), (Vec2::ZERO, (Vec2::ZERO, -1.0)));
         assert_eq!(speed_of(1.0), FAST);
+    }
+
+    #[test]
+    fn test_keys_to_fly_with_go_by_their_places() {
+        let mut controls = Controls::default();
+        let mut frame = |key: Key, place: Key, pressed: bool, focused: bool| {
+            let modifiers = egui::Modifiers::NONE;
+            let event = egui::Event::Key { key, physical_key: Some(place), pressed, repeat: false, modifiers };
+            let ctx = egui::Context::default();
+            ctx.begin_pass(egui::RawInput { events: vec![event], focused, ..Default::default() });
+            // egui also remembers keys, but not from one context to the next.
+            ctx.input_mut(|i| {
+                i.keys_down.insert(Key::F20);
+            });
+            ctx.input(|i| controls.follow_keys(i));
+            let _ = ctx.end_pass();
+            controls.held.iter().copied().collect::<Vec<_>>()
+        };
+        // The key that says Z on a French keyboard.
+        assert_eq!(frame(Key::Z, Key::W, true, true), [Key::W]);
+        assert_eq!(frame(Key::Z, Key::W, false, true), []);
+        assert_eq!(frame(Key::W, Key::W, true, true), [Key::W]);
+        assert_eq!(frame(Key::A, Key::A, true, false), []);
     }
 
     #[test]

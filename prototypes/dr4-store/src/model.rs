@@ -116,7 +116,6 @@ impl DustCode {
         ((mag / self.step).round() + self.zero as f32).clamp(0.0, (NO_DUST - 1) as f32) as u8
     }
 
-    #[cfg(test)]
     pub fn decode(self, code: u8) -> Option<f32> {
         (code != NO_DUST).then(|| (code as f32 - self.zero as f32) * self.step)
     }
@@ -248,6 +247,8 @@ impl Placed {
 #[derive(Debug, Clone, Copy)]
 pub struct Placement {
     pub star: Placed,
+    /// Galactic, in pc.
+    pub position: [f64; 3],
     pub dist: f64,
     pub g: f64,
 }
@@ -303,6 +304,7 @@ pub fn place(r: &Row, grid: &Grid) -> Option<Placement> {
             render,
             detail,
         },
+        position: p,
         dist,
         g,
     })

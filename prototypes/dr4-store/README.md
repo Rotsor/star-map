@@ -1,8 +1,18 @@
 # dr4-store
 
-A standalone program that turns Gaia DR4 into the packed files that the app reads. It can also fill a SQLite store, either file by file (offline) or on demand (lazy), to compare ways of doing so. The app does not run it. The designs are in [docs/dr4](../../docs/dr4/offline-population.md).
+A standalone program that turns Gaia DR4 into the files that the app reads. It can also fill a SQLite store, either file by file (offline) or on demand (lazy), to compare ways of doing so. The app does not run it. The designs are in [docs/dr4](../../docs/dr4/offline-population.md).
 
-Run it from this folder. To make the packed files for all of DR4:
+Run it from this folder. To make the [chunk files](../../docs/dr4/chunks.md) for all of DR4:
+
+```
+cargo run --release -- fetch         --cache <cache folder> --all yes
+cargo run --release -- chunks        --cache <cache folder> --out <new folder> --all yes
+cargo run --release -- verify-chunks --out <new folder> [--against <packed files>]
+```
+
+The app wants two sets: one made with `--bands seen`, and next to its files a folder `without-dust` with one made with `--bands free`. See [Without dust](../../docs/dr4/chunks.md#without-dust).
+
+The older packed files, which the app also reads:
 
 ```
 cargo run --release -- fetch  --cache <cache folder> --all yes
@@ -12,6 +22,7 @@ cargo run --release -- verify --out <new folder>
 
 - `fetch` keeps the needed columns of ESA's files, about 100 GB. Repeat it if files failed: finished ones are skipped.
 - `build` needs about 50 GB of free space for a while, and 35 GB for the result. It does not use the network, except for the list of files the first time.
+- `layout-sample` and `layouts` simulate how much data typical views need from other ways to cut the stars. The brightness table in the description of chunk files comes from them.
 - With `--region 110,0012` instead of `--all yes`, both work on parts of the sky.
 - A new column in `COLUMNS` means fetching everything again. Other changes in `model.rs` only need a new `build`.
 
@@ -44,4 +55,6 @@ cargo run --release -- verify   --out data/pack
 | `store.rs` | SQLite store with atomic batches |
 | `lazy.rs` | the batch strategies |
 | `simulate.rs` | replays the strategies on a filled store, without network |
+| `chunks.rs` | makes and verifies the chunk files |
+| `layouts.rs` | simulates other layouts |
 | `pack.rs` | the packed files: compresses, checks and verifies them; also makes them from a store |

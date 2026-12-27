@@ -3,23 +3,24 @@
 // A job says which parts of which files it needs. Each part is kept in the browser's cache by its key, as the
 // server sends it, so a place seen before needs no download. `src/web/loader.rs` makes the jobs.
 
-import init, { load_cubes, load_shell, identify } from "./star-map.js";
+import init, { load_chunks, load_pages, identify } from "./star-map.js";
 
-// Parts to keep, about 2 GB.
-const MAX_KEPT = 25000;
+// Parts to keep, about 1 GB.
+const MAX_KEPT = 50000;
+
+// Addresses of star files count from the page, which is one folder up.
+const PAGE = new URL("..", location.href);
 
 let ready;
 let cache;
-// Which version of the star files this page was made for, and whether the server has it.
-let version;
-let checked;
+// Whether the server still has the star files that the page has the index of, for each `manifest.json`.
+const checked = new Map();
 const running = new Map();
 
 onmessage = ({ data }) => {
   if (data.module) {
     ready = init({ module_or_path: data.module });
-    version = data.version;
-    cache = openCache(`gaia-dr4-${version}`, data.tidy);
+    cache = openCache(`gaia-dr4-${data.version}`, data.tidy);
   } else if (data.cancel !== undefined) {
     running.get(data.cancel)?.abort();
   } else {
@@ -51,36 +52,42 @@ async function openCache(name, tidy) {
 }
 
 // With other files, the parts would be in other places. Asked once, at the same time as the first stars.
-async function checkVersion(url) {
-  const response = await fetch(new URL("manifest.json", url), { cache: "no-store" });
+function checkVersion(url, version) {
+  const manifest = new URL("manifest.json", url).href;
+  if (!checked.has(manifest)) {
+    checked.set(manifest, isStillThere(manifest, version).catch(e => {
+      checked.delete(manifest);
+      throw e;
+    }));
+  }
+  return checked.get(manifest);
+}
+
+async function isStillThere(manifest, version) {
+  const response = await fetch(manifest, { cache: "no-store" });
   if (!response.ok) throw new Error(`The server answered ${response.status} instead of sending stars`);
   if ((await response.json()).checksum !== version) {
-    throw new Error("The server has other star files than this page was made for. Try to reload the page");
+    throw new Error("The server has other star files now. Please reload the page");
   }
 }
 
-async function run({ id, kind, job, files, file, offline }) {
+async function run({ id, kind, job, files, version, offline }) {
   const abort = new AbortController();
   running.set(id, abort);
   const report = { id, downloaded: 0 };
   try {
     await ready;
     let result;
-    if (kind === "shell") {
-      result = load_shell(Number(job), new Uint8Array(file));
-    } else {
-      const work = kind === "cubes" ? load_cubes : identify;
-      const load = again =>
-        Promise.all(files.map(parts => parts && read(parts, abort.signal, offline, again, report)));
-      const [render, detail] = await load(false);
-      try {
-        result = work(job, render, detail);
-      } catch (e) {
-        // What was kept may be damaged.
-        if (offline || report.downloaded === total(files)) throw e;
-        const [render, detail] = await load(true);
-        result = work(job, render, detail);
-      }
+    const work = { chunks: load_chunks, pages: load_pages, identify }[kind];
+    const load = again =>
+      Promise.all(files.map(parts => parts && read(parts, version, abort.signal, offline, again, report)));
+    const data = await load(false);
+    try {
+      result = work(job, ...data);
+    } catch (e) {
+      // What was kept may be damaged.
+      if (offline || report.downloaded === total(files)) throw e;
+      result = work(job, ...await load(true));
     }
     const [header, stars] = result;
     postMessage({ ...report, header, stars }, stars ? [stars.buffer] : []);
@@ -94,7 +101,9 @@ async function run({ id, kind, job, files, file, offline }) {
 const total = files => files.flat().reduce((sum, part) => sum + (part ? part.bytes : 0), 0);
 
 // The bytes of neighboring parts of a file, one after the other.
-async function read(parts, signal, offline, again, report) {
+async function read(parts, version, signal, offline, again, report) {
+  const full = address => new URL(address, PAGE).href;
+  parts = parts.map(part => ({ ...part, url: full(part.url), key: full(part.key) }));
   const kept = await cache;
   const out = new Uint8Array(parts.reduce((sum, part) => sum + part.bytes, 0));
   let at = 0;
@@ -125,11 +134,7 @@ async function read(parts, signal, offline, again, report) {
       runs.push({ url: part.url, start: part.offset, end: part.offset + part.bytes, parts: [part] });
     }
   }
-  checked ??= checkVersion(new URL(runs[0].url, location.href)).catch(e => {
-    checked = undefined;
-    throw e;
-  });
-  const isRightVersion = checked;
+  const isRightVersion = checkVersion(runs[0].url, version);
   // Reported below.
   isRightVersion.catch(() => {});
   await Promise.all(runs.map(async run => {

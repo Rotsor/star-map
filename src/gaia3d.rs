@@ -2262,6 +2262,8 @@ pub fn view_penalty(view: &View3D, center: Vec3) -> f64 {
 desktop! {
 /// Seconds until the next attempt to open the DR4 files on a server that does not answer.
 const DR4_RETRY_S: f64 = 10.0;
+/// How long the old stars may stay after a switch between stars with and without dust.
+const MAX_SWITCH_S: f64 = 3.0;
 /// Most disk loads handed to the background loader at once. More follow as these finish.
 const MAX_LOAD_REQUESTS: usize = 256;
 
@@ -2294,19 +2296,32 @@ pub struct Dr4State {
     pub source: Dr4Source,
     pub open: Option<Arc<OpenDr4>>,
     pub distances: Dr4Distances,
+    /// What the user chose. The files for it may still have to be opened.
+    wants_no_dust: bool,
+    /// See [`Self::is_without_dust`].
+    without_dust: bool,
+    /// The source has no files of its own for views without dust. The others work too, but more slowly.
+    lacks_dust_free: bool,
+    /// The pinned star was loaded with the other choice.
+    has_old_pinned_star: bool,
     pub error: Option<String>,
     /// Stars looked at so far, while the index is read or made.
     pub opening: Option<Arc<AtomicU64>>,
+    /// Whether that is for the files for views without dust.
+    opens_dust_free: bool,
     /// Only what the last call of `open_dr4` finds counts.
     attempt: u64,
     /// When to try again to reach a server.
     retry_at: f64,
+    /// When the old stars have to go after a switch between stars with and without dust.
+    old_stars_until: Option<f64>,
     /// Whether anything may be requested from a server.
     online: Arc<AtomicBool>,
     /// Visible cubes that are not downloaded yet, and whether they are on their way.
     unloaded_visible: Vec<(Dr4Cube, bool)>,
-    tx: Sender<(u64, Result<OpenDr4, String>)>,
-    rx: Receiver<(u64, Result<OpenDr4, String>)>,
+    /// Nothing if there are no files for views without dust.
+    tx: Sender<(u64, Result<Option<OpenDr4>, String>)>,
+    rx: Receiver<(u64, Result<Option<OpenDr4>, String>)>,
 }
 
 impl Dr4State {
@@ -2318,10 +2333,16 @@ impl Dr4State {
             source,
             open: None,
             distances,
+            wants_no_dust: false,
+            without_dust: false,
+            lacks_dust_free: false,
+            has_old_pinned_star: false,
             error: None,
             opening: None,
+            opens_dust_free: false,
             attempt: 0,
             retry_at: 0.0,
+            old_stars_until: None,
             online: Arc::default(),
             unloaded_visible: Vec::new(),
             tx,
@@ -2333,9 +2354,29 @@ impl Dr4State {
         self.open.as_ref()?.reader.downloads()
     }
 
+    /// Whether the dust in front of stars can be taken away. The older packed files lack an index for that.
+    pub fn knows_dust(&self) -> bool {
+        self.open.as_ref().is_some_and(|open| open.index.knows_dust())
+    }
+
+    /// Whether the user wants the dust away, and that is possible.
+    pub fn wants_no_dust(&self) -> bool {
+        self.wants_no_dust && self.knows_dust()
+    }
+
+    /// Whether stars are shown as they would look without the dust in front of them. This follows
+    /// [`Self::wants_no_dust`] when the files for it are open.
+    pub fn is_without_dust(&self) -> bool {
+        self.without_dust
+    }
+
     /// What to show while the index is read or made.
     fn opening_text(&self) -> Option<String> {
         let millions = self.opening.as_ref()?.load(Ordering::Relaxed) / 1_000_000;
+        if self.open.is_some() {
+            let what = if self.opens_dust_free { "without dust" } else { "with dust" };
+            return Some(format!("Opening the stars {what}..."));
+        }
         Some(format!("Opening Gaia DR4: looked at {millions} million stars..."))
     }
 
@@ -2545,6 +2586,17 @@ impl Gaia3DState {
     /// Open the DR4 stars in the background. If they have no index yet, it is made first, which takes a few
     /// seconds for each billion stars.
     fn open_dr4(&mut self) {
+        self.open_dr4_files(None);
+    }
+
+    /// Open the usual files, or those for views without dust, which have to have this many stars. Until that
+    /// is done, the stars that are shown stay.
+    fn open_dr4_files(&mut self, dust_free: Option<u64>) {
+        // What is still missing for the old view is no longer worth a download.
+        if let Some(downloads) = self.dr4.downloads() {
+            downloads.set_wanted(&[]);
+        }
+        self.dr4.opens_dust_free = dust_free.is_some();
         let progress = Arc::new(AtomicU64::new(0));
         self.dr4.opening = Some(progress.clone());
         self.dr4.error = None;
@@ -2555,7 +2607,10 @@ impl Gaia3DState {
         let (cache_dir, tx) = (self.cache_dir.clone(), self.dr4.tx.clone());
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let open = OpenDr4::open(&source, &cache_dir, &progress, online, ctx.clone());
+            let open = match dust_free {
+                None => OpenDr4::open(&source, &cache_dir, &progress, online, ctx.clone()).map(Some),
+                Some(stars) => OpenDr4::open_dust_free(&source, stars, &cache_dir, online, ctx.clone()),
+            };
             let open = open.map_err(|e| format!("{e:#}"));
             let _ = tx.send((attempt, open));
             if let Some(ctx) = ctx {
@@ -2576,6 +2631,7 @@ impl Gaia3DState {
     pub fn set_dr4_source(&mut self, source: Dr4Source) {
         self.dr4.source = source;
         self.dr4.open = None;
+        self.dr4.lacks_dust_free = false;
         self.rebuild_base_stars();
         self.open_dr4();
     }
@@ -2584,6 +2640,63 @@ impl Gaia3DState {
         if self.dr4.distances != distances {
             self.dr4.distances = distances;
             self.rebuild_base_stars();
+        }
+    }
+
+    pub fn set_without_dust(&mut self, without_dust: bool) {
+        if self.dr4.wants_no_dust != without_dust {
+            self.dr4.wants_no_dust = without_dust;
+            // Look again each time whether there are files for it.
+            self.dr4.lacks_dust_free = false;
+            if self.dr4.open.is_some() {
+                self.dr4.error = None;
+            }
+            self.follow_dust_choice();
+        }
+    }
+
+    /// Open the files that suit the user's choice, or use it at once if they are open.
+    fn follow_dust_choice(&mut self) {
+        let Some(open) = self.dr4.open.as_ref().filter(|open| open.index.knows_dust()) else {
+            return;
+        };
+        let dust_free = self.dr4.wants_no_dust && !self.dr4.lacks_dust_free;
+        if open.index.is_dust_free() != dust_free {
+            if self.dr4.opening.is_none() || self.dr4.opens_dust_free != dust_free {
+                let stars = open.index.num_stars(Dr4Distances::All);
+                self.open_dr4_files(dust_free.then_some(stars));
+            }
+            return;
+        }
+        if self.dr4.opening.take().is_some() {
+            // The user has changed their mind.
+            self.dr4.attempt += 1;
+            self.stream_epoch += 1;
+        }
+        if self.dr4.without_dust != self.dr4.wants_no_dust {
+            self.dr4.without_dust = self.dr4.wants_no_dust;
+            self.dr4.has_old_pinned_star = true;
+            self.rebuild_stars_later();
+        }
+    }
+
+    /// Load all stars again, and show the old ones until that is done.
+    fn rebuild_stars_later(&mut self) {
+        let bricks = std::mem::take(&mut self.bricks);
+        self.rebuild_base_stars();
+        self.bricks = bricks.start_over();
+        self.dr4.old_stars_until = None;
+    }
+
+    fn drop_old_stars(&mut self, now: f64) {
+        if self.bricks.has_old() {
+            let until = *self.dr4.old_stars_until.get_or_insert(now + MAX_SWITCH_S);
+            let is_complete = self.disk_loads_pending == 0 && self.dr4.unloaded_visible.is_empty();
+            if is_complete || now >= until {
+                self.bricks.drop_old();
+            } else {
+                self.repaint_after(until - now + 0.01);
+            }
         }
     }
 
@@ -2807,7 +2920,11 @@ impl Gaia3DState {
             dist_cutoff: s.use_dist_cutoff.then_some((s.min_dist_pc, s.max_dist_pc)),
             focus_radius: s.use_focus_cutoff.then_some(s.focus_radius_pc),
         };
-        if self.stream_sig != Some(sig) {
+        // What is shown stays until the files for another choice are open.
+        let is_switching = sig.backend == CacheBackend3D::Dr4
+            && self.dr4.open.is_some()
+            && self.dr4.opening.is_some();
+        if self.stream_sig != Some(sig) && !is_switching {
             self.stream_sig = Some(sig);
             self.clear_visible_state();
             let view = self.camera.build_view(rect);
@@ -2816,6 +2933,9 @@ impl Gaia3DState {
                 CacheBackend3D::Dr4 => self.refresh_dr4(&view, sig.mag_limit),
             }
             self.bricks.evict_beyond(MAX_STARS_IN_RAM);
+        }
+        if !is_switching {
+            self.drop_old_stars(now);
         }
         if !online {
             self.hpx_queue.clear();
@@ -2893,11 +3013,13 @@ impl Gaia3DState {
         };
         let mut ranked = Vec::new();
         let limits = (vis_lim, vis_lim + extra);
-        open.index.visible(view.eye, &shown, self.dr4.distances, limits, keep, |app_mag, cube| {
-            let ((x0, x1), (y0, y1), (z0, z1)) = cube.aabb();
+        let (distances, without_dust) = (self.dr4.distances, self.dr4.is_without_dust());
+        let found = |app_mag, cube, aabb| {
+            let ((x0, x1), (y0, y1), (z0, z1)): crate::dr4_store::Aabb = aabb;
             let center = Vec3::new(x0 + x1, y0 + y1, z0 + z1).scale(0.5);
             ranked.push((app_mag + view_penalty(view, center), cube));
-        });
+        };
+        open.index.visible(view.eye, &shown, distances, without_dust, limits, keep, found);
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
         ranked
     }
@@ -2909,6 +3031,7 @@ impl Gaia3DState {
         }
         if self.dr4.downloads().is_some_and(Downloads::has_other_version) {
             self.dr4.open = None;
+            self.dr4.lacks_dust_free = false;
             self.rebuild_base_stars();
         }
         if self.dr4.open.is_none() {
@@ -2917,6 +3040,11 @@ impl Gaia3DState {
             } else {
                 self.repaint_after(self.dr4.retry_at - now + 0.01);
             }
+        } else if now >= self.dr4.retry_at {
+            // Opening the files for the user's choice may have failed.
+            self.follow_dust_choice();
+        } else if self.dr4.wants_no_dust() != self.dr4.is_without_dust() {
+            self.repaint_after(self.dr4.retry_at - now + 0.01);
         }
     }
 
@@ -2939,9 +3067,10 @@ impl Gaia3DState {
             self.dr4.unloaded_visible = missing.into_iter().zip(in_flight).collect();
         }
         let pending = ranked.len();
+        let (distances, without_dust) = (self.dr4.distances, self.dr4.is_without_dust());
         let loads = ranked.into_iter().take(MAX_LOAD_REQUESTS).map(|(_, cube)| LoadRequest {
             key: BrickKey::Dr4(cube),
-            source: BrickSource::Dr4 { dr4: open.clone(), distances: self.dr4.distances },
+            source: BrickSource::Dr4 { dr4: open.clone(), distances, without_dust },
         });
         let loads = loads.collect();
         self.request_loads(loads, pending);
@@ -3144,14 +3273,29 @@ impl Gaia3DState {
             }
             self.dr4.opening = None;
             match open {
-                Ok(open) => self.dr4.open = Some(Arc::new(open)),
+                Ok(Some(open)) => {
+                    let without_dust = open.index.is_dust_free();
+                    self.dr4.has_old_pinned_star |= self.dr4.without_dust != without_dust;
+                    self.dr4.without_dust = without_dust;
+                    if self.dr4.open.replace(Arc::new(open)).is_some() {
+                        self.rebuild_stars_later();
+                    } else {
+                        changed = true;
+                    }
+                    self.follow_dust_choice();
+                }
+                Ok(None) => {
+                    self.dr4.lacks_dust_free = true;
+                    self.follow_dust_choice();
+                }
                 Err(e) => {
                     self.dr4.error = Some(e);
+                    // The stars that are shown stay, but may not be complete.
+                    self.stream_epoch += 1;
                     // While paused, the reason is known. Then try as soon as downloads go on.
                     self.dr4.retry_at = if self.is_online() { now + DR4_RETRY_S } else { now };
                 }
             }
-            changed = true;
         }
         if self.dr4.downloads().is_some_and(Downloads::take_changed) {
             self.stream_epoch += 1;
@@ -3165,6 +3309,13 @@ impl Gaia3DState {
                         BrickKey::Box(k) if !self.box_index.is_largest(k) => continue,
                         BrickKey::Box(k) => self.bricks.remove_boxes_within(k),
                         BrickKey::Dr4(_) => {}
+                    }
+                    if let Some(pinned) = self.selected_star.as_mut().filter(|_| self.dr4.has_old_pinned_star) {
+                        let mut stars = bricks.iter().flat_map(|b| &b.stars);
+                        if let Some(now) = stars.find(|s| s.catalog_id == pinned.catalog_id) {
+                            *pinned = *now;
+                            self.dr4.has_old_pinned_star = false;
+                        }
                     }
                     self.bricks.insert(loaded.key, bricks);
                 }
@@ -3249,12 +3400,13 @@ impl Gaia3DState {
             // The 2D map shows DR3 with every backend.
             let in_dr4 = match (&self.dr4.open, self.cache_backend) {
                 (Some(open), CacheBackend3D::Dr4) => {
-                    Some(strips(&mut open.index.bright.iter().map(|s| (s.x, s.y, s.z, s.g))))
+                    Some(strips(&mut open.index.bright().iter().map(|s| (s.x, s.y, s.z, s.g))))
                 }
                 _ => None,
             };
             // Match within 90 arcsec (0.025 deg, covers 25yr Hipparcos->Gaia proper motion) & similar mag
-            let cos_tol: f32 = (0.025_f64.to_radians().cos()) as f32;
+            // The cosine of such a small angle would be lost in single precision.
+            let max_chord2 = 0.025_f32.to_radians().powi(2);
 
             for &hs in bright {
                 if hs.dist_pc <= 0.05 {
@@ -3269,7 +3421,8 @@ impl Gaia3DState {
                     let bin = (((uz + 1.0) * 90.0).floor() as isize).clamp(0, 180) as usize;
                     strips[bin.saturating_sub(1)..=(bin + 1).min(180)].iter().flatten().any(
                         |&(gx, gy, gz, gmag)| {
-                            gmag < hs.g_mag + 2.0 && (ux * gx + uy * gy + uz * gz) >= cos_tol
+                            let chord2 = (ux - gx).powi(2) + (uy - gy).powi(2) + (uz - gz).powi(2);
+                            gmag < hs.g_mag + 2.0 && chord2 <= max_chord2
                         },
                     )
                 };
@@ -3860,7 +4013,7 @@ impl QuestionMarkStamp {
 struct UnloadedBox {
     bounds: ((f64, f64), (f64, f64), (f64, f64)),
     center: Vec3,
-    size_pc: f64,
+    sides: Vec3,
     seed: u64,
     abs_mag: (f32, f32),
     brightest_app_mag: f64,
@@ -3873,15 +4026,18 @@ fn collect_unloaded_boxes(state: &Gaia3DState, eye: Vec3) -> Vec<UnloadedBox> {
     };
     let unloaded = state.dr4.unloaded_visible.iter();
     let boxes = unloaded.filter_map(|&(cube, in_flight)| {
-        let brightest = open.index.brightest(cube, state.dr4.distances)?;
-        let (origin, size_pc) = cube.origin_and_size();
-        let bounds = cube.aabb();
+        // The web version only has chunk files.
+        #[cfg(not(target_arch = "wasm32"))]
+        let open = &open.index;
+        let (distances, without_dust) = (state.dr4.distances, state.dr4.is_without_dust());
+        let (bounds, (brightest, faintest)) = open.extent(cube, distances, without_dust)?;
+        let ((x0, x1), (y0, y1), (z0, z1)) = bounds;
         Some(UnloadedBox {
             bounds,
-            center: origin.add(Vec3::new(size_pc, size_pc, size_pc).scale(0.5)),
-            size_pc,
+            center: Vec3::new(x0 + x1, y0 + y1, z0 + z1).scale(0.5),
+            sides: Vec3::new(x1 - x0, y1 - y0, z1 - z0),
             seed: splitmix64(splitmix64(cube.first) ^ cube.level as u64),
-            abs_mag: (brightest as f32, cube.faintest_abs_mag() as f32),
+            abs_mag: (brightest as f32, faintest as f32),
             brightest_app_mag: brightest + 5.0 * distance_range(bounds, eye).0.max(0.05).log10() - 5.0,
             in_flight,
         })
@@ -4581,7 +4737,7 @@ fn draw_missing_question_marks(
             break;
         }
         let is_in_flight = bx.in_flight;
-        let size = bx.size_pc;
+        let sides = bx.sides;
         let ((x0, _), (y0, _), (z0, _)) = bx.bounds;
 
         let sample_count = if only_visible_parts { 14usize } else { 6usize };
@@ -4593,9 +4749,9 @@ fn draw_missing_question_marks(
             let ux = hash_unit_f64(s.wrapping_add(0x9e3779b97f4a7c15));
             let uy = hash_unit_f64(s.wrapping_add(0xbf58476d1ce4e5b9));
             let uz = hash_unit_f64(s.wrapping_add(0x94d049bb133111eb));
-            let px64 = x0 + ux * size;
-            let py64 = y0 + uy * size;
-            let pz64 = z0 + uz * size;
+            let px64 = x0 + ux * sides.x;
+            let py64 = y0 + uy * sides.y;
+            let pz64 = z0 + uz * sides.z;
             let px = px64 as f32;
             let py = py64 as f32;
             let pz = pz64 as f32;
@@ -4715,7 +4871,7 @@ fn draw_missing_fog_of_war(
     let mut mesh = egui::Mesh::with_texture(sprite_id);
     for bx in boxes.into_iter().take(MAX_CELLS) {
         let is_in_flight = bx.in_flight;
-        let size = bx.size_pc;
+        let sides = bx.sides;
         let mag_fade = ((cutoff - bx.brightest_app_mag) / 2.4).clamp(0.0, 1.0) as f32;
         if mag_fade <= 0.01 {
             continue;
@@ -4727,9 +4883,9 @@ fn draw_missing_fog_of_war(
             let ux = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0x9e3779b97f4a7c15));
             let uy = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0xbf58476d1ce4e5b9));
             let uz = 0.12 + 0.76 * hash_unit_f64(s.wrapping_add(0x94d049bb133111eb));
-            let px64 = x0 + ux * size;
-            let py64 = y0 + uy * size;
-            let pz64 = z0 + uz * size;
+            let px64 = x0 + ux * sides.x;
+            let py64 = y0 + uy * sides.y;
+            let pz64 = z0 + uz * sides.z;
             let px = px64 as f32;
             let py = py64 as f32;
             let pz = pz64 as f32;
@@ -4754,6 +4910,7 @@ fn draw_missing_fog_of_war(
                 continue;
             }
 
+            let size = sides.x.max(sides.y).max(sides.z);
             let rad = ((0.65 * size as f32) * focal / cz.max(5.0)).clamp(10.0, 150.0);
             let alpha = (mag_fade * opacity_mult * 34.0)
                 .round()
@@ -5190,10 +5347,17 @@ fn draw_3d_hud(
         } else {
             String::new()
         };
+        // `G` is as measured, and the absolute magnitude without dust if the user wants that.
+        let dust = st.g_mag - (st.abs_mag + 5.0 * st.dist_pc.max(0.01).log10() - 5.0);
+        let dust = if state.dr4.is_without_dust() && dust.abs() >= 0.05 {
+            format!("  (without {dust:.1} mag of dust)")
+        } else {
+            String::new()
+        };
         let prefix = if is_pinned { "📌" } else { "★" };
         lines.push((
             format!(
-                "{} {}  |  {}{}  |  G={:.2}  M_G={:.2}  BP-RP={:+.2}  [C: Copy]",
+                "{} {}  |  {}{}  |  G={:.2}  M_G={:.2}  BP-RP={:+.2}{}  [C: Copy]",
                 prefix,
                 ident,
                 state.settings.format_dist(st.dist_pc as f64),
@@ -5201,6 +5365,7 @@ fn draw_3d_hud(
                 st.g_mag,
                 st.abs_mag,
                 st.bp_rp,
+                dust,
             ),
             if is_pinned {
                 egui::Color32::from_rgb(255, 224, 130)
@@ -5741,6 +5906,135 @@ mod tests {
         });
     }
 
+    #[test]
+    fn test_dr4_view_shows_exactly_the_visible_stars_of_the_chunk_files() {
+        check_dr4_views("dr4 chunks", |dir| {
+            let files = dir.join("chunks");
+            (crate::dr4_packed::write_test_chunks(&files), Dr4Source::Folder(files))
+        });
+        check_dr4_views("dr4 chunk server", |dir| {
+            let files = dir.join("chunks");
+            let all = crate::dr4_packed::write_test_chunks(&files);
+            let failing = Behavior { fail_every: 4, ..Default::default() };
+            (all, Dr4Source::Server(TestServer::start(&files, failing).url))
+        });
+    }
+
+    #[test]
+    fn test_dr4_shows_all_visible_stars_from_two_orders_of_chunks() {
+        for (name, fail_every) in [("two chunk folders", None), ("two chunk servers", Some(0)), ("bad two chunk servers", Some(4))] {
+            check_dr4_views(name, |dir| {
+                let files = dir.join("chunks");
+                let all = crate::dr4_packed::write_test_chunks(&files);
+                crate::dr4_packed::write_dust_free_test_chunks(&files);
+                let source = match fail_every {
+                    None => Dr4Source::Folder(files),
+                    Some(fail_every) => {
+                        let behavior = Behavior { fail_every, ..Default::default() };
+                        Dr4Source::Server(TestServer::start(&files, behavior).url)
+                    }
+                };
+                (all, source)
+            });
+        }
+    }
+
+    #[test]
+    fn test_dr4_keeps_its_stars_while_other_files_are_opened() {
+        let mut st = empty_state("dr4 switches", CacheBackend3D::Dr3);
+        let files = st.cache_dir.join("chunks");
+        crate::dr4_packed::write_test_chunks(&files);
+        crate::dr4_packed::write_dust_free_test_chunks(&files);
+        let server = TestServer::start(&files, Behavior::default());
+        let rect = test_viewport();
+        st.dr4.source = Dr4Source::Server(server.url.clone());
+        st.camera.distance = 300.0;
+        st.set_offline_mode(false);
+        st.set_cache_backend(CacheBackend3D::Dr4);
+        st.wait_for_dr4();
+        load_everything_on_disk(&mut st, rect);
+        let as_seen = st.loaded_stars().count();
+        assert!(as_seen > 100);
+        let is_dust_free = |st: &Gaia3DState| st.dr4.open.as_ref().unwrap().index.is_dust_free();
+
+        // The sky is never dark in between, not even if nothing arrives. That can take a while.
+        let stuck = Behavior { delay: Duration::from_millis(500), ..Default::default() };
+        st.set_without_dust(true);
+        assert_eq!(st.loaded_stars().count(), as_seen);
+        st.wait_for_dr4();
+        assert!(is_dust_free(&st));
+        server.set_behavior(stuck);
+        for (clock, shown) in [(1.0, as_seen), (2.0, as_seen), (1.0 + MAX_SWITCH_S, 0)] {
+            st.update_visible_cell_streaming(rect, clock);
+            assert_eq!(st.loaded_stars().count(), shown, "at {clock}");
+        }
+        server.set_behavior(Behavior::default());
+        st.set_without_dust(false);
+        st.wait_for_dr4();
+        load_everything_on_disk(&mut st, rect);
+        assert_eq!(st.loaded_stars().count(), as_seen);
+        // Start over with nothing on disk.
+        let source = st.dr4.source.clone();
+        st.dr4.open = None;
+        fs::remove_dir_all(st.cache_dir.join("dr4_server")).unwrap();
+        st.set_dr4_source(source);
+        st.wait_for_dr4();
+        load_everything_on_disk(&mut st, rect);
+
+        // Paused before the other files were ever opened: nothing is lost, and it goes on by itself later.
+        st.set_offline_mode(true);
+        st.update_visible_cell_streaming(rect, 1.0);
+        let requests = server.requests();
+        st.set_without_dust(true);
+        st.wait_for_dr4();
+        st.update_visible_cell_streaming(rect, 1.0);
+        assert!(st.dr4.problem().unwrap().contains("paused"));
+        assert!(st.dr4.wants_no_dust() && !st.dr4.is_without_dust());
+        assert_eq!((server.requests(), st.loaded_stars().count()), (requests, as_seen));
+        st.set_offline_mode(false);
+        st.update_visible_cell_streaming(rect, 1.0);
+        st.wait_for_dr4();
+        assert!(st.dr4.is_without_dust() && is_dust_free(&st));
+        assert_eq!(st.dr4.problem(), None);
+        load_everything_on_disk(&mut st, rect);
+        let without_dust = st.loaded_stars().count();
+        assert!(without_dust > as_seen);
+
+        // Back and forth faster than files can be opened.
+        st.set_without_dust(false);
+        st.set_without_dust(true);
+        assert!(st.dr4.opening.is_none() && st.dr4.is_without_dust());
+        st.wait_for_dr4();
+        load_everything_on_disk(&mut st, rect);
+        assert!(is_dust_free(&st));
+        assert_eq!(st.loaded_stars().count(), without_dust);
+
+        // Both are kept on disk by now.
+        st.set_offline_mode(true);
+        let requests = server.requests();
+        for wants_no_dust in [false, true] {
+            st.set_without_dust(wants_no_dust);
+            st.wait_for_dr4();
+            assert_eq!((st.dr4.is_without_dust(), is_dust_free(&st)), (wants_no_dust, wants_no_dust));
+            load_everything_on_disk(&mut st, rect);
+            assert!(st.loaded_stars().count() >= as_seen);
+        }
+        assert_eq!(server.requests(), requests);
+
+        // Without these files, the usual ones have to do.
+        st.set_offline_mode(false);
+        st.set_without_dust(false);
+        st.wait_for_dr4();
+        fs::remove_dir_all(files.join(crate::dr4_chunks::WITHOUT_DUST)).unwrap();
+        st.set_without_dust(true);
+        st.wait_for_dr4();
+        assert!(st.dr4.is_without_dust() && !is_dust_free(&st));
+        load_everything_on_disk(&mut st, rect);
+        assert_eq!(st.dr4.problem(), None);
+        assert!(st.loaded_stars().count() > as_seen);
+        let _ = fs::remove_dir_all(&st.cache_dir);
+    }
+
     /// Compare what several views show with all stars of a source.
     fn check_dr4_views(name: &str, make_source: impl FnOnce(&Path) -> (Vec<Star3D>, Dr4Source)) {
         let mut st = empty_state(name, CacheBackend3D::Dr3);
@@ -5768,6 +6062,32 @@ mod tests {
         assert_eq!(base, [2]);
         assert_eq!(st.missing_bright_2d.len(), 1, "the 2D map goes by DR3");
 
+        // The same stars without dust. Many of them are a lot brighter.
+        let knows_dust = st.dr4.knows_dust();
+        assert_eq!(knows_dust, name.contains("chunk"));
+        let files = Dr4Source::Folder(st.cache_dir.join("chunks"));
+        let without_dust: Vec<Star3D> = if knows_dust {
+            let open = OpenDr4::open(&files, &st.cache_dir, &AtomicU64::new(0), Arc::default(), None).unwrap();
+            let cubes = open.index.random_cubes(usize::MAX);
+            cubes.iter().flat_map(|c| open.reader.load(*c, Dr4Distances::All, true).unwrap()).collect()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(without_dust.len(), if knows_dust { all.len() } else { 0 });
+        let mut set_without_dust = |st: &mut Gaia3DState, without: bool| {
+            st.set_without_dust(without);
+            st.wait_for_dr4();
+            while st.dr4.is_without_dust() != (without && knows_dust) && clock < 10_000.0 {
+                // Opening the files for it can fail as well.
+                clock += DR4_RETRY_S + 1.0;
+                st.update_visible_cell_streaming(test_viewport(), clock);
+                st.wait_for_dr4();
+            }
+            let is_dust_free = st.dr4.open.as_ref().unwrap().index.is_dust_free();
+            // A damaged answer looks as if there were no such files.
+            assert!(is_dust_free == (without && name.starts_with("two")) || name.starts_with("bad"));
+        };
+
         let rect = test_viewport();
         for (target, distance, limit) in [
             (Vec3::new(0.0, 0.0, 0.0), 30.0, 12.0),
@@ -5788,6 +6108,21 @@ mod tests {
                 assert_eq!(ids_on_screen(&view, limit, stars), expected);
                 assert!(expected.len() > seen, "only {} stars", expected.len());
                 seen = expected.len();
+
+                set_without_dust(&mut st, true);
+                load_everything_on_disk(&mut st, rect);
+                if knows_dust {
+                    let wanted = without_dust.iter().filter(|s| s.catalog_id % 3 <= distances as u64);
+                    let more = ids_on_screen(&view, limit, wanted);
+                    let stars = st.loaded_stars().filter(|s| s.layer != LAYER_CURATED);
+                    assert_eq!(ids_on_screen(&view, limit, stars), more);
+                    assert!(more.len() > expected.len(), "{} and {} stars", more.len(), expected.len());
+                } else {
+                    let stars = st.loaded_stars().filter(|s| s.layer != LAYER_CURATED);
+                    assert_eq!(ids_on_screen(&view, limit, stars), expected);
+                }
+                set_without_dust(&mut st, false);
+                load_everything_on_disk(&mut st, rect);
             }
         }
         assert!(st.loaded_stars().any(|s| s.catalog_designation().starts_with("Gaia DR4 ")));

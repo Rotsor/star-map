@@ -189,6 +189,8 @@ pub struct BrickStore {
     empty: BTreeSet<BrickKey>,
     stars_total: usize,
     frame: u64,
+    /// Drawn instead of the others until [`Self::drop_old`], so that the sky does not go dark while they load.
+    old: Option<BTreeMap<BrickKey, Slot>>,
 }
 
 impl BrickStore {
@@ -251,6 +253,24 @@ impl BrickStore {
         self.slots.clear();
         self.empty.clear();
         self.stars_total = 0;
+        self.old = None;
+    }
+
+    /// Like [`Self::clear`]. The new store still draws what this one did, until [`Self::drop_old`].
+    pub fn start_over(self) -> Self {
+        Self { old: self.old.or(Some(self.slots)), frame: self.frame, ..Self::default() }
+    }
+
+    pub fn has_old(&self) -> bool {
+        self.old.is_some()
+    }
+
+    pub fn drop_old(&mut self) {
+        self.old = None;
+    }
+
+    fn shown(&self) -> &BTreeMap<BrickKey, Slot> {
+        self.old.as_ref().unwrap_or(&self.slots)
     }
 
     /// Bricks of `backend` with the number of leading stars `visible_prefix` asks for, leaving out
@@ -262,7 +282,8 @@ impl BrickStore {
     ) -> Vec<(Arc<StarBrick>, usize)> {
         let frame = self.frame;
         let mut out = Vec::new();
-        for (_, slot) in self.slots.iter_mut().filter(|(k, _)| k.backend() == backend) {
+        let shown = self.old.as_mut().unwrap_or(&mut self.slots);
+        for (_, slot) in shown.iter_mut().filter(|(k, _)| k.backend() == backend) {
             let found = out.len();
             for brick in slot.bricks() {
                 let n = visible_prefix(brick);
@@ -278,7 +299,7 @@ impl BrickStore {
     }
 
     pub fn bricks(&self, backend: CacheBackend3D) -> impl Iterator<Item = &Arc<StarBrick>> {
-        self.slots.iter().filter(move |(k, _)| k.backend() == backend).flat_map(|(_, s)| s.bricks())
+        self.shown().iter().filter(move |(k, _)| k.backend() == backend).flat_map(|(_, s)| s.bricks())
     }
 
     pub fn star_count(&self, backend: CacheBackend3D) -> usize {
@@ -286,12 +307,12 @@ impl BrickStore {
     }
 
     pub fn brick_count(&self, backend: CacheBackend3D) -> usize {
-        self.slots.keys().filter(|k| k.backend() == backend).count()
+        self.shown().keys().filter(|k| k.backend() == backend).count()
     }
 
     pub fn bricks_per_tier(&self, backend: CacheBackend3D) -> [usize; NUM_DR4_TIERS as usize] {
         let mut out = [0; NUM_DR4_TIERS as usize];
-        for k in self.slots.keys().filter(|k| k.backend() == backend) {
+        for k in self.shown().keys().filter(|k| k.backend() == backend) {
             out[k.tier() as usize] += 1;
         }
         out
@@ -330,7 +351,7 @@ pub enum BrickSource {
     /// Read one cache file.
     File(PathBuf),
     /// Read a cube of the DR4 stars.
-    Dr4 { dr4: Arc<OpenDr4>, distances: Dr4Distances },
+    Dr4 { dr4: Arc<OpenDr4>, distances: Dr4Distances, without_dust: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -491,8 +512,9 @@ fn run_worker(shared: &Shared, tx: &Sender<(u64, LoadedBrick)>, repaint: Option<
 /// Read the stars of one request.
 fn load(req: &LoadRequest) -> Result<Vec<Star3D>, LoadError> {
     match (&req.source, req.key) {
-        (BrickSource::Dr4 { dr4, distances }, BrickKey::Dr4(cube)) => {
-            dr4.reader.load(cube, *distances).map_err(|e| LoadError::Dr4(format!("{e:#}")))
+        (BrickSource::Dr4 { dr4, distances, without_dust }, BrickKey::Dr4(cube)) => {
+            let stars = dr4.reader.load(cube, *distances, *without_dust);
+            stars.map_err(|e| LoadError::Dr4(format!("{e:#}")))
         }
         (BrickSource::Dr4 { .. }, _) => Ok(Vec::new()),
         (BrickSource::File(path), _) => {

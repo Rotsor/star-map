@@ -658,12 +658,27 @@ pub fn distances_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     gaia3d.set_dr4_distances(chosen);
 }
 
+const DUST_HELP: &str = "Show stars with the brightness and color that they would have without the dust in front of them, as Gaia estimates it. Stars without an estimate stay as they are. Many more stars become bright enough, so views need more data";
+const NO_DUST_DATA: &str = "Only the newer DR4 files (chunk files) know which stars become bright enough without dust";
+
+/// Whether to take away the dust in front of the stars of Gaia DR4.
+pub fn dust_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
+    let mut without = gaia3d.dr4.wants_no_dust();
+    let text = egui::RichText::new("Remove dust [X]").size(9.5);
+    ui.add_enabled(gaia3d.dr4.knows_dust(), egui::Checkbox::new(&mut without, text))
+        .on_hover_text(DUST_HELP)
+        .on_disabled_hover_text(NO_DUST_DATA);
+    if gaia3d.dr4.knows_dust() {
+        gaia3d.set_without_dust(without);
+    }
+}
+
 /// The current view as text, see [`apply_view`].
 pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec2, dpi: f32) -> String {
     let c = &gaia3d.camera;
     let s = &gaia3d.settings;
     format!(
-        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} res={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} offline={} size={}x{} dpi={:.2}",
+        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} res={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
         c.target.x,
         c.target.y,
         c.target.z,
@@ -695,6 +710,7 @@ pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec
         },
         gaia3d.cache_backend.cli_name(),
         gaia3d.dr4.distances as u8,
+        gaia3d.dr4.wants_no_dust() as u8,
         if offline_mode { 1 } else { 0 },
         viewport.x.round() as u32,
         viewport.y.round() as u32,
@@ -773,6 +789,7 @@ pub fn apply_view(gaia3d: &mut Gaia3DState, cfg: &str) -> (bool, Option<bool>) {
                         gaia3d.set_dr4_distances(d);
                     }
                 }
+                "nodust" => gaia3d.set_without_dust(b),
                 "offline" => offline = Some(b),
                 _ => {}
             }
@@ -790,6 +807,9 @@ pub fn hotkeys(
     toast_msg: &mut Option<(String, f64)>,
     now: f64,
 ) -> bool {
+    if ctx.input(|i| crate::controls::has_command(&i.modifiers)) {
+        return false;
+    }
     ctx.input(|i| {
         if i.key_pressed(egui::Key::Tab) {
             *sidebar_open = !*sidebar_open;
@@ -813,6 +833,16 @@ pub fn hotkeys(
         if i.key_pressed(egui::Key::J) {
             gaia3d.settings.transverse_jitter_experiment =
                 !gaia3d.settings.transverse_jitter_experiment;
+        }
+        if i.key_pressed(egui::Key::X) {
+            if gaia3d.cache_backend == CacheBackend3D::Dr4 && gaia3d.dr4.knows_dust() {
+                let without = !gaia3d.dr4.wants_no_dust();
+                gaia3d.set_without_dust(without);
+                let text = if without { "Dust removed" } else { "Dust is back" };
+                *toast_msg = Some((text.to_string(), now + 2.0));
+            } else {
+                *toast_msg = Some((NO_DUST_DATA.to_string(), now + 4.0));
+            }
         }
         if i.key_pressed(egui::Key::N) {
             gaia3d.settings.realistic_photometry =

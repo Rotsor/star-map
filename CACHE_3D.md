@@ -99,13 +99,18 @@ Two things can make a query fail:
 
 `CacheBackend3D::Dr4` (`DR4` in the panel, `cache=dr4` in `--view`) is the default since 2026-12-27. It shares no data with DR3.
 
-**Where the stars come from** is one setting: a folder, or the address of a web server (`http://` or `https://`). It is the field `From` in the panel, which is saved in `data/gaia3d/dr4_source.txt`, or `--dr4-source <folder or URL>` for one run. Without a setting, it is the server `https://204-168-132-196.sslip.io/gaia-dr4` (`DEFAULT_SERVER` in [src/dr4_source.rs](src/dr4_source.rs)). A path that ends in `.db` is read as the SQLite store that the packed files are made from.
+**Where the stars come from** is one setting: a folder, or the address of a web server (`http://` or `https://`). It is the field `From` in the panel, which is saved in `data/gaia3d/dr4_source.txt`, or `--dr4-source <folder or URL>` for one run. Without a setting, it is `https://starmapexplorer.com/gaia-dr4` (`DEFAULT_SERVER` in [src/dr4_source.rs](src/dr4_source.rs)), which has the chunk files that the web version uses. Versions of the app before the chunk files read packed files from `https://204-168-132-196.sslip.io/gaia-dr4`. A path that ends in `.db` is read as the SQLite store that the packed files were first made from.
+
+There are two formats, and the app sees from `manifest.json` which one it has:
+
+- **[Chunk files](docs/dr4/chunks.md)**, the current ones. A view needs 1.7 to 23 times less data from them, and their index is complete after 0.1 s.
+- **Packed files**, the older ones, which are still on the server (2026-12-27). The next three paragraphs are about them.
 
 **The packed files** come from the separate program `dr4-store`. Each star is in one *cell*: a tier of absolute magnitude (11 tiers, 1.5 mag each) and a cube of that tier's size (2,560 pc for the brightest, 80 pc from tier 5 on). Keys are the tier followed by the Morton code of the cube, so any cube of an octree is one range of keys. Stars are in blocks of 8,192, in the order of cells and then of brightness.
 
 | File | Size | Holds |
 |---|---:|---|
-| `render.bin` | 20.0 GB | position, absolute magnitude, color, kind of distance and dust, 14 bytes per star before compression. The dust is not used yet. |
+| `render.bin` | 20.0 GB | position, absolute magnitude, color, kind of distance and dust, 14 bytes per star before compression. The dust is not used from these files. |
 | `detail.bin` | 14.5 GB | Gaia ID, parallax error and `G`, 12 bytes per star before compression |
 | `index.bin` | 9.3 MB | where each of the 231,275 blocks is, and its first cell |
 | `manifest.json` | 1 KB | number of stars, and a checksum that names this version |
@@ -113,15 +118,15 @@ Two things can make a query fail:
 
 **The octree.** Most of the millions of cells hold only a few stars, too few to check and draw one by one. So the app reads all of `render.bin` once, which takes about 5 s, and makes an octree per tier. Its leaves are the largest cubes with at most 16,000 stars. It knows the number of stars and the brightest one in each cube, for each choice of distances. A leaf is loaded and drawn like a DR3 box. Where only few stars of the chosen kinds are inside, a larger cube is loaded instead, and a single cell with more than 8,000 stars is divided in memory. The octree is kept as `data/gaia3d/dr4_octree_<checksum>.bin`, and an `octree.bin` next to the files is used if it is there.
 
-**On a server.** Any web server that supports HTTP ranges will do. It needs all five files in one folder. `--index-dr4 <folder>` writes `octree.bin`, because clients cannot read 20 GB to make it. A new version of the files should get a new address.
+**On a server.** Any web server that supports HTTP ranges will do. It needs all five files in one folder. For packed files, `--index-dr4 <folder>` writes `octree.bin`, because clients cannot read 20 GB to make it. A new version of the files should get a new address.
 
-- The app asks for up to 16 neighbouring blocks at a time, with 8 requests in parallel, and marks cubes that are not there yet with `?`.
-- Blocks are checked against `index.bin` and kept in `data/gaia3d/dr4_server/<checksum>/`. Files of different versions are never mixed. Beyond 10 GB, the blocks not used for longest are deleted.
+- The app asks for up to 16 neighbouring blocks (64 chunks) at a time, with 32 requests in parallel, and marks cubes that are not there yet with `?`.
+- Blocks and chunks are checked against `index.bin` and kept in `data/gaia3d/dr4_server/<checksum>/`. Files of different versions are never mixed. Beyond 10 GB, the blocks not used for longest are deleted.
 - Failed requests are repeated after 1 s, then after twice as long each time, up to a minute. The panel shows the reason. If the server has other files than before, the app opens them.
 - `Pause All`, or turning off `Live 3D Stream`, stops all requests. What was downloaded before is still shown.
 - A server that ignores ranges sends whole files. The app reports that, instead of downloading them.
 
-**How much a view needs.** `--measure-dr4` lists it for the views of the benchmark. With `+ Spectrum`:
+**How much a view needs.** `--measure-dr4` lists it for the views of the benchmark. With `+ Spectrum` and packed files (the numbers for chunk files are in [chunks.md](docs/dr4/chunks.md#what-a-view-needs)):
 
 | View | `render.bin` | `detail.bin` | Stars in these blocks | of the chosen kinds |
 |---|---:|---:|---:|---:|
@@ -132,9 +137,9 @@ Two things can make a query fail:
 | Around the Sun to magnitude 13.5 | 218 MB | 157 MB | 19.2 million | 16.0 million |
 | Night sky at +3 EV | 123 MB | 108 MB | 12.7 million | 4.8 million |
 
-Views towards the Galactic centre read many rough guesses that are not shown. `detail.bin` is not needed to draw, but the app always loads both. [docs/dr4/compact-chunks.md](docs/dr4/compact-chunks.md) proposes a format that needs much less.
+Views towards the Galactic centre read many rough guesses that are not shown. `detail.bin` is not needed to draw, but the app always loads both.
 
-Code: [src/dr4_packed.rs](src/dr4_packed.rs) for the files, [src/dr4_server.rs](src/dr4_server.rs) for downloads, [src/dr4_source.rs](src/dr4_source.rs) for the setting, and [src/dr4_store.rs](src/dr4_store.rs) for cells, the octree and the SQLite store.
+Code: [src/dr4_chunks.rs](src/dr4_chunks.rs) for chunk files, [src/dr4_packed.rs](src/dr4_packed.rs) for packed files, [src/dr4_server.rs](src/dr4_server.rs) for downloads, [src/dr4_source.rs](src/dr4_source.rs) for the setting, and [src/dr4_store.rs](src/dr4_store.rs) for cells, the octree and the SQLite store.
 
 **Which stars.** The files have all stars for which any distance can be given, and marks where it comes from. The panel offers three choices:
 
@@ -144,11 +149,13 @@ Code: [src/dr4_packed.rs](src/dr4_packed.rs) for the files, [src/dr4_server.rs](
 | `+ Spectrum` (default) | Gaia's own estimate from spectrum and brightness, `distance_gspphot` |
 | `+ Guesses` | an uncertain or unreliable parallax. These are stand-ins, not good enough for science. Millions of distant stars wrongly appear close to the Sun. |
 
-The files in `data/dr4/packed-2` have 244 million, 999 million and 1,856 million stars for these choices. The older ones in `data/dr4/packed` have 257 million, 1,011 million and 1,856 million, and 3.6 million of their stars with a good parallax are wrongly placed within 100 pc of the Sun: see [docs/dr4](docs/dr4/offline-population.md#false-stars-near-the-sun). `Parallax` is the fair comparison with DR3. `+ Guesses` adds less than 1% to the stars drawn in the views of the benchmark, but the view of M7 loads almost three times as many stars. Stars without a good parallax get no error bar, the line for a star says where its distance comes from, and any limit on the parallax error hides them.
+The chunk files and `packed-2` have 244 million, 999 million and 1,856 million stars for these choices. The older ones in `packed` have 257 million, 1,011 million and 1,856 million, and 3.6 million of their stars with a good parallax are wrongly placed within 100 pc of the Sun: see [docs/dr4](docs/dr4/offline-population.md#false-stars-near-the-sun). `Parallax` is the fair comparison with DR3. `+ Guesses` adds less than 1% to the stars drawn in the views of the benchmark, but the view of M7 loads almost three times as many stars. Stars without a good parallax get no error bar, the line for a star says where its distance comes from, and any limit on the parallax error hides them.
+
+**Dust.** `Remove dust` (`X`) shows stars with the brightness and color they would have without the dust in front of them. It needs chunk files, because only their index knows which stars become bright enough. A folder or server can have a second set of files in `without-dust`, which needs about half as much data for this. See [Without dust](docs/dr4/chunks.md#without-dust). Hipparcos stars have no estimate and stay as they are.
 
 **Differences from the DR3 mode:** the stars brighter than `G` 8.2 come from DR4 as well, so `allsky_g82.bin` is not drawn. Hipparcos stars are added where DR4 has none. In a SQLite store that is still being filled, parts of the sky that are not imported yet are empty, without `?`, and the panel says how much is imported.
 
-`--check-dr4` compares 2,400 random cubes with the octree. With `--against <folder, URL or .db file>` it also compares them star by star with another source. For a store that nothing writes to, `file:<path>?immutable=1` keeps SQLite from creating temporary files next to it. `--verify-gpu-stars dr4` and `--bench-3d-window dr4` work like for DR3, and `--bench-populate dr4` measures how fast a server fills an empty cache.
+`--check-dr4` compares 2,400 random cubes with the octree, or 2,000 random chunks with the index. With `--against <folder, URL or .db file>` it also compares them star by star with another source. For a store that nothing writes to, `file:<path>?immutable=1` keeps SQLite from creating temporary files next to it. `--verify-gpu-stars dr4` and `--bench-3d-window dr4` work like for DR3, and `--bench-populate dr4` measures how fast a server fills an empty cache.
 
 ## Where Gaia's data ends
 

@@ -1,6 +1,6 @@
 <!DOCTYPE html>
-<!-- `cargo xtask web` fills in PROGRAM and STARS: folders whose names change with their contents. So a browser
-     that has kept some of the files never mixes them with those of another version. -->
+<!-- `cargo xtask web` fills in PROGRAM: a folder whose name changes with its contents. So a browser that has kept
+     some of the files never mixes them with those of another version. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -20,15 +20,29 @@
 <canvas id="map"></canvas>
 <div id="message">Loading the star map…</div>
 <script>
-  // The first files are needed in any case, so start with them while the program is still loading.
+  // The first files are needed in any case, so start with them while the program is still loading. Those about
+  // Gaia can be replaced on the server, so ask each time whether they are still the same.
+  const starFiles = {
+    "manifest.json": "gaia-dr4/manifest.json",
+    "root.bin": "gaia-dr4/root.bin",
+    "hipparcos.json": "PROGRAM/hipparcos.json",
+    // The same stars in an order that suits views without dust. The server may lack these.
+    "without-dust/manifest.json": "gaia-dr4/without-dust/manifest.json",
+    "without-dust/root.bin": "gaia-dr4/without-dust/root.bin",
+  };
   async function getStarFile(name) {
-    const response = await fetch(`STARS/${name}`);
-    if (!response.ok) throw new Error(`The server answered ${response.status}`);
+    const response = await fetch(starFiles[name], { cache: name === "hipparcos.json" ? "default" : "no-cache" });
+    if (!response.ok) {
+      const error = new Error(`The server answered ${response.status}`);
+      throw Object.assign(error, { isMissing: response.status === 404 });
+    }
     return response.arrayBuffer();
   }
   const early = new Map();
   if (navigator.gpu) {
-    for (const name of ["cubes.bin", "stars0.bin"]) {
+    for (const name in starFiles) {
+      // Views without dust say so in the address.
+      if (name.startsWith("without-dust/") && !location.hash.includes("nodust=1")) continue;
       const file = getStarFile(name);
       // `loadStarFile` reports errors.
       file.catch(() => {});

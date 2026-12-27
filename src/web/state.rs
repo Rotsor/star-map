@@ -1,37 +1,43 @@
 //! Which stars to load for the current view, and everything that the page remembers.
 
-use super::decode::{BrickHeader, CubesJob, Identity, IdentifyJob};
+use super::decode::{BrickHeader, ChunksJob, Identity, IdentifyJob};
 use super::gpu::{StarGpu, MODE_COUNT};
-use super::loader::{Failure, Loader, Output, Part};
-use super::start_files::{
-    checksum_text, read_cubes, read_details, CubesHeader, HipparcosStar, ShellHeader, NEAREST_PC, NUM_SHELLS,
-    SHELL_G,
-};
+use super::hipparcos::HipparcosStar;
+use super::loader::{Failure, FileError, Loader, Output, Part};
 use super::view::{passes_cutoffs, Frames, PickedStar};
 use crate::constellations::{all_constellations, Constellation};
 use crate::controls::Controls;
-use crate::dr4_packed::Contents;
-use crate::dr4_store::{distance_range, Aabb, Dr4Cube, Dr4Distances, Dr4Index, NEARBY_PC};
+use crate::dr4_chunks::{ChunkIndex, WITHOUT_DUST};
+use crate::dr4_packed::Manifest;
+use crate::dr4_store::{Dr4Cube, Dr4Distances, Dr4Version};
 use crate::gaia3d::{
     all_3d_landmarks, view_penalty, CacheBackend3D, Camera3D, Camera3DAnimation, ErrorBarMode,
     Gaia3DFrameStats, Gaia3DSettings, Landmark3D, Star3D, View3D, NEARBY_EXTRA_MAG, SPRITE_PAD,
 };
 use crate::wcs::Vec3;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
 
-/// Where the packed files are, on the same server as the page.
-const DR4_URL: &str = "/gaia-dr4/";
-/// Most blocks to load at once, about 1.4 MB.
-const MAX_BLOCKS: usize = 16;
+/// Where the chunk files are, next to the page. `web/index.html` also knows it.
+const DR4_URL: &str = "gaia-dr4/";
+/// Most neighboring chunks to load with one job, about 1.4 MB, and most pages of the index.
+const MAX_CHUNKS: usize = 64;
+/// A job goes on with chunks from elsewhere until it has this many. Most have few neighbors that are needed
+/// as well, and waiting for one request after the other takes longer than the downloads.
+const ENOUGH_CHUNKS: usize = 24;
+const MAX_PAGES: usize = 32;
 const RETRY_S: f64 = 2.0;
 const MAX_RETRY_S: f64 = 60.0;
+/// How long the stars of the other files may stay after a switch.
+const MAX_SWITCH_S: f64 = 3.0;
 /// How long the pointer has to rest on a star before its number is looked up.
 const HOVER_S: f64 = 0.12;
 /// Stars to move to the graphics card per frame. More would make moving the camera less smooth.
 const UPLOAD_BYTES: usize = 24 << 20;
-const SUN: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+/// What the page needs first. `web/index.html` knows where they are.
+const FIRST_FILES: [&str; 3] = ["manifest.json", "root.bin", "hipparcos.json"];
+/// The first two of the files in [`WITHOUT_DUST`].
+const DUST_FREE_FILES: [&str; 2] = ["without-dust/manifest.json", "without-dust/root.bin"];
 
 /// Stars in video memory that belong together.
 pub struct Brick {
@@ -44,24 +50,78 @@ pub struct Brick {
     last_needed: u64,
 }
 
-pub struct OpenDr4 {
-    pub index: Dr4Index,
-    pub contents: Contents,
-    header: CubesHeader,
-}
-
 /// Gaia DR4 and what is known about it.
 pub struct Dr4State {
-    pub open: Option<OpenDr4>,
+    /// The files in use.
+    pub open: Option<ChunkIndex>,
+    /// The others of the usual files and those for views without dust, once they were needed.
+    other: Option<ChunkIndex>,
     pub distances: Dr4Distances,
-    /// Visible cubes whose stars are not loaded yet, and whether they are on their way.
+    /// What the user chose. The files for it may still have to be opened.
+    wants_no_dust: bool,
+    without_dust: bool,
+    dust_free: DustFree,
+    is_paused: bool,
+    /// Visible chunks whose stars are not loaded yet, and whether they are on their way.
     pub unloaded_visible: Vec<(Dr4Cube, bool)>,
     error: Option<String>,
 }
 
+/// The stars of the other files stay until as many of the new ones are there, so that the sky does not go dark.
+struct Switch {
+    stars: usize,
+    until: Option<f64>,
+}
+
+/// The files for views without dust.
+#[derive(Clone, Copy, PartialEq)]
+enum DustFree {
+    NotAskedFor,
+    /// This many files are on their way.
+    Opening { left: usize, failed: bool },
+    Open,
+    /// The usual files have to do, which takes longer.
+    Missing,
+}
+
 impl Dr4State {
+    /// The index that a chunk or page belongs to.
+    fn index_of(&mut self, dust_free: bool) -> Option<&mut ChunkIndex> {
+        self.open.iter_mut().chain(&mut self.other).find(|index| index.dust_free == dust_free)
+    }
+
+    /// Whether the files for views without dust have to be opened first.
+    fn needs_dust_free(&self) -> bool {
+        self.open.is_some()
+            && self.wants_no_dust
+            && matches!(self.dust_free, DustFree::NotAskedFor | DustFree::Opening { .. })
+    }
+
     /// What to show until the map is there.
+    /// The desktop app also reads files that do not.
+    pub fn knows_dust(&self) -> bool {
+        true
+    }
+
+    pub fn wants_no_dust(&self) -> bool {
+        self.wants_no_dust
+    }
+
+    /// Whether stars are shown as they would look without the dust in front of them. This follows
+    /// [`Self::wants_no_dust`] when the files for it are open.
+    pub fn is_without_dust(&self) -> bool {
+        self.without_dust
+    }
+
     pub fn opening_text(&self) -> Option<String> {
+        if self.needs_dust_free() && self.error.is_none() {
+            let text = if self.is_paused {
+                "Downloads are paused, so the dust cannot be removed yet"
+            } else {
+                "Opening the stars without dust..."
+            };
+            return Some(text.to_string());
+        }
         let is_opening = self.open.is_none() && self.error.is_none();
         is_opening.then(|| "Opening Gaia DR4...".to_string())
     }
@@ -72,17 +132,10 @@ impl Dr4State {
     }
 }
 
-/// How far a file with bright stars is.
-#[derive(Clone, Copy, PartialEq)]
-enum ShellState {
-    Missing,
-    Pending,
-    Loaded,
-}
-
 enum Job {
-    Shell(u8),
-    Cubes { cubes: Vec<Dr4Cube>, distances: Dr4Distances, canceled: bool },
+    Chunks { cubes: Vec<Dr4Cube>, canceled: bool },
+    /// Pages of the index.
+    Pages { dust_free: bool, pages: Vec<usize> },
     Identify(StarKey),
 }
 
@@ -143,24 +196,31 @@ pub struct Gaia3DState {
     pub(super) frames: Frames,
     loader: Loader,
     jobs: HashMap<u32, Job>,
-    /// Stars from the files with bright stars. The last brick of the first file has those of Hipparcos.
-    pub(super) shells: Vec<(u8, Brick)>,
-    shell_states: [ShellState; NUM_SHELLS as usize],
     pub(super) hipparcos: Vec<HipparcosStar>,
-    pub(super) cubes: BTreeMap<Dr4Cube, Brick>,
-    /// Cubes that are being loaded.
+    pub(super) hipparcos_brick: Option<Brick>,
+    pub(super) chunks: BTreeMap<Dr4Cube, Brick>,
+    /// Whether the chunks that are drawn are those of the files for views without dust.
+    shows_dust_free: bool,
+    switch: Option<Switch>,
+    /// Loaded stars of the chunks that the view needs.
+    stars_in_view: usize,
+    /// Chunks that are being loaded.
     in_flight: HashSet<Dr4Cube>,
-    /// Cubes for this view that are not loaded or lack parallax errors, most important first.
+    /// Chunks for this view that are not loaded or lack parallax errors, most important first.
     missing: Vec<Dr4Cube>,
-    /// How often loading a cube failed. These go last, so that one damaged block does not stop the rest.
+    /// The same for pages of the index, which say what chunks there are.
+    missing_pages: Vec<usize>,
+    /// With whether they are of the files for views without dust.
+    pages_in_flight: HashSet<(bool, usize)>,
+    /// How often loading a chunk failed. These go last, so that one that is damaged does not stop the rest.
     failures: HashMap<Dr4Cube, u32>,
-    /// Cubes that need a download while downloads are paused.
+    /// Chunks and pages that need a download while downloads are paused.
     not_kept: HashSet<Dr4Cube>,
+    pages_not_kept: HashSet<(bool, usize)>,
     retry_at: f64,
     retry_delay: f64,
-    /// Files that are being downloaded.
-    fetching: HashSet<&'static str>,
-    has_details: bool,
+    /// Those of [`FIRST_FILES`] and [`DUST_FREE_FILES`] that have arrived.
+    first_files: HashMap<&'static str, Vec<u8>>,
     /// Whether there are more stars in view than the graphics card can keep.
     pub(super) is_full: bool,
     /// Share of the video memory for stars that a view may need.
@@ -183,8 +243,13 @@ impl Gaia3DState {
         let mut state = Self {
             dr4: Dr4State {
                 open: None,
+                other: None,
                 // The same choice as in the desktop app.
                 distances: Dr4Distances::Spectrum,
+                wants_no_dust: false,
+                without_dust: false,
+                dust_free: DustFree::NotAskedFor,
+                is_paused: false,
                 unloaded_visible: Vec::new(),
                 error: None,
             },
@@ -205,18 +270,22 @@ impl Gaia3DState {
             frames: Frames::default(),
             loader: Loader::new(ctx.clone()),
             jobs: HashMap::new(),
-            shells: Vec::new(),
-            shell_states: [ShellState::Missing; NUM_SHELLS as usize],
             hipparcos: Vec::new(),
-            cubes: BTreeMap::new(),
+            hipparcos_brick: None,
+            chunks: BTreeMap::new(),
+            shows_dust_free: false,
+            switch: None,
+            stars_in_view: 0,
             in_flight: HashSet::new(),
             missing: Vec::new(),
+            missing_pages: Vec::new(),
+            pages_in_flight: HashSet::new(),
             failures: HashMap::new(),
             not_kept: HashSet::new(),
+            pages_not_kept: HashSet::new(),
             retry_at: 0.0,
             retry_delay: RETRY_S,
-            fetching: HashSet::new(),
-            has_details: false,
+            first_files: HashMap::new(),
             is_full: false,
             usable: 0.9,
             frame: 0,
@@ -230,14 +299,8 @@ impl Gaia3DState {
             ctx,
         };
         state.selected_landmark = state.landmarks.iter().position(|l| l.id == "solar_system");
-        state.fetch("cubes.bin");
+        FIRST_FILES.iter().for_each(|name| state.loader.fetch(name));
         state
-    }
-
-    fn fetch(&mut self, name: &'static str) {
-        if self.fetching.insert(name) {
-            self.loader.fetch(name);
-        }
     }
 
     pub fn set_cache_backend(&mut self, _: CacheBackend3D) {}
@@ -245,12 +308,119 @@ impl Gaia3DState {
     pub fn set_dr4_distances(&mut self, distances: Dr4Distances) {
         if self.dr4.distances != distances {
             self.dr4.distances = distances;
-            // The new choice needs other cubes, and other stars of the same ones.
-            for (_, brick) in std::mem::take(&mut self.cubes) {
-                self.gpu.release(brick.start, brick.header.stars);
+            // A chunk has only one kind of distance, so those that are loaded stay useful.
+            self.epoch += 1;
+        }
+    }
+
+    pub fn set_without_dust(&mut self, without_dust: bool) {
+        if self.dr4.wants_no_dust != without_dust {
+            self.dr4.wants_no_dust = without_dust;
+            if self.dr4.dust_free == DustFree::Missing {
+                // Look again each time.
+                self.dr4.dust_free = DustFree::NotAskedFor;
             }
+            if self.dr4.open.is_some() {
+                self.dr4.error = None;
+            }
+            (self.retry_at, self.retry_delay) = (0.0, RETRY_S);
+            self.follow_dust_choice();
+        }
+    }
+
+    /// Use the files that suit the user's choice, if they are open.
+    fn follow_dust_choice(&mut self) {
+        let without_dust = self.dr4.wants_no_dust;
+        if self.dr4.open.is_none() || self.dr4.needs_dust_free() {
+            return;
+        }
+        let dust_free = without_dust && self.dr4.dust_free == DustFree::Open;
+        if self.dr4.open.as_ref().is_some_and(|open| open.dust_free != dust_free) {
+            std::mem::swap(&mut self.dr4.open, &mut self.dr4.other);
+            let stars = self.stars_in_view;
+            self.switch = (self.shows_dust_free != dust_free).then_some(Switch { stars, until: None });
+        }
+        if self.dr4.without_dust != without_dust {
+            self.dr4.without_dust = without_dust;
             self.cancel_jobs(|_| true);
             self.epoch += 1;
+        }
+    }
+
+    /// Get the files for views without dust if they are needed. Returns whether they are on their way.
+    fn open_dust_free(&mut self, now: f64) -> bool {
+        if !self.dr4.needs_dust_free() {
+            return false;
+        }
+        if self.dr4.dust_free == DustFree::NotAskedFor {
+            if now < self.retry_at {
+                self.repaint_after(self.retry_at - now);
+                return false;
+            }
+            DUST_FREE_FILES.iter().for_each(|name| self.loader.fetch(name));
+            self.dr4.dust_free = DustFree::Opening { left: DUST_FREE_FILES.len(), failed: false };
+        }
+        true
+    }
+
+    fn take_in_dust_free(&mut self, name: &'static str, file: Result<Vec<u8>, FileError>, now: f64) {
+        let DustFree::Opening { left, mut failed } = self.dr4.dust_free else { return };
+        match file {
+            Ok(file) => {
+                self.first_files.insert(name, file);
+            }
+            Err(e) if e.is_missing => {}
+            Err(e) => {
+                failed = true;
+                self.dr4.error = Some(format!("{name}: {}", e.text));
+                self.retry_at = now + self.retry_delay;
+                self.retry_delay = (self.retry_delay * 2.0).min(MAX_RETRY_S);
+            }
+        }
+        if left > 1 {
+            self.dr4.dust_free = DustFree::Opening { left: left - 1, failed };
+            return;
+        }
+        let files = DUST_FREE_FILES.map(|name| self.first_files.remove(name));
+        self.dr4.dust_free = if failed {
+            DustFree::NotAskedFor
+        } else if let Some(index) = self.read_dust_free(files) {
+            self.dr4.other = Some(index);
+            self.dr4.error = None;
+            DustFree::Open
+        } else {
+            DustFree::Missing
+        };
+        self.follow_dust_choice();
+    }
+
+    /// `None` if these are not files with the same stars in another order.
+    fn read_dust_free(&self, files: [Option<Vec<u8>>; 2]) -> Option<ChunkIndex> {
+        let [Some(manifest), Some(root)] = files else { return None };
+        let manifest = Manifest::read(&manifest).ok().filter(|m| m.has_chunks())?;
+        let mut index = ChunkIndex::read(&manifest, &root).ok()?;
+        index.dust_free = true;
+        let usual = self.dr4.open.as_ref()?;
+        (index.num_stars(Dr4Distances::All) == usual.num_stars(Dr4Distances::All)).then_some(index)
+    }
+
+    /// The chunks of one kind of files. The others stay in video memory as long as there is room.
+    pub(super) fn shown_chunks(&self) -> impl Iterator<Item = (&Dr4Cube, &Brick)> {
+        self.chunks.iter().filter(move |(cube, _)| cube.is_dust_free() == self.shows_dust_free)
+    }
+
+    /// Show the stars of the files in use once there are enough of them.
+    fn finish_switch(&mut self, now: f64) {
+        let (Some(switch), Some(open)) = (&mut self.switch, &self.dr4.open) else { return };
+        let until = *switch.until.get_or_insert(now + MAX_SWITCH_S);
+        let is_complete = self.missing.is_empty() && self.missing_pages.is_empty();
+        if is_complete || self.stars_in_view >= switch.stars || now >= until {
+            self.shows_dust_free = open.dust_free;
+            self.switch = None;
+            self.epoch += 1;
+            self.ctx.request_repaint();
+        } else {
+            self.repaint_after(until - now);
         }
     }
 
@@ -264,6 +434,7 @@ impl Gaia3DState {
         }
         (self.retry_at, self.retry_delay) = (0.0, RETRY_S);
         self.not_kept.clear();
+        self.pages_not_kept.clear();
         self.epoch += 1;
     }
 
@@ -273,19 +444,15 @@ impl Gaia3DState {
 
     // ------------------------------------------------------------------ Numbers for the panel
 
-    /// The number of files with bright stars that are complete. Only then do they replace stars of cubes.
-    pub(super) fn num_shells(&self) -> u8 {
-        self.shell_states.iter().take_while(|s| **s == ShellState::Loaded).count() as u8
+    pub fn loaded_star_count(&self) -> usize {
+        let distances = self.dr4.distances as usize;
+        let chunks = self.shown_chunks().map(|(_, b)| b).filter(|b| b.header.kind <= distances);
+        self.hipparcos.len() + chunks.map(|b| b.header.stars).sum::<usize>()
     }
 
-    pub fn loaded_star_count(&self) -> usize {
-        let (shells, kinds) = (self.num_shells(), self.dr4.distances as usize + 1);
-        let bright = self.shells.iter().filter(|(shell, _)| *shell < shells);
-        let bright: usize = bright.map(|(_, b)| b.header.kinds[..kinds].iter().sum::<usize>()).sum();
-        let in_cubes = |b: &Brick| {
-            b.header.stars - b.header.in_shells[..shells as usize].iter().sum::<usize>()
-        };
-        bright + self.cubes.values().map(in_cubes).sum::<usize>()
+    /// Pages of the index that are there.
+    pub fn loaded_pages(&self) -> usize {
+        self.dr4.open.as_ref().map_or(0, |open| (0..open.pages.len()).filter(|&p| open.is_loaded(p)).count())
     }
 
     /// Loaded stars that pass the user's cutoffs. The graphics card counts them, so the number can be late.
@@ -317,7 +484,7 @@ impl Gaia3DState {
     }
 
     pub fn active_queue_len(&self) -> usize {
-        self.missing.len()
+        self.missing.len() + self.missing_pages.len()
     }
 
     pub fn active_tiered_jobs_count(&self) -> usize {
@@ -329,48 +496,49 @@ impl Gaia3DState {
     }
 
     pub fn disk_cached_cells_count(&self) -> usize {
-        self.cubes.len()
+        self.shown_chunks().count()
     }
 
     // ------------------------------------------------------------------ What has arrived
 
-    fn open(&mut self, file: &[u8]) -> Result<()> {
-        let (header, contents, index) = read_cubes(file)?;
-        self.loader.start_workers(&checksum_text(contents.checksum))?;
-        self.dr4.open = Some(OpenDr4 { index, contents, header });
-        self.shell_states[0] = ShellState::Pending;
-        self.fetch(SHELL_FILES[0]);
+    fn open(&mut self) -> Result<()> {
+        let [manifest, root, hipparcos] = FIRST_FILES.map(|name| &self.first_files[name]);
+        let manifest = Manifest::read(manifest)?;
+        ensure!(manifest.has_chunks(), "the server has star files of an older format");
+        let index = ChunkIndex::read(&manifest, root)?;
+        let hipparcos: Vec<HipparcosStar> = serde_json::from_slice(hipparcos)?;
+        self.loader.start_workers(&format!("{:016x}", manifest.checksum))?;
+        self.dr4.open = Some(index);
+        let mut stars = Vec::new();
+        let header = super::view::hipparcos_brick(&hipparcos, &mut stars);
+        if let Some(start) = self.upload(&stars) {
+            self.hipparcos_brick = Some(Brick { header, start, is_hipparcos: true, last_needed: u64::MAX });
+        }
+        self.hipparcos = hipparcos;
+        self.first_files.clear();
         Ok(())
     }
 
-    fn receive_files(&mut self) {
+    fn receive_files(&mut self, now: f64) {
         while let Some((name, file)) = self.loader.next_file() {
-            self.fetching.remove(name);
-            let shell = SHELL_FILES.iter().position(|n| *n == name);
-            let used = file.map_err(anyhow::Error::msg).and_then(|file| {
-                if let Some(shell) = shell {
-                    let id = self.loader.start_shell(shell as u8, &file)?;
-                    self.jobs.insert(id, Job::Shell(shell as u8));
-                    return Ok(());
-                }
-                let file = js_sys::Uint8Array::new(&file).to_vec();
-                if name == "cubes.bin" {
-                    return self.open(&file);
-                }
-                let open = self.dr4.open.as_mut().context("details.bin came too early")?;
-                read_details(&file, &mut open.contents)?;
-                self.has_details = true;
-                Ok(())
-            });
-            if let Err(e) = used {
-                self.dr4.error = Some(format!("{name}: {e:#}. Please reload the page"));
-            }
+            let file = file.map(|file| js_sys::Uint8Array::new(&file).to_vec());
             self.epoch += 1;
+            if name.starts_with(WITHOUT_DUST) {
+                self.take_in_dust_free(name, file, now);
+                continue;
+            }
+            let opened = file.map_err(|e| anyhow::anyhow!("{name}: {}", e.text)).and_then(|file| {
+                self.first_files.insert(name, file);
+                if self.first_files.len() == FIRST_FILES.len() { self.open() } else { Ok(()) }
+            });
+            if let Err(e) = opened {
+                self.dr4.error = Some(format!("{e:#}. Please reload the page"));
+            }
         }
     }
 
     fn receive(&mut self, now: f64) {
-        self.receive_files();
+        self.receive_files(now);
         let mut bytes = 0;
         while bytes < UPLOAD_BYTES {
             let Some(done) = self.loader.next_done() else { return };
@@ -378,10 +546,14 @@ impl Gaia3DState {
             self.downloaded += done.downloaded;
             let Some(job) = self.jobs.remove(&done.id) else { continue };
             // A canceled one may have been started again.
-            if let Job::Cubes { cubes, canceled: false, .. } = &job {
-                cubes.iter().for_each(|c| {
+            match &job {
+                Job::Chunks { cubes, canceled: false } => cubes.iter().for_each(|c| {
                     self.in_flight.remove(c);
-                });
+                }),
+                Job::Pages { dust_free, pages } => pages.iter().for_each(|&p| {
+                    self.pages_in_flight.remove(&(*dust_free, p));
+                }),
+                _ => {}
             }
             match done.result {
                 Ok(output) => {
@@ -394,13 +566,15 @@ impl Gaia3DState {
                     }
                 }
                 Err(Failure::Canceled) => {}
-                Err(Failure::Paused) => {
-                    if let Job::Cubes { cubes, .. } = job {
-                        self.not_kept.extend(cubes);
+                Err(Failure::Paused) => match job {
+                    Job::Chunks { cubes, .. } => self.not_kept.extend(cubes),
+                    Job::Pages { dust_free, pages } => {
+                        self.pages_not_kept.extend(pages.into_iter().map(|p| (dust_free, p)));
                     }
-                }
+                    Job::Identify(_) => {}
+                },
                 Err(Failure::Error(e)) => {
-                    if let Job::Cubes { cubes, .. } = job {
+                    if let Job::Chunks { cubes, .. } = job {
                         cubes.into_iter().for_each(|c| *self.failures.entry(c).or_default() += 1);
                     }
                     self.dr4.error = Some(e);
@@ -417,60 +591,41 @@ impl Gaia3DState {
 
     fn take_in(&mut self, job: Job, Output { header, stars }: Output) -> Result<()> {
         match job {
-            Job::Shell(shell) => self.take_in_shell(shell, &header, &stars),
+            Job::Pages { dust_free, pages } => {
+                let Some(open) = self.dr4.index_of(dust_free) else { return Ok(()) };
+                let mut rest = &stars[..];
+                for page in pages {
+                    let bytes = open.pages[page].num_chunks() * crate::dr4_chunks::CHUNK_ENTRY;
+                    let (this, others) = rest.split_at_checked(bytes).unwrap_or((rest, &[]));
+                    rest = others;
+                    open.set_page(page, this)?;
+                }
+                Ok(())
+            }
             Job::Identify(key) => {
                 self.identities.insert(key, serde_json::from_str(&header)?);
                 Ok(())
             }
-            Job::Cubes { distances, .. } if distances != self.dr4.distances => Ok(()),
-            Job::Cubes { cubes, .. } => {
+            Job::Chunks { cubes, .. } => {
                 let headers: Vec<BrickHeader> = serde_json::from_str(&header)?;
-                ensure!(headers.len() == cubes.len(), "a web worker lost some cubes");
+                ensure!(headers.len() == cubes.len(), "a web worker lost some chunks");
                 let mut rest = &stars[..];
                 for (cube, header) in cubes.into_iter().zip(headers) {
                     let (this, others) = rest.split_at(header.stars * super::decode::GPU_STAR);
                     rest = others;
                     self.failures.remove(&cube);
-                    if let Some(old) = self.cubes.remove(&cube) {
+                    if let Some(old) = self.chunks.remove(&cube) {
                         self.gpu.release(old.start, old.header.stars);
                     }
                     if let Some(start) = self.upload(this) {
                         let last_needed = self.frame;
                         let brick = Brick { header, start, is_hipparcos: false, last_needed };
-                        self.cubes.insert(cube, brick);
+                        self.chunks.insert(cube, brick);
                     }
                 }
                 Ok(())
             }
         }
-    }
-
-    fn take_in_shell(&mut self, shell: u8, header: &str, stars: &[u8]) -> Result<()> {
-        let (header, bricks): (ShellHeader, Vec<BrickHeader>) = serde_json::from_str(header)?;
-        let open = self.dr4.open.as_ref().context("no index")?;
-        ensure!(
-            header.checksum == checksum_text(open.contents.checksum),
-            "the files of this page do not belong together. Please reload it"
-        );
-        let mut rest = stars;
-        let add = |state: &mut Self, header: BrickHeader, stars: &[u8], is_hipparcos| {
-            let start = state.upload(stars).context("the graphics card has too little memory")?;
-            state.shells.push((shell, Brick { header, start, is_hipparcos, last_needed: u64::MAX }));
-            anyhow::Ok(())
-        };
-        for header in bricks {
-            let (this, others) = rest.split_at(header.stars * super::decode::GPU_STAR);
-            rest = others;
-            add(self, header, this, false)?;
-        }
-        if !header.hipparcos.is_empty() {
-            let mut stars = Vec::new();
-            let brick = super::view::hipparcos_brick(&header.hipparcos, &mut stars);
-            add(self, brick, &stars, true)?;
-            self.hipparcos = header.hipparcos;
-        }
-        self.shell_states[shell as usize] = ShellState::Loaded;
-        Ok(())
     }
 
     /// Move stars to the graphics card, instead of those that were not needed for the longest time.
@@ -479,13 +634,13 @@ impl Gaia3DState {
             if let Some(start) = self.gpu.upload(stars) {
                 return Some(start);
             }
-            let unneeded = self.cubes.iter().filter(|(_, b)| b.last_needed < self.frame);
+            let unneeded = self.chunks.iter().filter(|(_, b)| b.last_needed < self.frame);
             let Some((&cube, _)) = unneeded.min_by_key(|(_, b)| b.last_needed) else {
                 // There is room, but not in one piece.
                 self.usable = (self.usable * 0.9).max(0.3);
                 return None;
             };
-            let brick = self.cubes.remove(&cube)?;
+            let brick = self.chunks.remove(&cube)?;
             self.gpu.release(brick.start, brick.header.stars);
         }
     }
@@ -494,7 +649,7 @@ impl Gaia3DState {
 
     fn cancel_jobs(&mut self, is_unwanted: impl Fn(&[Dr4Cube]) -> bool) {
         for (&id, job) in &mut self.jobs {
-            if let Job::Cubes { cubes, canceled, .. } = job {
+            if let Job::Chunks { cubes, canceled } = job {
                 if !*canceled && is_unwanted(cubes) {
                     *canceled = true;
                     self.loader.cancel(id);
@@ -516,6 +671,11 @@ impl Gaia3DState {
             return;
         }
         let online = self.is_online();
+        self.dr4.is_paused = !online;
+        // Until then, what is shown stays, and more of it is not worth a download.
+        if online && self.open_dust_free(now) {
+            return;
+        }
         let (c, s) = (&self.camera, &self.settings);
         let limit = s.streaming_mag_limit();
         let extra = if s.realistic_photometry { 0.0 } else { NEARBY_EXTRA_MAG as f64 };
@@ -537,6 +697,7 @@ impl Gaia3DState {
             let view = self.camera.build_view(rect);
             self.plan(&view, signature.limits, needs_errors, online);
         }
+        self.finish_switch(now);
         if online && now < self.retry_at {
             self.repaint_after(self.retry_at - now);
         } else {
@@ -548,39 +709,29 @@ impl Gaia3DState {
         self.ctx.request_repaint_after(std::time::Duration::from_secs_f64(seconds + 0.01));
     }
 
-    /// Find out which cubes and files with bright stars this view needs.
+    /// Find out which chunks this view needs.
     fn plan(&mut self, view: &View3D, limits: (f64, f64), needs_errors: bool, online: bool) {
         let Some(open) = &self.dr4.open else { return };
-        let is_missing = |cube: &Dr4Cube| {
-            self.cubes.get(cube).is_none_or(|b| needs_errors && !b.header.has_errors)
-        };
-        let loaded = self.num_shells();
-        let pending = self.shell_states.iter().take_while(|s| **s != ShellState::Missing).count() as u8;
-        // More files with bright stars may cost less than the cubes that they replace.
-        let mut best: Option<(u64, u8, Vec<Dr4Cube>)> = None;
-        let mut bytes = 0;
-        for shells in pending..=if online { NUM_SHELLS } else { pending } {
-            if shells > pending {
-                bytes += open.header.shell_bytes[shells as usize - 1];
-                if best.as_ref().is_some_and(|(least, ..)| *least <= bytes) {
-                    break;
-                }
-            }
-            let cubes = self.cubes_in_view(open, view, limits, shells);
-            let needed: Vec<Dr4Cube> = cubes.iter().copied().filter(is_missing).collect();
-            let cost = bytes + open.bytes_of(&needed, needs_errors);
-            if best.as_ref().is_none_or(|(least, ..)| cost < *least) {
-                best = Some((cost, shells, cubes));
-            }
-        }
-        let Some((_, shells, mut wanted)) = best else { return };
+        let (settings, pivot) = (&self.settings, self.camera.target);
+        let frustum = view.frustum_of(view.rect.expand(SPRITE_PAD));
+        let (distances, without_dust) = (self.dr4.distances, self.dr4.without_dust);
+        let keep = |aabb| passes_cutoffs(settings, pivot, aabb);
+        let mut ranked = Vec::new();
+        // Until all pages are there, more chunks can turn out to be needed.
+        self.missing_pages =
+            open.visible(view.eye, &frustum, distances, without_dust, limits, keep, |app_mag, cube, aabb| {
+                let ((x0, x1), (y0, y1), (z0, z1)) = aabb;
+                let center = Vec3::new(x0 + x1, y0 + y1, z0 + z1).scale(0.5);
+                ranked.push((app_mag + view_penalty(view, center), cube));
+            });
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut wanted: Vec<Dr4Cube> = ranked.into_iter().map(|(_, cube)| cube).collect();
 
         // Only as many as fit on the graphics card.
-        let distances = self.dr4.distances;
-        let bright: usize = self.shells.iter().map(|(_, b)| b.header.stars).sum();
-        let mut room = (self.gpu.max_stars().saturating_sub(bright) as f64 * self.usable) as u64;
+        let room = self.gpu.max_stars().saturating_sub(self.hipparcos.len());
+        let mut room = (room as f64 * self.usable) as u64;
         let fits = wanted.iter().position(|&cube| {
-            let stars = open.index.stars_in(cube, distances);
+            let stars = open.stars_in(cube, distances);
             let is_too_much = stars > room;
             room = room.saturating_sub(stars);
             is_too_much
@@ -588,113 +739,114 @@ impl Gaia3DState {
         let too_many = wanted.split_off(fits.unwrap_or(wanted.len()));
         self.is_full = !too_many.is_empty();
 
+        let is_missing = |cube: &Dr4Cube| {
+            self.chunks.get(cube).is_none_or(|b| {
+                (needs_errors && !b.header.has_errors) || b.header.without_dust != without_dust
+            })
+        };
         let mut missing: Vec<Dr4Cube> = wanted.iter().copied().filter(is_missing).collect();
         missing.sort_by_key(|c| self.failures.get(c).copied().unwrap_or(0));
-        let wanted: HashSet<Dr4Cube> = wanted.into_iter().collect();
-        // Until all bright stars are there, more cubes lack some.
-        let shown = if shells == loaded { None } else { Some(self.cubes_in_view(open, view, limits, loaded)) };
-        let shown = shown.unwrap_or_else(|| wanted.iter().copied().chain(too_many).collect());
         let unloaded: Vec<Dr4Cube> =
-            shown.into_iter().filter(|c| !self.cubes.contains_key(c)).collect();
-
-        for i in pending..shells {
-            self.shell_states[i as usize] = ShellState::Pending;
-            self.fetch(SHELL_FILES[i as usize]);
-        }
+            wanted.iter().copied().chain(too_many).filter(|c| !self.chunks.contains_key(c)).collect();
+        let wanted: HashSet<Dr4Cube> = wanted.into_iter().collect();
+        // Stars with the other look stay until they are replaced, unless none of the chunk should be visible.
+        let (gpu, dust_free) = (&mut self.gpu, open.dust_free);
+        self.chunks.retain(|cube, b| {
+            let stays = cube.is_dust_free() != dust_free
+                || b.header.without_dust == without_dust
+                || wanted.contains(cube);
+            if !stays {
+                gpu.release(b.start, b.header.stars);
+            }
+            stays
+        });
+        self.stars_in_view = 0;
         for cube in &wanted {
-            if let Some(brick) = self.cubes.get_mut(cube) {
+            if let Some(brick) = self.chunks.get_mut(cube) {
                 brick.last_needed = self.frame;
+                self.stars_in_view += brick.header.stars;
             }
         }
         self.cancel_jobs(|cubes| !cubes.iter().any(|c| wanted.contains(c)));
         self.missing = missing;
-        self.dr4.unloaded_visible = unloaded
-            .into_iter()
-            .map(|c| (c, online && (self.in_flight.contains(&c) || !wanted.contains(&c))))
-            .collect();
-        let is_loading = self.shell_states.contains(&ShellState::Pending) || loaded == 0;
-        self.loading_keys = is_loading.then(|| "bright".to_string()).into_iter().collect();
-    }
-
-    /// Cubes that a view needs, most important first, if this many files with bright stars are loaded.
-    fn cubes_in_view(
-        &self,
-        open: &OpenDr4,
-        view: &View3D,
-        limits: (f64, f64),
-        shells: u8,
-    ) -> Vec<Dr4Cube> {
-        let (settings, pivot) = (&self.settings, self.camera.target);
-        let frustum = view.frustum_of(view.rect.expand(SPRITE_PAD));
-        let from_sun = view.eye.norm();
-        // Whether any star that is not in these files can be bright enough.
-        let has_more = |aabb: Aabb| {
-            let Some(shell) = shells.checked_sub(1) else { return true };
-            let (near, far) = distance_range(aabb, SUN);
-            let limit = if near <= NEARBY_PC { limits.1 } else { limits.0 };
-            let least = distance_range(aabb, view.eye).0;
-            // The lowest possible ratio of the distances from here and from the Sun.
-            let ratio = (1.0 - from_sun / near.max(NEAREST_PC)).max(least / far.max(0.05)).max(1e-9);
-            SHELL_G[shell as usize] + 5.0 * ratio.log10() < limit
-        };
-        let keep = |aabb| passes_cutoffs(settings, pivot, aabb) && has_more(aabb);
-        let mut ranked = Vec::new();
-        open.index.visible(view.eye, &frustum, self.dr4.distances, limits, keep, |app_mag, cube| {
-            let ((x0, x1), (y0, y1), (z0, z1)) = cube.aabb();
-            let center = Vec3::new(x0 + x1, y0 + y1, z0 + z1).scale(0.5);
-            ranked.push((app_mag + view_penalty(view, center), cube));
-        });
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-        ranked.into_iter().map(|(_, cube)| cube).collect()
+        self.dr4.unloaded_visible =
+            unloaded.into_iter().map(|c| (c, online && self.in_flight.contains(&c))).collect();
+        let is_loading = !self.missing_pages.is_empty();
+        self.loading_keys = is_loading.then(|| "index".to_string()).into_iter().collect();
     }
 
     /// Give the workers something to do.
     fn launch(&mut self, needs_errors: bool, online: bool) {
-        if needs_errors && !self.has_details && !self.missing.is_empty() {
-            self.fetch("details.bin");
-            return;
-        }
-        let mut launched = false;
-        while !self.loader.is_busy(false) {
-            let wanted = |c: &&Dr4Cube| {
-                !self.in_flight.contains(c) && (online || !self.not_kept.contains(c))
-            };
+        // Pages come first, because they say what else to load.
+        loop {
             let Some(open) = &self.dr4.open else { return };
-            let Some(&first) = self.missing.iter().find(wanted) else { break };
-            // Cubes that share blocks or have neighboring ones are loaded together.
-            let mut others: Vec<Dr4Cube> = self.missing.iter().filter(wanted).copied().collect();
-            others.sort_unstable();
-            let at = others.partition_point(|c| *c < first);
-            let mut blocks = open.contents.blocks_of(first);
-            let (mut start, mut end) = (at, at + 1);
-            loop {
-                let fits = |more: Range<usize>| {
-                    let both = blocks.start.min(more.start)..blocks.end.max(more.end);
-                    let touch = more.start <= blocks.end && blocks.start <= more.end;
-                    (touch && both.len() <= MAX_BLOCKS).then_some(both)
-                };
-                let blocks_at = |i: usize| others.get(i).map(|&c| open.contents.blocks_of(c));
-                if let Some(both) = blocks_at(end).and_then(fits) {
-                    (blocks, end) = (both, end + 1);
-                } else if let Some(both) = start.checked_sub(1).and_then(blocks_at).and_then(fits) {
-                    (blocks, start) = (both, start - 1);
-                } else {
-                    break;
+            let dust_free = open.dust_free;
+            let wanted = |p: &&usize| {
+                let page = (dust_free, **p);
+                !self.pages_in_flight.contains(&page) && (online || !self.pages_not_kept.contains(&page))
+            };
+            let mut pages: Vec<usize> =
+                self.missing_pages.iter().filter(wanted).take(MAX_PAGES).copied().collect();
+            if pages.is_empty() || self.loader.is_busy(true) {
+                break;
+            }
+            // Neighbors become one request.
+            pages.sort_unstable();
+            let parts: Vec<Part> =
+                pages.iter().map(|&p| part(open, "index", format!("p{p}"), open.pages[p].range())).collect();
+            let job: Vec<(usize, u32)> =
+                pages.iter().zip(&parts).map(|(&p, part)| (open.pages[p].num_chunks(), part.bytes)).collect();
+            match self.loader.start("pages", &job, [Some(&parts), None], &version(open), !online) {
+                Ok(id) => {
+                    self.pages_in_flight.extend(pages.iter().map(|&p| (dust_free, p)));
+                    self.jobs.insert(id, Job::Pages { dust_free, pages });
+                }
+                Err(e) => {
+                    self.dr4.error = Some(format!("{e:#}"));
+                    return;
                 }
             }
-            let cubes = others[start..end].to_vec();
-            let distances = self.dr4.distances;
-            let job = CubesJob {
-                blocks: open.contents.blocks[blocks.clone()].to_vec(),
-                cubes: cubes.iter().map(|c| (c.first, c.level)).collect(),
-                distances: distances as usize,
-            };
-            let render = open.parts(0, blocks.clone());
-            let detail = needs_errors.then(|| open.parts(1, blocks));
-            match self.loader.start("cubes", &job, [Some(&render), detail.as_deref()], !online) {
+        }
+        if self.missing.is_empty() || self.loader.is_busy(false) {
+            return;
+        }
+        let Some(open) = &self.dr4.open else { return };
+        let is_free = |c: &Dr4Cube| !self.in_flight.contains(c) && (online || !self.not_kept.contains(c));
+        let number = |c: &Dr4Cube| c.chunk_number().unwrap_or(0);
+        let mut free: BTreeMap<u32, Dr4Cube> =
+            self.missing.iter().filter(|c| is_free(c)).map(|c| (number(c), *c)).collect();
+        let mut launched = false;
+        let mut most_important = self.missing.iter();
+        while !free.is_empty() && !self.loader.is_busy(false) {
+            let mut cubes = Vec::new();
+            while cubes.len() < ENOUGH_CHUNKS {
+                let Some(first) = most_important.next() else { break };
+                let Some(first) = free.remove(&number(first)) else { continue };
+                // Neighbors in the files become one request.
+                let mut run = std::collections::VecDeque::from([first]);
+                while cubes.len() + run.len() < MAX_CHUNKS {
+                    if let Some(next) = free.remove(&(number(&run[run.len() - 1]) + 1)) {
+                        run.push_back(next);
+                    } else if let Some(next) = number(&run[0]).checked_sub(1).and_then(|n| free.remove(&n)) {
+                        run.push_front(next);
+                    } else {
+                        break;
+                    }
+                }
+                cubes.extend(run);
+            }
+            if cubes.is_empty() {
+                break;
+            }
+            let chunks = cubes.iter().filter_map(|&c| open.chunk(c)).map(|c| (c.stars, c.bytes)).collect();
+            let job = ChunksJob { chunks, without_dust: self.dr4.without_dust };
+            let render = parts_of(open, &cubes, 0);
+            let detail = needs_errors.then(|| parts_of(open, &cubes, 1));
+            let files = [Some(&render[..]), detail.as_deref()];
+            match self.loader.start("chunks", &job, files, &version(open), !online) {
                 Ok(id) => {
                     self.in_flight.extend(&cubes);
-                    self.jobs.insert(id, Job::Cubes { cubes, distances, canceled: false });
+                    self.jobs.insert(id, Job::Chunks { cubes, canceled: false });
                     launched = true;
                 }
                 Err(e) => {
@@ -736,9 +888,7 @@ impl Gaia3DState {
             self.selected = None;
         }
         if let (Some(picked), Some(pinned)) = (&self.selected, &mut self.selected_star) {
-            if pinned.catalog_id == 0 {
-                *pinned = picked.identified(&self.identities);
-            }
+            *pinned = picked.identified(&self.identities, self.dr4.without_dust);
         }
         let mut wait = None;
         let hovered = self.hovered.as_ref().and_then(|(star, since)| {
@@ -750,7 +900,7 @@ impl Gaia3DState {
             Some(star)
         });
         let picked = self.selected.iter().chain(hovered);
-        let unknown = picked.filter(|p| p.star.catalog_id == 0 && p.brick_step > 0.0);
+        let unknown = picked.filter(|p| p.star.catalog_id == 0 && p.chunk.is_some());
         let unknown = unknown.filter(|p| !self.identities.contains_key(&star_key(&p.star)));
         let unknown: Vec<PickedStar> = unknown.cloned().collect();
         if let Some(rest) = wait {
@@ -768,29 +918,18 @@ impl Gaia3DState {
         if is_looked_up || self.loader.is_busy(true) || (online && now < self.retry_at) {
             return;
         }
-        if !self.has_details {
-            self.fetch("details.bin");
-            return;
-        }
-        let Some(open) = &self.dr4.open else { return };
-        let p = picked.position;
-        let mag = picked.words[3] as u16;
-        // Positions are rounded once more for the graphics card.
-        let tolerance = picked.brick_step + 1e-9 * p.norm();
-        let blocks = open.contents.blocks_near(mag, p, tolerance);
+        let Some(cube) = picked.chunk else { return };
+        // The pinned star may be from the files that are not in use.
+        let Some(open) = self.dr4.index_of(cube.is_dust_free()) else { return };
+        let Some(chunk) = open.chunk(cube) else { return };
         let job = IdentifyJob {
-            blocks: blocks.iter().map(|&b| open.contents.blocks[b]).collect(),
-            position: [p.x, p.y, p.z],
-            tolerance,
-            mag,
-            color: (picked.words[0] >> 24) as u8,
-            quality: (picked.words[1] >> 24) as u8,
+            stars: chunk.stars,
+            steps: std::array::from_fn(|i| picked.words[i] & 0xff_ffff),
+            mag: picked.words[3] as u16,
         };
-        let parts = |file| -> Vec<Part> {
-            blocks.iter().flat_map(|&b| open.parts(file, b..b + 1)).collect()
-        };
-        let (render, detail) = (parts(0), parts(1));
-        match self.loader.start("identify", &job, [Some(&render), Some(&detail)], !online) {
+        let (render, detail) = (parts_of(open, &[cube], 0), parts_of(open, &[cube], 1));
+        let version = version(open);
+        match self.loader.start("identify", &job, [Some(&render), Some(&detail)], &version, !online) {
             Ok(id) => {
                 self.jobs.insert(id, Job::Identify(key));
             }
@@ -799,35 +938,22 @@ impl Gaia3DState {
     }
 }
 
-const SHELL_FILES: [&str; NUM_SHELLS as usize] = ["stars0.bin", "stars1.bin", "stars2.bin"];
+fn version(index: &ChunkIndex) -> String {
+    let Dr4Version::Chunks { checksum, .. } = index.version else { return String::new() };
+    format!("{checksum:016x}")
+}
 
-impl OpenDr4 {
-    /// Where these blocks are in `render.bin` (0) or `detail.bin` (1).
-    fn parts(&self, file: usize, blocks: Range<usize>) -> Vec<Part> {
-        let name = ["render", "detail"][file];
-        let part = |b: usize| {
-            let block = &self.contents.blocks[b];
-            Part {
-                url: format!("{DR4_URL}{name}.bin"),
-                key: format!("{DR4_URL}{name}.bin/{b}"),
-                offset: block.offsets[file],
-                bytes: block.bytes[file],
-            }
-        };
-        blocks.map(part).collect()
-    }
+fn part(open: &ChunkIndex, file: &str, name: String, range: std::ops::Range<u64>) -> Part {
+    let folder = if open.dust_free { format!("{WITHOUT_DUST}/") } else { String::new() };
+    let url = format!("{DR4_URL}{folder}{file}.bin");
+    let (offset, bytes) = (range.start, (range.end - range.start) as u32);
+    Part { key: format!("{url}/{}/{name}", version(open)), url, offset, bytes }
+}
 
-    /// Size of the download for some cubes.
-    fn bytes_of(&self, cubes: &[Dr4Cube], with_details: bool) -> u64 {
-        let mut ranges: Vec<Range<usize>> = cubes.iter().map(|&c| self.contents.blocks_of(c)).collect();
-        ranges.sort_unstable_by_key(|r| r.start);
-        let (mut sum, mut done) = (0u64, 0);
-        for r in ranges {
-            let blocks = &self.contents.blocks[r.start.max(done)..r.end.max(done).max(r.start)];
-            sum += blocks.iter().map(|b| b.bytes[0] as u64).sum::<u64>();
-            done = done.max(r.end);
-        }
-        // `detail.bin` is a bit smaller.
-        if with_details { sum * 7 / 4 } else { sum }
-    }
+/// Where chunks are in `render.bin` (0) or `detail.bin` (1).
+fn parts_of(open: &ChunkIndex, cubes: &[Dr4Cube], file: usize) -> Vec<Part> {
+    let at = |&cube: &Dr4Cube| {
+        Some(part(open, ["render", "detail"][file], cube.chunk_number()?.to_string(), open.range(cube, file)?))
+    };
+    cubes.iter().filter_map(at).collect()
 }

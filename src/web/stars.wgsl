@@ -14,7 +14,7 @@ struct Frame {
     // The user's cutoffs: a sphere with its squared radius, distances from the Sun, and so on.
     focus: vec4f,
     dist_range: vec2f, max_plx_rel_err_pct: f32, max_kind: u32,
-    jitter_scale: f32, jitter_seed: u32, num_shells: u32, mode: u32,
+    jitter_scale: f32, jitter_seed: u32, unused_2: u32, mode: u32,
     pointer_px: vec2f, num_bricks: u32, bar_sigma: f32,
     // Data Viz mode
     mag_limit: f32, brightness: f32, star_size: f32, bright_lum: f32,
@@ -41,8 +41,6 @@ struct Brick {
 }
 // The stars fade out later in Data Viz mode, wherever they are.
 const FADES_LATE = 1u;
-// Some of the stars may also be in the files with bright stars.
-const IS_CUBE = 2u;
 const HAS_ERRORS = 4u;
 
 const CHUNK = 256u;
@@ -132,8 +130,7 @@ fn read_star(star: vec4u, brick: Brick) -> Star {
     s.app_mag = abs_mag + 5.0 * 0.30102999566 * log2(max(length(s.rel), 0.05)) - 5.0;
     s.fades_late = (brick.flags & FADES_LATE) != 0u || s.dist <= 1000.0 / 15.0;
     let from_pivot = s.pos - frame.focus.xyz;
-    let is_elsewhere = (brick.flags & IS_CUBE) != 0u && (star.z >> 24u) < frame.num_shells;
-    s.shown = kind <= frame.max_kind && !is_elsewhere
+    s.shown = kind <= frame.max_kind
         && s.dist >= frame.dist_range.x && s.dist <= frame.dist_range.y
         && rel_err * 100.0 <= frame.max_plx_rel_err_pct
         && dot(from_pivot, from_pivot) <= frame.focus.w;
