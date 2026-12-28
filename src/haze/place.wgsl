@@ -1,4 +1,4 @@
-// Puts pieces of the haze that have arrived where they belong, see `src/web/pieces.rs`. First, `change_links`
+// Puts pieces of the haze that have arrived where they belong, see `src/haze/pieces.rs`. First, `change_links`
 // tells the blobs that lead to them, and those that led to what was there before.
 
 const DIRECT = 0x10000000u;

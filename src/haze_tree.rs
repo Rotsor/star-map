@@ -1,6 +1,6 @@
 //! Pages of the haze files: the light of all stars as trees of soft blobs. See `docs/dr4/haze.md`.
 //!
-//! `prototypes/dr4-store` writes them and includes this file. The web version reads them.
+//! `prototypes/dr4-store` writes them and includes this file. The app reads them.
 //!
 //! The two halves of a blob are always stored together, relative to the whole: how the light is divided,
 //! where one of them is, and how the size is divided. The rest follows, because together they have the light,
@@ -258,7 +258,7 @@ pub fn read_page(data: &[u8], page: u32, next: u32, below_chunks: u32, out: &mut
 
 /// Like [`read_page`], but only the units that begin with these pairs, in order. `out` has [`PIECE_BYTES`] for each.
 // The program that writes the files includes this file, and only needs whole pages.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[allow(dead_code)]
 pub fn read_pieces(data: &[u8], page: u32, next: u32, firsts: &[u32], out: &mut [u8]) -> Result<()> {
     ensure!(out.len() == firsts.len() * PIECE_BYTES, "wrong size for pieces of the haze");
     read(data, page, next, 0, Some(firsts), out)
@@ -364,7 +364,7 @@ fn read(mut data: &[u8], page: u32, next: u32, below_chunks: u32, firsts: Option
     Ok(())
 }
 
-/// `Node` in `src/web/haze.wgsl`.
+/// `Node` in `src/haze/haze.wgsl`.
 fn node(blob: &Blob, extra: u32, last: u32, out: &mut [u8]) {
     let half = |v: f32| half::f16::from_f32(v).to_bits() as u32;
     let color = blob.color.map(|c| (c * 80.0).round().clamp(0.0, 255.0) as u32);

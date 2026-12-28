@@ -173,7 +173,7 @@ struct Slot {
 }
 
 impl Slot {
-    fn bricks(&self) -> impl Iterator<Item = &Arc<StarBrick>> {
+    fn bricks(&self) -> impl Iterator<Item = &Arc<StarBrick>> + Clone {
         std::iter::once(&self.first).chain(&self.others)
     }
 
@@ -300,6 +300,14 @@ impl BrickStore {
 
     pub fn bricks(&self, backend: CacheBackend3D) -> impl Iterator<Item = &Arc<StarBrick>> {
         self.shown().iter().filter(move |(k, _)| k.backend() == backend).flat_map(|(_, s)| s.bricks())
+    }
+
+    /// What is drawn of each chunk of the chunk files, with the number of the chunk.
+    pub fn chunks(&self) -> impl Iterator<Item = (u32, impl Iterator<Item = &Arc<StarBrick>> + Clone)> {
+        self.shown().iter().filter_map(|(key, slot)| match key {
+            BrickKey::Dr4(cube) => Some((cube.chunk_number()?, slot.bricks())),
+            BrickKey::Box(_) => None,
+        })
     }
 
     pub fn star_count(&self, backend: CacheBackend3D) -> usize {

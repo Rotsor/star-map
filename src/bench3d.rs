@@ -17,6 +17,7 @@ use crate::dr4_source::Dr4Reader;
 use crate::dr4_store::Dr4Distances;
 use crate::gaia3d::{render_gaia_3d_viewport, CacheBackend3D, Gaia3DSettings, Gaia3DState};
 use crate::night_sky::{CONTRASTS, GLOW_STARTS, MAX_GLOW_STRENGTH, STAR_BLURS, Tone};
+use crate::star_render::settle_haze;
 use crate::wcs::Vec3;
 use anyhow::{anyhow, Context, Result};
 use std::collections::BTreeSet;
@@ -138,6 +139,7 @@ fn quantile(values: &mut [f64], q: f64) -> f64 {
 }
 
 struct Tour {
+    ctx: egui::Context,
     state: Gaia3DState,
     stages: Vec<Stage>,
     frame: usize,
@@ -152,7 +154,8 @@ impl Tour {
         let backend = CacheBackend3D::from_cli_name(backend)
             .ok_or_else(|| anyhow!("Unknown cache backend '{}'", backend))?;
         let start = Instant::now();
-        let mut state = Gaia3DState::new(data_root, ctx);
+        let mut state = Gaia3DState::new(data_root, ctx.clone());
+        let ctx = ctx.unwrap_or_default();
         state.set_offline_mode(true);
         state.set_cache_backend(backend);
         state.ensure_default_loaded();
@@ -162,6 +165,11 @@ impl Tour {
         let choice = args.iter().position(|a| a == "--dr4-distances").and_then(|i| args.get(i + 1));
         if let Some(i) = choice.and_then(|v| v.parse::<usize>().ok()) {
             state.set_dr4_distances(*Dr4Distances::CHOICES.get(i).context("no such choice")?);
+        }
+        if let Some(i) = args.iter().position(|a| a == "--haze") {
+            state.settings.night_haze_quality =
+                args.get(i + 1).and_then(|v| v.parse().ok()).context("--haze needs a quality from 0 to 5")?;
+            state.enable_haze(&ctx);
         }
         println!(
             "Startup: {:.0} ms with {} files",
@@ -175,6 +183,7 @@ impl Tour {
             "all p50", "all p95", "all max"
         );
         Ok(Self {
+            ctx,
             state,
             stages: stages()
                 .into_iter()
@@ -209,6 +218,18 @@ impl Tour {
                 }
             }
             state.camera.yaw = yaw;
+            if state.haze.is_some() && state.settings.realistic_photometry {
+                // One view after the other needs little more.
+                for _ in 0..FRAMES_PER_STAGE / 10 {
+                    state.camera.yaw += 10.0 * st.yaw_step;
+                    state.update_visible_cell_streaming(self.viewport, 1.0);
+                    let (_, is_complete) = settle_haze(&self.ctx, &state.camera.build_view(self.viewport), state);
+                    if !is_complete {
+                        println!("  not all of the haze is there: {:?}", state.no_haze_because());
+                    }
+                }
+                state.camera.yaw = yaw;
+            }
             println!("  loaded in {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
         }
     }

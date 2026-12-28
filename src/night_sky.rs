@@ -1006,12 +1006,12 @@ impl Band<'_> {
 }
 
 /// Draw `stars` into an image of `width` x `height` pixels.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(test)]
 pub fn render(stars: &[PointLight], size: [usize; 2], optics: &Optics, tone: &Tone) -> Vec<egui::Color32> {
     render_with(None, stars, size, optics, tone)
 }
 
-/// The same, for stars in front of other light. That is per square point, like all light, and exposed. Its fourth
+/// Draw `stars` into an image of this many pixels, in front of other light. That is per square point, like all light, and exposed. Its fourth
 /// number says how much light has its color seen in any case, see [`Tone::expose`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn render_with(

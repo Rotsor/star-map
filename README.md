@@ -26,11 +26,24 @@ A vastly zoomable (`450,000×+` continuous zoom) native GPU Rust desktop **2D Sk
 - **Night Sky First**: The map opens on the night sky as seen from Earth, at +3 EV. Bright stars show the uneven rays that most people see around lights, from seams in the lens of the eye, eyelashes and small particles. `Another eye` draws other rays, and `Round`, `Hubble` and `Webb` are other shapes. From there, fly anywhere.
 - **Real 3D Positions & Colors**: Stars come from **Gaia DR4**, or from DR3 to compare. A deduplicated **Hipparcos supplement (`V < 5.0`)** adds the bright stars that Gaia cannot measure.
 - **All Stars You Could See From Anywhere**: Wherever you move the camera, the map shows every Gaia star that is bright enough *from there* and whose distance is known to better than 20% (`parallax_over_error > 5`), however faint it looks from Earth. Places whose stars are not downloaded yet are marked with `?`. There are two sources in the `GAIA 3D CATALOGS` panel. `DR4`, the default, reads files prepared for this map from a web server, or from a folder that you choose. `DR3` downloads patches of sky from the ESA Gaia Archive, which is slower. [CACHE_3D.md](CACHE_3D.md) explains how both are stored. A background loader keeps up to 12 million stars in RAM and drops the ones you have not looked at for longest. The GPU keeps these stars in video memory and projects them itself, so a view with 1.3 million visible stars takes about 3 ms per frame on an RTX 4070 Ti SUPER. Signing in to a free ESA account (`🔑 ESA Login`) allows 5 queries at a time instead of 4.
+- **Perfect Views**: `Perfect View`, below the map, saves the current view with the light of every single star, 1.9 billion in all, as a JPEG and as an OpenEXR file with the light itself. It offers to download all stars the first time (18.5 GB).
 - **Distance Cutoff Controls**: Heliocentric `Min` / `Max` distance shell sliders (`pc` or `ly`) + optional **Focus Sphere Cutoff** around your orbit pivot to strip away foreground and Milky Way bulge stars and isolate clusters like **M7** (`245–315 pc`) in 3D space.
 - **Parallax Uncertainty & Error Bars (`[P]`)**: Displays exact asymmetric radial distance bounds ($d = 1000 / (\varpi \pm k\sigma_\varpi)$) along the Solar System → Star sightline on hover or across all visible stars (`1σ / 2σ / 3σ / 5σ`), plus a live **`Max parallax error (%)`** precision filter.
 - **Transverse $\sigma_r$ Jitter Experiment (`[J]`)**: Optional toggle that adds independent deterministic Gaussian offsets perpendicular to the Sun–star line matching each star's own 1σ radial parallax uncertainty, letting you visually test how much of a cluster's radial "Finger of God" elongation is caused by parallax error.
 
 ## Quick Start
+
+### Download
+[Releases](https://github.com/Rotsor/star-map/releases) has the app for Windows, Linux and Mac. It needs no installation.
+
+The files are built [on GitHub's machines](.github/workflows/build.yml) from the code in this repository, not on somebody's own computer. Each has a signed statement that says from which commit, and [GitHub's command line tool](https://cli.github.com/) can check it:
+```bash
+gh attestation verify star-map-explorer-windows-x86_64.zip --repo Rotsor/star-map
+```
+
+Windows and Mac warn about the app, because it has no paid certificate of Microsoft or Apple. On Windows, click `More info`, then `Run anyway`. On a Mac, try to open it once, then click `Open Anyway` in System Settings → Privacy & Security.
+
+What the app downloads is in `%LOCALAPPDATA%\Star Map Explorer`, `~/Library/Application Support/Star Map Explorer` or `~/.local/share/star-map-explorer`, or in the folder after `--data`.
 
 ### Build & Run
 ```bash
@@ -120,7 +133,7 @@ The app lists these too: press `?` or `H`, or click `? Controls` at the bottom.
 | **`W A S D` + `Q E`** | Free-fly pivot through 3D space, with **Shift** ten times faster |
 | **Touch screen** | One finger orbits, two pan and zoom. The circle on the left flies like `W A S D`, faster the farther it is pushed, and the bar on the right like `Q E` |
 | **`M`** | Fly to **M7 (Ptolemy's Cluster)** and isolate its distance shell |
-| **`N`** | Toggle **Realistic Night-Sky** linear HDR mode (`Exposure EV`, `Faintest Star` for the haze of the Milky Way, in the web version also [`Haze Quality`](docs/dr4/haze.md) for the light of all stars that are too faint for a dot, rays as seen by an eye, a round halo or Hubble/Webb-style spikes on bright stars, how close to the star its glow starts, `Star Blur` for stars as large as on a coarser screen, colored glows, `Resolution`). None of these looks changes how much light a star adds to the image. The **Tone Mapping** panel, with the presets `Soft` (the default), `Natural`, `Crisp` and `Vivid`, sets how that light becomes shades of the screen: contrast, how soon stars turn white, how colorful they are, color in bright and dim light, and the glow of the sky. Colors too strong for the screen lose saturation, but keep their hue. With **Spill**, which works with every tone, light that is too bright for its pixel goes to the pixels around it, so the brightest stars become larger and everything else stays sharp. With `Over Menus and Labels`, it goes over those too, as if that happened in your eyes, and stars behind them do not spill any light |
+| **`N`** | Toggle **Realistic Night-Sky** linear HDR mode (`Exposure EV`, `Faintest Star` for which stars are dots, [`Haze Quality`](docs/dr4/haze.md) for the light of all stars that are too faint for a dot, rays as seen by an eye, a round halo or Hubble/Webb-style spikes on bright stars, how close to the star its glow starts, `Star Blur` for stars as large as on a coarser screen, colored glows, `Resolution`). None of these looks changes how much light a star adds to the image. The **Tone Mapping** panel, with the presets `Soft` (the default), `Natural`, `Crisp` and `Vivid`, sets how that light becomes shades of the screen: contrast, how soon stars turn white, how colorful they are, color in bright and dim light, and the glow of the sky. Colors too strong for the screen lose saturation, but keep their hue. With **Spill**, which works with every tone, light that is too bright for its pixel goes to the pixels around it, so the brightest stars become larger and everything else stays sharp. With `Over Menus and Labels`, it goes over those too, as if that happened in your eyes, and stars behind them do not spill any light |
 | **`C`** / **Click Star** | Copy hovered/pinned star name & Gaia / HIP ID to clipboard / Pin star |
 | **`P`** | Cycle radial parallax error bars (`Hover` / `All Visible` / `Off`) |
 | **`J`** | Toggle **Transverse $\sigma_r$ Jitter Experiment** |

@@ -425,14 +425,11 @@ pub fn view_cards(
                         );
                 }
             });
-            #[cfg(target_arch = "wasm32")]
             haze_row(ui, gaia3d);
             // Without a change by the user, sliders still round.
             let auto_or_set = gaia3d.settings.limiting_mag();
             let mut limit = auto_or_set;
-            // Only the web version has a haze to show without dots.
-            let least = if cfg!(target_arch = "wasm32") { NO_DOTS } else { NIGHT_MAG_LIMITS.0 };
-            let slider = egui::Slider::new(&mut limit, least..=NIGHT_MAG_LIMITS.1)
+            let slider = egui::Slider::new(&mut limit, NO_DOTS..=NIGHT_MAG_LIMITS.1)
                 .text("Faintest Star (mag)")
                 .custom_formatter(|v, _| {
                     if v < NIGHT_MAG_LIMITS.0 as f64 { "None".to_string() } else { format!("{v:.1}") }
@@ -697,11 +694,9 @@ pub fn distances_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     gaia3d.set_dr4_distances(chosen);
 }
 
-#[cfg(target_arch = "wasm32")]
 const HAZE_HELP: &str = "The light of all stars that are too faint for a dot, which is what makes the Milky Way glow. It is drawn as soft blobs, and each step allows only half their size: sharper, but more to download and to draw. 0 is off";
 
 /// How finely to draw the haze of the Milky Way.
-#[cfg(target_arch = "wasm32")]
 fn haze_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     let why_not = gaia3d.no_haze_because();
     let quality = &mut gaia3d.settings.night_haze_quality;
@@ -712,12 +707,23 @@ fn haze_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     ui.add_enabled(why_not.is_none(), slider)
         .on_hover_text(HAZE_HELP)
         .on_disabled_hover_text(why_not.unwrap_or_default());
+    // The web version shows these with its other messages.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let warn = |ui: &mut egui::Ui, text: String| {
+            ui.label(egui::RichText::new(text).size(10.0).color(egui::Color32::from_rgb(255, 198, 108)));
+        };
+        if let Some(e) = gaia3d.haze_error() {
+            warn(ui, e.to_string());
+        }
+        let quality = gaia3d.settings.night_haze_quality;
+        if let Some(fits) = gaia3d.haze_stats().and_then(|s| s.fits).filter(|_| quality > 0.0) {
+            warn(ui, format!("More haze than fits on the graphics card, so it is shown at quality {fits:.1}"));
+        }
+    }
 }
 
-#[cfg(target_arch = "wasm32")]
 const FAINTEST_HELP: &str = "Stars fainter than this are not drawn as dots, and their light joins the haze. At the lower end, no star is a dot, and all light is haze. Every magnitude more loads two to three times as many stars";
-#[cfg(not(target_arch = "wasm32"))]
-const FAINTEST_HELP: &str = "Stars fainter than this are neither loaded nor drawn. Far beyond Auto they are too dim to see one by one, but add up to the haze of the Milky Way. Every magnitude more loads two to three times as many stars";
 
 const FADE_HELP: &str = "Let stars fade out within half a magnitude of the limit on both sides. While you fly, they then appear slowly instead of all at once";
 
@@ -950,7 +956,7 @@ pub fn apply_view(gaia3d: &mut Gaia3DState, cfg: &str) -> (bool, Option<bool>) {
                 "ev" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.exposure_ev = val; },
                 "nlim" => {
                     gaia3d.settings.night_mag_limit =
-                        v.parse::<f32>().ok().map(|m| m.clamp(if cfg!(target_arch = "wasm32") { NO_DOTS } else { NIGHT_MAG_LIMITS.0 }, NIGHT_MAG_LIMITS.1));
+                        v.parse::<f32>().ok().map(|m| m.clamp(NO_DOTS, NIGHT_MAG_LIMITS.1));
                 }
                 "glow" => {
                     let (key, seed) = v.split_once(':').unwrap_or((v, ""));
@@ -1110,11 +1116,13 @@ pub struct StatusClicks {
     pub toggle_offline: bool,
 }
 
-/// Starts a perfect view, or shows how far it is. Returns whether to start one.
+/// Starts a perfect view, or shows how far it is, or the download of all stars for it. Returns whether to start one,
+/// or to show the download.
 #[cfg(not(target_arch = "wasm32"))]
 fn perfect_view_button(
     ui: &mut egui::Ui,
     job: &mut Option<crate::perfect_view::Job>,
+    downloaded: Option<f64>,
     toast_msg: &mut Option<(String, f64)>,
     now: f64,
 ) -> bool {
@@ -1127,12 +1135,16 @@ fn perfect_view_button(
         });
     }
     let Some(job) = job else {
+        if let Some(share) = downloaded {
+            let text = format!("All Stars {:.0}%", (100.0 * share).floor());
+            return ui.small_button(text).on_hover_text("Downloading all stars for perfect views").clicked();
+        }
         return ui
             .small_button("Perfect View")
             .on_hover_text(
                 "Save this view with the light of every single star, however faint, as a JPEG file and as an OpenEXR file with \
-                 the light before exposure and tone. This takes seconds up to a minute, and needs a folder with all stars as the source \
-                 of Gaia DR4. It does not limit distances to a slice or a focus.",
+                 the light before exposure and tone. This takes seconds up to a minute. It needs a download of all stars, about 18.5 GB, which \
+                 it offers the first time. It does not limit distances to a slice or a focus.",
             )
             .clicked();
     };
@@ -1166,7 +1178,7 @@ pub fn status_bar(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        clicks.perfect_view = perfect_view_button(ui, &mut gaia3d.perfect_view, toast_msg, now);
+        clicks.perfect_view = perfect_view_button(ui, &mut gaia3d.perfect_view, gaia3d.all_stars.share(), toast_msg, now);
     }
     if ui
         .small_button("★ Just M7 [M]")

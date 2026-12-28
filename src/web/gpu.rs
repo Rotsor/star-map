@@ -4,27 +4,25 @@
 //! `cull.wgsl` makes the list of stars to draw from them. That list stays as it is until the camera, the
 //! settings or the loaded stars change, so egui can repaint its panels without any work for the stars.
 
-use super::decode::{GPU_STAR, ORDER};
-use super::haze::{HazeGpu, HazeView};
+use super::decode::GPU_STAR;
+use crate::haze::gpu::{HazeGpu, HazeView, MOST_BYTES};
+use crate::haze::stars::{make_buffer, stars_shader, Frame, GpuBrick, Image, Old, StarStore, CHUNK};
 use super::interface::{Drawing, Interface};
 use super::timers::Timers;
 use crate::eye_pattern::{self, EyePattern};
 use crate::gaia3d::star_sprite_image;
 use crate::night_sky::{
-    spill_weights, Dot, Optics, Tone, CONTRAST_PIVOT, DOT_PEAK, FADE_POWER, FULL_COLOR_LUM, MAX_SPILL, MIN_ROOM, SKY,
+    spill_weights, Dot, Optics, Tone, CONTRAST_PIVOT, FADE_POWER, FULL_COLOR_LUM, MAX_SPILL, MIN_ROOM, SKY,
     SPIKE_HALF_WIDTH_PX, SPIKE_SIGMA_PX, SPILL_FINEST, SPILL_LEVELS, SPILL_SMOOTH, SUBPIXELS,
 };
 use bytemuck::{Pod, Zeroable};
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, RenderState};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt as _;
 
-/// Stars in one chunk, `CHUNK` in `stars.wgsl`.
-pub const CHUNK: u32 = 256;
 /// Bytes of `Chunk` and `Group`.
 const CHUNK_BYTES: u64 = 96;
 const GROUP_BYTES: u64 = 16;
@@ -37,74 +35,6 @@ const MAX_READBACKS: usize = 3;
 pub const MODE_SPRITES: u32 = 0;
 pub const MODE_NIGHT: u32 = 1;
 pub const MODE_COUNT: u32 = 2;
-
-/// `Frame` in `stars.wgsl`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
-pub struct Frame {
-    pub right: [f32; 3],
-    pub focal_px: f32,
-    pub up: [f32; 3],
-    pub px_per_point: f32,
-    pub forward: [f32; 3],
-    /// Filled in by [`StarGpu`], like the number of bricks.
-    pub num_chunks: u32,
-    pub center_px: [f32; 2],
-    pub target_px: [f32; 2],
-    pub bounds: [f32; 4],
-    pub glow_bounds: [f32; 4],
-    pub focus: [f32; 4],
-    pub dist_range: [f32; 2],
-    pub max_plx_rel_err_pct: f32,
-    pub max_kind: u32,
-    pub jitter_scale: f32,
-    pub jitter_seed: u32,
-    /// `Gaia3DSettings::night_fade_steepness`
-    pub fade_steepness: f32,
-    pub mode: u32,
-    pub pointer_px: [f32; 2],
-    pub num_bricks: u32,
-    pub bar_sigma: f32,
-    pub mag_limit: f32,
-    pub brightness: f32,
-    pub star_size: f32,
-    pub bright_lum: f32,
-    pub faintest_mag: f32,
-    pub flux_one_mag: f32,
-    pub exposure_ev: f32,
-    pub invisible: f32,
-    pub glow_mag: f32,
-    pub halo_peak: f32,
-    pub halo_scale_px: f32,
-    pub max_halo_px: f32,
-    pub eye_max: f32,
-    pub hidden_radius2: f32,
-    pub spike_scale_px: f32,
-    pub max_spike_px: f32,
-    pub num_spikes: u32,
-    pub has_eye: u32,
-    pub dot_reach: u32,
-    pub star_colors: u32,
-    pub spikes: [[f32; 4]; 4],
-}
-
-/// `Brick` in `stars.wgsl`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
-pub struct GpuBrick {
-    pub from_eye: [f32; 3],
-    pub step: f32,
-    pub from_sun: [f32; 3],
-    pub err_step: f32,
-    pub first_star: u32,
-    pub num_stars: u32,
-    /// Filled in by [`StarGpu`].
-    pub first_chunk: u32,
-    pub flags: u32,
-}
-
-pub const FADES_LATE: u32 = 1;
-pub const HAS_ERRORS: u32 = 4;
 
 /// `Result` in `cull.wgsl`.
 #[repr(C)]
@@ -141,34 +71,6 @@ pub struct Found {
     pub picked: Option<Picked>,
 }
 
-/// Free parts of the star buffer as `start -> length`. Neighboring parts are always merged.
-#[derive(Default)]
-struct FreeSpans(BTreeMap<u32, u32>);
-
-impl FreeSpans {
-    fn take(&mut self, len: u32) -> Option<u32> {
-        let (&start, &available) = self.0.iter().find(|(_, &available)| available >= len)?;
-        self.0.remove(&start);
-        if available > len {
-            self.0.insert(start + len, available - len);
-        }
-        Some(start)
-    }
-
-    fn give_back(&mut self, mut start: u32, mut len: u32) {
-        if let Some(next_len) = self.0.remove(&(start + len)) {
-            len += next_len;
-        }
-        if let Some((&prev, &prev_len)) = self.0.range(..start).next_back() {
-            if prev + prev_len == start {
-                start = prev;
-                len += prev_len;
-            }
-        }
-        self.0.insert(start, len);
-    }
-}
-
 /// Buffers for one run of the shaders in `cull.wgsl`, and their size in chunks, bricks and references.
 struct Scratch {
     frame: wgpu::Buffer,
@@ -186,19 +88,6 @@ impl Scratch {
             result: buffer(std::mem::size_of::<CullResult>() as u64, U::STORAGE | U::INDIRECT | U::COPY_SRC),
         }
     }
-}
-
-/// What all shaders that look at stars begin with.
-pub fn stars_shader() -> String {
-    format!(
-        "const FULL_COLOR_LUM = {FULL_COLOR_LUM:?};\nconst DOT_PEAK = {DOT_PEAK:?};\n{}",
-        include_str!("stars.wgsl")
-    )
-}
-
-fn make_buffer(device: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    let descriptor = wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false };
-    device.create_buffer(&descriptor)
 }
 
 /// Results on their way back from the graphics card.
@@ -308,27 +197,6 @@ struct Light {
     view: Image,
 }
 
-/// An image on the graphics card that can be destroyed.
-pub struct Image {
-    pub texture: wgpu::Texture,
-    pub view: wgpu::TextureView,
-}
-
-impl Image {
-    pub fn new(texture: wgpu::Texture) -> Self {
-        let view = texture.create_view(&Default::default());
-        Self { texture, view }
-    }
-}
-
-impl std::ops::Deref for Image {
-    type Target = wgpu::TextureView;
-
-    fn deref(&self) -> &wgpu::TextureView {
-        &self.view
-    }
-}
-
 /// One step of `spill.wgsl`.
 struct SpillStep {
     /// Index in [`StarGpu::spill_steps`].
@@ -336,12 +204,6 @@ struct SpillStep {
     level: u32,
     group: wgpu::BindGroup,
     to: wgpu::TextureView,
-}
-
-/// What has been replaced, but may still be needed for the frame that is being drawn.
-pub enum Old {
-    Image(Image),
-    Buffer(wgpu::Buffer),
 }
 
 /// How the image of the night sky is shown. `Show` in `show.wgsl`.
@@ -390,13 +252,7 @@ pub struct StarGpu {
     queue: wgpu::Queue,
     ctx: egui::Context,
 
-    stars: wgpu::Buffer,
-    /// See [`super::decode::space_order`].
-    order: wgpu::Buffer,
-    /// Stars that fit now, and at most.
-    capacity: u32,
-    max_stars: u32,
-    free: FreeSpans,
+    stars: StarStore,
 
     palette: wgpu::Buffer,
     chunks: wgpu::Buffer,
@@ -471,7 +327,7 @@ pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'sta
     let offered = adapter.limits();
     let mut limits = wgpu::Limits::default();
     // The default of 128 MB is only enough for 8 million stars.
-    let bytes = (MAX_STARS as u64 * GPU_STAR as u64).max(super::haze::MOST_BYTES);
+    let bytes = (MAX_STARS as u64 * GPU_STAR as u64).max(MOST_BYTES);
     limits.max_storage_buffer_binding_size = offered.max_storage_buffer_binding_size.min(bytes as u32);
     limits.max_buffer_size = offered.max_buffer_size.min(bytes).max(limits.max_buffer_size);
     limits.max_texture_dimension_2d = offered.max_texture_dimension_2d.min(16_384);
@@ -518,9 +374,6 @@ impl StarGpu {
     /// code of `BP - RP`.
     pub fn new(state: &RenderState, ctx: egui::Context, max_stars: u32, palette: &[[u8; 4]; 256]) -> Self {
         let (device, queue) = (state.device.clone(), state.queue.clone());
-        let limits = device.limits();
-        let fits = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
-        let max_stars = max_stars.min(MAX_STARS).min((fits / GPU_STAR as u64) as u32);
         use wgpu::{BufferUsages as U, ShaderStages as S};
 
         let shared = &stars_shader();
@@ -749,18 +602,13 @@ impl StarGpu {
             view_formats: &[],
         });
 
-        let capacity = (1u32 << 20).min(max_stars);
         let palette = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("star colors"),
             contents: bytemuck::cast_slice(palette),
             usage: U::UNIFORM,
         });
         Self {
-            stars: make_buffer(&device, capacity as u64 * GPU_STAR as u64, U::STORAGE | U::COPY_DST | U::COPY_SRC),
-            order: make_buffer(&device, capacity as u64 * ORDER as u64, U::STORAGE | U::COPY_DST | U::COPY_SRC),
-            capacity,
-            max_stars,
-            free: FreeSpans(BTreeMap::from([(0, capacity)])),
+            stars: StarStore::new(&device, &queue, max_stars.min(MAX_STARS)),
             palette,
             chunks: make_buffer(&device, 1024 * CHUNK_BYTES, U::STORAGE),
             groups: make_buffer(&device, 256 * GROUP_BYTES, U::STORAGE),
@@ -865,54 +713,29 @@ impl StarGpu {
     }
 
     pub fn max_stars(&self) -> usize {
-        self.max_stars as usize
+        self.stars.max_stars()
     }
 
     /// Video memory for stars in bytes.
     pub fn star_bytes(&self) -> u64 {
-        self.capacity as u64 * (GPU_STAR + ORDER) as u64
+        self.stars.bytes()
     }
 
-    /// Put stars into video memory. Returns where they are, or `None` if there is no room. Beyond `enough` stars,
-    /// room is only added if `may_grow`. `order` is from [`super::decode::space_order`], or empty for stars that no
-    /// blob has.
+    /// See [`StarStore::upload`].
     pub fn upload(&mut self, data: &[u8], order: &[u8], enough: u32, may_grow: bool) -> Option<u32> {
-        let len = (data.len() / GPU_STAR) as u32;
-        if len == 0 {
-            return Some(0);
+        let before = self.old.len();
+        let start = self.stars.upload(data, order, enough, may_grow, &mut self.old);
+        if self.old.len() > before {
+            self.painter = None;
         }
-        let start = loop {
-            match self.free.take(len) {
-                Some(start) => break start,
-                None if self.capacity == self.max_stars => return None,
-                None if self.capacity >= enough && !may_grow => return None,
-                None => self.grow(len),
-            }
-        };
-        self.queue.write_buffer(&self.stars, start as u64 * GPU_STAR as u64, data);
-        self.queue.write_buffer(&self.order, start as u64 * ORDER as u64, order);
-        self.last = None;
-        Some(start)
-    }
-
-    fn grow(&mut self, by: u32) {
-        let capacity = self.capacity.saturating_mul(2).max(self.capacity + by).min(self.max_stars);
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        for (buffer, bytes) in [(&mut self.stars, GPU_STAR), (&mut self.order, ORDER)] {
-            let larger = make_buffer(&self.device, capacity as u64 * bytes as u64, buffer.usage());
-            encoder.copy_buffer_to_buffer(buffer, 0, &larger, 0, buffer.size());
-            self.old.push(Old::Buffer(std::mem::replace(buffer, larger)));
+        if start.is_some() {
+            self.last = None;
         }
-        self.queue.submit([encoder.finish()]);
-        self.free.give_back(self.capacity, capacity - self.capacity);
-        self.capacity = capacity;
-        self.painter = None;
+        start
     }
 
     pub fn release(&mut self, start: u32, stars: usize) {
-        if stars > 0 {
-            self.free.give_back(start, stars as u32);
-        }
+        self.stars.release(start, stars);
         self.last = None;
     }
 
@@ -970,7 +793,7 @@ impl StarGpu {
         self.queue.write_buffer(&scratch.frame, 0, bytemuck::bytes_of(frame));
         self.queue.write_buffer(&scratch.bricks, 0, bricks);
         let buffers = [
-            &scratch.frame, &self.palette, &self.stars, &scratch.bricks, &self.chunks, &self.groups,
+            &scratch.frame, &self.palette, &self.stars.stars, &scratch.bricks, &self.chunks, &self.groups,
             &self.refs, &scratch.result,
         ];
         let entries: Vec<wgpu::BindGroupEntry> = (0..)
@@ -1083,7 +906,7 @@ impl StarGpu {
         let haze = haze.zip(night).filter(|_| self.haze().is_some_and(HazeGpu::is_ready));
         let cell_px = haze.map_or(0.0, |(view, _)| HazeGpu::cell_px(&frame, view.quality));
         if let (Some((_, (image, _))), Some(gpu)) = (haze, &mut self.hazes[self.haze_in_use]) {
-            let (view, is_new) = gpu.prepare(image, cell_px);
+            let (view, is_new) = gpu.prepare(image.size, cell_px);
             if is_new || self.haze_view.is_none() {
                 (self.haze_view, self.painter) = (Some(view), None);
                 self.spill_order = Rc::default();
@@ -1169,13 +992,13 @@ impl StarGpu {
         let (mut times, mut wanted) = (None, None);
         if let (Some((view, (image, _))), Some(gpu), false) = (haze, &mut self.hazes[self.haze_in_use], is_same) {
             let timers = self.timers.as_ref();
-            let buffers = [&self.palette, &self.stars, &self.order];
+            let buffers = [&self.palette, &self.stars.stars, &self.stars.order];
             for _ in 1..self.haze_repeats {
                 let mut again = self.device.create_command_encoder(&Default::default());
-                gpu.draw(&mut again, &frame, image, view, buffers, |_| None);
+                gpu.draw(&mut again, &frame, image.size, view, buffers, |_| None);
                 self.queue.submit([again.finish()]);
             }
-            gpu.draw(&mut encoder, &frame, image, view, buffers, |step| timers.map(|t| t.of(step)));
+            gpu.draw(&mut encoder, &frame, image.size, view, buffers, |step| timers.map(|t| t.of(step)));
             times = timers.and_then(|t| t.finish(&mut encoder, gpu.state()));
             wanted = gpu.copy_wanted(&mut encoder);
         }
@@ -1361,7 +1184,7 @@ impl StarGpu {
             stars_group: group(&self.stars_layout, &[
                 (0, self.drawing.frame.as_entire_binding()),
                 (1, self.palette.as_entire_binding()),
-                (2, self.stars.as_entire_binding()),
+                (2, self.stars.stars.as_entire_binding()),
                 (3, self.drawing.bricks.as_entire_binding()),
                 (4, self.chunks.as_entire_binding()),
                 (6, self.refs.as_entire_binding()),

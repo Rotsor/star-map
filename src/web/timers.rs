@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-/// Steps that are measured. The first three are those of [`super::haze`].
+/// Steps that are measured. The first three are those of [`crate::haze::gpu`].
 pub const STEPS: [&str; 5] = ["haze_choose", "haze_blobs", "haze_add", "stars_choose", "stars_draw"];
 const QUERIES: u32 = 2 * STEPS.len() as u32;
 /// The times, then the counts of the haze.

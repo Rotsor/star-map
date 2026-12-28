@@ -98,7 +98,7 @@ Measured with `--measure-dr4` on the real files (`seen`) at 1440 × 900, `+ Spec
 | `stars-<checksum>/index.bin` | 13.1 MB | 3,197 pages with 907,976 chunks |
 | `stars-<checksum>/root.bin` | 310 KB | the list of pages, and the brightest stars |
 | `manifest.json` | 2 KB | format, sizes, which pages are in which file, and a checksum that names this version |
-| `haze.json`, `haze-<id>/` | 2.5 GB | the light of all stars as soft blobs, see [haze.md](haze.md). Only the web page reads them, and works without them |
+| `haze.json`, `haze-<id>/` | 2.5 GB | the light of all stars as soft blobs, see [haze.md](haze.md). Both versions of the app read them, and work without them |
 
 A server only has to support HTTP ranges. It needs all these files in one folder, and nothing has to be prepared for it (`--index-dr4` is for packed files only).
 

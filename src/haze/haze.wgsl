@@ -2,7 +2,7 @@
 // blobs. `src/haze_tree.rs` has the format, and `docs/dr4/haze.md` explains it.
 //
 // `prepare` and `descend` take turns, once per level of the trees. They find the blobs for this view, and
-// which pieces of the trees it needs. `src/web/pieces.rs` says what a piece is. `blob` draws the blobs into
+// which pieces of the trees it needs. `src/haze/pieces.rs` says what a piece is. `blob` draws the blobs into
 // several images of decreasing size, which lie next to each other in one texture. Each blob goes where it is
 // one or two pixels wide. `add_levels` adds the images up.
 //

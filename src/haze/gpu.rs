@@ -5,12 +5,11 @@
 //! there, it draws the larger blobs above them. The files have pages with many pieces, but only the needed
 //! ones get to the graphics card, see [`super::pieces`].
 //!
-//! Views without dust have their own chunk files with their own haze, see [`super::gpu::StarGpu::use_haze`].
+//! Views without dust have their own chunk files with their own haze, so there are up to two of [`HazeGpu`].
 
-use super::decode::next_coarser;
-use super::gpu::{stars_shader, Frame, GpuBrick, Image, NightImage, Old, CHUNK};
-use super::decode::HazePage;
 use super::pieces::{Changes, Missed, Pieces, Request};
+use super::stars::{stars_shader, Frame, GpuBrick, Image, Old, CHUNK};
+use crate::web::decode::{next_coarser, HazePage};
 use crate::haze_tree::{FORMAT, MAX_PAGES, NODE, PAGE_BYTES, PAGE_PAIRS, PIECE_BYTES};
 use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
@@ -87,6 +86,8 @@ impl HazeHeader {
 
     pub fn is_known(&self) -> bool {
         self.format == FORMAT
+            // It is part of file names.
+            && self.id.bytes().all(|b| b.is_ascii_alphanumeric())
             && self.layers.is_sorted()
             && self.below_chunks < self.layers.len()
             && self.num_pages() <= MAX_PAGES
@@ -97,6 +98,12 @@ impl HazeHeader {
 
     fn file(&self, name: std::fmt::Arguments) -> String {
         format!("haze-{}/{name}", self.id)
+    }
+
+    /// Other pages have another one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     /// The file with the sizes of all pages, and its bytes.
@@ -155,6 +162,7 @@ struct HazeFrame {
 }
 
 /// What the haze needs to know about a view besides [`Frame`].
+#[derive(PartialEq)]
 pub struct HazeView {
     pub eye: [f32; 3],
     pub quality: f32,
@@ -220,9 +228,37 @@ struct Wanted {
     is_unknown: bool,
 }
 
+/// Compressed pages. In the browser, they stay outside of the program's own memory, because web workers need them.
+#[cfg(target_arch = "wasm32")]
+pub type Packed = js_sys::Uint8Array;
+#[cfg(not(target_arch = "wasm32"))]
+pub type Packed = Vec<u8>;
+
+fn part_of(data: &Packed, range: Range<usize>) -> Packed {
+    #[cfg(target_arch = "wasm32")]
+    return data.slice(range.start as u32, range.end as u32);
+    #[cfg(not(target_arch = "wasm32"))]
+    data[range].to_vec()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn join(parts: &[&Packed]) -> Packed {
+    let (all, mut at) = (Packed::new_with_length(parts.iter().map(|p| p.length()).sum()), 0);
+    for part in parts {
+        all.set(part, at);
+        at += part.length();
+    }
+    all
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn join(parts: &[&Packed]) -> Packed {
+    parts.iter().flat_map(|p| p.iter().copied()).collect()
+}
+
 /// A compressed page.
 struct Held {
-    data: js_sys::Uint8Array,
+    data: Packed,
     /// The last frame that needed something of it.
     last_used: u64,
 }
@@ -230,7 +266,7 @@ struct Held {
 /// Pages with the pieces to load of them, and the compressed pages one after the other if they are here.
 pub struct NextPieces {
     pub pages: Vec<(u32, Vec<Request>)>,
-    pub held: Option<js_sys::Uint8Array>,
+    pub held: Option<Packed>,
 }
 
 /// The images, for one size of the view.
@@ -313,7 +349,7 @@ pub struct HazeGpu {
 }
 
 fn texture(device: &wgpu::Device, [width, height]: [u32; 2]) -> wgpu::Texture {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    device.create_texture(&wgpu::TextureDescriptor {
         label: Some("haze"),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
@@ -324,8 +360,7 @@ fn texture(device: &wgpu::Device, [width, height]: [u32; 2]) -> wgpu::Texture {
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
-    });
-    texture
+    })
 }
 
 impl HazeGpu {
@@ -698,6 +733,14 @@ impl HazeGpu {
         (self.header.file(format_args!("{file:04}")), from - start..to - start)
     }
 
+    /// How large the file with this page is.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn file_bytes(&self, page: u32) -> u64 {
+        let next = self.header.files.partition_point(|&first| first <= page);
+        let end = self.header.files.get(next).map_or(self.header.num_pages(), |&p| p as usize);
+        self.offsets[end] - self.offsets[self.header.files[next - 1] as usize]
+    }
+
     /// Pieces in video memory.
     pub fn loaded_pieces(&self) -> usize {
         self.pieces.num_loaded()
@@ -784,14 +827,10 @@ impl HazeGpu {
             return (!pages.is_empty()).then_some(NextPieces { pages, held: None });
         }
         let frame = self.pieces.frame();
-        let bytes = pages.iter().map(|(page, _)| self.held[page].data.length()).sum();
-        let (all, mut at) = (js_sys::Uint8Array::new_with_length(bytes), 0);
         for (page, _) in &pages {
-            let held = self.held.get_mut(page).unwrap();
-            held.last_used = frame;
-            all.set(&held.data, at);
-            at += held.data.length();
+            self.held.get_mut(page).unwrap().last_used = frame;
         }
+        let all = join(&pages.iter().map(|(page, _)| &self.held[page].data).collect::<Vec<_>>());
         Some(NextPieces { pages, held: Some(all) })
     }
 
@@ -816,12 +855,12 @@ impl HazeGpu {
     }
 
     /// Keep these compressed pages, which are one after the other.
-    pub fn hold(&mut self, pages: &[(u32, Vec<Request>)], data: &js_sys::Uint8Array) {
+    pub fn hold(&mut self, pages: &[(u32, Vec<Request>)], data: &Packed) {
         let (last_used, mut at) = (self.pieces.frame(), 0);
         for &(page, _) in pages {
-            let end = at + (self.offsets[page as usize + 1] - self.offsets[page as usize]) as u32;
+            let end = at + (self.offsets[page as usize + 1] - self.offsets[page as usize]) as usize;
             if !self.pieces.is_above(page) {
-                self.held.insert(page, Held { data: data.slice(at, end), last_used });
+                self.held.insert(page, Held { data: part_of(data, at..end), last_used });
             }
             at = end;
         }
@@ -1007,9 +1046,9 @@ impl HazeGpu {
     }
 
     /// Make the images for this size. Returns the one with the haze, and whether it is a new one.
-    pub fn prepare(&mut self, image: NightImage, cell_px: f32) -> (wgpu::TextureView, bool) {
-        let is_new = self.images.as_ref().is_none_or(|i| i.size != image.size || i.cell_px != cell_px);
-        (self.images(image.size, cell_px).sum.view.clone(), is_new)
+    pub fn prepare(&mut self, size: [u32; 2], cell_px: f32) -> (wgpu::TextureView, bool) {
+        let is_new = self.images.as_ref().is_none_or(|i| i.size != size || i.cell_px != cell_px);
+        (self.images(size, cell_px).sum.view.clone(), is_new)
     }
 
     /// Fill the buffers for `rest.wgsl`. Returns what to choose stars with, what to draw them with, and the
@@ -1067,7 +1106,7 @@ impl HazeGpu {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         frame: &Frame,
-        image: NightImage,
+        size: [u32; 2],
         view: &HazeView,
         [palette, stars, order]: [&wgpu::Buffer; 3],
         times: impl Fn(u32) -> Option<(&'a wgpu::QuerySet, u32, u32)>,
@@ -1076,7 +1115,7 @@ impl HazeGpu {
         let cell_px = Self::cell_px(frame, view.quality);
         let first_chunk = self.header.above();
         let tolerance = detail(view.quality).tolerance * self.coarser;
-        let images = self.images(image.size, cell_px);
+        let images = self.images(size, cell_px);
         let mut levels = [[0.0; 4]; 8];
         levels[..images.levels.len()].copy_from_slice(&images.levels);
         let [width, height] = frame.target_px;

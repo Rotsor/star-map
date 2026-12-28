@@ -1,7 +1,8 @@
-//! OpenGL side of Realistic Night-Sky mode: does what [`crate::night_sky::render`] does on the CPU.
+//! OpenGL side of Realistic Night-Sky mode: does what [`crate::night_sky::render_with`] does on the CPU.
 //!
 //! 1. [`crate::star_vram`] adds one point per star to a float image, using [`NightGpu::start_dots`].
 //! 2. [`NightGpu::add_glows`] adds the halos and spikes of the few stars that are bright enough.
+//!    [`NightGpu::set_haze`] has the light of all other stars, which the steps below add.
 //! 3. [`NightGpu::spill_over`] spreads light that is too bright for its pixel, if the user wants that.
 //! 4. [`NightGpu::show`] compresses the sum to screen colors.
 //!
@@ -13,6 +14,7 @@
 //! `--verify-gpu-stars` compares the results.
 
 use crate::eye_pattern::{self, EyePattern};
+use crate::haze::desktop::HazeImage;
 use crate::night_sky::{
     spill_weights, GlowQuad, Optics, Tone, CONTRAST_PIVOT, DOT_PEAK, FADE_POWER, FULL_COLOR_LUM, MAX_HALO_POINTS,
     MAX_SPIKE_POINTS, MAX_SPILL, MIN_ROOM, SKY, SPIKE_HALF_WIDTH_PX, SPIKE_SIGMA_PX, SPILL_FINEST,
@@ -260,12 +262,39 @@ uniform float u_gray_dark;
 uniform vec3 u_color_red;
 uniform vec3 u_color_blue;
 
+uniform highp sampler2D u_haze;
+// Size of a cell of the haze in pixels, or 0 if there is none.
+uniform float u_haze_cell_px;
+uniform float u_haze_exposure;
+
 const vec3 LUMINANCE = vec3(0.2126, 0.7152, 0.0722);
-// All light at a pixel.
+// The haze at a place in the image, smoothly enlarged by a cubic B-spline. It has a margin of two cells. The same as in
+// tone.wgsl.
+vec3 haze_at(vec2 px) {
+    if (u_haze_cell_px == 0.0) return vec3(0.0);
+    vec2 size = vec2(textureSize(u_haze, 0));
+    vec2 p = clamp(px / u_haze_cell_px + 2.0, vec2(1.0), size - 1.0) - 0.5;
+    vec2 i = floor(p);
+    vec2 f = p - i;
+    vec2 f2 = f * f;
+    vec2 w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
+    vec2 w1 = (3.0 * f2 * f - 6.0 * f2 + 4.0) / 6.0;
+    vec2 w3 = f2 * f / 6.0;
+    vec2 g0 = w0 + w1;
+    vec2 g1 = 1.0 - g0;
+    vec2 a = (i - 0.5 + w1 / g0) / size;
+    vec2 b = (i + 1.5 + w3 / g1) / size;
+    vec3 above = textureLod(u_haze, a, 0.0).rgb * g0.x + textureLod(u_haze, vec2(b.x, a.y), 0.0).rgb * g1.x;
+    vec3 below = textureLod(u_haze, vec2(a.x, b.y), 0.0).rgb * g0.x + textureLod(u_haze, b, 0.0).rgb * g1.x;
+    return (above * g0.y + below * g1.y) * u_haze_exposure;
+}
+// All light at a pixel, with the haze. Nothing else reads either of them, so no step can treat the haze in another way
+// than the stars.
 vec4 light_of(ivec2 at) {
     ivec2 last = textureSize(u_light, 0) - 1;
     // Half floats can overflow to infinity.
-    return min(texelFetch(u_light, clamp(at, ivec2(0), last), 0), vec4(1e6));
+    vec4 light = min(texelFetch(u_light, clamp(at, ivec2(0), last), 0), vec4(1e6));
+    return light + vec4(haze_at(vec2(at) + 0.5), 0.0);
 }
 // Tone::expose()
 vec3 expose(vec4 sum) {
@@ -626,6 +655,21 @@ pub struct NightGpu {
     spill: Vec<[LightImage; 3]>,
     /// All that egui draws after the sky, while light spills over it. As large as the screen.
     interface: Option<LightImage>,
+    haze: Option<HazeTexture>,
+}
+
+/// The last [`HazeImage`].
+struct HazeTexture {
+    texture: glow::Texture,
+    /// `None` if there is no haze in this frame.
+    shown: Option<ShownHaze>,
+}
+
+#[derive(Clone, Copy)]
+struct ShownHaze {
+    number: u64,
+    cell_px: f32,
+    exposure: f32,
 }
 
 /// The screen that an image is shown on.
@@ -739,6 +783,7 @@ impl NightGpu {
                 spill_program,
                 spill: Vec::new(),
                 interface: None,
+                haze: None,
             })
         }
     }
@@ -762,6 +807,10 @@ impl NightGpu {
     /// Free the images, which take far more video memory than everything else here.
     pub fn release_image(&mut self, gl: &glow::Context) {
         self.release_spill(gl);
+        if let Some(haze) = self.haze.take() {
+            // SAFETY: the texture was created on this context.
+            unsafe { gl.delete_texture(haze.texture) };
+        }
         for image in [self.light.take(), self.interface.take()].into_iter().flatten() {
             // SAFETY: the image was created on this context.
             unsafe { image.release(gl) };
@@ -907,6 +956,40 @@ impl NightGpu {
         Ok(())
     }
 
+    /// Show this haze behind the stars from now on. It may have to wait for the graphics card.
+    pub fn set_haze(&mut self, gl: &glow::Context, haze: Option<&HazeImage>) -> Result<()> {
+        let shown = self.haze.as_ref().and_then(|haze| haze.shown).map(|shown| shown.number);
+        if shown == haze.map(|haze| haze.number) {
+            return Ok(());
+        }
+        let Some((haze, data)) = haze.and_then(|haze| Some((haze, haze.data()?))) else {
+            if let Some(texture) = &mut self.haze {
+                texture.shown = None;
+            }
+            return Ok(());
+        };
+        // SAFETY: plain OpenGL calls on the current context. The data has four half floats for each cell.
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            let texture = match &self.haze {
+                Some(haze) => haze.texture,
+                None => nearest_texture(gl)?,
+            };
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            for key in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, key, glow::LINEAR as i32);
+            }
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            let ([width, height], pixels) = (haze.size.map(|v| v as i32), glow::PixelUnpackData::Slice(Some(data)));
+            let (format, rgba, half) = (LIGHT_FORMAT as i32, glow::RGBA, glow::HALF_FLOAT);
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, format, width, height, 0, rgba, half, pixels);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            let shown = ShownHaze { number: haze.number, cell_px: haze.cell_px, exposure: haze.exposure };
+            self.haze = Some(HazeTexture { texture, shown: Some(shown) });
+        }
+        check_errors(gl, "uploading the haze")
+    }
+
     /// Direct all that egui draws from now on to an image, until the caller binds another framebuffer. It
     /// starts with what is on the screen already. The clip rectangle of the caller is where the sky will be.
     pub fn start_interface(
@@ -944,7 +1027,7 @@ impl NightGpu {
     }
 
     /// Set the uniforms of [`TONE_GLSL`] for the current program, and bind the light to texture unit 0 and
-    /// labels and menus to unit 5.
+    /// labels and menus to unit 5, and the haze to unit 6.
     unsafe fn set_tone(
         &self,
         gl: &glow::Context,
@@ -958,6 +1041,12 @@ impl NightGpu {
         // SAFETY: the caller made `program` current on this context.
         unsafe {
             let place = |name: &str| gl.get_uniform_location(program, name);
+            let haze = self.haze.as_ref().and_then(|haze| Some((haze.texture, haze.shown?)));
+            gl.active_texture(glow::TEXTURE6);
+            gl.bind_texture(glow::TEXTURE_2D, haze.map(|(texture, _)| texture));
+            gl.uniform_1_i32(place("u_haze").as_ref(), 6);
+            uniform(gl, program, "u_haze_cell_px", haze.map_or(0.0, |(_, shown)| shown.cell_px));
+            uniform(gl, program, "u_haze_exposure", haze.map_or(0.0, |(_, shown)| shown.exposure));
             gl.active_texture(glow::TEXTURE5);
             gl.bind_texture(glow::TEXTURE_2D, interface.map(|image| image.texture));
             gl.uniform_1_i32(place("u_interface").as_ref(), 5);
@@ -1075,7 +1164,7 @@ impl NightGpu {
                 let (more, of) = (coarser.map(|images| &images[1]), coarser.map(|images| &images[2]));
                 draw(3, [Some(light), Some(room), more, of], sum);
             }
-            (1..6).for_each(|unit| bind(unit, None));
+            (1..7).for_each(|unit| bind(unit, None));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_vertex_array(None);
         }
@@ -1103,7 +1192,7 @@ impl NightGpu {
             gl.bind_vertex_array(Some(self.empty_vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_vertex_array(None);
-            for unit in [glow::TEXTURE5, glow::TEXTURE1, glow::TEXTURE0] {
+            for unit in [glow::TEXTURE6, glow::TEXTURE5, glow::TEXTURE1, glow::TEXTURE0] {
                 gl.active_texture(unit);
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }

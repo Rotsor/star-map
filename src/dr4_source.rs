@@ -62,6 +62,12 @@ impl Dr4Source {
         }
     }
 
+    /// Where a web server can have the usual files: that of the map, or else the default one.
+    pub fn server_urls(&self) -> Vec<String> {
+        let server = if let Self::Server(_) = self { self.clone() } else { Self::default() };
+        server.places(0).iter().map(Self::to_string).collect()
+    }
+
     /// The folder to read all stars from, for views with or without dust. Each set of files has all of them, so
     /// the other one works too. `None` for sources that are no folder.
     pub fn folder_for(&self, without_dust: bool) -> Option<PathBuf> {
@@ -257,6 +263,8 @@ impl std::fmt::Debug for OpenDr4 {
 
 pub struct OpenDr4 {
     pub index: Dr4Map,
+    /// The folder or address with these files, below that of the user's choice.
+    pub place: Dr4Source,
     pub reader: Dr4Reader,
 }
 
@@ -324,17 +332,17 @@ impl OpenDr4 {
         match source {
             Dr4Source::Server(url) => {
                 let (files, index, downloads) = open_server(url, cache_dir, online, repaint)?;
-                Ok(Self { index, reader: Dr4Reader::Server(files, downloads) })
+                Ok(Self { index, place: source.clone(), reader: Dr4Reader::Server(files, downloads) })
             }
             Dr4Source::Folder(dir) => {
                 let (files, index) = open_folder(dir, cache_dir, progress)?;
-                Ok(Self { index, reader: Dr4Reader::Packed(files) })
+                Ok(Self { index, place: source.clone(), reader: Dr4Reader::Packed(files) })
             }
             Dr4Source::Sqlite(path) => {
                 let index = Dr4Index::open_sqlite(path, &cache_dir.join("dr4_index.bin"), progress)?;
                 let Dr4Version::Sqlite { last_batch, .. } = index.version else { unreachable!() };
                 let reader = Dr4Reader::Sqlite { path: path.clone(), last_batch };
-                Ok(Self { index: Dr4Map::Octree(index), reader })
+                Ok(Self { index: Dr4Map::Octree(index), place: source.clone(), reader })
             }
         }
     }

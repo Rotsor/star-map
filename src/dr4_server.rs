@@ -34,6 +34,9 @@ const MAX_BLOCKS: usize = 16;
 const MAX_CHUNKS: usize = 4 * MAX_BLOCKS;
 /// Downloaded blocks to keep on disk, for all versions together. The ones not used for longest go first.
 const MAX_CACHE_BYTES: u64 = 10_000_000_000;
+/// Where the downloads of all versions are, in the folder for files of the 3D map. Each has a folder there, named
+/// after its checksum.
+pub const CACHE_DIR: &str = "dr4_server";
 /// Wait this long after a failure, and twice as long after each further one.
 const RETRY_AFTER: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 1_000 });
 const MAX_RETRY_AFTER: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 60_000 });
@@ -52,7 +55,7 @@ impl std::fmt::Display for NotThere {
 
 impl std::error::Error for NotThere {}
 
-struct Server {
+pub struct Server {
     /// Without a slash at the end.
     url: String,
     client: Client,
@@ -61,7 +64,7 @@ struct Server {
 }
 
 impl Server {
-    fn new(url: &str, allowed: Arc<AtomicBool>) -> Result<Self> {
+    pub fn new(url: &str, allowed: Arc<AtomicBool>) -> Result<Self> {
         let client = Client::builder()
             .no_gzip()
             .connect_timeout(Duration::from_secs(10))
@@ -90,7 +93,7 @@ impl Server {
     }
 
     /// A whole file of at most `limit` bytes.
-    fn get(&self, file: &str, limit: u64) -> Result<Vec<u8>> {
+    pub fn get(&self, file: &str, limit: u64) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         self.send(file, None)?.take(limit + 1).read_to_end(&mut out)?;
         ensure!(out.len() as u64 <= limit, "{file}: larger than expected");
@@ -98,7 +101,16 @@ impl Server {
     }
 
     /// Part of a file that has `size` bytes in total.
-    fn get_range(&self, file: &str, range: Range<u64>, size: u64) -> Result<Vec<u8>> {
+    pub fn get_range(&self, file: &str, range: Range<u64>, size: u64) -> Result<Vec<u8>> {
+        let bytes = range.end - range.start;
+        let mut out = Vec::with_capacity(bytes as usize);
+        self.open_range(file, range, size)?.read_to_end(&mut out)?;
+        ensure!(out.len() as u64 == bytes, "{file}: the answer is cut off");
+        Ok(out)
+    }
+
+    /// The same to read it as it arrives. It can end too early.
+    pub fn open_range(&self, file: &str, range: Range<u64>, size: u64) -> Result<impl Read> {
         let mut response = self.send(file, Some(&range))?;
         if response.status() == StatusCode::PARTIAL_CONTENT {
             let wanted = format!("bytes {}-{}/{size}", range.start, range.end - 1);
@@ -115,16 +127,12 @@ impl Server {
             let skipped = std::io::copy(&mut response.by_ref().take(range.start), &mut std::io::sink())?;
             ensure!(skipped == range.start, "{file}: the answer is cut off");
         }
-        let bytes = range.end - range.start;
-        let mut out = Vec::with_capacity(bytes as usize);
-        response.take(bytes).read_to_end(&mut out)?;
-        ensure!(out.len() as u64 == bytes, "{file}: the answer is cut off");
-        Ok(out)
+        Ok(response.take(range.end - range.start))
     }
 }
 
 /// Write a file so that it is never seen half written, also by another running app.
-fn save(path: &Path, data: &[u8]) -> Result<()> {
+pub fn save(path: &Path, data: &[u8]) -> Result<()> {
     let part = path.with_extension(format!("{}.part", std::process::id()));
     let saved = std::fs::write(&part, data).and_then(|()| std::fs::rename(&part, path));
     if saved.is_err() {
@@ -548,9 +556,9 @@ impl Downloads {
     }
 }
 
-const MAX_MANIFEST_BYTES: u64 = 100_000;
+pub const MAX_MANIFEST_BYTES: u64 = 100_000;
 const MAX_OCTREE_BYTES: u64 = 200_000_000;
-const MAX_ROOT_BYTES: u64 = 20_000_000;
+pub const MAX_ROOT_BYTES: u64 = 20_000_000;
 
 /// The list of blocks, and the index that `--index-dr4` made.
 fn open_octree(
@@ -625,7 +633,7 @@ fn open_with_limit(
     limit: u64,
 ) -> Result<(Packed, Dr4Map, Downloads)> {
     let server = Server::new(url, allowed)?;
-    let root = cache_dir.join("dr4_server");
+    let root = cache_dir.join(CACHE_DIR);
     std::fs::create_dir_all(&root)?;
     // The last manifest that this server sent.
     let hash = server.url.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));

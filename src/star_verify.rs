@@ -8,7 +8,7 @@ use crate::gaia_boxes::BoxKey;
 use crate::gaia_box_jobs::plan_box_jobs;
 use crate::gaia3d::{
     render_gaia_3d_viewport, CacheBackend3D, ErrorBarMode, Gaia3DSettings, Gaia3DState,
-    MissingDataVizMode, Star3D, NIGHT_MAG_LIMITS,
+    MissingDataVizMode, Star3D, NIGHT_MAG_LIMITS, NO_DOTS,
 };
 use crate::night_sky::{StarGlow, Tone, GLOW_STARTS, MAX_GLOW_STRENGTH};
 use crate::wcs::Vec3;
@@ -160,6 +160,26 @@ fn cases() -> Vec<Case> {
             night(s, 6.0, None, Hubble);
             (s.use_dist_cutoff, s.min_dist_pc, s.max_dist_pc) = (true, 200.0, 400.0);
         }),
+        // Only with chunk files of DR4. Others have no haze.
+        case("haze", sun, 0.02, |s| {
+            night(s, 6.0, Some(8.0), Eye);
+            s.night_haze_quality = 2.0;
+        }),
+        case("haze without dots", sun, 0.02, |s| {
+            night(s, 5.0, Some(NO_DOTS), Eye);
+            s.night_haze_quality = 5.0;
+        }),
+        case("haze at 75%, spill", sun, 0.02, |s| {
+            night(s, 8.0, Some(7.0), Round);
+            (s.night_haze_quality, s.night_resolution) = (1.0, 0.75);
+            s.night_tone = Tone { spill: 0.8, spill_growth: 0.9, ..Tone::SOFT };
+        }),
+        case("haze, light on menus", sun, 0.02, |s| {
+            night(s, 7.0, None, Eye);
+            (s.night_haze_quality, s.night_lights_menus) = (3.0, true);
+            s.night_tone = Tone { spill: 1.0, spill_growth: 0.8, ..Tone::VIVID };
+            without_labels(s);
+        }),
         case("strong jitter", sun, 240.0, |s| {
             (s.transverse_jitter_experiment, s.transverse_jitter_scale) = (true, 3.0);
         }),
@@ -176,6 +196,8 @@ fn aim(state: &mut Gaia3DState, case: &Case, ids_dir: Option<&Path>) {
     (state.settings.night_star_colors, state.settings.night_tone) = (false, Tone::SOFT);
     // The CPU cannot do this.
     state.settings.night_lights_menus = false;
+    // Most are about the stars themselves.
+    state.settings.night_haze_quality = 0.0;
     (case.adjust)(&mut state.settings);
     (state.camera.yaw, state.camera.pitch) = (-0.78, 0.42);
     let position = |s: &Star3D| Vec3::new(s.x as f64, s.y as f64, s.z as f64);
@@ -277,7 +299,7 @@ impl Verify {
         let ok = gpu.size == cpu.size
             && bad as f64 / pixels <= MAX_BAD_PIXELS
             && gpu_count == cpu_count
-            && cpu_count > 0;
+            && (cpu_count > 0 || self.state.settings.has_no_dots());
         println!(
             "{:<24} {:>8} stars (CPU {:>8}) | mean diff {:.3} | {:>5} px off by >{} | worst {:>3} | {}",
             label,
@@ -351,6 +373,10 @@ impl eframe::App for Verify {
 
         self.frames_in_phase += 1;
         let uploading = state.star_vram.as_ref().is_some_and(|v| v.uploads_pending());
+        let has_haze = state.settings.realistic_photometry
+            && state.settings.night_haze_quality > 0.0
+            && state.no_haze_because().is_none();
+        let uploading = uploading || has_haze && !state.is_haze_settled();
         let settled = state.loading_keys.is_empty() && state.disk_loads_pending == 0 && !uploading;
         if self.phase == Phase::Load && settled && self.frames_in_phase > 10 {
             self.enter(Phase::Gpu);
@@ -446,6 +472,7 @@ pub fn run(data_root: &Path, backend: CacheBackend3D) -> Result<()> {
             state.set_cache_backend(backend);
             state.wait_for_dr4();
             state.enable_gpu_stars(cc);
+            state.enable_haze(&cc.egui_ctx);
             Ok(Box::new(Verify {
                 state,
                 cases: cases(),

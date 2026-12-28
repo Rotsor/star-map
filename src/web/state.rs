@@ -2,8 +2,6 @@
 
 use super::decode::{BrickHeader, ChunksJob, HazeJob, Identity, IdentifyJob, GPU_STAR, ORDER};
 use super::gpu::{StarGpu, MODE_COUNT};
-use super::haze::{BOTH_FIT, HazeGpu, HazeHeader, NextPieces};
-use super::pieces::Request;
 use super::hipparcos::HipparcosStar;
 use super::loader::{Failure, FileError, Loader, Output, Part};
 use super::view::{passes_cutoffs, Frames, PickedStar};
@@ -16,6 +14,8 @@ use crate::gaia3d::{
     all_3d_landmarks, view_penalty, CacheBackend3D, Camera3D, Camera3DAnimation, ErrorBarMode,
     Gaia3DFrameStats, Gaia3DSettings, Landmark3D, Star3D, View3D, NEARBY_EXTRA_MAG, SPRITE_PAD,
 };
+use crate::haze::gpu::{HazeGpu, HazeHeader, NextPieces, BOTH_FIT};
+use crate::haze::pieces::Request;
 use crate::wcs::Vec3;
 use anyhow::{ensure, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,7 +38,7 @@ const UPLOAD_BYTES: usize = 6 << 20;
 /// Stars to keep, whether or not the view needs them. Room for more is only made for those that it needs,
 /// because moving hundreds of megabytes to a larger buffer stops everything for a moment.
 const KEPT_STARS: u32 = 1 << 23;
-/// What the haze needs first, see [`super::haze`]. The map works without it.
+/// What the haze needs first, see [`crate::haze`]. The map works without it.
 /// The second one is for views without dust.
 const HAZE_FILES: [&str; 2] = ["dust/haze.json", "nodust/haze.json"];
 /// Pages of the haze to load pieces of with one job, about 6 KB each, and jobs at the same time, with and without

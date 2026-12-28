@@ -50,7 +50,8 @@ fn largest(c: vec3f) -> f32 {
     return max(max(c.r, c.g), c.b);
 }
 
-// The haze at a place in the image, smoothly enlarged by a cubic B-spline. It has a margin of two pixels.
+// The haze at a place in the image, smoothly enlarged by a cubic B-spline. It has a margin of two pixels. The same as
+// in `src/night_gpu.rs` and `src/haze/desktop.rs`.
 fn haze_at(px: vec2f) -> vec3f {
     if (show.haze_cell_px == 0.0) { return vec3f(0.0); }
     let size = vec2f(textureDimensions(haze));
@@ -96,7 +97,7 @@ fn expose(light: vec4f) -> vec3f {
     return show.sky + max(lum + vec3f(red, green, blue) * seen, vec3f(0.0)) * gain;
 }
 
-// All light at a pixel, with the haze, which only the web version has. Nothing else reads either of them, so no
+// All light at a pixel, with the haze. Nothing else reads either of them, so no
 // step can treat the haze in another way than the stars.
 fn light_of(at: vec2i) -> vec4f {
     let last = vec2i(textureDimensions(light)) - 1;

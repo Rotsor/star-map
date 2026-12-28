@@ -2,10 +2,7 @@
 //! the same in the desktop app.
 
 use super::decode::{pack, BrickHeader, Identity, PlacedStar};
-use super::gpu::{
-    Frame, Found, GpuBrick, Layer, NightImage, FADES_LATE, HAS_ERRORS, MODE_COUNT, MODE_NIGHT, MODE_SPRITES,
-};
-use super::haze::HazeView;
+use super::gpu::{Found, Layer, NightImage, MODE_COUNT, MODE_NIGHT, MODE_SPRITES};
 use super::hipparcos::HipparcosStar;
 use super::state::{star_key, Brick, Gaia3DState, StarKey};
 use crate::dr4_store::{abs_mag, bp_rp, distance_range, kind_of, Aabb, Dr4Cube, NEARBY_PC};
@@ -13,6 +10,8 @@ use crate::gaia3d::{
     bp_rp_to_rgb, ErrorBarMode, Gaia3DFrameStats, Gaia3DSettings, Star3D, View3D, DISTANCE_FROM_SPECTRUM,
     DISTANCE_GUESSED, LAYER_CURATED, LAYER_DR4, LAYER_DR4_NEARBY, NEARBY_EXTRA_MAG, SPRITE_PAD,
 };
+use crate::haze::gpu::HazeView;
+use crate::haze::stars::{Frame, GpuBrick};
 use crate::night_sky::{pixels_around, Optics, FLUX_ONE_MAG, MAX_HALO_POINTS, MAX_SPIKE_POINTS};
 use crate::wcs::Vec3;
 use bytemuck::Zeroable;
@@ -92,14 +91,6 @@ pub fn passes_cutoffs(settings: &Gaia3DSettings, pivot: Vec3, aabb: Aabb) -> boo
             || distance_range(aabb, pivot).0 <= settings.focus_radius_pc as f64)
 }
 
-/// Colors for all codes of `BP - RP`.
-pub fn palette() -> [[u8; 4]; 256] {
-    std::array::from_fn(|code| {
-        let [r, g, b] = bp_rp_to_rgb(bp_rp(code as u8));
-        [r, g, b, 255]
-    })
-}
-
 /// The records for the graphics card are added to `out`.
 pub fn hipparcos_brick(stars: &[HipparcosStar], out: &mut Vec<u8>) -> BrickHeader {
     const STEPS: f64 = ((1u32 << 24) - 1) as f64;
@@ -163,25 +154,8 @@ impl Gaia3DState {
             if num_stars == 0 {
                 continue;
             }
-            let [x, y, z] = h.corner;
-            let mut flags = 0;
-            if brick.is_hipparcos {
-                flags |= FADES_LATE;
-            }
-            if h.has_errors {
-                flags |= HAS_ERRORS;
-            }
             chosen.0.push(id);
-            chosen.1.push(GpuBrick {
-                from_eye: [x - eye.x, y - eye.y, z - eye.z].map(|v| v as f32),
-                step: h.step as f32,
-                from_sun: [x, y, z].map(|v| v as f32),
-                err_step: h.err_step,
-                first_star: brick.start,
-                num_stars: num_stars as u32,
-                first_chunk: 0,
-                flags,
-            });
+            chosen.1.push(GpuBrick::new(h, eye, brick.start, num_stars, brick.is_hipparcos));
         }
         chosen
     }

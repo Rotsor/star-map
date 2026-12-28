@@ -1,6 +1,6 @@
 # Perfect frames
 
-They show whether the web version draws the right light. A perfect frame has the light of **every single star** of the chunk files in a view, 1.86 billion in all, each at its own place. The page only has dots and [haze](haze.md). Both together have to be the same light.
+They show whether the web version and the desktop app draw the right light. A perfect frame has the light of **every single star** of the chunk files in a view, 1.86 billion in all, each at its own place. The app only has dots and [haze](haze.md). Together, they have to be the same light.
 
 This was made after a wrong blue blob as large as half of the screen got through all earlier tests. Those compared the haze with an older version of itself, without color, in a few places, and as one average for each view.
 
@@ -24,6 +24,19 @@ node tools/compare-frames.mjs target/web D:/dr4-cache/r2/gaia-dr4 D:/dr4-cache/p
 - `--out <folder>` writes pictures: the haze of the page, the perfect one, and four times the difference.
 
 To add a view, copy its link into [perfect-frames.json](../../prototypes/dr4-store/perfect-frames.json) and compute the frames again. A name that ends in `-nodust` belongs to a view without dust. Views that were wrong once should stay in the list.
+
+### The desktop app
+
+With the program of the desktop app instead of the page, the same script tests that. It takes half a minute and needs no Chrome:
+
+```powershell
+cargo build --release
+node tools/compare-frames.mjs target/release/roman-star-map.exe D:/dr4-cache/r2/gaia-dr4 D:/dr4-cache/perfect-frames
+```
+
+It uses `--haze-light` of the app, which opens no window and goes to all views one after the other. So this also tests what is loaded and replaced on the way. The catalog of Hipparcos has to be in the data folder, where the app puts it when it starts (`--data` for another one).
+
+OpenGL adds the haze to the dots after that. `--verify-gpu-stars dr4` compares its pictures with those of the CPU, four of them with haze.
 
 ## How it compares
 
@@ -57,7 +70,9 @@ roman-star-map --dr4-source D:/dr4-cache/r2/gaia-dr4 --perfect-view "<text of Co
 roman-star-map --dr4-source D:/dr4-cache/r2/gaia-dr4 --perfect-views prototypes/dr4-store/perfect-frames.json D:/dr4-cache/perfect-views --against D:/dr4-cache/perfect-frames
 ```
 
-It takes 5 seconds for two views with 45 million stars each, and 1.5 minutes for seven with up to 400 million. It needs a folder with all star files. Each view becomes two files:
+It takes 5 seconds for two views with 45 million stars each, and 1.5 minutes for seven with up to 400 million. The first time, the button offers to download all stars ([all_stars.rs](../../src/all_stars.rs)). These are the files that are needed to draw, 18.5 GB, without the 14.7 GB of IDs and parallax errors. The download can be paused, goes on after a restart, and checks every chunk. The command line uses these stars too if `--dr4-source` is no folder. The set with dust is enough: without dust, it gives the same stars, at places that differ by the rounding of their positions.
+
+Each view becomes two files:
 
 - **`.exr` has the light itself**, as linear 32-bit floats from before exposure and tone. It is added up in 64 bits. Each pixel has the sum of the light of the stars whose centers are in it, and 1 is a star of apparent magnitude 2.5. The file says so itself, together with the view and the checksum of the stars.
 - **`.jpg` shows it like the map**, with exposure, glow, spill and tone. Do not compare the page with these: the tone curve makes grainy light darker than smooth light with the same sum.

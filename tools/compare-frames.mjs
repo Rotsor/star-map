@@ -1,21 +1,23 @@
-// Compares the web version with perfect frames, which have the light of every single star. See docs/dr4/perfect-frames.md.
+// Compares the web version or the desktop app with perfect frames, which have the light of every single star. See docs/dr4/perfect-frames.md.
 //
-// node tools/compare-frames.mjs WEB STARS FRAMES [--views name,name] [--set "nlim=9&haze=4"] [--out FOLDER]
+// node tools/compare-frames.mjs APP STARS FRAMES [--views name,name] [--set "nlim=9&haze=4"] [--out FOLDER] [--data FOLDER]
 //
-// WEB is the finished page (target/web), STARS the folder with `dust` and `nodust`, and FRAMES what
-// `dr4-store perfect-frames` wrote. It needs Chrome, and Node 24 or newer. With --out, it writes pictures of the haze:
-// that of the page, the perfect one, and four times the difference.
-import { spawn } from "node:child_process";
+// APP is the finished page (target/web) or the program of the desktop app, STARS the folder with `dust` and `nodust`, and FRAMES what
+// `dr4-store perfect-frames` wrote. It needs Node 24 or newer, and Chrome for the page. With --out, it writes pictures of the
+// haze: that of the app, the perfect one, and four times the difference. --data is the data folder of the desktop app.
+import { execFile, spawn } from "node:child_process";
 import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
+import { promisify } from "node:util";
 import { extname, join, normalize } from "node:path";
 import { deflateSync, zstdDecompressSync, crc32 } from "node:zlib";
 
-const [web, stars, frames, ...rest] = process.argv.slice(2);
-if (!frames) { console.error(readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(0, 8).join("\n")); process.exit(2); }
+const [app, stars, frames, ...rest] = process.argv.slice(2);
+if (!frames) { console.error(readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(0, 9).join("\n")); process.exit(2); }
 const option = (name, without) => rest.includes(name) ? rest[rest.indexOf(name) + 1] : without;
-const wanted = option("--views")?.split(","), extra = option("--set", ""), out = option("--out");
+const wanted = option("--views")?.split(","), extra = option("--set", ""), out = option("--out"), data = option("--data", "data");
+const isDesktop = statSync(app).isFile();
 const BROWSERS = 3, WAIT_S = 60;
 // Differences are taken after a blur by each of these sizes in points, and count in proportion to the size. The grain of
 // single stars shrinks about as fast as the blur grows, so it counts the same everywhere, but wrong light does not shrink.
@@ -34,7 +36,7 @@ const settings = Object.fromEntries(new URLSearchParams(`nlim=8&haze=4&${extra}`
 const types = { ".html": "text/html", ".js": "text/javascript", ".json": "application/json", ".wasm": "application/wasm" };
 const server = createServer((q, r) => {
   const path = normalize(decodeURIComponent(new URL(q.url, "http://x").pathname)).replaceAll("\\", "/");
-  const file = path.startsWith("/gaia-dr4/") ? join(stars, path.slice(10)) : join(web, path === "/" ? "index.html" : path);
+  const file = path.startsWith("/gaia-dr4/") ? join(stars, path.slice(10)) : join(app, path === "/" ? "index.html" : path);
   let size; try { const s = statSync(file); if (!s.isFile() || path.includes("..")) throw 0; size = s.size; } catch { return r.writeHead(404).end(); }
   const m = /^bytes=(\d+)-(\d*)$/.exec(q.headers.range ?? "");
   const start = m ? +m[1] : 0, end = m?.[2] ? Math.min(+m[2], size - 1) : size - 1;
@@ -102,6 +104,22 @@ async function browse(url, work) {
   } finally { child.kill(); await sleep(300); try { rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {} }
 }
 
+// ------------------------------------------------------------------ The desktop app
+
+// The same as `readLight`, for each of these. One app goes to all views, so this also tests the way from one to the next.
+async function askDesktop(links) {
+  const folder = mkdtempSync(join(tmpdir(), "frames-")), files = links.map((_, i) => join(folder, `${i}`));
+  try {
+    const texts = links.map(link => [...link].map(([key, value]) => `${key}=${value}`).join(" "));
+    await promisify(execFile)(app, ["--haze-light", ...texts.flatMap((text, i) => [text, files[i]]), "--dr4-source", stars, "--data", data]);
+    return files.map(file => {
+      const all = readFileSync(file), end = all.indexOf(10), half = (all.length - end - 1) / 2;
+      const [dots, haze] = [0, 1].map(i => all.subarray(end + 1 + i * half, end + 1 + (i + 1) * half).toString("base64"));
+      return { ...JSON.parse(all.subarray(0, end)), dots, haze };
+    });
+  } catch (e) { throw new Error(e.stderr?.trim() || e.message); } finally { rmSync(folder, { recursive: true, force: true }); }
+}
+
 // ------------------------------------------------------------------ Comparing
 
 const floats = bytes => new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
@@ -147,12 +165,14 @@ function picture(file, W, H, images) {
 if (out) mkdirSync(out, { recursive: true });
 const limit = +settings.nlim, results = new Map(), next = views[Symbol.iterator]();
 console.log(`${Object.entries(settings).map(s => s.join("=")).join(" ")}. Differences in levels of 0 to 255: on average, and of the worst spot, blurred by ${SIZES.join(", ")} points. The score counts coarse ones more.`);
+const linkTo = view => new URLSearchParams({ mode: "3d", ...Object.fromEntries(new URLSearchParams(view)), viz: "hdr", fade: 0, glow: "round", glare: 0, blur: 0, tone: "1.00:0.00:0.00:1.00:1.00:1.00:0.55:0:1.00", dr4d: 1, slice: 0, focus: 0, ...settings });
+const ofDesktop = isDesktop ? new Map((await askDesktop(views.map(v => linkTo(v.view)))).map((got, i) => [views[i].name, got])) : null;
 await Promise.all(Array.from({ length: BROWSERS }, async () => {
   for (const { name, view } of next) {
-    const ev = +new URLSearchParams(view).get("ev"), link = new URLSearchParams({ mode: "3d", ...Object.fromEntries(new URLSearchParams(view)), viz: "hdr", fade: 0, glow: "round", glare: 0, blur: 0, tone: "1.00:0.00:0.00:1.00:1.00:1.00:0.55:0:1.00", dr4d: 1, slice: 0, focus: 0, ...settings });
+    const ev = +new URLSearchParams(view).get("ev"), link = linkTo(view);
     let line;
     try {
-      const got = await browse(`http://localhost:${port}/?stats#${decodeURIComponent(link)}`, `(${readLight})(${ev}, ${WAIT_S})`);
+      const got = ofDesktop?.get(name) ?? await browse(`http://localhost:${port}/?stats#${decodeURIComponent(link)}`, `(${readLight})(${ev}, ${WAIT_S})`);
       if (got.problem) throw new Error(got.problem);
       const best = perfect(name, view, limit), { W, H } = best, decode = text => floats(Buffer.from(text, "base64")), haze = decode(got.haze);
       if (+settings.fade) {

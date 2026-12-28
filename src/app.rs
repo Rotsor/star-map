@@ -13,6 +13,7 @@ use crate::gaia3d::{CacheBackend3D, Camera3D, Camera3DAnimation, Gaia3DState};
 use crate::gaia_boxes::NUM_BOX_TIERS;
 use crate::hips::{HdrColormap, HdrToneSettings, HipsManager};
 use crate::landmarks::{all_landmarks, Landmark};
+use crate::all_stars;
 use crate::perfect_view;
 use crate::renderer::{render_sky_viewport, ExtraHipsOverlays, FrameStats, RenderSettings};
 use crate::roman_tiles::{DownloadStage, RomanTileManager};
@@ -156,6 +157,7 @@ impl StarMapApp {
         let is_default = *source == Dr4Source::default();
         let dr4_source_input = if is_default { String::new() } else { source.to_string() };
         gaia3d.enable_gpu_stars(cc);
+        gaia3d.enable_haze(&cc.egui_ctx);
         // Pre-load Hipparcos + Gaia DR3 bright-star dedup patch so 2D Gaia maps patch saturated stars immediately
         gaia3d.ensure_bright_patch_loaded();
 
@@ -364,8 +366,12 @@ impl StarMapApp {
         applied_any
     }
 
+    /// Offers to download all stars first if they are not there.
     fn start_perfect_view(&mut self, ctx: &egui::Context) {
         let gaia3d = &mut self.gaia3d;
+        let Some(source) = all_stars::source(&gaia3d.dr4.source, &self.data_root) else {
+            return gaia3d.all_stars.open(&self.data_root);
+        };
         let shot = perfect_view::Shot {
             camera: gaia3d.camera.clone(),
             settings: gaia3d.settings.clone(),
@@ -375,7 +381,7 @@ impl StarMapApp {
             without_dust: gaia3d.dr4.wants_no_dust(),
             text: gaia3d_ui::format_view(gaia3d, self.offline_mode, self.last_viewport_size, ctx.pixels_per_point()),
         };
-        gaia3d.perfect_view = Some(perfect_view::Job::start(shot, gaia3d.dr4.source.clone(), &self.data_root, ctx.clone()));
+        gaia3d.perfect_view = Some(perfect_view::Job::start(shot, source, &self.data_root, ctx.clone()));
     }
 
     fn copy_viewport_to_clipboard(&mut self, ctx: &egui::Context, now: f64) {
@@ -2512,6 +2518,9 @@ impl eframe::App for StarMapApp {
         }
 
         self.draw_network_diagnostics_window(ctx, now);
+        if let Some(text) = self.gaia3d.all_stars.show(ctx, &self.data_root, &self.gaia3d.dr4.source, self.offline_mode) {
+            self.toast_msg = Some((text, now + 20.0));
+        }
 
         if self.sidebar_open {
             self.draw_sidebar(ctx, now);

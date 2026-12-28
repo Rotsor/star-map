@@ -2068,8 +2068,8 @@ pub struct Gaia3DSettings {
     pub realistic_photometry: bool,
     /// True photographic exposure in EV stops for Realistic Night-Sky mode (`0.0 EV` ≈ dark-sky naked eye `m_lim = 6.5`).
     pub exposure_ev: f32,
-    /// Limiting magnitude of Realistic Night-Sky mode, or `None` to follow the exposure. Stars well
-    /// beyond the latter are too faint to be seen one by one, but add up to the haze of the Milky Way.
+    /// Limiting magnitude of Realistic Night-Sky mode, or `None` to follow the exposure. The light
+    /// of all others is in the haze, see [`Self::night_haze_quality`].
     pub night_mag_limit: Option<f32>,
     /// What very bright stars show around them in Realistic Night-Sky mode.
     pub night_glow: StarGlow,
@@ -2095,7 +2095,7 @@ pub struct Gaia3DSettings {
     /// Let stars fade out within half a magnitude of the limit on both sides, instead of ending there.
     pub night_fade: bool,
     /// How finely the light of all stars that are too faint for a dot is drawn, from 0 (not at all) to
-    /// [`MAX_HAZE_QUALITY`]. Each step allows blobs of half the size. Only the web version has it so far.
+    /// [`MAX_HAZE_QUALITY`]. Each step allows blobs of half the size.
     pub night_haze_quality: f32,
     pub brightness: f32,
     pub star_size: f32,
@@ -2403,6 +2403,11 @@ impl Dr4State {
         }
     }
 
+    /// Whether anything may be requested from a server, for others that do so.
+    pub fn online(&self) -> &Arc<AtomicBool> {
+        &self.online
+    }
+
     fn downloads(&self) -> Option<&Downloads> {
         self.open.as_ref()?.reader.downloads()
     }
@@ -2499,10 +2504,15 @@ pub struct Gaia3DState {
     /// Even faster: stars that stay in video memory. `None` whenever `gpu_stars` is.
     pub star_vram: Option<StarVram>,
     pub star_counter: StarCounter,
+    /// The haze of the Milky Way, see [`Self::enable_haze`].
+    pub haze: Option<crate::haze::desktop::Haze>,
     pub(crate) night_texture: Option<egui::TextureHandle>,
     /// The perfect view that is being made.
     #[cfg(not(target_arch = "wasm32"))]
     pub perfect_view: Option<crate::perfect_view::Job>,
+    /// The download of all stars for perfect views.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub all_stars: crate::all_stars::AllStars,
     tx: Sender<FetchResult>,
     rx: Receiver<FetchResult>,
     hpx_tx: Sender<(BoxJob, BoxResult)>,
@@ -2564,9 +2574,12 @@ impl Gaia3DState {
             gpu_stars: None,
             star_vram: None,
             star_counter: StarCounter::default(),
+            haze: None,
             night_texture: None,
             #[cfg(not(target_arch = "wasm32"))]
             perfect_view: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            all_stars: Default::default(),
             tx,
             rx,
             hpx_tx,

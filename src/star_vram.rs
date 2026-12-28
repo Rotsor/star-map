@@ -12,6 +12,7 @@
 //! If anything fails, [`StarVram::failure`] says why and the caller goes back to the CPU path.
 
 use crate::gaia3d::{Star3D, SPRITE_PAD};
+use crate::haze::desktop::HazeImage;
 use crate::night_gpu::{NightGpu, NightImage, Screen};
 use crate::night_sky::{GlowQuad, Optics, Tone};
 use crate::star_bricks::StarBrick;
@@ -213,6 +214,8 @@ pub struct NightFrame {
     pub optics: Optics,
     /// Halos and spikes, including those of stars outside the view.
     pub glows: Vec<GlowQuad>,
+    /// The light behind the dots.
+    pub haze: Option<Arc<HazeImage>>,
 }
 
 /// Handle to the stars in video memory. OpenGL is only touched while egui paints.
@@ -687,7 +690,7 @@ impl Memory {
         gl: &glow::Context,
         night: &mut NightGpu,
         scene: &StarScene,
-        NightFrame { image, optics, glows }: &NightFrame,
+        NightFrame { image, optics, glows, haze }: &NightFrame,
         screen: Screen,
     ) -> Result<()> {
         night.start_image(gl, image.size)?;
@@ -702,6 +705,7 @@ impl Memory {
         });
         self.draw_points(gl, scene, |visible| visible.len);
         night.add_glows(gl, optics, glows)?;
+        night.set_haze(gl, haze.as_deref())?;
         if image.around.is_none() {
             night.spill_over(gl, &scene.settings.night_tone, image, screen)?;
         }

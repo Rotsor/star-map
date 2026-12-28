@@ -5,8 +5,8 @@
 //! the same light like the map does, with exposure, glow and tone.
 
 use crate::dr4_chunks::ChunkIndex;
-use crate::dr4_packed::{open_folder, Packed};
-use crate::dr4_source::{Dr4Map, Dr4Source};
+use crate::dr4_packed::{Folder, Packed};
+use crate::dr4_source::Dr4Source;
 use crate::dr4_store::{abs_mag, bp_rp, Dr4Distances};
 use crate::gaia3d::{bp_rp_to_rgb, Camera3D, Gaia3DSettings, Gaia3DState, View3D};
 use crate::night_sky::{self, unit_luminance_color, Optics, PointLight, FLUX_ONE_MAG};
@@ -15,7 +15,7 @@ use crate::web::hipparcos::HipparcosStar;
 use anyhow::{bail, ensure, Context, Result};
 use eframe::egui;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// What the numbers in the EXR files mean. A change of that needs another name.
@@ -342,31 +342,30 @@ fn compare(dir: &Path, name: &str, size: [usize; 2], light: &Light) -> Result<f6
 }
 
 /// Open the star files that suit these views. Only a folder has all stars at hand.
-fn open(source: &Dr4Source, without_dust: bool, cache_dir: &Path) -> Result<(Packed, ChunkIndex, u64)> {
+fn open(source: &Dr4Source, without_dust: bool) -> Result<(Packed, ChunkIndex, u64)> {
     let Some(dir) = source.folder_for(without_dust) else {
         bail!(
-            "A perfect view needs all stars, up to 18 GB, and {source} is no folder with them. Choose a folder with \
-             the star files as the source of Gaia DR4, or start with --dr4-source <folder>."
+            "A perfect view needs all stars, about 18.5 GB, and {source} is no folder with them. Perfect View below the \
+             map can download them, or start with --dr4-source <folder>."
         );
     };
-    let (files, Dr4Map::Chunks(index)) = open_folder(&dir, cache_dir, &AtomicU64::new(0))? else {
+    let (folder, contents, Some(index)) = Folder::open_to_draw(&dir)? else {
         bail!("{} has the older packed files, but perfect views need chunk files", dir.display());
     };
-    let checksum = files.contents.checksum;
-    Ok((files, index, checksum))
+    let checksum = contents.checksum;
+    Ok((Packed::new(Arc::new(contents), Box::new(folder)), index, checksum))
 }
 
 /// Write `<path>.exr` and `<path>.jpg` for each view.
 fn save_all(
     source: &Dr4Source,
-    cache_dir: &Path,
     shots: &[Shot],
     paths: &[PathBuf],
     progress: &Progress,
     mut saved: impl FnMut(usize, &Light) -> Result<()>,
 ) -> Result<()> {
     let without_dust = shots.first().is_some_and(|s| s.without_dust);
-    let (files, index, checksum) = open(source, without_dust, cache_dir)?;
+    let (files, index, checksum) = open(source, without_dust)?;
     let lights = collect(&files, &index, shots, progress)?;
     for (i, ((shot, path), light)) in shots.iter().zip(paths).zip(&lights).enumerate() {
         write_exr(&path.with_extension("exr"), shot, light, checksum)?;
@@ -395,7 +394,7 @@ impl Job {
                 let names = (1..).map(|n| dir.join(format!("view-{n:03}.jpg")));
                 let path = names.into_iter().find(|p| !p.exists() && !p.with_extension("exr").exists()).unwrap();
                 let paths = [path];
-                save_all(&source, &data_root.join("gaia3d"), &[shot], &paths, &its_progress, |_, _| Ok(()))?;
+                save_all(&source, &[shot], &paths, &its_progress, |_, _| Ok(()))?;
                 let [path] = paths;
                 Ok(path)
             };
@@ -423,11 +422,16 @@ impl Job {
     }
 }
 
+/// Where the command line reads all stars.
+fn source(state: &Gaia3DState, data_root: &Path) -> Dr4Source {
+    crate::all_stars::source(&state.dr4.source, data_root).unwrap_or_else(|| state.dr4.source.clone())
+}
+
 /// `--perfect-view <view> <file>`
 pub fn run(data_root: &Path, view: &str, out: &Path) -> Result<()> {
     let mut state = Gaia3DState::new(data_root, None);
     let shot = Shot::parse(&mut state, view)?;
-    run_all(data_root, &state.dr4.source, vec![(shot, out.to_path_buf(), String::new())], None)
+    run_all(&source(&state, data_root), vec![(shot, out.to_path_buf(), String::new())], None)
 }
 
 /// `--perfect-views <list> <folder> [--against <test frames>]`
@@ -442,11 +446,10 @@ pub fn run_list(data_root: &Path, list: &Path, out: &Path, against: Option<&Path
         Ok((Shot::parse(&mut state, text("view")?)?, out.join(format!("{name}.jpg")), name.to_string()))
     };
     let shots = list.iter().map(parse).collect::<Result<Vec<_>>>()?;
-    run_all(data_root, &state.dr4.source, shots, against)
+    run_all(&source(&state, data_root), shots, against)
 }
 
 fn run_all(
-    data_root: &Path,
     source: &Dr4Source,
     shots: Vec<(Shot, PathBuf, String)>,
     against: Option<&Path>,
@@ -467,7 +470,7 @@ fn run_all(
             ensure!(off < 1e-5, "{} is not the same as the test frame", names[i]);
             Ok(())
         };
-        save_all(source, &data_root.join("gaia3d"), &shots, &paths, &Progress::default(), saved)?;
+        save_all(source, &shots, &paths, &Progress::default(), saved)?;
         println!("{:.0} s", start.elapsed().as_secs_f64());
     }
     Ok(())
@@ -476,7 +479,8 @@ fn run_all(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dr4_source::OpenDr4;
+    use crate::dr4_source::{Dr4Map, OpenDr4};
+    use std::sync::atomic::AtomicU64;
 
     fn shot(text: &str) -> Shot {
         let dir = std::env::temp_dir().join(format!("perfect_view_test_{}", std::process::id()));
@@ -503,7 +507,7 @@ mod tests {
         for without_dust in [false, true] {
             let mut shot = shot("tx=0 ty=0 tz=0 dist=900 yaw=0.3 pitch=0.2 fov=60 ev=3 size=300x200 dpi=1");
             (shot.without_dust, shot.distances) = (without_dust, Dr4Distances::All);
-            let (files, index, _) = open(&source, without_dust, &dir.join("cache")).unwrap();
+            let (files, index, _) = open(&source, without_dust).unwrap();
             let light = &collect(&files, &index, std::slice::from_ref(&shot), &Progress::default()).unwrap()[0];
             // Every star by itself, as the app loads and projects them.
             let online = Arc::new(AtomicBool::new(true));

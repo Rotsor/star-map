@@ -1,7 +1,8 @@
 //! Draws labels and menus into an image of their own, because light can only spill over them once it is
 //! known what they look like and how much of the sky they cover. What egui itself draws to cannot be read.
 
-use super::gpu::{grown_buffer, Image, Layer, Old, Painter};
+use super::gpu::{grown_buffer, Layer, Painter};
+use crate::haze::stars::{Image, Old};
 use eframe::egui_wgpu::RenderState;
 use egui::epaint::{ClippedPrimitive, Primitive, Vertex};
 use std::ops::Range;

@@ -1,6 +1,6 @@
 # Proposal: the haze of the Milky Way
 
-**Status (2026-12-28):** built in the web version, with a `Haze Quality` slider, see [What is built](#what-is-built). It works with and without dust. It needs `haze.json` and the folder that it names next to each of the two sets of chunk files. The public page has the haze since 2026-12-28. The desktop app has none. Of [the steps](#steps), 4 is open.
+**Status (2026-12-28):** built in the web version and in the desktop app, with a `Haze Quality` slider, see [What is built](#what-is-built). It works with and without dust. It needs `haze.json` and the folder that it names next to each of the two sets of chunk files. The public page has the haze since 2026-12-28. [How the desktop app draws it](#in-the-desktop-app).
 
 [Does it work everywhere?](#does-it-work-everywhere) and [Does it stay calm while flying?](#does-it-stay-calm-while-flying) are about an earlier simulation, which had smaller trees.
 
@@ -138,7 +138,7 @@ This was measured with still pictures. Only the app can show how it feels.
 1. All blobs of a chunk were dimmed alike, by the share of its light that was in dots. The sum was right, but some of it was in the wrong place, next to bright stars.
 2. The rest of each star was drawn by itself, as a soft spot. That is exact, but with many dots it took longer than drawing the same stars as dots would.
 3. **Then each blob had its own share, by its distance**, and in chunks with stars of very different brightness, small blobs showed where the dots were. That was still an estimate. A star could become a dot while its light stayed in the haze.
-4. **Now chunks with dots get blobs of their own**, made of exactly the stars that are not dots ([chunk_haze.wgsl](../../src/web/chunk_haze.wgsl)). All stars of such a chunk are in video memory anyway. A web worker puts them in an order in which each half, quarter and so on of them is compact. For every frame, the graphics card adds up the light, center, size and color of 256 small groups of up to 8 stars, and joins them to a tree like the one in the files. So nothing is subtracted, and nothing is estimated.
+4. **Now chunks with dots get blobs of their own**, made of exactly the stars that are not dots ([chunk_haze.wgsl](../../src/haze/chunk_haze.wgsl)). All stars of such a chunk are in video memory anyway. A web worker puts them in an order in which each half, quarter and so on of them is compact. For every frame, the graphics card adds up the light, center, size and color of 256 small groups of up to 8 stars, and joins them to a tree like the one in the files. So nothing is subtracted, and nothing is estimated.
 
 The last step needs no new files, and no haze pages below chunks with dots. Measured at 1440 × 900 without dust at quality 4, on the graphics card of the developer:
 
@@ -171,7 +171,7 @@ At +2 EV, quality 2 and dots to magnitude 11, compared with the old haze at qual
 
 The sum of the light stays within 1.1% in all of them. The view of the Pleiades with `Faintest Star` at 4 loads 0.13 million stars instead of 2 million, and 78 MB instead of 97 MB. Its haze has 0.4% more light than with single stars.
 
-**`Faintest Star` goes down to 2, and to `None` below that.** Then no star is a dot, and all light is in the haze. In the desktop app, which has no haze, it ends at 2.
+**`Faintest Star` goes down to 2, and to `None` below that.** Then no star is a dot, and all light is in the haze.
 
 [Perfect frames](perfect-frames.md) test all of this against every single star.
 
@@ -251,7 +251,7 @@ It has **2.5 GB** in 594 files, for 500 million nodes, 5 bytes each:
 A view looks at only about 12% of the blobs in the pages that it loads. So video memory does not have whole pages, but pieces of them: the next three levels below one blob, which are up to seven pairs of halves and take 448 bytes.
 
 - **Each piece has a place of its own**, and the only blob that leads to it points there. So there is no table to look up, and a frame takes as long as before. The few pages above chunks stay whole (32 MB).
-- **The graphics card marks the places that a frame uses.** When there is no free place, a new piece gets one that was not used for a while ([pieces.rs](../../src/web/pieces.rs)).
+- **The graphics card marks the places that a frame uses.** When there is no free place, a new piece gets one that was not used for a while ([pieces.rs](../../src/haze/pieces.rs)).
 - **There is more room only when a view needs it.** Before, it depended on the quality alone.
 - **Downloads are the same as before.** The compressed pages stay in normal memory, up to about 80 MB, because the next frames often need more pieces of them.
 
@@ -284,12 +284,32 @@ The plan is Cloudflare with its storage R2. It [does not keep files](https://dev
 
 Only in the realistic night sky. Data Viz stays as it is.
 
-1. **Choose.** A compute shader goes down all trees at the same time, level by level. The desktop app has no compute shaders and would have to go down the trees on the CPU, for 750,000 nodes at quality 2. Whether the stars of a chunk are in memory makes no difference for the haze, so the picture does not depend on where the user has been before.
+1. **Choose.** A compute shader goes down all trees at the same time, level by level. Whether the stars of a chunk are in memory makes no difference for the haze, so the picture does not depend on where the user has been before.
 2. **Add up blobs** in light images with 1/8 of the resolution (1/4 from quality 2, 1/2 from quality 4), and then half as much each time. Each blob goes into the one where it is 1 to 2 pixels wide (standard deviation), so large blobs cost no more than small ones. The images are then enlarged smoothly and added up. Each blob is a soft ellipse with the light `L / (d² + size²)`, so flying through one does not flash. Half floats have few digits, so eight copies of the images share the blobs and are added up at the end.
 3. **Take the light of dots away** from the blobs of their chunks. The stars of Hipparcos have no blobs, so their light is added to the finest of these images one by one: `(1 - fade) * flux` of each star, spread over the four pixels around it.
 4. **Combine.** The last shader adds the smoothly enlarged haze to the light of the dots, before it compresses the sum to screen colors.
 
-The three renderers have to agree, as today: `src/web/*.wgsl`, `src/night_gpu.rs`, and `src/night_sky.rs` on the CPU as the reference.
+The three renderers have to agree: `src/web/*.wgsl`, `src/night_gpu.rs`, and `src/night_sky.rs` on the CPU as the reference.
+
+### In the desktop app
+
+The desktop app draws with OpenGL, which has no compute shaders on every computer. So the haze has [a graphics device of its own](../../src/haze/desktop.rs), without a window, that uses Vulkan, DirectX 12 or Metal. It runs the same Rust code and the same shaders as the web version. That makes one small image (364 × 229 pixels at quality 2 for a window of 1440 × 900 points), which comes back to main memory. OpenGL then adds it to the dots, or the renderer on the CPU does.
+
+- **The light is the same.** In all 14 [perfect frames](perfect-frames.md#the-desktop-app), the numbers are those of the web version.
+- **The shaders need the stars of chunks with dots**, so those are in video memory twice, with 20 bytes for each star the second time.
+- **The image is only made again when something has changed.** While the camera rests, the haze costs nothing.
+- **What a server has sent stays on disk**, up to 1 GB for each set of star files and in files of 500 MB ([files.rs](../../src/haze/files.rs)). So places seen before have their haze without a network too.
+- **Loading has a limit of about 3 ms per frame.** While the camera turns quickly, the haze gets sharp a bit later instead of making it stutter.
+
+Time from frame to frame while the camera turns by 170° per second, at 1440 × 900 without vsync, on the graphics card of the developer (median, and 95% of the frames):
+
+| View | Without haze | Quality 2 | Quality 4 |
+|---|---:|---:|---:|
+| +3 EV | 2.1 / 2.6 ms | 8.2 / 12.0 ms | 15.0 / 18.1 ms |
+| +6 EV | 3.7 / 4.3 ms | 8.6 / 10.5 ms | 16.2 / 19.1 ms |
+| +6 EV, dots to magnitude 13 | 4.7 / 10.5 ms | 8.5 / 13.0 ms | 19.3 / 26.5 ms |
+
+`--bench-3d-window dr4 --preload --haze 2` measures this.
 
 **Settings that hide stars:** the distance range and the focus sphere apply to blobs by their center. With a stricter `Max parallax error`, the haze is off, because blobs do not know the errors of their stars. DR3 and the old packed files have no haze.
 
@@ -300,7 +320,7 @@ The three renderers have to agree, as today: `src/web/*.wgsl`, `src/night_gpu.rs
 | **Too slow on weak graphics cards** | 0.7 ms per frame at quality 2 on a fast one. No weak one was tested. | Test on a laptop and a phone. Quality 1 draws half as many blobs. |
 | **Too little video memory** | About 80 to 120 MB at quality 2, at most 0.6 GB. What happens when the graphics card has less was not tested. | Start with quality 1 on phones. |
 | **Slow connections** | 49 MB for the opening view at quality 2, 44 MB more than without haze. It gets sharper while it loads. Only measured on the same computer. | Start with quality 1, for 34 MB. |
-| **Going down the trees takes long on the desktop app's CPU** | 750,000 nodes per frame at quality 2. Not measured. | Start from the nodes of the last frame, which hardly change. |
+| **The desktop app was only tested with one graphics card** | It uses Vulkan there. DirectX 12 (`WGPU_BACKEND=dx12`) gives the same light, but needs 12 s for the shaders the first time. Metal is not tested. Without a driver for any of them, the map works without haze, and the slider says why. | Test on a laptop and on a Mac. |
 | **Shorter exposures** | Below +2 EV, the camera gets closer to chunks before they turn into stars, so blobs look larger. Not tested. | Test at 0 EV and -3 EV. |
 
 ## What will still be missing
@@ -347,7 +367,7 @@ Voxels would be the better choice if the map ever gets **dust that dims what is 
 1. **File:** `dr4-store chunks` and `haze`. **Done.**
 2. **Web version:** choose and draw the blobs. **Done**, open on a weak graphics card.
 3. **The rest of the needed chunks**, loading by view, and the slider. **Done.**
-4. **Desktop app:** OpenGL and CPU, compared by `--verify-gpu-stars`.
+4. **Desktop app:** OpenGL and CPU, compared by `--verify-gpu-stars`. **Done.**
 5. **Without dust:** a second set of haze files, and the app changes between the two. **Done.**
 
 **Since then**, the [star files](chunks.md#the-files) are cut, too.

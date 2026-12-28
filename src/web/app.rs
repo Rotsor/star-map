@@ -4,9 +4,9 @@ use super::gpu::{self, StarGpu};
 use super::keys::Keys;
 use super::state::Gaia3DState;
 use super::timers::{Timers, STEPS};
-use super::view::palette;
 use crate::gaia3d::{Camera3D, Camera3DAnimation};
 use crate::gaia3d_ui::{self, layer_card, row_from_right};
+use crate::haze::stars::palette;
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use egui::{Color32, RichText};
 use std::cell::Cell;
@@ -20,6 +20,7 @@ const NARROW: f32 = 760.0;
 /// The shortest time between two changes of the page's address while the view moves. Browsers ignore changes
 /// or report errors if there are too many, such as 200 in 30 s.
 const ADDRESS_PACE_S: f64 = 0.5;
+const GITHUB: &str = "https://github.com/Rotsor/star-map";
 const WARN: Color32 = Color32::from_rgb(255, 196, 102);
 const BAD: Color32 = Color32::from_rgb(255, 145, 125);
 const DIM: Color32 = Color32::from_rgb(155, 175, 200);
@@ -247,6 +248,9 @@ impl App {
                     if ui.small_button("Overview [0]").clicked() {
                         self.fly_to_overview(now);
                     }
+                    let label = RichText::new("GitHub").size(11.0);
+                    ui.add(egui::Hyperlink::from_label_and_url(label, GITHUB).open_in_new_tab(true))
+                        .on_hover_text("The source code of this map, and its desktop version, on GitHub");
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let title = RichText::new("★ STAR MAP EXPLORER").size(16.0).strong();
                         ui.label(title.color(Color32::from_rgb(255, 212, 112)));

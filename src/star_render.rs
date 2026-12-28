@@ -11,6 +11,7 @@ use crate::gaia3d::{
     transverse_jitter_offset, ErrorBarMode, Gaia3DFrameStats, Gaia3DSettings, Gaia3DState, Star3D,
     View3D, NEARBY_EXTRA_MAG, SPRITE_PAD,
 };
+use crate::haze::desktop::HazeImage;
 use crate::night_gpu::NightImage;
 use crate::night_sky::{self, exposed_flux, unit_luminance_color, GlowQuad, Optics, PointLight};
 use crate::star_bricks::{Aabb, StarBrick};
@@ -78,7 +79,7 @@ impl Jitter {
 }
 
 /// Distance from the camera to the nearest point of the box.
-fn min_distance(view: &View3D, ((x0, x1), (y0, y1), (z0, z1)): Aabb) -> f64 {
+pub fn min_distance(view: &View3D, ((x0, x1), (y0, y1), (z0, z1)): Aabb) -> f64 {
     let gap = |eye: f64, lo: f64, hi: f64| eye - eye.clamp(lo, hi);
     Vec3::new(gap(view.eye.x, x0, x1), gap(view.eye.y, y0, y1), gap(view.eye.z, z0, z1)).norm()
 }
@@ -689,6 +690,7 @@ pub fn render_night_sky(
         })
     });
 
+    let haze = state.haze_image(view, &image);
     match vram_or_release(painter, view, state) {
         Some(vram) => {
             state.night_texture = None;
@@ -703,7 +705,7 @@ pub fn render_night_sky(
                 let top = egui::LayerId::new(egui::Order::Debug, egui::Id::new("spilled light"));
                 ctx.layer_painter(top).add(vram.light_up_shape(ctx, image, state.settings.night_tone));
             }
-            painter.add(vram.night_shape(ctx, scene, NightFrame { image, optics, glows }));
+            painter.add(vram.night_shape(ctx, scene, NightFrame { image, optics, glows, haze }));
         }
         None => {
             let add = |out: &mut Vec<PointLight>, light, _| out.push(light);
@@ -718,10 +720,42 @@ pub fn render_night_sky(
             lights.extend(collect_lights(
                 state, view, &image, far, &far_bricks, glow_mag, add_outside,
             ));
-            show_night_sky_from_cpu(ctx, painter, state, &image, &optics, &lights);
+            let behind = haze.and_then(|haze| haze.enlarge(image.size));
+            show_night_sky_from_cpu(ctx, painter, state, &image, &optics, behind.as_deref(), &lights);
         }
     }
     hit
+}
+
+/// For checks: load the haze of a view until nothing is missing. Returns it, and whether that is all.
+pub fn settle_haze(
+    ctx: &egui::Context,
+    view: &View3D,
+    state: &mut Gaia3DState,
+) -> (Option<Arc<HazeImage>>, bool) {
+    const TIME_LIMIT: Duration = Duration::from_secs(60);
+    let image = NightImage::new(ctx, view.rect, &state.settings);
+    let start = Instant::now();
+    let mut calm = 0;
+    loop {
+        let made = state.haze_image(view, &image);
+        // This also waits for the list of what is missing.
+        let has_light = made.as_ref().is_some_and(|haze| haze.data().is_some());
+        calm = if has_light && state.is_haze_settled() { calm + 1 } else { 0 };
+        if calm > 5 || start.elapsed() > TIME_LIMIT || state.no_haze_because().is_some() {
+            return (made, calm > 5);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// For checks: the light of each dot, with its position in points.
+pub fn dots_in_view(ctx: &egui::Context, view: &View3D, state: &mut Gaia3DState) -> Vec<(PointLight, egui::Pos2)> {
+    let image = NightImage::new(ctx, view.rect, &state.settings);
+    let faintest_mag = state.settings.faintest_night_mag();
+    let bricks = visible_bricks(state, view, view.rect, faintest_mag);
+    let add = |out: &mut Vec<_>, light, pos| out.push((light, pos));
+    collect_lights(state, view, &image, view.rect, &bricks, faintest_mag, add)
 }
 
 /// Draw the image on the CPU and show it as a texture.
@@ -731,9 +765,10 @@ fn show_night_sky_from_cpu(
     state: &mut Gaia3DState,
     image: &NightImage,
     optics: &Optics,
+    behind: Option<&[[f32; 4]]>,
     lights: &[PointLight],
 ) {
-    let pixels = night_sky::render(lights, image.size, optics, &state.settings.night_tone);
+    let pixels = night_sky::render_with(behind, lights, image.size, optics, &state.settings.night_tone);
     let color_image = egui::ColorImage { size: image.size, pixels };
     let filter = if image.is_full_resolution {
         egui::TextureOptions::NEAREST

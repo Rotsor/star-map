@@ -302,6 +302,15 @@ pub struct Folder {
 impl Folder {
     /// Open a folder and read its list of blocks.
     pub fn open(dir: &Path) -> Result<(Self, Contents, Option<ChunkIndex>)> {
+        Self::open_parts(dir, &Part::BOTH)
+    }
+
+    /// The same without the detail files, which may be missing then. Nothing can be read from them.
+    pub fn open_to_draw(dir: &Path) -> Result<(Self, Contents, Option<ChunkIndex>)> {
+        Self::open_parts(dir, &[Part::Render])
+    }
+
+    fn open_parts(dir: &Path, parts: &[Part]) -> Result<(Self, Contents, Option<ChunkIndex>)> {
         ensure!(dir.is_dir(), "{} does not exist", dir.display());
         let path = |name: &str| dir.join(name);
         let read = |name: &str| {
@@ -322,7 +331,10 @@ impl Folder {
             ensure!(size == wanted, "{} has {size} bytes instead of {wanted}", path.display());
             Ok(file)
         };
-        let open = |part: Part| contents.files[part as usize].iter().map(open_file).collect::<Result<Vec<_>>>();
+        let open = |part: Part| -> Result<Vec<File>> {
+            let files = contents.files[part as usize].iter().filter(|_| parts.contains(&part));
+            files.map(open_file).collect()
+        };
         Ok((Self { files: [open(Part::Render)?, open(Part::Detail)?] }, contents, chunks))
     }
 }
@@ -334,7 +346,8 @@ impl ReadBlocks for Folder {
         let mut left = &mut out[..];
         for piece in contents.files[part as usize].pieces(range) {
             let (this, others) = left.split_at_mut((piece.range.end - piece.range.start) as usize);
-            read_exact_at(&self.files[part as usize][piece.number], this, piece.range.start)
+            let file = self.files[part as usize].get(piece.number).with_context(|| format!("{} is not open", piece.path))?;
+            read_exact_at(file, this, piece.range.start)
                 .with_context(|| format!("cannot read {}", piece.path))?;
             left = others;
         }

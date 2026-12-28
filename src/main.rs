@@ -22,9 +22,9 @@ mod eye_pattern;
 mod gaia3d;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod gaia3d_ui;
-// The web version reads it, and `prototypes/dr4-store` writes it.
-#[cfg(any(target_arch = "wasm32", test))]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod haze;
+// This reads the files of the haze, and `prototypes/dr4-store` writes them.
+#[cfg_attr(not(test), allow(dead_code))]
 mod haze_tree;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod night_sky;
@@ -40,6 +40,7 @@ fn main() {
 }
 
 desktop! {
+mod all_stars;
 mod app;
 mod bench3d;
 mod catalog;
@@ -88,10 +89,23 @@ fn resolve_data_root(args: &[String]) -> PathBuf {
         }
     }
     let cwd_data = PathBuf::from("data");
-    if cwd_data.join("roman").exists() {
-        return cwd_data;
+    // A downloaded app can be anywhere, and the current folder too, so it has one for the user.
+    let exe = std::env::current_exe().unwrap_or_default();
+    let is_in_repo = exe.ancestors().any(|dir| dir.join("Cargo.toml").is_file());
+    if is_in_repo || cwd_data.is_dir() { cwd_data } else { user_data_root().unwrap_or(cwd_data) }
+}
+
+/// The usual place for files of an app that can be downloaded again.
+fn user_data_root() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute());
+    if cfg!(windows) {
+        Some(var("LOCALAPPDATA")?.join("Star Map Explorer"))
+    } else if cfg!(target_os = "macos") {
+        Some(var("HOME")?.join("Library/Application Support/Star Map Explorer"))
+    } else {
+        let data = var("XDG_DATA_HOME").or_else(|| Some(var("HOME")?.join(".local/share")))?;
+        Some(data.join("star-map-explorer"))
     }
-    cwd_data
 }
 
 fn main() -> Result<()> {
@@ -151,6 +165,15 @@ fn main() -> Result<()> {
         };
         let against = args.iter().position(|a| a == "--against").and_then(|i| args.get(i + 1));
         return perfect_view::run_list(&data_root, Path::new(list), Path::new(out), against.map(Path::new));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--haze-light") {
+        let list: Vec<&String> = args[i + 1..].iter().take_while(|a| !a.starts_with("--")).collect();
+        let views: Vec<(&str, &Path)> = list.chunks_exact(2).map(|v| (v[0].as_str(), Path::new(v[1]))).collect();
+        anyhow::ensure!(
+            !views.is_empty() && list.len() % 2 == 0,
+            "--haze-light needs the text of Copy View in quotes and a file to write, for each view"
+        );
+        return haze::check::write_light(&data_root, &views);
     }
     if args.iter().any(|a| a == "--measure-dr4") {
         return bench3d::measure_dr4(&data_root);
@@ -246,15 +269,19 @@ USAGE:
     roman-star-map --index-dr4 <folder>           Write octree.bin next to packed files, which a web server needs
     roman-star-map --export-hipparcos <folder> <file> Write web/hipparcos.json, the stars that Gaia DR4 in <folder> lacks
                                                   (see docs/web.md)
-    roman-star-map --perfect-view <view> <file>   Render a view with every star of a --dr4-source folder, as JPEG and OpenEXR.
+    roman-star-map --perfect-view <view> <file>   Render a view with every star, as JPEG and OpenEXR. The stars are those that
+                                                  the app downloaded for this, or of a --dr4-source folder.
                                                   <view> is the text of Copy View, or a link
     roman-star-map --perfect-views <list> <folder> [--against <frames>]  The same for the test views in a JSON file
+    roman-star-map --haze-light <view> <file> ... Write the light of the dots and of the haze in one or more views,
+                                                  for tools/compare-frames.mjs
     roman-star-map --measure-dr4                  How many bytes of the DR4 files the views of --bench-3d need
     roman-star-map --verify-boxes [place]         Live check: downloaded boxes vs. direct ESA queries, star by star
     roman-star-map --download-views               Download all stars that --verify-gpu-stars shows, or with --tour those of --bench-3d
     roman-star-map --bench-3d [dr3|dr4]          Headless 3D frame-time benchmark over the local cache (zero network)
     roman-star-map --bench-3d-window [dr3|dr4]   The same benchmark in a real window, including the GPU. Add --preload to wait
-                                                  for all stars before each stage, and --dr4-distances <0|1|2> to choose DR4 stars
+                                                  for all stars before each stage, and --dr4-distances <0|1|2> to choose DR4 stars. Without
+                                                  --haze <0 to 5>, there is no haze
     roman-star-map --bench-3d-switch              Frame times while switching between DR3 and DR4
     roman-star-map --verify-gpu-stars [dr3|dr4]  Check that stars look the same projected on the GPU and on the CPU
     roman-star-map --probe-esa <file>             Time ESA queries for patches of sky (format: src/tap_probe.rs)
