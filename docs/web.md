@@ -20,7 +20,7 @@ cargo xtask web
 The server needs:
 
 - the contents of `target/web`,
-- the [chunk files of DR4](dr4/chunks.md) in the folder `gaia-dr4` next to `index.html`, with support for HTTP ranges, and for faster views without dust [a second set](dr4/chunks.md#without-dust) in `gaia-dr4/without-dust`,
+- the [files of DR4](dr4/chunks.md) in the folder `gaia-dr4` next to `index.html`, with support for HTTP ranges. `dr4-store chunks` makes all of them in this arrangement: the stars and their [haze](dr4/haze.md), and in `without-dust` the same for views without dust. The page works without the haze and without `without-dust`,
 - HTTPS. Browsers offer WebGPU and their cache only to encrypted pages, and to `localhost`.
 
 It needs no other settings: the program is already compressed, and folder names change with their contents. Copy `index.html` last, so that nobody gets a page whose files are not there yet:
@@ -30,7 +30,7 @@ rsync -rt --exclude index.html target/web/ <server>:/var/www/starmap/
 rsync -t target/web/index.html <server>:/var/www/starmap/
 ```
 
-On starmapexplorer.com, `/var/www/starmap/gaia-dr4` is a link to `/mnt/HC_Volume_108019634/gaia-dr4`, which has links to both sets of files on the same volume. The page before the chunk files and its link are kept in `/root/starmap-before-chunks`. Old `program-*` folders can go once nobody has the old page open.
+On starmapexplorer.com, `/var/www/starmap/gaia-dr4` is a link to `/mnt/HC_Volume_108019634/gaia-dr4`, which has links to both sets of files on the same volume. The haze files lie next to the stars there, and `gaia-dr4` has links to `haze.json` and the folder `haze-<id>` too. For other haze files, first add their folder and a link to it, then replace `haze.json`. `haze.bin` in both folders is from an older version and not used. The page before the haze is kept in `/root/starmap-before-haze`. A copy of the page for tests is in `/var/www/starmap/test-haze`. The page before the chunk files and its link are kept in `/root/starmap-before-chunks`. Old `program-*` folders can go once nobody has the old page open.
 
 **This version of the page cannot read the older packed files**, which starmapexplorer.com still has (2026-12-27). Put the chunk files there first. New chunk files need no new page, because the page reads their checksum from `manifest.json` and keeps nothing across versions.
 

@@ -11,13 +11,16 @@ struct Show {
     dither: u32,
     contrast: f32, contrast_pivot: f32, hard_whites: f32,
     colored_whites: f32, gray_dark: f32,
-    unused_0: u32, unused_1: u32,
+    // Size of a pixel of the haze in pixels of the image, or 0 if there is none.
+    haze_cell_px: f32, haze_exposure: f32,
     // `Tone::spill_factors`
     spill_factors: array<vec4f, 2>,
 }
 @group(0) @binding(0) var<uniform> show: Show;
 @group(0) @binding(1) var light: texture_2d<f32>;
 @group(0) @binding(2) var other: texture_2d<f32>;
+@group(0) @binding(5) var haze: texture_2d<f32>;
+@group(0) @binding(6) var haze_sampler: sampler;
 
 // One triangle around the whole viewport.
 fn viewport_corner(v: u32) -> vec4f {
@@ -35,17 +38,39 @@ fn largest(c: vec3f) -> f32 {
     return max(max(c.r, c.g), c.b);
 }
 
+// The haze at a place in the image, smoothly enlarged by a cubic B-spline. It has a margin of two pixels.
+fn haze_at(px: vec2f) -> vec3f {
+    if (show.haze_cell_px == 0.0) { return vec3f(0.0); }
+    let size = vec2f(textureDimensions(haze));
+    let p = clamp(px / show.haze_cell_px + 2.0, vec2f(1.0), size - 1.0) - 0.5;
+    let i = floor(p);
+    let f = p - i;
+    let f2 = f * f;
+    let w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
+    let w1 = (3.0 * f2 * f - 6.0 * f2 + 4.0) / 6.0;
+    let w3 = f2 * f / 6.0;
+    let g0 = w0 + w1;
+    let g1 = 1.0 - g0;
+    let a = (i - 0.5 + w1 / g0) / size;
+    let b = (i + 1.5 + w3 / g1) / size;
+    let top = textureSampleLevel(haze, haze_sampler, a, 0.0).rgb * g0.x
+        + textureSampleLevel(haze, haze_sampler, vec2f(b.x, a.y), 0.0).rgb * g1.x;
+    let bottom = textureSampleLevel(haze, haze_sampler, vec2f(a.x, b.y), 0.0).rgb * g0.x
+        + textureSampleLevel(haze, haze_sampler, b, 0.0).rgb * g1.x;
+    return (top * g0.y + bottom * g1.y) * show.haze_exposure;
+}
+
 // `Tone::compress`
 fn compress(light: vec3f) -> vec3f {
     return min(light * (1.0 + light * show.hard_whites * show.hard_whites) / (1.0 + light), vec3f(1.0));
 }
 
-// `Tone::expose`
+// `Tone::expose`, with the haze, which only the web version has.
 fn expose(at: vec2i) -> vec3f {
     let last = vec2i(textureDimensions(light)) - 1;
     // Half floats can overflow to infinity.
     let all = min(textureLoad(light, clamp(at, vec2i(0), last), 0), vec4f(1e6));
-    let sum = all.rgb;
+    let sum = all.rgb + haze_at(vec2f(at) + 0.5);
     let lum = dot(sum, LUMINANCE);
     var c = show.sky;
     if (lum > 0.0) {

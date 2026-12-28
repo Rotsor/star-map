@@ -5,6 +5,7 @@ use super::decode::{pack, BrickHeader, Identity, PlacedStar};
 use super::gpu::{
     Frame, Found, GpuBrick, Layer, NightImage, FADES_LATE, HAS_ERRORS, MODE_COUNT, MODE_NIGHT, MODE_SPRITES,
 };
+use super::haze::{dimmed, rest_share, HazeGpu, HazeView, STAR_BY_STAR};
 use super::hipparcos::HipparcosStar;
 use super::state::{star_key, Brick, Gaia3DState, StarKey};
 use crate::dr4_store::{abs_mag, bp_rp, distance_range, kind_of, Aabb, Dr4Cube, NEARBY_PC};
@@ -205,6 +206,48 @@ impl Gaia3DState {
         }
     }
 
+    /// What the haze needs, or `None` for views that have none. `area` is a bit more than what is in view.
+    fn haze_view(&mut self, view: &View3D, faintest_mag: f32, area: egui::Rect) -> Option<HazeView> {
+        let quality = self.settings.night_haze_quality;
+        if quality <= 0.0 || self.no_haze_because().is_some() || self.gpu.haze().is_none() {
+            return None;
+        }
+        // With less light for its size than this, being a bit wrong about a chunk makes no difference.
+        let least_blur = 16.0 * HazeGpu::tolerance(quality) as f64;
+        let has_dots = |brick: &Brick| count_visible(view, brick, brick.header.aabb(), faintest_mag, 0.0) > 0;
+        let is_star_by_star = |brick: &Brick| {
+            let h = &brick.header;
+            let blur = h.blur(view.eye, view.focal_px);
+            // How much of the light is in dots cannot be told from a typical star.
+            if h.mag_spread() > MIXED_MAGS && blur > least_blur && has_dots(brick) {
+                return true;
+            }
+            // Too blurry, even without the light that is in dots.
+            blur > too_blurry(quality) && {
+                let far = distance_range(h.aabb(), view.eye).1;
+                blur * rest_share(h.typical_mag + 5.0 * far.log10() - 5.0, faintest_mag as f64) > too_blurry(quality)
+            }
+        };
+        let shown = view.frustum_of(area);
+        let (_, bricks) = self.choose_bricks(view.eye, |brick, aabb| {
+            if (brick.is_hipparcos || is_star_by_star(brick)) && shown.touches(aabb) { brick.header.stars } else { 0 }
+        });
+        // Wherever they are, because blobs that reach into the view can be of chunks that do not.
+        let split = self.shown_chunks().filter_map(|(cube, brick)| {
+            let what = if is_star_by_star(brick) {
+                STAR_BY_STAR
+            } else if has_dots(brick) {
+                dimmed(brick.header.typical_mag)
+            } else {
+                return None;
+            };
+            Some((cube.chunk_number()?, what))
+        });
+        let split = split.collect();
+        self.gpu.haze_mut()?.set_split(split);
+        Some(HazeView { eye: [view.eye.x, view.eye.y, view.eye.z].map(|v| v as f32), quality, bricks })
+    }
+
     /// Let the graphics card count the stars that pass the cutoffs. Returns whether there will be an answer.
     pub(super) fn start_count(&mut self) -> bool {
         let (_, bricks) = self.choose_bricks(SUN, |brick, _| brick.header.stars);
@@ -239,8 +282,10 @@ impl Gaia3DState {
         if let Some(pointer) = pointer {
             frame.pointer_px = px(pointer);
         }
+        let haze_area = view.rect.expand(16.0);
+        let haze = night.is_some().then(|| self.haze_view(view, frame.faintest_mag, haze_area)).flatten();
         let number = self.frames.next;
-        if self.gpu.draw(frame, bricks.1, night, number) {
+        if self.gpu.draw(frame, bricks.1, night, haze.as_ref(), number) {
             self.frames.next += 1;
             self.frames.bricks.push_back((number, bricks.0));
             if self.frames.bricks.len() > KEEP_FRAMES {
@@ -344,6 +389,19 @@ impl Gaia3DState {
             painter.add(self.gpu.layer(view.rect, Layer::ErrorBars));
         }
     }
+}
+
+/// Nearly all chunks have stars within one magnitude. Those with the brightest and the faintest ones do not.
+const MIXED_MAGS: f64 = 4.0;
+
+/// Whether the finest blobs of a brick would be too blurry, so that its stars are needed.
+pub(super) fn is_too_blurry(view: &View3D, brick: &Brick, quality: f32) -> bool {
+    quality > 0.0 && !brick.is_hipparcos && brick.header.blur(view.eye, view.focal_px) > too_blurry(quality)
+}
+
+/// For `BrickHeader::blur`. With some room, so that all chunks that `haze.wgsl` asks for are above it.
+fn too_blurry(quality: f32) -> f64 {
+    0.9 * HazeGpu::coarse(quality) as f64
 }
 
 /// Number of leading stars of a brick that can appear brighter than `mag_limit`.

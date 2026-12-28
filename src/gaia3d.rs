@@ -2025,7 +2025,11 @@ impl MissingDataVizMode {
 
 /// Range of [`Gaia3DSettings::night_mag_limit`]. Beyond the upper end, a view of the whole sky would need
 /// more stars than fit into memory.
-pub const NIGHT_MAG_LIMITS: (f32, f32) = (4.0, 14.7);
+pub const NIGHT_MAG_LIMITS: (f32, f32) = (2.0, 14.7);
+/// This as [`Gaia3DSettings::night_mag_limit`] draws no star as a dot, so that all light is in the haze.
+pub const NO_DOTS: f32 = 1.5;
+/// See [`Gaia3DSettings::night_haze_quality`].
+pub const MAX_HAZE_QUALITY: f32 = 5.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gaia3DSettings {
@@ -2081,6 +2085,9 @@ pub struct Gaia3DSettings {
     pub night_tone: crate::night_sky::Tone,
     /// Night-Sky image pixels per screen pixel in each direction. Below 1 is faster but blurred.
     pub night_resolution: f32,
+    /// How finely the light of all stars that are too faint for a dot is drawn, from 0 (not at all) to
+    /// [`MAX_HAZE_QUALITY`]. Each step allows blobs of half the size. Only the web version has it so far.
+    pub night_haze_quality: f32,
     pub brightness: f32,
     pub star_size: f32,
     /// Keep the stars in video memory and project them in a shader. `false` is the slower but
@@ -2131,6 +2138,7 @@ impl Default for Gaia3DSettings {
             night_star_colors: true,
             night_tone: crate::night_sky::Tone::VIVID,
             night_resolution: 1.0,
+            night_haze_quality: 2.0,
             brightness: 1.05,
             star_size: 1.0,
             project_stars_on_gpu: true,
@@ -2188,7 +2196,11 @@ impl Gaia3DSettings {
     /// Where stars have faded out completely in Realistic Night-Sky mode.
     #[inline]
     pub fn faintest_night_mag(&self) -> f32 {
-        self.limiting_mag() + 0.5
+        if self.has_no_dots() { -100.0 } else { self.limiting_mag() + 0.5 }
+    }
+
+    pub fn has_no_dots(&self) -> bool {
+        self.night_mag_limit.is_some_and(|m| m < NIGHT_MAG_LIMITS.0)
     }
 
     /// Faintest apparent magnitude streamed for the current mode. Deliberately more generous than the
@@ -5299,11 +5311,15 @@ fn draw_3d_hud(
     if state.settings.realistic_photometry {
         lines.push((
             format!(
-                "LINEAR HDR NIGHT-SKY: {:+.1} EV  •  {} Glow {:.1}×  •  m_lim ≈ {:.1} [N]",
+                "LINEAR HDR NIGHT-SKY: {:+.1} EV  •  {} Glow {:.1}×  •  {} [N]",
                 state.settings.exposure_ev,
                 state.settings.night_glow.label(),
                 state.settings.night_glow_strength,
-                state.settings.limiting_mag(),
+                if state.settings.has_no_dots() {
+                    "no dots".to_string()
+                } else {
+                    format!("m_lim ≈ {:.1}", state.settings.limiting_mag())
+                },
             ),
             egui::Color32::from_rgb(155, 232, 190),
         ));

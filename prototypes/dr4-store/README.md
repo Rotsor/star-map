@@ -2,7 +2,7 @@
 
 A standalone program that turns Gaia DR4 into the files that the app reads. It can also fill a SQLite store, either file by file (offline) or on demand (lazy), to compare ways of doing so. The app does not run it. The designs are in [docs/dr4](../../docs/dr4/offline-population.md).
 
-Run it from this folder. To make the [chunk files](../../docs/dr4/chunks.md) for all of DR4:
+Run it from this folder. To make all files for a server, which are two sets of [chunk files](../../docs/dr4/chunks.md) with their [haze](../../docs/dr4/haze.md):
 
 ```
 cargo run --release -- fetch         --cache <cache folder> --all yes
@@ -10,7 +10,9 @@ cargo run --release -- chunks        --cache <cache folder> --out <new folder> -
 cargo run --release -- verify-chunks --out <new folder> [--against <packed files>]
 ```
 
-The app wants two sets: one made with `--bands seen`, and next to its files a folder `without-dust` with one made with `--bands free`. See [Without dust](../../docs/dr4/chunks.md#without-dust).
+The second set is for views without dust, in the folder `without-dust` next to the first. See [Without dust](../../docs/dr4/chunks.md#without-dust). `--bands seen` or `--bands free` makes only one of them.
+
+`cargo run --release -- haze --chunks <chunk files>` makes only the haze, for chunk files that are already there.
 
 The older packed files, which the app also reads:
 
@@ -56,5 +58,6 @@ cargo run --release -- verify   --out data/pack
 | `lazy.rs` | the batch strategies |
 | `simulate.rs` | replays the strategies on a filled store, without network |
 | `chunks.rs` | makes and verifies the chunk files |
+| `haze.rs` | makes and verifies the haze for chunk files |
 | `layouts.rs` | simulates other layouts |
 | `pack.rs` | the packed files: compresses, checks and verifies them; also makes them from a store |

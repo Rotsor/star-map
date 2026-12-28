@@ -3167,6 +3167,7 @@ dependencies = [
  "crossbeam-channel",
  "eframe",
  "egui",
+ "half",
  "image",
  "js-sys",
  "rayon",

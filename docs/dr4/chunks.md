@@ -62,8 +62,9 @@ The bands can go by any of three magnitudes, which decides what each way to look
 **So there are two sets of files**, `seen` and `free`. That saves the most traffic, for 33 GB more on the server. The second set is in the folder `without-dust` next to the files of the first:
 
 ```
-gaia-dr4/               render.bin, detail.bin, index.bin, root.bin, manifest.json   (--bands seen)
-gaia-dr4/without-dust/  the same five files                                         (--bands free)
+gaia-dr4/               render.bin, detail.bin, index.bin, root.bin, manifest.json   (seen)
+                        haze.json, and the folder haze-<id>
+gaia-dr4/without-dust/  the same                                                    (free)
 ```
 
 - The app opens the second set when dust is first removed, and the first one again when it comes back. The web page keeps both open, and their stars in video memory, so going back takes no time. The desktop app has one open at a time.
@@ -97,8 +98,9 @@ Measured with `--measure-dr4` on the real files (`seen`) at 1440 × 900, `+ Spec
 | `index.bin` | 13.1 MB | 3,197 pages with 907,976 chunks |
 | `root.bin` | 310 KB | the list of pages, and the brightest stars |
 | `manifest.json` | 1 KB | format, sizes, and a checksum that names this version |
+| `haze.json`, `haze-<id>/` | 2.5 GB | the light of all stars as soft blobs, see [haze.md](haze.md). Only the web page reads them, and works without them |
 
-A server only has to support HTTP ranges. It needs all five files in one folder, and nothing has to be prepared for it (`--index-dr4` is for packed files only).
+A server only has to support HTTP ranges. It needs all these files in one folder, and nothing has to be prepared for it (`--index-dr4` is for packed files only).
 
 All numbers are little-endian. *By columns* means: the first bytes of all entries, then all second bytes, and so on.
 
@@ -147,7 +149,7 @@ cargo run --release -- chunks        --cache <gaia-columns> --out <new folder> -
 cargo run --release -- verify-chunks --out <new folder> [--against <packed files>]
 ```
 
-`--bands seen`, `middle` (the default) or `free` chooses the variant.
+This makes everything that a server needs: both sets of files with their haze, in the arrangement [above](#without-dust). They need 71 GB, and up to 56 GB more while they are made. `--bands seen`, `free` or `middle` makes only one set.
 
 For each kind and band, space is cut in half until a part has at most 2,048 stars. The cut goes across the longest side of the part's box, at the star in the middle, so nearly all chunks are full and there is no grid. All of DR4 took 10 minutes from the cached columns, without downloads.
 

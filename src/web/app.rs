@@ -3,6 +3,7 @@
 use super::gpu::{self, StarGpu};
 use super::keys::Keys;
 use super::state::Gaia3DState;
+use super::timers::{Timers, STEPS};
 use super::view::palette;
 use crate::gaia3d::{Camera3D, Camera3DAnimation};
 use crate::gaia3d_ui::{self, layer_card, row_from_right};
@@ -144,6 +145,13 @@ impl App {
         let width = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|w| w.as_f64());
         let touch = web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten());
         gaia3d.controls.is_touch = touch.is_some_and(|m| m.matches());
+        // For tests: draw the haze this often in each frame, to measure it on a busy graphics card.
+        let repeats = search.trim_start_matches('?').split('&').find_map(|o| o.strip_prefix("haze-repeats="));
+        gaia3d.gpu.haze_repeats = repeats.and_then(|r| r.parse().ok()).unwrap_or(1);
+        if search.contains("stats") {
+            let (device, queue) = gaia3d.gpu.device();
+            gaia3d.gpu.timers = Timers::new(device, queue);
+        }
         Ok(Self {
             gaia3d,
             sidebar_open: width.is_none_or(|w| w as f32 >= NARROW),
@@ -336,7 +344,39 @@ impl App {
     /// How the map is doing, for test scripts.
     fn publish_stats(&self, now: f64) {
         let g = &self.gaia3d;
+        let window = web_sys::window();
+        let flag = |name: &str| window.as_ref().and_then(|w| js_sys::Reflect::get(w, &name.into()).ok());
+        if let Some(timers) = &g.gpu.timers {
+            // Test scripts set this to begin a new measurement.
+            if flag("starMapReset").is_some_and(|f| f.is_truthy()) {
+                timers.reset();
+                let _ = js_sys::Reflect::set(window.as_ref().unwrap(), &"starMapReset".into(), &false.into());
+            }
+        }
+        // And this to get the image of the haze.
+        if flag("starMapReadHaze").is_some_and(|f| f.is_truthy()) {
+            let _ = js_sys::Reflect::set(window.as_ref().unwrap(), &"starMapReadHaze".into(), &false.into());
+            if let Some(haze) = g.gpu.haze() {
+                haze.read(|width, row, data| {
+                    let image = js_sys::Array::of3(&width.into(), &row.into(), &js_sys::Uint8Array::from(&data[..]));
+                    let _ = js_sys::Reflect::set(&js_sys::global(), &"starMapHaze".into(), &image);
+                });
+            }
+        }
+        let times = g.gpu.timers.as_ref().map(|t| t.times()).unwrap_or_default();
+        let per_frame = |sum: f64| sum / times.frames.max(1) as f64;
+        let steps: serde_json::Map<_, _> =
+            STEPS.iter().zip(times.sums).map(|(s, t)| (s.to_string(), per_frame(t).into())).collect();
         let stats = serde_json::json!({
+            "gpu_ms": steps,
+            "gpu_total_ms": per_frame(times.total),
+            "gpu_worst_ms": times.worst,
+            "gpu_frames": times.frames,
+            "haze_pages": g.gpu.haze().map(|h| h.loaded_pages()),
+            "haze_unloaded": g.gpu.haze().map(|h| h.unloaded_pages()),
+            "haze_quality": g.settings.night_haze_quality,
+            "haze_visited": times.visited,
+            "haze_blobs": times.blobs,
             "time": now,
             "open": g.dr4.open.is_some(),
             "without_dust": g.dr4.is_without_dust(),

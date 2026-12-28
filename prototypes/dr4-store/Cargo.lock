@@ -288,6 +288,7 @@ dependencies = [
  "bytes",
  "cdshealpix",
  "crossbeam-channel",
+ "half",
  "parquet",
  "reqwest",
  "rusqlite",

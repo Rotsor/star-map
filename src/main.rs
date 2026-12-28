@@ -22,6 +22,10 @@ mod eye_pattern;
 mod gaia3d;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod gaia3d_ui;
+// The web version reads it, and `prototypes/dr4-store` writes it.
+#[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod haze_tree;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod night_sky;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

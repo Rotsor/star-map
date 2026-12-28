@@ -3,6 +3,7 @@
 
 use crate::dr4_chunks::{detail_of, unpack_details, ChunkStars};
 use crate::dr4_store::{kind_of, Aabb};
+use crate::haze_tree;
 use crate::wcs::Vec3;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,13 @@ pub struct BrickHeader {
     pub max_sigma: f32,
     /// Where the distances are from, see [`kind_of`]. It is the same for all stars.
     pub kind: usize,
+    /// As one blob of the haze: the light from a distance of 1 pc, its center, and the mean variance along the
+    /// axes. See `haze_tree.rs`.
+    pub light: f64,
+    pub center: [f64; 3],
+    pub variance: f64,
+    /// The absolute magnitude of a star with the mean light of all of them.
+    pub typical_mag: f64,
     mags: Vec<u16>,
 }
 
@@ -45,6 +53,19 @@ impl BrickHeader {
             (lo - self.step - lo.abs() * 1e-6, hi + self.step + hi.abs() * 1e-6)
         };
         (side(0), side(1), side(2))
+    }
+
+    /// How blurry it would be as one blob: its light times the square of its size on screen. `blur` in `haze.wgsl`.
+    pub fn blur(&self, eye: Vec3, focal_points: f64) -> f64 {
+        let [x, y, z] = self.center;
+        let d2 = Vec3::new(x - eye.x, y - eye.y, z - eye.z).norm().powi(2) + self.variance;
+        self.light / d2 * (self.variance / d2) * focal_points * focal_points
+    }
+
+    /// By how many magnitudes its brightest star and one of the last ones differ.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn mag_spread(&self) -> f64 {
+        self.mags.first().zip(self.mags.last()).map_or(0.0, |(a, b)| (b - a) as f64 / 1000.0)
     }
 
     /// A number of leading stars that has all those brighter than this absolute magnitude.
@@ -83,6 +104,7 @@ pub fn pack(
 ) -> BrickHeader {
     let kind = stars.first().map_or(0, |s| kind_of(s.quality));
     let (mut most, mut max_sigma) = ([0u32; 3], 0.0f64);
+    let (mut light, mut sums, mut squares) = (0.0, [0.0f64; 3], 0.0);
     out.reserve(stars.len() * GPU_STAR);
     for s in stars {
         most = std::array::from_fn(|i| most[i].max(s.steps[i]));
@@ -90,6 +112,13 @@ pub fn pack(
             let at = |i: usize| corner[i] + s.steps[i] as f64 * step;
             let distance = Vec3::new(at(0), at(1), at(2)).norm();
             max_sigma = max_sigma.max(distance_sigma(distance, s.err as f64 * err_step as f64));
+        }
+        let flux = 10f64.powf(-0.4 * (crate::dr4_store::abs_mag(s.mag) - 5.0 - 2.5));
+        light += flux;
+        for i in 0..3 {
+            let at = s.steps[i] as f64 * step;
+            sums[i] += flux * at;
+            squares += flux * at * at;
         }
         let [x, y, z] = s.steps;
         let words = [
@@ -100,6 +129,7 @@ pub fn pack(
         ];
         out.extend(words.into_iter().flat_map(u32::to_le_bytes));
     }
+    let mean = sums.map(|v| v / f64::max(light, 1e-300));
     BrickHeader {
         stars: stars.len(),
         corner,
@@ -110,6 +140,10 @@ pub fn pack(
         without_dust: false,
         max_sigma: max_sigma as f32,
         kind,
+        light,
+        typical_mag: 7.5 - 2.5 * (light / stars.len().max(1) as f64).max(1e-30).log10(),
+        center: std::array::from_fn(|i| corner[i] + mean[i]),
+        variance: ((squares / f64::max(light, 1e-300) - mean.iter().map(|v| v * v).sum::<f64>()) / 3.0).max(0.0),
         mags: stars.iter().step_by(MAG_STEP).map(|s| s.mag).collect(),
     }
 }
@@ -212,6 +246,38 @@ pub fn load_pages(pages: &[(usize, u32)], mut data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// What to unpack of the haze files.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum HazeJob {
+    /// The sizes of this many pages.
+    Index(usize),
+    /// Pages with their compressed bytes and the first page of the layer below them, then the first page of
+    /// the layer below chunks.
+    Pages(Vec<(u32, u32, u32)>, u32),
+}
+
+/// The sizes, or pages for the graphics card.
+pub fn load_haze(job: &HazeJob, mut data: &[u8]) -> Result<Vec<u8>> {
+    match job {
+        &HazeJob::Index(pages) => {
+            ensure!(pages <= haze_tree::MAX_PAGES, "the index of the haze is damaged");
+            let columns = crate::dr4_chunks::decompress(data, 4 * pages)?;
+            ensure!(columns.len() == 4 * pages, "the index of the haze has the wrong size");
+            Ok((0..pages).flat_map(|i| [0, 1, 2, 3].map(|b| columns[b * pages + i])).collect())
+        }
+        HazeJob::Pages(pages, below_chunks) => {
+            let mut out = vec![0; pages.len() * haze_tree::PAGE_BYTES];
+            for (&(page, bytes, next), out) in pages.iter().zip(out.chunks_exact_mut(haze_tree::PAGE_BYTES)) {
+                let (this, rest) = data.split_at_checked(bytes as usize).context("a download is cut off")?;
+                data = rest;
+                let this = crate::dr4_chunks::decompress(this, haze_tree::MAX_PAGE_DATA)?;
+                haze_tree::read_page(&this, page, next, *below_chunks, out)?;
+            }
+            Ok(out)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +285,30 @@ mod tests {
     use crate::dr4_source::Dr4Map;
     use crate::dr4_store::{abs_mag, distance_range, Dr4Distances};
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn test_blur_of_a_chunk_is_that_of_one_blob() {
+        // Two equal stars of absolute magnitude 0, 2 pc apart, seen from 100 pc.
+        let mag = (0..=u16::MAX).min_by(|&a, &b| abs_mag(a).abs().total_cmp(&abs_mag(b).abs())).unwrap();
+        let star = |x| PlacedStar { steps: [x, 0, 0], mag, color: 0, quality: 0, err: 0 };
+        let header = pack(&[star(0), star(200)], [10.0, 0.0, 0.0], 0.01, 1.0, false, &mut Vec::new());
+        assert!((header.center[0] - 11.0).abs() < 1e-9 && header.center[1].abs() < 1e-9);
+        // The variance is 1 along one axis.
+        assert!((header.variance - 1.0 / 3.0).abs() < 1e-9);
+        let blur = header.blur(Vec3::new(111.0, 0.0, 0.0), 1000.0);
+        let expected = 2.0 * 1000.0 / 1e4 * (1.0 / 3.0 / 1e4) * 1000.0f64.powi(2);
+        assert!((blur / expected - 1.0).abs() < 1e-3, "{blur} instead of {expected}");
+    }
+
+    #[test]
+    fn test_index_of_the_haze_is_unpacked() {
+        let sizes = [70_000u32, 5, 1 << 24];
+        let bytes = sizes.map(u32::to_le_bytes);
+        let columns: Vec<u8> = (0..4).flat_map(|b| bytes.map(|s| s[b])).collect();
+        let packed = zstd::bulk::compress(&columns, 3).unwrap();
+        assert_eq!(load_haze(&HazeJob::Index(3), &packed).unwrap(), bytes.concat());
+        assert!(load_haze(&HazeJob::Index(4), &packed).is_err());
+    }
 
     #[test]
     fn test_chunks_have_the_same_stars_as_on_the_desktop() {

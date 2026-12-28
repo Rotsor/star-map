@@ -20,7 +20,7 @@ use anyhow::{ensure, Context, Result};
 use std::ops::Range;
 
 #[cfg(target_arch = "wasm32")]
-use crate::web::decompress;
+pub use crate::web::decompress;
 
 pub const FORMAT: &str = "dr4-chunks-2";
 #[cfg(not(target_arch = "wasm32"))]
@@ -243,6 +243,14 @@ impl ChunkIndex {
 
     pub fn chunk(&self, cube: Dr4Cube) -> Option<&Chunk> {
         self.find(cube).map(|(page, i)| &page.chunks[i])
+    }
+
+    /// The page of the chunk with this number, and its key once the page is loaded.
+    #[cfg(target_arch = "wasm32")]
+    pub fn numbered(&self, number: u32) -> Option<(usize, Option<Dr4Cube>)> {
+        let at = self.pages.partition_point(|p| p.first <= number).checked_sub(1)?;
+        let (page, chunk) = (&self.pages[at], (number - self.pages[at].first) as usize);
+        (chunk < page.num_chunks()).then(|| (at, (chunk < page.chunks.len()).then(|| page.key(chunk, self.dust_free))))
     }
 
     /// Where a chunk is in `render.bin` (0) or `detail.bin` (1).

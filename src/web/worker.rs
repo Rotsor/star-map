@@ -51,6 +51,11 @@ pub fn load_pages(job: &str, index: &[u8]) -> Result<js_sys::Array, JsError> {
 }
 
 #[wasm_bindgen]
+pub fn load_haze(job: &str, data: &[u8]) -> Result<js_sys::Array, JsError> {
+    for_js((|| answer(&(), Some(&decode::load_haze(&serde_json::from_str(job)?, data)?)))())
+}
+
+#[wasm_bindgen]
 pub fn identify(job: &str, render: &[u8], detail: &[u8]) -> Result<js_sys::Array, JsError> {
     for_js((|| answer(&decode::identify(&serde_json::from_str(job)?, render, detail)?, None))())
 }

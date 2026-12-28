@@ -36,7 +36,7 @@ const BRIGHT_G: f64 = 6.8;
 const TEMP: usize = 30;
 /// Bytes per page in `root.bin`, and per chunk in `index.bin`.
 const PAGE_ENTRY: usize = 47;
-const CHUNK_ENTRY: usize = 22;
+pub const CHUNK_ENTRY: usize = 22;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Star {
@@ -106,13 +106,27 @@ fn kind(look: [u8; 4]) -> u8 {
 }
 
 /// A stored absolute magnitude without the dimming by dust. The app has to calculate the same.
-fn free(mag: u16, ag: u8) -> u16 {
+pub fn free(mag: u16, ag: u8) -> u16 {
     if ag == NO_DUST {
         return mag;
     }
     let step = (AG.step * 1000.0).round() as i32;
     (mag as i32 - (ag as i32 - AG.zero as i32) * step).clamp(0, u16::MAX as i32) as u16
 }
+
+/// A stored color without the reddening by dust. The app has to calculate the same.
+pub fn free_color(color: u8, ebpminrp: u8) -> u8 {
+    // The color can be unknown too.
+    if color == 0 || ebpminrp == NO_DUST {
+        return color;
+    }
+    // Colors are stored in steps of 1/36 mag.
+    let steps = (ebpminrp as f32 - EBPMINRP.zero as f32) * EBPMINRP.step * 36.0;
+    (color as f32 - steps).round().clamp(1.0, 255.0) as u8
+}
+
+/// The folder for the files that suit views without dust, next to the usual ones.
+pub const WITHOUT_DUST: &str = "without-dust";
 
 /// Which absolute magnitude the bands go by. All of these files can be read in both ways, but not equally well.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,15 +397,15 @@ fn halve(stars: &mut [Star], most: usize, found: &mut impl FnMut(&mut [Star]) ->
 }
 
 /// One entry of `root.bin` per page.
-struct Entry {
-    group: u8,
-    bounds: [[f32; 3]; 2],
-    chunks: u16,
-    brightest: u16,
-    brightest_free: u16,
-    stars: u32,
+pub struct Entry {
+    pub group: u8,
+    pub bounds: [[f32; 3]; 2],
+    pub chunks: u16,
+    pub brightest: u16,
+    pub brightest_free: u16,
+    pub stars: u32,
     /// In `index.bin`, `render.bin` and `detail.bin`.
-    bytes: [u32; 3],
+    pub bytes: [u32; 3],
 }
 
 fn write_root(pages: &[Entry], bright: &[[f32; 4]]) -> Result<Vec<u8>> {
@@ -422,7 +436,7 @@ fn write_root(pages: &[Entry], bright: &[[f32; 4]]) -> Result<Vec<u8>> {
     Ok(file)
 }
 
-fn read_root(file: &[u8]) -> Result<Vec<Entry>> {
+pub fn read_root(file: &[u8]) -> Result<Vec<Entry>> {
     let (bytes, data) = file.split_first_chunk().context("root.bin is empty")?;
     let data = zstd::bulk::decompress(data, u32::from_le_bytes(*bytes) as usize)?;
     let data = data.strip_prefix(ROOT_MAGIC).context("root.bin has an unknown format")?;

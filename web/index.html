@@ -47,7 +47,7 @@
       device.addEventListener("uncapturederror", event => {
         if (event.error instanceof GPUOutOfMemoryError) {
           showTrouble("The memory of the graphics card is full, so parts of the map may be missing. " +
-            "A lower Resolution or exposure needs less of it.");
+            "A lower Haze Quality, Resolution or exposure needs less of it.");
         }
       });
       return device;
@@ -62,6 +62,9 @@
     // The same stars in an order that suits views without dust. The server may lack these.
     "without-dust/manifest.json": "gaia-dr4/without-dust/manifest.json",
     "without-dust/root.bin": "gaia-dr4/without-dust/root.bin",
+    // The light of all faint stars. The server may lack it, too.
+    "haze.json": "gaia-dr4/haze.json",
+    "without-dust/haze.json": "gaia-dr4/without-dust/haze.json",
   };
   async function getStarFile(name) {
     const response = await fetch(starFiles[name], { cache: name === "hipparcos.json" ? "default" : "no-cache" });

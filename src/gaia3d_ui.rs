@@ -5,7 +5,7 @@ use crate::controls;
 use crate::dr4_store::Dr4Distances;
 use crate::gaia3d::{
     render_gaia_3d_viewport, CacheBackend3D, Camera3D, Camera3DAnimation, ErrorBarMode, Gaia3DState,
-    Landmark3DKind, MissingDataVizMode, NIGHT_MAG_LIMITS,
+    Landmark3DKind, MissingDataVizMode, MAX_HAZE_QUALITY, NIGHT_MAG_LIMITS, NO_DOTS,
 };
 use crate::night_sky::{
     StarGlow, Tone, CONTRASTS, DOT_PEAK, FLUX_ONE_MAG, GLOW_STARTS, MAX_GLOW_STRENGTH, MAX_SKY_GLOW, SPILL_GROWTHS, STAR_BLURS,
@@ -425,18 +425,21 @@ pub fn view_cards(
                         );
                 }
             });
+            #[cfg(target_arch = "wasm32")]
+            haze_row(ui, gaia3d);
             // Without a change by the user, sliders still round.
             let auto_or_set = gaia3d.settings.limiting_mag();
             let mut limit = auto_or_set;
-            let slider = egui::Slider::new(&mut limit, NIGHT_MAG_LIMITS.0..=NIGHT_MAG_LIMITS.1)
+            // Only the web version has a haze to show without dots.
+            let least = if cfg!(target_arch = "wasm32") { NO_DOTS } else { NIGHT_MAG_LIMITS.0 };
+            let slider = egui::Slider::new(&mut limit, least..=NIGHT_MAG_LIMITS.1)
                 .text("Faintest Star (mag)")
-                .fixed_decimals(1);
-            ui.add(slider)
-                .on_hover_text(
-                    "Stars fainter than this are neither loaded nor drawn. Far beyond Auto they are too dim to see one by one, but add up to the haze of the Milky Way. Every magnitude more loads two to three times as many stars",
-                );
+                .custom_formatter(|v, _| {
+                    if v < NIGHT_MAG_LIMITS.0 as f64 { "None".to_string() } else { format!("{v:.1}") }
+                });
+            ui.add(slider).on_hover_text(FAINTEST_HELP);
             if (limit - auto_or_set).abs() > 0.06 {
-                gaia3d.settings.night_mag_limit = Some(limit);
+                gaia3d.settings.night_mag_limit = Some(if limit < NIGHT_MAG_LIMITS.0 { NO_DOTS } else { limit });
             }
             ui.horizontal(|ui| {
                 let text = egui::RichText::new("Auto limit (follows exposure)").size(10.0);
@@ -690,6 +693,28 @@ pub fn distances_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     gaia3d.set_dr4_distances(chosen);
 }
 
+#[cfg(target_arch = "wasm32")]
+const HAZE_HELP: &str = "The light of all stars that are too faint for a dot, which is what makes the Milky Way glow. It is drawn as soft blobs, and each step allows only half their size: sharper, but more to download and to draw. 0 is off";
+
+/// How finely to draw the haze of the Milky Way.
+#[cfg(target_arch = "wasm32")]
+fn haze_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
+    let why_not = gaia3d.no_haze_because();
+    let quality = &mut gaia3d.settings.night_haze_quality;
+    let slider = egui::Slider::new(quality, 0.0..=MAX_HAZE_QUALITY)
+        .text("Haze Quality")
+        .step_by(0.5)
+        .custom_formatter(|v, _| if v == 0.0 { "Off".to_string() } else { format!("{v:.1}") });
+    ui.add_enabled(why_not.is_none(), slider)
+        .on_hover_text(HAZE_HELP)
+        .on_disabled_hover_text(why_not.unwrap_or_default());
+}
+
+#[cfg(target_arch = "wasm32")]
+const FAINTEST_HELP: &str = "Stars fainter than this are not drawn as dots, and their light joins the haze. At the lower end, no star is a dot, and all light is haze. Every magnitude more loads two to three times as many stars";
+#[cfg(not(target_arch = "wasm32"))]
+const FAINTEST_HELP: &str = "Stars fainter than this are neither loaded nor drawn. Far beyond Auto they are too dim to see one by one, but add up to the haze of the Milky Way. Every magnitude more loads two to three times as many stars";
+
 const DUST_HELP: &str = "Show stars with the brightness and color that they would have without the dust in front of them, as Gaia estimates it. Stars without an estimate stay as they are. Many more stars become bright enough, so views need more data";
 const NO_DUST_DATA: &str = "Only the newer DR4 files (chunk files) know which stars become bright enough without dust";
 
@@ -804,7 +829,7 @@ pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec
     let c = &gaia3d.camera;
     let s = &gaia3d.settings;
     format!(
-        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} gstart={:.2} blur={:.2} gcolor={} tone={} res={:.2} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
+        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} gstart={:.2} blur={:.2} gcolor={} tone={} res={:.2} haze={:.1} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
         c.target.x,
         c.target.y,
         c.target.z,
@@ -825,6 +850,7 @@ pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec
         s.night_star_colors as u8,
         format_tone(&s.night_tone),
         s.night_resolution,
+        s.night_haze_quality,
         s.viz_mag_limit,
         if s.use_dist_cutoff { 1 } else { 0 },
         s.min_dist_pc,
@@ -873,7 +899,7 @@ pub fn apply_view(gaia3d: &mut Gaia3DState, cfg: &str) -> (bool, Option<bool>) {
                 "ev" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.exposure_ev = val; },
                 "nlim" => {
                     gaia3d.settings.night_mag_limit =
-                        v.parse::<f32>().ok().map(|m| m.clamp(NIGHT_MAG_LIMITS.0, NIGHT_MAG_LIMITS.1));
+                        v.parse::<f32>().ok().map(|m| m.clamp(if cfg!(target_arch = "wasm32") { NO_DOTS } else { NIGHT_MAG_LIMITS.0 }, NIGHT_MAG_LIMITS.1));
                 }
                 "glow" => {
                     let (key, seed) = v.split_once(':').unwrap_or((v, ""));
@@ -890,6 +916,7 @@ pub fn apply_view(gaia3d: &mut Gaia3DState, cfg: &str) -> (bool, Option<bool>) {
                 "gcolor" => gaia3d.settings.night_star_colors = b,
                 "tone" => if let Some(tone) = parse_tone(v) { gaia3d.settings.night_tone = tone; },
                 "res" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_resolution = val.clamp(0.25, 1.0); },
+                "haze" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_haze_quality = val.clamp(0.0, MAX_HAZE_QUALITY); },
                 "mlim" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.viz_mag_limit = val; },
                 "slice" => gaia3d.settings.use_dist_cutoff = b,
                 "dmin" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.min_dist_pc = val; },

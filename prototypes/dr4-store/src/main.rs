@@ -3,6 +3,10 @@
 
 mod build;
 mod chunks;
+mod haze;
+#[allow(dead_code)]
+#[path = "../../../src/haze_tree.rs"]
+mod haze_tree;
 mod layouts;
 mod lazy;
 mod model;
@@ -28,10 +32,15 @@ dr4-store files   [--sky L,B | --region R]                     list ESA's files,
 dr4-store fetch   --cache DIR (--all yes | --region R | --sky L,B) [--jobs 4]          keep the needed columns of ESA's files
 dr4-store build   --cache DIR --out DIR (--all yes | --region R | --sky L,B) [--jobs 12] [--parts 1024]
                                                                make packed files straight from the cache
-dr4-store chunks  --cache DIR --out DIR (--all yes | --region R | --sky L,B) [--jobs 12] [--bands middle|seen|free]
-                                                               make chunk files straight from the cache; their order
-                                                               can suit views with or without dust, or both
-dr4-store verify-chunks --out DIR [--against DIR]               read chunk files back, compare with packed files
+dr4-store chunks  --cache DIR --out DIR (--all yes | --region R | --sky L,B) [--jobs 12] [--bands both|seen|free|middle]
+                                                               make everything that the app reads, straight from the
+                                                               cache: chunk files and their haze, and in the folder
+                                                               `without-dust` both for views without dust. With other
+                                                               bands than `both`, only one set
+dr4-store haze    --chunks DIR [--out DIR] [--stars 4]          only the haze for chunk files that are there: the light
+                                                               of all stars as trees of blobs, down to this many stars
+dr4-store verify-chunks --out DIR [--against DIR]               read both sets and their haze back, compare with packed
+                                                               files
 dr4-store layout-sample --packed DIR --out F                    take 1 star in 16 from packed files ...
 dr4-store layouts --packed DIR --sample F [--size 4096]         ... to compare ways to cut them into chunks
 dr4-store layouts-dust --sample F [--size 2048]                 ... or ways to find stars without their dust
@@ -46,6 +55,9 @@ dr4-store compare --db A --with B --whole yes                  every star in the
 dr4-store reach                                                sky needed for one cell, by distance
 dr4-store simulate --db F                                      replay lazy strategies on a populated store
 S is voxel, shell:K, slice:K, column:K (K = HEALPix order) or file (whole ESA files, shared with offline). Common options: --base 2560 --min 80 (pc)";
+
+/// The smallest blobs of the haze have at most this many stars.
+const HAZE_STARS: usize = 4;
 
 struct Args(HashMap<String, String>);
 
@@ -106,17 +118,37 @@ fn main() -> Result<()> {
         }
         "chunks" => {
             let all = source_cdn::catalog(&source_cdn::client()?, &cache_dir())?;
-            let options = chunks::Options {
-                bands: chunks::Bands::parse(a.get("bands").unwrap_or("middle"))?,
-                cache: Path::new(a.need("cache")?),
-                out: Path::new(a.need("out")?),
-                jobs: a.num("jobs", 12)?,
-                whole_sky: a.get("all") == Some("yes"),
+            let (out, jobs) = (Path::new(a.need("out")?), a.num("jobs", 12)?);
+            let sets = match a.get("bands").unwrap_or("both") {
+                "both" => {
+                    vec![(chunks::Bands::Seen, out.to_path_buf()), (chunks::Bands::Free, out.join(chunks::WITHOUT_DUST))]
+                }
+                bands => vec![(chunks::Bands::parse(bands)?, out.to_path_buf())],
             };
-            chunks::build(&chosen_files(&a, &all)?, &options)
+            let files = chosen_files(&a, &all)?;
+            for (bands, out) in &sets {
+                println!("making {}", out.display());
+                let cache = Path::new(a.need("cache")?);
+                let whole_sky = a.get("all") == Some("yes");
+                chunks::build(&files, &chunks::Options { bands: *bands, cache, out, jobs, whole_sky })?;
+                haze::build(out, out, HAZE_STARS, jobs)?;
+            }
+            Ok(())
+        }
+        "haze" => {
+            let chunks = Path::new(a.need("chunks")?);
+            haze::build(chunks, a.get("out").map_or(chunks, Path::new), a.num("stars", HAZE_STARS)?, a.num("jobs", 12)?)
         }
         "verify-chunks" => {
-            chunks::verify(Path::new(a.need("out")?), a.get("against").map(Path::new), a.num("jobs", 12)?)
+            let out = Path::new(a.need("out")?);
+            let without_dust = out.join(chunks::WITHOUT_DUST);
+            let sets = [Some(out), without_dust.exists().then_some(&without_dust)];
+            for out in sets.into_iter().flatten() {
+                println!("reading {}", out.display());
+                chunks::verify(out, a.get("against").map(Path::new), a.num("jobs", 12)?)?;
+                haze::verify(out)?;
+            }
+            Ok(())
         }
         "pack" => {
             let t = Instant::now();

@@ -5,6 +5,8 @@
 //! settings or the loaded stars change, so egui can repaint its panels without any work for the stars.
 
 use super::decode::GPU_STAR;
+use super::haze::{HazeGpu, HazeView};
+use super::timers::Timers;
 use crate::eye_pattern::{self, EyePattern};
 use crate::gaia3d::star_sprite_image;
 use crate::night_sky::{
@@ -21,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt as _;
 
 /// Stars in one chunk, `CHUNK` in `stars.wgsl`.
-const CHUNK: u32 = 256;
+pub const CHUNK: u32 = 256;
 /// Bytes of `Chunk` and `Group`.
 const CHUNK_BYTES: u64 = 96;
 const GROUP_BYTES: u64 = 16;
@@ -184,6 +186,14 @@ impl Scratch {
     }
 }
 
+/// What all shaders that look at stars begin with.
+pub fn stars_shader() -> String {
+    format!(
+        "const FULL_COLOR_LUM = {FULL_COLOR_LUM:?};\nconst DOT_PEAK = {DOT_PEAK:?};\n{}",
+        include_str!("stars.wgsl")
+    )
+}
+
 fn make_buffer(device: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
     let descriptor = wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false };
     device.create_buffer(&descriptor)
@@ -265,13 +275,13 @@ struct Light {
 }
 
 /// An image on the graphics card that can be destroyed.
-struct Image {
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
+pub struct Image {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
 }
 
 impl Image {
-    fn new(texture: wgpu::Texture) -> Self {
+    pub fn new(texture: wgpu::Texture) -> Self {
         let view = texture.create_view(&Default::default());
         Self { texture, view }
     }
@@ -295,7 +305,7 @@ struct SpillStep {
 }
 
 /// What has been replaced, but may still be needed for the frame that is being drawn.
-enum Old {
+pub enum Old {
     Image(Image),
     Buffer(wgpu::Buffer),
 }
@@ -315,7 +325,8 @@ struct Show {
     hard_whites: f32,
     colored_whites: f32,
     gray_dark: f32,
-    unused: [u32; 2],
+    haze_cell_px: f32,
+    haze_exposure: f32,
     spill_factors: [f32; 8],
 }
 
@@ -376,7 +387,7 @@ pub struct StarGpu {
     /// Images for each level, or none while no light spills: the light that has come there, the sum with
     /// all coarser levels, and the room for light.
     spill: Vec<[Image; 3]>,
-    /// All steps in order. They stay the same as long as the images do.
+    /// All steps in order. They stay the same as long as the images do, including that of the haze.
     spill_order: Vec<SpillStep>,
     /// Browsers free memory of the graphics card only when they collect garbage, which can take minutes.
     /// So everything large goes here when it is replaced, and is destroyed before the next frame.
@@ -384,6 +395,16 @@ pub struct StarGpu {
     black_view: Image,
     show_uniform: wgpu::Buffer,
     shown: Option<Show>,
+
+    /// What is shown while there is no haze.
+    no_haze: wgpu::TextureView,
+    haze_view: Option<wgpu::TextureView>,
+    /// For the usual files and for those that suit views without dust, once they were needed.
+    pub hazes: [Option<HazeGpu>; 2],
+    haze_in_use: usize,
+    /// How often to draw it in each frame. More than once only to measure it.
+    pub haze_repeats: usize,
+    pub timers: Option<Timers>,
 
     painter: Option<Rc<Painter>>,
     /// What the last frame was drawn from, so that the same is not drawn again.
@@ -398,13 +419,14 @@ pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'sta
     let offered = adapter.limits();
     let mut limits = wgpu::Limits::default();
     // The default of 128 MB is only enough for 8 million stars.
-    let bytes = (MAX_STARS as u64 * GPU_STAR as u64) as u32;
-    limits.max_storage_buffer_binding_size = offered.max_storage_buffer_binding_size.min(bytes);
-    limits.max_buffer_size = offered.max_buffer_size.min(bytes as u64).max(limits.max_buffer_size);
+    let bytes = (MAX_STARS as u64 * GPU_STAR as u64).max(super::haze::MOST_BYTES);
+    limits.max_storage_buffer_binding_size = offered.max_storage_buffer_binding_size.min(bytes as u32);
+    limits.max_buffer_size = offered.max_buffer_size.min(bytes).max(limits.max_buffer_size);
     limits.max_texture_dimension_2d = offered.max_texture_dimension_2d.min(16_384);
     wgpu::DeviceDescriptor {
         label: Some("star map"),
-        required_features: wgpu::Features::empty(),
+        // Only for tests.
+        required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
         required_limits: limits,
         memory_hints: wgpu::MemoryHints::default(),
     }
@@ -449,7 +471,7 @@ impl StarGpu {
         let max_stars = max_stars.min(MAX_STARS).min((fits / GPU_STAR as u64) as u32);
         use wgpu::{BufferUsages as U, ShaderStages as S};
 
-        let shared = include_str!("stars.wgsl");
+        let shared = &stars_shader();
         let shader = |source: String| {
             let source = wgpu::ShaderSource::Wgsl(source.into());
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source })
@@ -463,11 +485,6 @@ impl StarGpu {
             eye_pattern::ROW_SCALE,
             eye_pattern::row_step(),
         );
-        let stars_constants = format!(
-            "const FULL_COLOR_LUM = {FULL_COLOR_LUM:?};\n\
-             const DOT_PEAK = {DOT_PEAK:?};\n",
-        );
-        let shared = &[&stars_constants, shared].concat();
         let cull_shader = shader([shared, include_str!("cull.wgsl")].concat());
         let draw_shader = shader([&constants, shared, include_str!("draw.wgsl")].concat());
         let tone = include_str!("tone.wgsl");
@@ -501,6 +518,12 @@ impl StarGpu {
             },
             count: None,
         };
+        let sampler = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: S::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
         let cull_layout = layout(&[
             buffer(0, S::COMPUTE, uniform),
             buffer(1, S::COMPUTE, uniform),
@@ -522,12 +545,7 @@ impl StarGpu {
         ]);
         let textures_layout = layout(&[
             texture(0, true),
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: S::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
+            sampler(1),
             // The size of a dot depends on this one too.
             wgpu::BindGroupLayoutEntry { visibility: S::VERTEX_FRAGMENT, ..texture(2, false) },
             texture(3, false),
@@ -536,6 +554,8 @@ impl StarGpu {
             buffer(0, S::VERTEX_FRAGMENT, uniform),
             texture(1, false),
             texture(2, false),
+            texture(5, true),
+            sampler(6),
         ]);
         let spill_layout = layout(&[
             buffer(0, S::VERTEX_FRAGMENT, uniform),
@@ -543,6 +563,8 @@ impl StarGpu {
             texture(2, false),
             texture(3, false),
             texture(4, false),
+            texture(5, true),
+            sampler(6),
         ]);
 
         let pipeline_layout = |bind_group_layouts: &[&wgpu::BindGroupLayout]| {
@@ -645,6 +667,16 @@ impl StarGpu {
         let dot_view = table_texture(&device, &queue, 1, &[1.0]);
         let eye_view = table_texture(&device, &queue, 1, &[1.0]);
         let black_view = table_texture(&device, &queue, 1, &[0.0]);
+        let no_haze = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: LIGHT_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
 
         let capacity = (1u32 << 20).min(max_stars);
         let palette = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -691,11 +723,47 @@ impl StarGpu {
             old: Vec::new(),
             black_view,
             shown: None,
+            no_haze: no_haze.create_view(&Default::default()),
+            haze_view: None,
+            hazes: [None, None],
+            haze_in_use: 0,
+            haze_repeats: 1,
+            timers: None,
             painter: None,
             last: None,
             readbacks: Arc::default(),
             frames: [0; 2],
         }
+    }
+
+    /// Draw again, although nothing about the stars has changed.
+    pub fn draw_again(&mut self) {
+        self.last = None;
+    }
+
+    pub fn haze(&self) -> Option<&HazeGpu> {
+        self.hazes[self.haze_in_use].as_ref()
+    }
+
+    pub fn haze_mut(&mut self) -> Option<&mut HazeGpu> {
+        self.hazes[self.haze_in_use].as_mut()
+    }
+
+    /// Show the haze of the other files from now on. Unless `keeps_other`, the current one makes room for it.
+    pub fn use_haze(&mut self, dust_free: bool, keeps_other: bool) {
+        if self.haze_in_use != dust_free as usize {
+            self.haze_in_use = dust_free as usize;
+            if !keeps_other {
+                self.old.extend(self.hazes[!dust_free as usize].take().into_iter().flat_map(HazeGpu::retire));
+            }
+            (self.haze_view, self.painter, self.last) = (None, None, None);
+            self.spill_order.clear();
+        }
+    }
+
+    /// The haze needs these too.
+    pub fn device(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.device, &self.queue)
     }
 
     pub fn max_stars(&self) -> usize {
@@ -707,8 +775,9 @@ impl StarGpu {
         self.capacity as u64 * GPU_STAR as u64
     }
 
-    /// Put stars into video memory. Returns where they are, or `None` if there is no room.
-    pub fn upload(&mut self, data: &[u8]) -> Option<u32> {
+    /// Put stars into video memory. Returns where they are, or `None` if there is no room. Beyond `enough` stars,
+    /// room is only added if `may_grow`.
+    pub fn upload(&mut self, data: &[u8], enough: u32, may_grow: bool) -> Option<u32> {
         let len = (data.len() / GPU_STAR) as u32;
         if len == 0 {
             return Some(0);
@@ -717,6 +786,7 @@ impl StarGpu {
             match self.free.take(len) {
                 Some(start) => break start,
                 None if self.capacity == self.max_stars => return None,
+                None if self.capacity >= enough && !may_grow => return None,
                 None => self.grow(len),
             }
         };
@@ -810,7 +880,15 @@ impl StarGpu {
             layout: &self.cull_layout,
             entries: &entries,
         });
-        let mut pass = encoder.begin_compute_pass(&Default::default());
+        let times = self.timers.as_ref().filter(|_| !counting).map(|t| t.of(3));
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("choose stars"),
+            timestamp_writes: times.map(|(query_set, a, b)| wgpu::ComputePassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: Some(a),
+                end_of_pass_write_index: Some(b),
+            }),
+        });
         pass.set_bind_group(0, &group, &[]);
         let sizes = [(256.min(chunks), groups), (groups, 1), (1, 1), (256.min(chunks), groups)];
         let steps = if makes_list { 4 } else { 3 };
@@ -889,13 +967,24 @@ impl StarGpu {
         mut frame: Frame,
         mut bricks: Vec<GpuBrick>,
         night: Option<(NightImage, &Optics)>,
+        haze: Option<&HazeView>,
         number: u64,
     ) -> bool {
         // The last frame is on its way to the graphics card by now, so nothing needs these any more.
-        for old in self.old.drain(..) {
+        let of_haze = self.hazes.iter_mut().flatten().flat_map(|haze| haze.old.drain(..));
+        for old in self.old.drain(..).chain(of_haze) {
             match old {
                 Old::Image(image) => image.texture.destroy(),
                 Old::Buffer(buffer) => buffer.destroy(),
+            }
+        }
+        let haze = haze.zip(night).filter(|_| self.haze().is_some_and(HazeGpu::is_ready));
+        let cell_px = haze.map_or(0.0, |(view, _)| HazeGpu::cell_px(&frame, view.quality));
+        if let (Some((_, (image, _))), Some(gpu)) = (haze, &mut self.hazes[self.haze_in_use]) {
+            let (view, is_new) = gpu.prepare(image, cell_px);
+            if is_new || self.haze_view.is_none() {
+                (self.haze_view, self.painter) = (Some(view), None);
+                self.spill_order.clear();
             }
         }
         let mut spill_factors = [0.0; 8];
@@ -914,7 +1003,8 @@ impl StarGpu {
             hard_whites: image.tone.hard_whites,
             colored_whites: image.tone.colored_whites,
             gray_dark: image.tone.gray_dark,
-            unused: [0; 2],
+            haze_cell_px: cell_px,
+            haze_exposure: HazeGpu::exposure(&frame),
             spill_factors,
         });
         if let Some((image, optics)) = night {
@@ -950,6 +1040,13 @@ impl StarGpu {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
+                timestamp_writes: self.timers.as_ref().map(|t| t.of(4)).map(|(query_set, a, b)| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(a),
+                        end_of_pass_write_index: Some(b),
+                    }
+                }),
                 ..Default::default()
             });
             pass.set_bind_group(0, &painter.stars_group, &[]);
@@ -959,11 +1056,31 @@ impl StarGpu {
                 pass.draw_indirect(&self.drawing.result, arguments);
             }
         }
+        let (mut times, mut wanted) = (None, None);
+        if let (Some((view, (image, _))), Some(gpu), false) = (haze, &mut self.hazes[self.haze_in_use], is_same) {
+            let timers = self.timers.as_ref();
+            let buffers = [&self.palette, &self.stars];
+            for _ in 1..self.haze_repeats {
+                let mut again = self.device.create_command_encoder(&Default::default());
+                gpu.draw(&mut again, &frame, image, view, buffers, |_| None);
+                self.queue.submit([again.finish()]);
+            }
+            gpu.draw(&mut encoder, &frame, image, view, buffers, |step| timers.map(|t| t.of(step)));
+            times = timers.and_then(|t| t.finish(&mut encoder, gpu.state()));
+            wanted = gpu.copy_wanted(&mut encoder);
+        }
         if spill_changed {
+            // It needs the haze.
             self.spill_over(&mut encoder);
         }
         let buffer = self.fetch(&mut encoder, frame.mode);
         self.queue.submit([encoder.finish()]);
+        if let Some(timers) = &self.timers {
+            timers.read(times);
+        }
+        if let Some(gpu) = self.haze() {
+            gpu.read_wanted(wanted);
+        }
         self.wait_for(buffer, frame.mode, number);
         self.last = Some(asked);
         self.frames[is_same as usize] += 1;
@@ -1010,8 +1127,11 @@ impl StarGpu {
             let images = halves.take(levels).map(|size| [size; 3].map(float_image)).collect();
             let replaced = std::mem::replace(&mut self.spill, images);
             self.old.extend(replaced.into_iter().flatten().map(Old::Image));
-            self.spill_order = self.order_spill();
+            self.spill_order.clear();
             self.painter = None;
+        }
+        if spills && self.spill_order.is_empty() {
+            self.spill_order = self.order_spill();
         }
     }
 
@@ -1028,6 +1148,10 @@ impl StarGpu {
                 binding,
                 resource: wgpu::BindingResource::TextureView(view),
             }));
+            let haze = wgpu::BindingResource::TextureView(self.haze_view.as_ref().unwrap_or(&self.no_haze));
+            entries.push(wgpu::BindGroupEntry { binding: 5, resource: haze });
+            let sampler = wgpu::BindingResource::Sampler(&self.sampler);
+            entries.push(wgpu::BindGroupEntry { binding: 6, resource: sampler });
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &self.spill_layout,
@@ -1120,6 +1244,8 @@ impl StarGpu {
                     (0, self.show_uniform.as_entire_binding()),
                     (1, texture(&light.view)),
                     (2, texture(self.spill.first().map_or(&self.black_view, |[_, sum, _]| sum))),
+                    (5, texture(self.haze_view.as_ref().unwrap_or(&self.no_haze))),
+                    (6, wgpu::BindingResource::Sampler(&self.sampler)),
                 ])
             }),
         });
