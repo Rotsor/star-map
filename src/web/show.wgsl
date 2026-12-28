@@ -1,4 +1,4 @@
-// Compresses the light of the night sky to screen colors, like `SHOW_FRAGMENT_SHADER` in `src/night_gpu.rs`.
+// Compresses the light of the night sky to screen colors (shared by desktop and web).
 // `other` is the part of the room in each pixel that light fills which was too bright for others.
 
 fn spilled(at: vec2i) -> vec3f {

@@ -17,22 +17,22 @@
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub mod decode;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub mod gpu;
 pub mod hipparcos;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod interface;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod keys;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub mod timers;
 
 #[cfg(target_arch = "wasm32")]
 mod app;
 #[cfg(target_arch = "wasm32")]
-mod gpu;
-#[cfg(target_arch = "wasm32")]
-mod interface;
-#[cfg(target_arch = "wasm32")]
 mod loader;
 #[cfg(target_arch = "wasm32")]
 mod state;
-#[cfg(target_arch = "wasm32")]
-mod timers;
 #[cfg(target_arch = "wasm32")]
 mod view;
 #[cfg(target_arch = "wasm32")]

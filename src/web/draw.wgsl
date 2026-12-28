@@ -1,5 +1,4 @@
-// Draws the stars that `cull.wgsl` has listed. See `src/star_vram.rs` and `src/night_gpu.rs` for the same
-// in OpenGL. Missing constants come from `gpu.rs`.
+// Draws the stars that `cull.wgsl` has listed (shared by desktop and web). Missing constants come from `gpu.rs`.
 
 @group(0) @binding(4) var<storage, read> chunks: array<Chunk>;
 @group(0) @binding(6) var<storage, read> refs: array<u32>;

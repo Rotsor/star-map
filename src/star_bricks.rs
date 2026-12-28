@@ -8,7 +8,7 @@
 //! Files are read, parsed and sorted on worker threads, so loading never blocks a frame, and the
 //! least recently seen bricks are dropped once the store exceeds its budget (they reload from disk).
 
-use crate::star_render::Jitter;
+use crate::desktop_gpu::{wgsl_jitter_offset, BrickPackingMap};
 use crate::gaia3d::{
     load_stars_cache, CacheBackend3D, Gaia3DSettings, Star3D,
 };
@@ -101,8 +101,9 @@ impl StarBrick {
         if let Some((_, reach)) = known.filter(|(s, _)| *s == seed) {
             return reach;
         }
+        let packing = BrickPackingMap::of(self);
         let farthest = self.stars.iter().fold(0.0_f32, |farthest, star| {
-            let (x, y, z) = Jitter::unit_offset(star, seed);
+            let (x, y, z) = wgsl_jitter_offset(star, &packing.for_star(star), seed, 1.0);
             farthest.max(x * x + y * y + z * z)
         });
         // Rounded up a bit.

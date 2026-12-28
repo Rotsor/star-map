@@ -17,8 +17,8 @@
 //! for its looks. Otherwise the haze of many faint stars would have the wrong brightness. An option that
 //! cannot keep this does not belong here.
 //!
-//! [`render`] does this on the CPU. [`crate::night_gpu`] does the same on the GPU, and `src/web/draw.wgsl` in a
-//! browser. Every change here has to be made in both.
+//! [`render`] does this on the CPU, and `src/web/draw.wgsl` + `src/web/show.wgsl` do the same on the
+//! GPU (shared by both desktop and web). Every change here has to be made in both.
 //!
 //! Light is measured per square *point*, so a star looks equally bright at every render resolution.
 
@@ -28,6 +28,23 @@ use crate::gaia3d::Gaia3DSettings;
 use rayon::prelude::*;
 use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};
+
+/// Where the image of the night sky is on screen, for both ways of drawing it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NightImage {
+    /// Top left corner in points, on a whole pixel of the screen.
+    pub origin: egui::Pos2,
+    /// Width and height in pixels of the image.
+    pub size: [usize; 2],
+    /// Image pixels per point.
+    pub px_per_point: f32,
+    /// Whether image pixels are screen pixels. Any filtering could then only blur.
+    pub is_full_resolution: bool,
+    /// If light spills over labels and menus, how many pixels of the same size there are on the screen
+    /// left of, above, right of and below the image.
+    pub around: Option<[usize; 4]>,
+}
 
 /// Apparent magnitude of a star with flux 1 at 0 EV.
 pub const FLUX_ONE_MAG: f32 = 2.5;
@@ -601,11 +618,6 @@ fn color_vision(lum: f32) -> f32 {
 /// Brightest pixel of a sharp dot at one pixel per point, for a flux of 1.
 pub const DOT_PEAK: f32 = 0.4;
 
-/// A halo or one line of spikes, for drawing on the GPU: center `x, y` in pixels, then the direction of
-/// the line as `cos, sin` or zeros for a halo, the radius in pixels, the falloff at that radius, and the
-/// light at the center as in [`PointLight::rgba`].
-pub type GlowQuad = [f32; 10];
-
 pub struct SpikeLine {
     pub cos: f32,
     pub sin: f32,
@@ -849,23 +861,6 @@ impl Optics {
     /// How much color is seen of a star with this flux anywhere in its glow, at least.
     fn color_seen(&self, flux: f32) -> f32 {
         if self.star_colors { color_vision(flux * DOT_PEAK) } else { 0.0 }
-    }
-
-    /// Everything that [`render`] draws of a star apart from its dot.
-    pub fn glow_quads<'a>(&'a self, star: &'a PointLight) -> impl Iterator<Item = GlowQuad> + 'a {
-        let quad = |cos, sin, radius: f32, edge, peak: f32| -> Option<GlowQuad> {
-            let [r, g, b, a] = star.rgba(self).map(|c| c * star.flux * peak);
-            (radius > 0.0).then_some([star.x, star.y, cos, sin, radius, edge, r, g, b, a])
-        };
-        let radius = self.halo_radius_px(star.flux);
-        let edge = (1.0 + (radius / self.halo_scale_px).powi(2)).powf(-1.5);
-        let halo = quad(0.0, 0.0, radius, edge, self.halo_peak);
-        let spikes = self.spike_lines.iter().filter_map(move |line| {
-            let radius = self.spike_radius_px(line, star.flux);
-            let edge = (1.0 + radius / self.spike_scale_px).powi(-2);
-            quad(line.cos, line.sin, radius, edge, line.peak)
-        });
-        halo.into_iter().chain(spikes)
     }
 }
 

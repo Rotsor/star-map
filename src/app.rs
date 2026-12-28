@@ -2727,6 +2727,12 @@ impl eframe::App for StarMapApp {
                 self.last_stats = stats;
             });
 
+        if self.view_mode == ViewMode::Gaia3D {
+            self.gaia3d.light_up(ctx);
+        } else {
+            self.gaia3d.clear_over_menus();
+        }
+
         if animating
             || hips_updated
             || roman_updated

@@ -1,4 +1,4 @@
-// What `Tone` in `src/night_sky.rs` does with the light of one pixel, like `TONE_GLSL` in `src/night_gpu.rs`.
+// What `Tone` in `src/night_sky.rs` does with the light of one pixel (shared by desktop and web).
 
 struct Show {
     // Of the image on screen, in pixels.
@@ -51,7 +51,7 @@ fn largest(c: vec3f) -> f32 {
 }
 
 // The haze at a place in the image, smoothly enlarged by a cubic B-spline. It has a margin of two pixels. The same as
-// in `src/night_gpu.rs` and `src/haze/desktop.rs`.
+// in `src/haze/desktop.rs`.
 fn haze_at(px: vec2f) -> vec3f {
     if (show.haze_cell_px == 0.0) { return vec3f(0.0); }
     let size = vec2f(textureDimensions(haze));

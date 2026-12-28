@@ -328,6 +328,7 @@ impl eframe::App for WindowBench {
         }
         let painter = ctx.layer_painter(egui::LayerId::background());
         self.tour.draw_frame(ctx, &painter, ctx.screen_rect());
+        self.tour.state.light_up(ctx);
         ctx.request_repaint();
     }
 }
@@ -336,6 +337,7 @@ pub fn run_in_window(data_root: &Path, backend: &str) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
         vsync: false,
+        wgpu_options: crate::wgpu_options(false),
         ..Default::default()
     };
     let (data_root, backend) = (data_root.to_path_buf(), backend.to_string());
@@ -347,7 +349,10 @@ pub fn run_in_window(data_root: &Path, backend: &str) -> Result<()> {
             tour.state.enable_gpu_stars(cc);
             tour.state.settings.project_stars_on_gpu = !crate::cpu_stars_requested();
             match tour.state.cpu_projection_reason() {
-                None => println!("Stars projected on the GPU"),
+                None => println!(
+                    "Stars projected on the GPU ({})",
+                    tour.state.star_gpu.as_ref().map_or("unknown", |g| g.adapter_name())
+                ),
                 Some(reason) => println!("Stars projected on the CPU: {}", reason),
             }
             Ok(Box::new(WindowBench { tour, last_frame: None }))
@@ -398,6 +403,7 @@ impl eframe::App for SwitchBench {
         self.state.update_visible_cell_streaming(rect, now);
         let painter = ctx.layer_painter(egui::LayerId::background());
         self.state.last_stats = render_gaia_3d_viewport(ctx, &painter, rect, &mut self.state, None);
+        self.state.light_up(ctx);
         ctx.request_repaint();
     }
 }
@@ -407,6 +413,7 @@ pub fn run_switch(data_root: &Path, _backend: &str) -> Result<()> {
     use CacheBackend3D::{Dr3, Dr4};
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
+        wgpu_options: crate::wgpu_options(false),
         ..Default::default()
     };
     let data_root = data_root.to_path_buf();

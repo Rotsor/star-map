@@ -1,7 +1,7 @@
 //! `--verify-gpu-stars`: draw the same views with stars projected on the GPU and on the CPU, and
 //! compare the images pixel by pixel. Uses the local cache only.
 //!
-//! This needs a real window, because the two paths share nothing below the OpenGL driver's level.
+//! This needs a real window, because the two paths share nothing below the GPU driver's level.
 
 use crate::bench3d::for_each_tour_view;
 use crate::gaia_boxes::BoxKey;
@@ -370,9 +370,10 @@ impl eframe::App for Verify {
         state.update_visible_cell_streaming(rect, 1.0);
         let painter = ctx.layer_painter(egui::LayerId::background());
         state.last_stats = render_gaia_3d_viewport(ctx, &painter, rect, state, None);
+        state.light_up(ctx);
 
         self.frames_in_phase += 1;
-        let uploading = state.star_vram.as_ref().is_some_and(|v| v.uploads_pending());
+        let uploading = state.star_gpu.as_ref().is_some_and(|g| g.uploads_pending());
         let has_haze = state.settings.realistic_photometry
             && state.settings.night_haze_quality > 0.0
             && state.no_haze_because().is_none();
@@ -456,6 +457,10 @@ pub fn run(data_root: &Path, backend: CacheBackend3D) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
         vsync: false,
+        // egui_wgpu's interleaved-gradient-noise dithering adds fixed per-pixel noise before
+        // premultiplied alpha blending, which compounds when dozens of faint CPU sprites overlap.
+        dithering: false,
+        wgpu_options: crate::wgpu_options(false),
         ..Default::default()
     };
     let data_root = data_root.to_path_buf();

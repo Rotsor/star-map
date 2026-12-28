@@ -271,6 +271,8 @@ pub struct NextPieces {
 
 /// The images, for one size of the view.
 struct Images {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    id: u64,
     size: [u32; 2],
     cell_px: f32,
     levels: Vec<[f32; 4]>,
@@ -751,6 +753,18 @@ impl HazeGpu {
         self.pieces.num_unloaded()
     }
 
+    /// Whether the most recently drawn haze frame is still waiting for its GPU `wanted` readback.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn has_pending_wanted(&self) -> bool {
+        self.seen < self.pieces.frame()
+    }
+
+    /// Unique identity of the current haze output texture (changes only when reallocated).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn texture_id(&self) -> u64 {
+        self.images.as_ref().map_or(0, |i| i.id)
+    }
+
     /// The quality that fits, if it is less than this one.
     pub fn quality_that_fits(&self, quality: f32) -> Option<f32> {
         (self.coarser > 1.0).then(|| (quality - self.coarser.log(4.0)).max(0.0))
@@ -1020,7 +1034,9 @@ impl HazeGpu {
                 })
             };
             let (copies_group, add_group) = (group(&copies), group(&atlas));
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let replaced = self.images.replace(Images {
+                id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 size,
                 cell_px,
                 levels: levels.into_iter().map(|l| l.map(|v| v as f32)).collect(),

@@ -4,8 +4,8 @@
 //! - [`gpu`] chooses and draws the blobs with compute shaders (WebGPU), and [`pieces`] says which parts of the trees
 //!   to keep in video memory.
 //! - [`stars`] has what these shaders need of single stars.
-//! - The web version draws everything on the same device. In the desktop app, which draws with OpenGL, `desktop` has a
-//!   device without a window for the haze alone, and `files` gets the pages. The result is one small image.
+//! - Both web and desktop run on `wgpu`. On desktop, `desktop` shares the window's `wgpu::Device` (or creates a
+//!   headless one for CLI tools like `--haze-light`), and `files` gets the pages. The result is one small image.
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod check;

@@ -1,7 +1,6 @@
-//! The haze of the desktop app. That draws with OpenGL, which cannot run the shaders of [`super::gpu`] everywhere. So
-//! they run on a device of their own, without a window, and exactly as in the web version. Its result is one small
-//! image with the light in cells of a few pixels. It comes back to main memory, and [`crate::night_gpu`] or
-//! [`crate::night_sky`] adds it to the light of the dots.
+//! The haze of the desktop app, rendered with the same [`super::gpu`] compute shaders as the web version.
+//! Shares the window's `wgpu::Device` so the resulting cell image stays in VRAM when GPU star rendering
+//! is active, and falls back to CPU readback for `--cpu-stars` and `--haze-light`.
 
 use super::files::{HazeFiles, Opened, PagePart};
 use super::gpu::{HazeGpu, HazeView, NextPieces, BOTH_FIT, MOST_BYTES};
@@ -10,8 +9,7 @@ use super::stars::{make_buffer, palette, Frame, GpuBrick, Old, StarStore};
 use crate::dr4_source::{Dr4Map, Dr4Source};
 use crate::dr4_store::{Dr4Distances, Dr4Version};
 use crate::gaia3d::{CacheBackend3D, Gaia3DSettings, Gaia3DState, View3D};
-use crate::night_gpu::NightImage;
-use crate::night_sky::FLUX_ONE_MAG;
+use crate::night_sky::{NightImage, FLUX_ONE_MAG};
 use crate::star_bricks::{StarBrick, MAX_STARS_IN_RAM};
 use crate::star_render::min_distance;
 use crate::web::decode::{load_haze, pack, space_order, BrickHeader, HazeJob, PlacedStar};
@@ -57,6 +55,10 @@ pub struct HazeImage {
     pub cell_px: f32,
     /// What to multiply the light with.
     pub exposure: f32,
+    /// Direct GPU view on the shared `wgpu::Device`, so GPU rendering avoids CPU readback.
+    pub texture_view: Option<wgpu::TextureView>,
+    /// Identity of the underlying `wgpu::Texture` (only changes when reallocated).
+    pub texture_id: u64,
     device: wgpu::Device,
     buffer: Mutex<Option<wgpu::Buffer>>,
     /// Where the buffer goes when it has been read.
@@ -66,6 +68,10 @@ pub struct HazeImage {
 }
 
 impl HazeImage {
+    /// Whether this image has CPU readback data (or a pending readback buffer).
+    fn has_cpu_data(&self) -> bool {
+        self.data.get().is_some_and(|d| !d.is_empty()) || self.buffer.lock().unwrap().is_some()
+    }
     /// Four half floats for each cell. This waits for the graphics card. `None` if that has failed.
     pub fn data(&self) -> Option<&[u8]> {
         let data = self.data.get_or_init(|| {
@@ -160,6 +166,23 @@ struct Stored {
 }
 
 impl Gpu {
+    fn from_shared(device: wgpu::Device, queue: wgpu::Queue, name: String) -> Self {
+        let colors = make_buffer(&device, 1024, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        queue.write_buffer(&colors, 0, bytemuck::cast_slice(&palette()));
+        Self {
+            stars: StarStore::new(&device, &queue, MAX_STARS),
+            palette: colors,
+            name,
+            stored: HashMap::new(),
+            old: Vec::new(),
+            has_failed: Arc::new(AtomicBool::new(false)),
+            failure: Arc::new(Mutex::new(None)),
+            free: Arc::default(),
+            device,
+            queue,
+        }
+    }
+
     fn new() -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             // `WGPU_BACKEND=dx12` tries another one than the best.
@@ -444,6 +467,12 @@ impl Haze {
         }
     }
 
+    fn new_with_wgpu(ctx: egui::Context, device: wgpu::Device, queue: wgpu::Queue, name: String) -> Self {
+        let mut haze = Self::new(ctx);
+        haze.graphics = Graphics::Ready(Box::new(Gpu::from_shared(device, queue, name)));
+        haze
+    }
+
     /// The device, once it is there.
     fn start(&mut self) -> bool {
         match &self.graphics {
@@ -637,8 +666,9 @@ impl Haze {
         self.ctx.request_repaint();
     }
 
-    /// The haze of a view, as far as it is loaded.
-    fn make(&mut self, scene: &Scene) -> Option<Arc<HazeImage>> {
+    /// The haze of a view, as far as it is loaded. When `want_cpu_copy` is false, the haze stays on the GPU
+    /// with zero CPU readback.
+    fn make(&mut self, scene: &Scene, want_cpu_copy: bool) -> Option<Arc<HazeImage>> {
         let Scene { view, image, state } = scene;
         let quality = state.settings.night_haze_quality;
         self.frame += 1;
@@ -710,9 +740,13 @@ impl Haze {
                 .collect(),
         };
         let frame = frame_of(view, image, &state.settings);
-        let is_same = |(slot, f, v, _): &&(usize, Frame, HazeView, _)| (*slot, f, v) == (self.shown, &frame, &haze_view);
+        let is_same = |(slot, f, v, img): &&(usize, Frame, HazeView, Arc<HazeImage>)| {
+            (*slot, f, v) == (self.shown, &frame, &haze_view) && (!want_cpu_copy || img.has_cpu_data())
+        };
         if let Some((.., same)) = self.last.as_ref().filter(is_same).filter(|_| !self.has_changed) {
-            let is_loading = self.running != [0; 2] || haze.gpu.unloaded_pieces() != (0, 0);
+            let is_loading = self.running != [0; 2]
+                || haze.gpu.unloaded_pieces() != (0, 0)
+                || haze.gpu.has_pending_wanted();
             self.is_settled = has_all_stars && !is_loading && !is_loading_stars && !is_switching;
             return Some(same.clone());
         }
@@ -729,22 +763,28 @@ impl Haze {
         let wanted = haze.gpu.copy_wanted(&mut encoder);
         let made = haze.gpu.image()?;
         let (width, height) = (made.width(), made.height());
-        let buffer = gpu.copy_back(&mut encoder, made);
+        let texture_view = Some(made.create_view(&Default::default()));
+        let texture_id = haze.gpu.texture_id();
+        let buffer = want_cpu_copy.then(|| gpu.copy_back(&mut encoder, made));
         gpu.queue.submit([encoder.finish()]);
         haze.gpu.read_wanted(wanted);
-        let has_failed = gpu.has_failed.clone();
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |mapped| {
-            if mapped.is_err() {
-                has_failed.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        });
+        if let Some(buffer) = &buffer {
+            let has_failed = gpu.has_failed.clone();
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |mapped| {
+                if mapped.is_err() {
+                    has_failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
         let made = Arc::new(HazeImage {
             number: self.frame,
             size: [width, height],
             cell_px,
             exposure: HazeGpu::exposure(&frame),
+            texture_view,
+            texture_id,
             device: gpu.device.clone(),
-            buffer: Mutex::new(Some(buffer)),
+            buffer: Mutex::new(buffer),
             free: gpu.free.clone(),
             has_failed: gpu.has_failed.clone(),
             data: OnceLock::new(),
@@ -790,9 +830,14 @@ pub struct HazeStats {
 }
 
 impl Gaia3DState {
-    /// Show the haze of the Milky Way. Nothing is loaded for it until a view needs it.
+    /// Show the haze of the Milky Way. Shares the window's `wgpu` device when available so haze stays in VRAM.
     pub fn enable_haze(&mut self, ctx: &egui::Context) {
-        self.haze = Some(Haze::new(ctx.clone()));
+        if let Some(gpu) = &self.star_gpu {
+            let (device, queue) = gpu.device_and_queue();
+            self.haze = Some(Haze::new_with_wgpu(ctx.clone(), device, queue, gpu.adapter_name().to_string()));
+        } else {
+            self.haze = Some(Haze::new(ctx.clone()));
+        }
     }
 
     /// Why there is no haze, whatever its quality.
@@ -825,12 +870,12 @@ impl Gaia3DState {
     }
 
     /// The haze for an image of the night sky, as far as it is loaded.
-    pub fn haze_image(&mut self, view: &View3D, image: &NightImage) -> Option<Arc<HazeImage>> {
+    pub fn haze_image(&mut self, view: &View3D, image: &NightImage, want_cpu_copy: bool) -> Option<Arc<HazeImage>> {
         if self.settings.night_haze_quality <= 0.0 || self.no_haze_because().is_some() {
             return None;
         }
         let mut haze = self.haze.take()?;
-        let made = haze.make(&Scene { view, image, state: self });
+        let made = haze.make(&Scene { view, image, state: self }, want_cpu_copy);
         self.haze = Some(haze);
         made
     }

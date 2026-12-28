@@ -44,6 +44,7 @@ mod all_stars;
 mod app;
 mod bench3d;
 mod catalog;
+mod desktop_gpu;
 mod dr4_server;
 mod dr4_source;
 mod esa_tap;
@@ -52,15 +53,12 @@ mod gaia_boxes;
 mod gaia_hpx;
 mod hips;
 mod landmarks;
-mod night_gpu;
 mod perfect_view;
 mod renderer;
 mod roman_tiles;
 mod star_bricks;
-mod star_gpu;
 mod star_render;
 mod star_verify;
-mod star_vram;
 mod tap_probe;
 
 use anyhow::Result;
@@ -223,12 +221,14 @@ fn main() -> Result<()> {
     let has_flag = |flag: &str| args.iter().any(|a| a == flag);
     let start_3d = has_flag("--3d") || (initial_view.is_none() && !has_flag("--2d"));
 
-    // Launch interactive GPU desktop Star Map Explorer
+    // Launch interactive GPU desktop Star Map Explorer (pure wgpu: DX12 / Vulkan / Metal)
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Star Map Explorer")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([860.0, 560.0]),
+        dithering: false,
+        wgpu_options: wgpu_options(true),
         ..Default::default()
     };
 
@@ -247,6 +247,26 @@ fn main() -> Result<()> {
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {}", e))
+}
+
+/// Shared `wgpu` configuration for desktop windows (requests limits needed for 24M stars and haze).
+pub fn wgpu_options(vsync: bool) -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    let setup = WgpuSetupCreateNew {
+        instance_descriptor: wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
+            flags: wgpu::InstanceFlags::empty(),
+            ..Default::default()
+        },
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        device_descriptor: std::sync::Arc::new(crate::web::gpu::device_descriptor),
+        ..Default::default()
+    };
+    WgpuConfiguration {
+        present_mode: if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync },
+        wgpu_setup: WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
 }
 
 /// `--cpu-stars`: never touch the GPU star projection, in case it crashes the graphics driver.

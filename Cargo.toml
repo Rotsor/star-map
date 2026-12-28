@@ -17,8 +17,8 @@ bytemuck = "1"
 half = "2.7"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-eframe = "0.31"
-# For the haze of the Milky Way, which the web version draws with the same shaders. The same version as there.
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
+# Shared by the 3D star renderer and the haze of the Milky Way (same WGSL shaders as the web version).
 wgpu = { version = "24", default-features = false, features = ["wgsl", "dx12", "metal"] }
 pollster = "0.4"
 cdshealpix = "0.10"

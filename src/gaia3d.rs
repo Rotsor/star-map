@@ -26,11 +26,10 @@ use crate::star_bricks::{
     BaseStars, BrickKey, BrickLoader, BrickSource, BrickStore, LoadError, LoadRequest, StarBrick,
     MAX_STARS_IN_RAM,
 };
-use crate::star_gpu::GpuStars;
+use crate::desktop_gpu::DesktopStarGpu;
 use crate::star_render::{
     draw_realistic_error_bars, render_night_sky, render_star_sprites, StarCounter, StarHit,
 };
-use crate::star_vram::StarVram;
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::collections::HashSet;
@@ -2510,10 +2509,8 @@ pub struct Gaia3DState {
     pub measured_fps: f32,
 
     star_sprite: Option<egui::TextureHandle>,
-    /// Fast star drawing, when the window's OpenGL context supports it.
-    pub gpu_stars: Option<GpuStars>,
-    /// Even faster: stars that stay in video memory. `None` whenever `gpu_stars` is.
-    pub star_vram: Option<StarVram>,
+    /// Shared `wgpu` star renderer (DX12 / Vulkan / Metal) using the same WGSL pipeline as web.
+    pub star_gpu: Option<DesktopStarGpu>,
     pub star_counter: StarCounter,
     /// The haze of the Milky Way, see [`Self::enable_haze`].
     pub haze: Option<crate::haze::desktop::Haze>,
@@ -2584,8 +2581,7 @@ impl Gaia3DState {
             prev_view: None,
             measured_fps: 0.0,
             star_sprite: None,
-            gpu_stars: None,
-            star_vram: None,
+            star_gpu: None,
             star_counter: StarCounter::default(),
             haze: None,
             night_texture: None,
@@ -2603,17 +2599,11 @@ impl Gaia3DState {
         s
     }
 
-    /// Draw stars with [`GpuStars`] if this window's OpenGL context supports it.
+    /// Set up the `wgpu` GPU star pipeline if this window has a `wgpu` render state.
     pub fn enable_gpu_stars(&mut self, cc: &eframe::CreationContext<'_>) {
-        let Some(gl) = &cc.gl else {
-            return;
-        };
-        match GpuStars::new(gl, &star_sprite_image()) {
-            Ok(gpu) => {
-                self.gpu_stars = Some(gpu);
-                self.star_vram = Some(StarVram::new(gpu.sprite_texture()));
-            }
-            Err(e) => eprintln!("Drawing stars without the fast GPU path: {}", e),
+        match DesktopStarGpu::new(cc) {
+            Some(gpu) => self.star_gpu = Some(gpu),
+            None => eprintln!("Drawing stars without the fast GPU path: no wgpu render state"),
         }
     }
 
@@ -2622,17 +2612,31 @@ impl Gaia3DState {
         if !self.settings.project_stars_on_gpu {
             return Some("turned off".to_string());
         }
-        let Some(vram) = &self.star_vram else {
-            return Some("this OpenGL version is too old".to_string());
+        let Some(gpu) = &self.star_gpu else {
+            return Some("wgpu is not available".to_string());
         };
-        vram.failure(self.settings.realistic_photometry)
+        gpu.failure()
     }
 
     /// Choose where stars are projected. Choosing the GPU again retries after a failure.
     pub fn set_project_stars_on_gpu(&mut self, on_gpu: bool) {
         self.settings.project_stars_on_gpu = on_gpu;
-        if let Some(vram) = self.star_vram.as_ref().filter(|_| on_gpu) {
-            vram.retry();
+        if let Some(gpu) = self.star_gpu.as_mut().filter(|_| on_gpu) {
+            gpu.retry();
+        }
+    }
+
+    /// Spill night-sky light over labels and menus after everything in the frame has been painted.
+    pub fn light_up(&mut self, ctx: &egui::Context) {
+        if let Some(gpu) = &mut self.star_gpu {
+            gpu.light_up(ctx);
+        }
+    }
+
+    /// Clear any pending menu-spill state when not drawing the 3D viewport.
+    pub fn clear_over_menus(&mut self) {
+        if let Some(gpu) = &mut self.star_gpu {
+            gpu.clear_over_menus();
         }
     }
 
@@ -3731,6 +3735,7 @@ pub fn star_sprite_image() -> egui::ColorImage {
 
 /// Fast deterministic SplitMix64 hash -> two independent standard normal N(0, 1) draws via Box-Muller.
 #[inline]
+#[cfg(test)]
 fn deterministic_gaussian_pair(index: u64, seed: u64) -> (f32, f32) {
     #[inline]
     fn splitmix64(mut x: u64) -> u64 {
@@ -3752,6 +3757,7 @@ fn deterministic_gaussian_pair(index: u64, seed: u64) -> (f32, f32) {
 /// Compute a 3D transverse displacement perpendicular to the Solar System -> Star radial vector,
 /// using two independent Gaussian draws scaled by the star's 1σ radial parallax uncertainty.
 #[inline]
+#[cfg(test)]
 pub fn transverse_jitter_offset(star: &Star3D, star_idx: usize, seed: u64, scale: f32) -> (f32, f32, f32) {
     if scale <= 0.0 || star.plx_err_mas <= 1e-6 || star.dist_pc <= 0.05 {
         return (0.0, 0.0, 0.0);

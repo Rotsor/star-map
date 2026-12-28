@@ -247,6 +247,18 @@ pub struct NightImage {
     pub tone: Tone,
 }
 
+/// A haze texture rendered on the same `wgpu::Device` outside [`StarGpu`] (used by desktop [`crate::haze::desktop::Haze`]).
+#[derive(Clone)]
+pub struct ExternalHaze {
+    pub view: wgpu::TextureView,
+    /// Identity of the underlying `wgpu::Texture` (bind groups only rebuild when this changes).
+    pub texture_id: u64,
+    /// Monotonic draw counter (bumps whenever haze contents are redrawn).
+    pub number: u64,
+    pub cell_px: f32,
+    pub exposure: f32,
+}
+
 pub struct StarGpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -310,6 +322,10 @@ pub struct StarGpu {
     /// For the usual files and for those that suit views without dust, once they were needed.
     pub hazes: [Option<HazeGpu>; 2],
     haze_in_use: usize,
+    /// Optional externally rendered haze texture sharing this device (desktop).
+    external_haze: Option<ExternalHaze>,
+    external_haze_tex_id: Option<u64>,
+    external_haze_number: Option<u64>,
     /// How often to draw it in each frame. More than once only to measure it.
     pub haze_repeats: usize,
     pub timers: Option<Timers>,
@@ -320,6 +336,14 @@ pub struct StarGpu {
     readbacks: Arc<Mutex<Readbacks>>,
     /// Frames drawn so far, and those where only the pointer had moved.
     pub frames: [u64; 2],
+}
+
+impl Drop for StarGpu {
+    fn drop(&mut self) {
+        // Release GPU handles held in thread-locals before `eframe` tears down the `wgpu` device.
+        PAINTER.with_borrow_mut(|p| *p = None);
+        DRAWING.with_borrow_mut(|d| *d = None);
+    }
 }
 
 /// What this page needs of the graphics card, as far as it has it.
@@ -651,6 +675,9 @@ impl StarGpu {
             haze_view: None,
             hazes: [None, None],
             haze_in_use: 0,
+            external_haze: None,
+            external_haze_tex_id: None,
+            external_haze_number: None,
             haze_repeats: 1,
             timers: None,
             painter: None,
@@ -663,6 +690,24 @@ impl StarGpu {
     /// Draw again, although nothing about the stars has changed.
     pub fn draw_again(&mut self) {
         self.last = None;
+    }
+
+    /// Supply a haze texture already rendered on this `wgpu::Device` (avoids CPU readback on desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_external_haze(&mut self, haze: Option<ExternalHaze>) {
+        self.external_haze = haze;
+    }
+
+    /// Clear any pending menu-spill state (for example when leaving 3D mode).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_over_menus(&mut self) {
+        self.over_menus = false;
+        self.layers.clear();
+        if let Some(image) = self.interface.image.take() {
+            self.old.push(Old::Image(image));
+            self.painter = None;
+            self.spill_order = Rc::default();
+        }
     }
 
     /// For tests: copy the light of the dots (0) or the haze (1) of the last frame for the CPU, as half floats. Calls
@@ -741,6 +786,8 @@ impl StarGpu {
 
     /// Everything that arrived since the last call: results of [`Self::draw`] and [`Self::count`].
     pub fn found(&mut self) -> Vec<(u32, Found)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device.poll(wgpu::Maintain::Poll);
         let mut readbacks = self.readbacks.lock().unwrap();
         for (mode, found) in &readbacks.arrived {
             // Too many stars for the list. The next frame gets a longer one.
@@ -904,8 +951,30 @@ impl StarGpu {
             }
         }
         let haze = haze.zip(night).filter(|_| self.haze().is_some_and(HazeGpu::is_ready));
-        let cell_px = haze.map_or(0.0, |(view, _)| HazeGpu::cell_px(&frame, view.quality));
-        if let (Some((_, (image, _))), Some(gpu)) = (haze, &mut self.hazes[self.haze_in_use]) {
+        let mut cell_px = haze.map_or(0.0, |(view, _)| HazeGpu::cell_px(&frame, view.quality));
+        let mut haze_exposure = HazeGpu::exposure(&frame);
+        let mut external_haze_changed = false;
+        if let (Some(ext), Some(_)) = (self.external_haze.as_ref(), night.as_ref()) {
+            cell_px = ext.cell_px;
+            haze_exposure = ext.exposure;
+            if self.external_haze_tex_id != Some(ext.texture_id) || self.haze_view.is_none() {
+                self.haze_view = Some(ext.view.clone());
+                self.external_haze_tex_id = Some(ext.texture_id);
+                self.painter = None;
+                self.spill_order = Rc::default();
+                external_haze_changed = true;
+            }
+            if self.external_haze_number != Some(ext.number) {
+                self.external_haze_number = Some(ext.number);
+                external_haze_changed = true;
+            }
+        } else if self.external_haze_tex_id.take().is_some() {
+            self.external_haze_number = None;
+            self.haze_view = None;
+            self.painter = None;
+            self.spill_order = Rc::default();
+            external_haze_changed = true;
+        } else if let (Some((_, (image, _))), Some(gpu)) = (haze, &mut self.hazes[self.haze_in_use]) {
             let (view, is_new) = gpu.prepare(image.size, cell_px);
             if is_new || self.haze_view.is_none() {
                 (self.haze_view, self.painter) = (Some(view), None);
@@ -929,7 +998,7 @@ impl StarGpu {
             colored_whites: image.tone.colored_whites,
             gray_dark: image.tone.gray_dark,
             haze_cell_px: cell_px,
-            haze_exposure: HazeGpu::exposure(&frame),
+            haze_exposure,
             color_matrix: image.tone.color_matrix().map(|[a, b, c]| [a, b, c, 0.0]),
             spill_factors,
             white_light: image.tone.white_light(),
@@ -951,10 +1020,10 @@ impl StarGpu {
         }
         let last = self.last.as_ref().filter(|(last, b)| {
             let same_pointer = Frame { pointer_px: frame.pointer_px, ..*last };
-            self.painter.is_some() && same_pointer == frame && *b == bricks
+            self.painter.is_some() && !external_haze_changed && same_pointer == frame && *b == bricks
         });
         let is_same = last.is_some();
-        let spill_changed = spills && (!is_same || new_look.is_some());
+        let spill_changed = spills && (!is_same || new_look.is_some() || external_haze_changed);
         if !spill_changed && last.is_some_and(|(last, _)| last.pointer_px == frame.pointer_px) {
             return false;
         }

@@ -1,6 +1,5 @@
 // What culling and drawing share: the stars in video memory, the bricks and settings of this frame, and
-// where a star is on screen. It does the same math as `star_in_front` in `src/star_vram.rs`, but finds
-// everything it needs in 16 bytes per star.
+// where a star is on screen, finding everything it needs in 16 bytes per star.
 
 struct Frame {
     // The camera. Positions on screen are in pixels of the target, with y pointing down.
