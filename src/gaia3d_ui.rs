@@ -786,7 +786,7 @@ fn tone_card(ui: &mut egui::Ui, tone: &mut Tone, exposure_ev: f32) {
         });
         tone_curve(ui, tone, exposure_ev, color);
         slider(ui, &mut tone.contrast, CONTRASTS.0..=CONTRASTS.1, "Contrast", "Above 1, bright stars stand out more from faint ones. Below 1, faint ones come forward. With high contrast, sharp stars can flicker a little as they move. Star Blur helps against that");
-        slider(ui, &mut tone.hard_whites, 0.0..=1.0, "Hard Whites", "How soon bright light is fully white. At 0, there is always a brighter shade left. At 1, everything as bright as the screen is white, so bright stars become discs with a clear edge");
+        slider(ui, &mut tone.hard_whites, 0.0..=1.0, "Hard Whites", "How soon bright light is fully white. At 0, very late, so that there are brighter shades left for bright stars. At 1, everything as bright as the screen is white, so bright stars become discs with a clear edge");
         slider(ui, &mut tone.sky_glow, 0.0..=MAX_SKY_GLOW, "Sky Glow", "Brightness of the sky between the stars. At 0, it is black");
         slider(ui, &mut tone.color, 0.0..=MAX_COLOR, "Color", "How colorful stars are. At 1, as real stars are to the eye, if they are bright enough. At 2, blue and orange stars are much easier to tell apart. At 0, everything is gray");
         slider(ui, &mut tone.gray_dark, 0.0..=1.0, "Gray Dark", "How much color dim light loses. At 1, as much as in the eye, which sees no color in the dark. At 0, faint stars are as colorful as bright ones");
@@ -810,7 +810,7 @@ fn spill_card(ui: &mut egui::Ui, tone: &mut Tone) {
                 let mut chosen = (tone.spill, tone.spill_growth);
                 // From right to left.
                 for (preset, label, tip) in [
-                    ((1.0, 0.7), "Large", "The brightest stars become large discs"),
+                    ((1.0, 0.9), "Large", "The brightest stars become large discs"),
                     (usual, "Medium", "The brightest stars are clearly larger than others, so that constellations stand out"),
                     ((0.0, tone.spill_growth), "Off", "Every star is as small as the screen allows"),
                 ] {
@@ -820,7 +820,7 @@ fn spill_card(ui: &mut egui::Ui, tone: &mut Tone) {
                 (tone.spill, tone.spill_growth) = chosen;
             });
         });
-        slider(ui, &mut tone.spill, 0.0..=1.0, "Amount", "How much of the light that is too bright goes to the pixels around it. At 0, it is lost");
+        slider(ui, &mut tone.spill, 0.0..=1.0, "Amount", "How much of the light beyond full white goes to the pixels around it. At 0, it is lost. With hard whites, more light is beyond that");
         ui.add_enabled_ui(tone.spill > 0.0, |ui| {
             slider(ui, &mut tone.spill_growth, SPILL_GROWTHS.0..=SPILL_GROWTHS.1, "Growth", "How much larger stars get with more light. At 1, nearly all of their light is shown, and the brightest ones are huge. At 0.5, a star with 16 times the light has 4 times the area");
         });
@@ -1348,6 +1348,7 @@ mod tests {
         assert_eq!(parse_tone("9:-1:2:0:0:0:1:1").map(|t| (t.contrast, t.hard_whites)), Some((CONTRASTS.1, 0.0)));
         assert_eq!(parse_tone("1:0:0"), None);
         // Views from before stars had a choice of colors keep the strong ones.
-        assert_eq!(parse_tone("1.20:0.50:0.00:0.50:1.00:0.70:0.50:1"), Some(Tone::VIVID));
+        let old = Tone { spill: 0.7, spill_growth: 0.5, ..Tone::VIVID };
+        assert_eq!(parse_tone("1.20:0.50:0.00:0.50:1.00:0.70:0.50:1"), Some(old));
     }
 }

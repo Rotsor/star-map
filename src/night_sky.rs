@@ -10,6 +10,8 @@
 //!    ([`Optics::glow_share`]).
 //! 4. All light adds up linearly, and only the sum is compressed to what a screen can show. That step is
 //!    [`Tone`], and it may change brightness and color in any way.
+//! 5. Before that, light that is too bright for its pixel can go to the pixels around it ([`Tone::spill_over`]).
+//!    This only moves light, and sees nothing but the sum. `docs/tone.md` has the rules that it must keep.
 //!
 //! **Dot and glow together always add exactly the flux of the star to the image**, whatever the settings
 //! for its looks. Otherwise the haze of many faint stars would have the wrong brightness. An option that
@@ -65,14 +67,15 @@ pub const SKY: [f32; 3] = [0.00055, 0.00085, 0.00210];
 /// Luminance from which on colors are seen in full.
 pub const FULL_COLOR_LUM: f32 = 0.045;
 
-/// How the finished sum of the light becomes colors of the screen. This is the only step that is not linear.
+/// How the finished sum of the light becomes colors of the screen: first [`Self::spill_over`] moves light between
+/// pixels, then [`Self::apply`] is the same curve for all of them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tone {
     /// Exponent for the light. Above 1, light brighter than [`CONTRAST_PIVOT`] gets brighter and dimmer
     /// light gets dimmer.
     pub contrast: f32,
-    /// How soon light becomes full white: from 0 for never quite to 1 for as soon as it is as bright as
-    /// the screen, without any compression before.
+    /// How soon light becomes full white: from 0 for as late as at [`SOFTEST_WHITES`] to 1 for as soon as it is
+    /// as bright as the screen, without any compression before.
     pub hard_whites: f32,
     /// What gives way when a color is too bright for the screen: from 0 for the color, so that it fades to
     /// white, to 1 for the brightness.
@@ -113,9 +116,13 @@ const REAL_COLORS: [[f32; 3]; 2] = [[0.269, -0.247, -0.208], [-0.225, 0.379, 1.0
 pub const FADE_POWER: f32 = 4.0;
 /// Range of [`Tone::spill_growth`].
 pub const SPILL_GROWTHS: (f32, f32) = (0.3, 1.0);
+/// Least [`Tone::hard_whites`] that has an effect. With this, light is full white from 10 times the brightness of
+/// the screen on. It has to be somewhere, because only light beyond it can spill without making its pixel darker.
+const SOFTEST_WHITES: f32 = 0.1;
 /// Images that light spills in, each with half the resolution of the one before.
 pub const SPILL_LEVELS: usize = 7;
-/// Light that is left has to stay below infinity in half floats.
+/// Light that is left has to stay below infinity in half floats. In units of [`Tone::white_light`], as all light
+/// that spills.
 pub const MAX_SPILL: f32 = 60_000.0;
 /// Less room than this in a pixel counts as this much, because half floats are not exact enough.
 pub const MIN_ROOM: f32 = 1e-3;
@@ -151,8 +158,8 @@ impl Tone {
         hard_whites: 0.3,
         gray_dark: 0.7,
         dither: true,
-        spill: 0.7,
-        spill_growth: 0.5,
+        spill: 1.0,
+        spill_growth: 0.55,
         ..Self::SOFT
     };
     /// Strong colors and more contrast.
@@ -166,11 +173,23 @@ impl Tone {
         CONTRAST_PIVOT * (INVISIBLE / CONTRAST_PIVOT).powf(1.0 / contrast)
     }
 
-    /// From light to what the screen shows, both linear. At `hard_whites` 0, this is the Naka-Rushton
+    /// [`Self::hard_whites`] for [`Self::compress`].
+    pub fn whites(&self) -> f32 {
+        self.hard_whites.max(SOFTEST_WHITES)
+    }
+
+    /// From light to what the screen shows, both linear. At `hard_whites` 0, this is nearly the Naka-Rushton
     /// compression of the retina.
     #[inline]
     fn compress(&self, light: f32) -> f32 {
-        (light * (1.0 + light * self.hard_whites * self.hard_whites) / (1.0 + light)).min(1.0)
+        (light * (1.0 + light * self.whites() * self.whites()) / (1.0 + light)).min(1.0)
+    }
+
+    /// The least light of a pixel that is full white on the screen, before any other step. More would look the
+    /// same, so this is where [`Self::spill_over`] begins.
+    pub fn white_light(&self) -> f32 {
+        let exposed = 1.0 / self.whites();
+        CONTRAST_PIVOT * (exposed / CONTRAST_PIVOT).powf(1.0 / self.contrast)
     }
 
     /// How far red and blue are from gray on the screen, for how far they are in the light, with the same
@@ -246,8 +265,8 @@ impl Tone {
         faded.map(|c| (lum + (c - lum) * part).clamp(0.0, 1.0))
     }
 
-    /// All steps from the light of a pixel to a linear color on the screen from 0 to 1, without light from
-    /// other pixels.
+    /// All steps from the light of a pixel to a linear color on the screen from 0 to 1. With
+    /// [`Self::spill_over`], that comes first.
     #[inline]
     pub fn apply(&self, light: [f32; 4]) -> [f32; 3] {
         self.fit(self.compress_color(self.expose(light)))
@@ -272,22 +291,6 @@ impl Tone {
         })
     }
 
-    /// The part of the light that is too bright for a pixel, in the color of the light.
-    ///
-    /// The web version leaves out the haze here. That is as bright all around, so its light has nowhere to go
-    /// and would only fill all the room, which makes the brightest clouds of the Milky Way flat and white.
-    #[inline]
-    fn too_bright(&self, exposed: [f32; 3]) -> [f32; 3] {
-        let part = 1.0 - 1.0 / luminance(exposed).max(1.0);
-        exposed.map(|c| c * part)
-    }
-
-    /// How much more luminance the screen can show in a pixel with this light.
-    #[inline]
-    fn room(&self, exposed: [f32; 3]) -> f32 {
-        1.0 - self.compress(luminance(exposed))
-    }
-
     /// The light that fits into the room, relative to the room, and the share of the room that is left.
     #[inline]
     fn fill(&self, light: [f32; 3], room: f32) -> ([f32; 3], f32) {
@@ -296,8 +299,12 @@ impl Tone {
         (share.map(|c| c / whole.max(1.0)), 1.0 - whole.min(1.0))
     }
 
-    /// Light to add to [`Self::compress_color`] of each pixel, because it was too bright for the pixels around
-    /// it. Together they have a luminance of at most 1, and [`Self::fit`] comes after that.
+    /// The light of each pixel after what is too bright for it has gone to the pixels around it. This comes before
+    /// every other step, so [`Self::apply`] turns the result into colors as if it had always been there.
+    ///
+    /// Pixels keep up to [`Self::white_light`] and get no more than that. So light only goes from brighter to
+    /// darker pixels, none is made up, and an even area stays as it is. This is why stars are never brighter
+    /// than haze with the same light, and never darker than without this, see `docs/tone.md`.
     ///
     /// This is about how light on a screen looks, so stars outside the image do not matter, and light that
     /// spreads beyond its edge is gone.
@@ -309,7 +316,7 @@ impl Tone {
     /// would get as little as it, and discs would have dark rings. Pixels with more room count more, so
     /// that the light still adds up.
     #[cfg(not(target_arch = "wasm32"))]
-    fn spill_over(&self, exposed: &[[f32; 3]], [width, height]: [usize; 2], px_per_point: f32) -> Vec<[f32; 3]> {
+    fn spill_over(&self, light: &[[f32; 4]], [width, height]: [usize; 2], px_per_point: f32) -> Vec<[f32; 4]> {
         struct Level<T> {
             size: [usize; 2],
             px: Vec<T>,
@@ -317,7 +324,11 @@ impl Tone {
         impl<T: Copy + Send + Sync> Level<T> {
             fn new(size: [usize; 2], px: impl Fn(isize, isize) -> T + Sync) -> Self {
                 let at = |i: usize| px((i % size[0]) as isize, (i / size[0]) as isize);
-                Self { size, px: (0..size[0] * size[1]).into_par_iter().map(at).collect() }
+                let all = 0..size[0] * size[1];
+                // Waiting for other threads takes longer than small images do, above all on a busy computer.
+                let is_small = all.len() < 1 << 15;
+                let px = if is_small { all.map(at).collect() } else { all.into_par_iter().map(at).collect() };
+                Self { size, px }
             }
             /// The nearest pixel.
             fn at(&self, x: isize, y: isize) -> T {
@@ -345,15 +356,24 @@ impl Tone {
         const PARTS: [(isize, isize); 4] = [(0, 0), (1, 0), (0, 1), (1, 1)];
         let halved = |size: [usize; 2]| size.map(|n| n.div_ceil(2));
         let size = [width, height];
-        let exposed = |x: isize, y: isize| exposed[y as usize * width + x as usize];
+        let white = self.white_light();
+        // From here on, 1 is the light of a white pixel.
+        let own = |x: isize, y: isize| {
+            let [r, g, b, _] = light[y as usize * width + x as usize];
+            [r, g, b].map(|c| c / white)
+        };
         // The light that has come to each level, and the room for it.
         let mut levels: Vec<(Level<[f32; 3]>, Level<f32>)> = Vec::new();
         for factor in self.spill_factors(px_per_point) {
             let limited = |c: f32| (c.max(0.0) * factor).min(MAX_SPILL);
             let (spread, room) = match levels.last() {
                 None => (
-                    Level::new(size, |x, y| self.too_bright(exposed(x, y)).map(limited)),
-                    Level::new(size, |x, y| self.room(exposed(x, y))),
+                    Level::new(size, |x, y| {
+                        let own = own(x, y);
+                        let part = 1.0 - 1.0 / luminance(own).max(1.0);
+                        own.map(|c| limited(c * part))
+                    }),
+                    Level::new(size, |x, y| 1.0 - luminance(own(x, y)).min(1.0)),
                 ),
                 Some((light, room)) => (
                     Level::new(halved(light.size), |x, y| {
@@ -404,7 +424,15 @@ impl Tone {
             });
             coarser = Some((sum, room));
         }
-        coarser.map_or(Vec::new(), |(sum, _)| sum.px)
+        let Some((more, _)) = coarser else { return light.to_vec() };
+        let all = Level::new(size, |x, y| {
+            let [r, g, b, colored] = light[y as usize * width + x as usize];
+            let kept = (white / luminance([r, g, b]).max(1e-9)).min(1.0);
+            let more = more.at(x, y).map(|c| c * white);
+            // Light that spills comes from pixels that are bright enough to see all of its color.
+            [r * kept + more[0], g * kept + more[1], b * kept + more[2], colored * kept + luminance(more)]
+        });
+        all.px
     }
 
     /// Shade of the screen from 0 to 1 for white light, as numbers in an sRGB image have it.
@@ -969,12 +997,12 @@ pub fn render(
     let color = |rgb: [f32; 3], x: usize, y: usize| {
         screen.color(rgb, if tone.dither { dither_step(x, y) } else { 0.0 })
     };
-    let light_of = |px: &[f32]| tone.expose([px[0], px[1], px[2], px[3]]);
+    let light_of = |px: &[f32]| [px[0], px[1], px[2], px[3]];
 
     if tone.spill > 0.0 {
         // Light goes from everywhere to everywhere, so it has to be complete first.
-        let mut exposed = vec![[0.0_f32; 3]; width * height];
-        exposed.par_chunks_mut(BAND_ROWS * width).zip(&bands).enumerate().for_each_init(
+        let mut all = vec![[0.0_f32; 4]; width * height];
+        all.par_chunks_mut(BAND_ROWS * width).zip(&bands).enumerate().for_each_init(
             || vec![0.0_f32; BAND_ROWS * width * 4],
             |light, (band, (out, stars))| {
                 let rows = &mut light[..out.len() * 4];
@@ -982,15 +1010,9 @@ pub fn render(
                 out.iter_mut().zip(rows.chunks_exact(4)).for_each(|(px, light)| *px = light_of(light));
             },
         );
-        let spilled = tone.spill_over(&exposed, [width, height], optics.px_per_point);
-        let pixels = exposed.par_iter().zip(spilled).enumerate();
-        return pixels
-            .map(|(i, (light, more))| {
-                let shown = tone.compress_color(*light);
-                let rgb = tone.fit(std::array::from_fn(|c| shown[c] + more[c]));
-                color(rgb, i % width, i / width)
-            })
-            .collect();
+        let all = tone.spill_over(&all, [width, height], optics.px_per_point);
+        let pixels = all.par_iter().enumerate();
+        return pixels.map(|(i, light)| color(tone.apply(*light), i % width, i / width)).collect();
     }
 
     let mut image = vec![egui::Color32::BLACK; width * height];
@@ -1001,7 +1023,7 @@ pub fn render(
             let top = band * BAND_ROWS;
             add_up(rows, top, stars);
             for (i, (px, light)) in out.iter_mut().zip(rows.chunks_exact(4)).enumerate() {
-                *px = color(tone.apply([light[0], light[1], light[2], light[3]]), i % width, top + i / width);
+                *px = color(tone.apply(light_of(light)), i % width, top + i / width);
             }
         },
     );
@@ -1367,8 +1389,8 @@ mod tests {
     #[test]
     fn test_tone_controls_do_what_they_say() {
         let soft = Tone::SOFT;
-        // Without hard whites, the compression of the retina. With all of them, none up to white.
-        assert!((soft.compress(1.0) - 0.5).abs() < 1e-6 && soft.compress(1e6) > 0.999);
+        // Without hard whites, nearly the compression of the retina. With all of them, none up to white.
+        assert!((soft.compress(1.0) - 0.5).abs() < 0.01 && soft.compress(5.0) < 0.9);
         let hard = Tone { hard_whites: 1.0, ..soft };
         assert!((hard.compress(0.7) - 0.7).abs() < 1e-6 && hard.compress(1.5) == 1.0);
         // Contrast leaves its pivot alone.
@@ -1387,11 +1409,6 @@ mod tests {
         let [r, _, b] = Tone { gray_dark: 0.0, ..soft }.apply([0.0016, 0.0008, 0.0003, 0.0]);
         let [gray_r, _, gray_b] = soft.apply([0.0016, 0.0008, 0.0003, 0.0]);
         assert!(r - b > 2.0 * (gray_r - gray_b).abs());
-    }
-
-    fn sum_of(tone: &Tone, exposed: [f32; 3], more: [f32; 3]) -> [f32; 3] {
-        let own = tone.compress_color(exposed);
-        tone.fit(std::array::from_fn(|c| own[c] + more[c]))
     }
 
     #[test]
@@ -1452,10 +1469,8 @@ mod tests {
         let star = PointLight { x: 128.0 + dx, y: 128.0 + dy, flux: light, rgb: WHITE };
         let mut rows = vec![0.0; SIZE * SIZE * 4];
         Band { rows: &mut rows, width: SIZE, top: 0 }.add_dot(&optics, &star);
-        let exposed: Vec<_> = rows.chunks_exact(4).map(|l| tone.expose([l[0], l[1], l[2], l[3]])).collect();
-        let spilled = tone.spill_over(&exposed, [SIZE; 2], ppp);
-        let total: f64 =
-            exposed.iter().zip(&spilled).map(|(l, more)| luminance(sum_of(tone, *l, *more)) as f64).sum();
+        let spilled = tone.spill_over(&pixels(&rows), [SIZE; 2], ppp);
+        let total: f64 = spilled.iter().map(|l| luminance(tone.apply(*l)) as f64).sum();
         total as f32 / (ppp * ppp)
     }
 
@@ -1524,14 +1539,12 @@ mod tests {
                 band.add_dot(&optics, &star);
                 band.add_halo(&optics, &star);
                 for tone in &tones {
-                    let exposed: Vec<_> =
-                        rows.chunks_exact(4).map(|l| tone.expose([l[0], l[1], l[2], l[3]])).collect();
-                    let spilled = tone.spill_over(&exposed, [SIZE; 2], 1.0);
+                    let shown = shown(tone, &pixels(&rows), SIZE);
                     for (dx, dy, c) in [(1, 0, 0), (0, 1, 1), (1, 1, 2), (1, 1, 0), (1, 0, 2)] {
                         let mut darkest = 1.0_f32;
                         for i in 0..100 {
                             let px = (128 + i * dy) * SIZE + 128 + i * dx;
-                            let shade = sum_of(tone, exposed[px], spilled[px])[c];
+                            let shade = shown[px][c];
                             assert!(
                                 shade < darkest + 0.01,
                                 "{shade} after {darkest}, {i} px from {light} at {at}, {rgb:?}, {tone:?}"
@@ -1548,15 +1561,11 @@ mod tests {
     fn test_stars_at_the_edge_get_no_extra_light() {
         const SIZE: usize = 256;
         let optics = optics(StarGlow::Round, 1, 1.0, 1.0);
-        let shown = |x: f32| {
+        let shown = |x: f32| -> Vec<f32> {
             let star = PointLight { x, y: 128.5, flux: 1000.0, rgb: WHITE };
             let mut rows = vec![0.0; SIZE * SIZE * 4];
             Band { rows: &mut rows, width: SIZE, top: 0 }.add_dot(&optics, &star);
-            let exposed: Vec<_> =
-                rows.chunks_exact(4).map(|l| ALL_SPILLS.expose([l[0], l[1], l[2], l[3]])).collect();
-            let spilled = ALL_SPILLS.spill_over(&exposed, [SIZE; 2], 1.0);
-            let all = exposed.iter().zip(spilled).map(|(l, more)| sum_of(&ALL_SPILLS, *l, more)[1]);
-            all.collect::<Vec<f32>>()
+            shown(&ALL_SPILLS, &pixels(&rows), SIZE).into_iter().map(|c| c[1]).collect()
         };
         let (middle, left, right) = (shown(128.5), shown(0.5), shown(255.5));
         let sum = |shades: &[f32]| shades.iter().sum::<f32>() / middle.iter().sum::<f32>();
@@ -1573,10 +1582,107 @@ mod tests {
     #[test]
     fn test_nothing_spills_that_the_screen_can_show() {
         // Many shades up to white, and one pixel that is too bright.
-        let mut exposed: Vec<[f32; 3]> = (0..64 * 64).map(|i| [(i % 64) as f32 / 63.0; 3]).collect();
-        assert!(ALL_SPILLS.spill_over(&exposed, [64; 2], 1.0).iter().flatten().all(|&more| more == 0.0));
-        exposed[32 * 64 + 10] = [5.0; 3];
-        let spilled = ALL_SPILLS.spill_over(&exposed, [64; 2], 1.0);
-        assert!(spilled[32 * 64 + 12][0] > 0.01 && spilled[32 * 64 + 40][0] < 1e-4);
+        let mut light: Vec<[f32; 4]> = (0..64 * 64).map(|i| [(i % 64) as f32 / 63.0; 4]).collect();
+        let more = |light: &[[f32; 4]], i: usize| ALL_SPILLS.spill_over(light, [64; 2], 1.0)[i][0] - light[i][0];
+        assert!((0..64).all(|i| more(&light, 32 * 64 + i).abs() < 1e-6));
+        light[32 * 64 + 10] = [5.0; 4];
+        assert!(more(&light, 32 * 64 + 12) > 0.01 && more(&light, 32 * 64 + 40) < 1e-4);
+    }
+
+    /// The light on the screen, from 0 to 1.
+    fn shown(tone: &Tone, light: &[[f32; 4]], size: usize) -> Vec<[f32; 3]> {
+        tone.spill_over(light, [size; 2], 1.0).into_iter().map(|l| tone.apply(l)).collect()
+    }
+
+    fn pixels(rows: &[f32]) -> Vec<[f32; 4]> {
+        rows.chunks_exact(4).map(|l| [l[0], l[1], l[2], l[3]]).collect()
+    }
+
+    fn mean_luminance(shown: &[[f32; 3]]) -> f32 {
+        (shown.iter().map(|c| luminance(*c) as f64).sum::<f64>() / shown.len() as f64) as f32
+    }
+
+    const SPILLS: [(f32, f32); 4] = [(1.0, 1.0), (1.0, 0.55), (0.5, 1.0), (0.7, 0.5)];
+
+    #[test]
+    fn test_spill_leaves_even_light_alone() {
+        const SIZE: usize = 32;
+        let [r, g, b] = unit_luminance_color([255, 190, 130]);
+        for tone in all_tones() {
+            for (spill, spill_growth) in SPILLS {
+                let tone = Tone { spill, spill_growth, ..tone };
+                for i in -3..=6 {
+                    let light = 2.0_f32.powi(i);
+                    let light = [r * light, g * light, b * light, 0.0];
+                    let alone = luminance(tone.apply(light));
+                    for px in shown(&tone, &[light; SIZE * SIZE], SIZE) {
+                        let px = luminance(px);
+                        assert!((px - alone).abs() < 2e-3, "{px} instead of {alone} at {light:?}, {tone:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stars of the same brightness at random places, with this much light per pixel.
+    fn star_field(size: usize, flux: f32, mean: f32) -> Vec<[f32; 4]> {
+        let optics = optics(StarGlow::Round, 1, 0.0, 1.0);
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 * size as f32
+        };
+        let mut rows = vec![0.0; size * size * 4];
+        let mut band = Band { rows: &mut rows, width: size, top: 0 };
+        for _ in 0..(mean * (size * size) as f32 / flux).round() as usize {
+            band.add_dot(&optics, &PointLight { x: random(), y: random(), flux, rgb: WHITE });
+        }
+        pixels(&rows)
+    }
+
+    #[test]
+    fn test_spill_makes_no_light() {
+        const SIZE: usize = 128;
+        let sum = |light: &[[f32; 4]]| light.iter().map(|l| luminance([l[0], l[1], l[2]]) as f64).sum::<f64>();
+        for flux in [0.5, 20.0, 1000.0] {
+            for mean in [0.1, 0.5, 2.0, 8.0] {
+                let light = star_field(SIZE, flux, mean);
+                for (spill, spill_growth) in SPILLS {
+                    let tone = Tone { spill, spill_growth, ..Tone::NATURAL };
+                    let share = sum(&tone.spill_over(&light, [SIZE; 2], 1.0)) / sum(&light);
+                    assert!(share < 1.002, "{share} times the light, stars of {flux}, mean {mean}, {tone:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_stars_are_never_brighter_than_haze_with_the_same_light() {
+        const SIZE: usize = 128;
+        for flux in [0.1, 2.0, 50.0, 1000.0] {
+            for mean in [0.05, 0.2, 0.7, 1.0, 1.4, 3.0, 8.0] {
+                let light = star_field(SIZE, flux, mean);
+                let sum: f64 = light.iter().map(|l| luminance([l[0], l[1], l[2]]) as f64).sum();
+                let haze = [(sum / light.len() as f64) as f32; 4];
+                for hard_whites in [0.0, 0.3, 1.0] {
+                    // More contrast makes stars brighter than haze also without any spill.
+                    let tone = Tone { hard_whites, ..Tone::SOFT };
+                    let without: Vec<f32> = light.iter().map(|l| luminance(tone.apply(*l))).collect();
+                    for (spill, spill_growth) in SPILLS {
+                        let tone = Tone { spill, spill_growth, ..tone };
+                        let of = format!("stars of {flux} with a mean light of {mean}, {tone:?}");
+                        let shown = shown(&tone, &light, SIZE);
+                        for (least, shown) in without.iter().zip(&shown) {
+                            let now = luminance(*shown);
+                            assert!(now > least - 2e-3, "{now} is darker than {least} without spill: {of}");
+                        }
+                        let (now, most) = (mean_luminance(&shown), luminance(tone.apply(haze)));
+                        assert!(now < most + 2e-3, "{now} is brighter than {most} as haze: {of}");
+                    }
+                }
+            }
+        }
     }
 }

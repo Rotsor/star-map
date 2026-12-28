@@ -329,6 +329,9 @@ struct Show {
     haze_exposure: f32,
     color_matrix: [[f32; 4]; 2],
     spill_factors: [f32; 8],
+    white_light: f32,
+    has_spill: u32,
+    unused: [f32; 2],
 }
 
 /// Where the image of the night sky is on screen.
@@ -1002,13 +1005,16 @@ impl StarGpu {
             dither: image.tone.dither as u32,
             contrast: image.tone.contrast,
             contrast_pivot: CONTRAST_PIVOT,
-            hard_whites: image.tone.hard_whites,
+            hard_whites: image.tone.whites(),
             colored_whites: image.tone.colored_whites,
             gray_dark: image.tone.gray_dark,
             haze_cell_px: cell_px,
             haze_exposure: HazeGpu::exposure(&frame),
             color_matrix: image.tone.color_matrix().map(|[a, b, c]| [a, b, c, 0.0]),
             spill_factors,
+            white_light: image.tone.white_light(),
+            has_spill: (image.tone.spill > 0.0) as u32,
+            unused: [0.0; 2],
         });
         if let Some((image, optics)) = night {
             self.prepare_night(image, &optics.dot, optics.eye.as_deref());

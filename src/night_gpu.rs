@@ -239,7 +239,10 @@ uniform vec3 u_sky;
 uniform float u_full_color_lum;
 uniform float u_contrast;
 uniform float u_contrast_pivot;
+// Tone::whites()
 uniform float u_hard_whites;
+// Tone::white_light()
+uniform float u_white_light;
 uniform float u_colored_whites;
 uniform float u_gray_dark;
 // The rows of Tone::color_matrix()
@@ -247,11 +250,14 @@ uniform vec3 u_color_red;
 uniform vec3 u_color_blue;
 
 const vec3 LUMINANCE = vec3(0.2126, 0.7152, 0.0722);
-// Tone::expose()
-vec3 expose(ivec2 at) {
+// All light at a pixel.
+vec4 light_of(ivec2 at) {
     ivec2 last = textureSize(u_light, 0) - 1;
     // Half floats can overflow to infinity.
-    vec4 sum = min(texelFetch(u_light, clamp(at, ivec2(0), last), 0), vec4(1e6));
+    return min(texelFetch(u_light, clamp(at, ivec2(0), last), 0), vec4(1e6));
+}
+// Tone::expose()
+vec3 expose(vec4 sum) {
     vec3 light = sum.rgb;
     float lum = dot(light, LUMINANCE);
     vec3 c = u_sky;
@@ -351,12 +357,11 @@ void main() {
     vec3 share;
     float left;
     if (u_step == TOO_BRIGHT) {
-        vec3 c = expose(at);
-        // Tone::too_bright()
+        // Of what a white pixel has.
+        vec3 c = light_of(at).rgb / u_white_light;
         sum = min(c * (1.0 - 1.0 / max(dot(c, LUMINANCE), 1.0)) * u_factor, MAX_SPILL);
     } else if (u_step == ROOM) {
-        // Tone::room()
-        sum = vec3(1.0 - compress(dot(expose(at), LUMINANCE)));
+        sum = vec3(1.0 - min(dot(light_of(at).rgb, LUMINANCE) / u_white_light, 1.0));
     } else if (u_step == BLUR) {
         sum = near(u_level, at) * SPILL_WEIGHTS[0];
         for (int i = 1; i < 4; i++) {
@@ -406,10 +411,16 @@ uniform highp sampler2D u_spill;
 out vec4 f_color;
 
 vec3 tone_map(ivec2 at) {
-    vec3 c = compress_color(expose(at));
-    if (!u_has_spill) return fit(c);
-    ivec2 last = textureSize(u_spill, 0) - 1;
-    return fit(c + texelFetch(u_spill, clamp(at, ivec2(0), last), 0).rgb);
+    vec4 light = light_of(at);
+    if (u_has_spill) {
+        // The end of Tone::spill_over()
+        light *= min(u_white_light / max(dot(light.rgb, LUMINANCE), 1e-9), 1.0);
+        ivec2 last = textureSize(u_spill, 0) - 1;
+        vec3 more = texelFetch(u_spill, clamp(at, ivec2(0), last), 0).rgb * u_white_light;
+        light += vec4(more, dot(more, LUMINANCE));
+    }
+    // Tone::apply()
+    return fit(compress_color(expose(light)));
 }
 vec3 srgb_from_linear(vec3 c) {
     return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, vec3(lessThan(c, vec3(0.0031308))));
@@ -784,7 +795,8 @@ impl NightGpu {
             uniform(gl, program, "u_full_color_lum", FULL_COLOR_LUM);
             uniform(gl, program, "u_contrast", tone.contrast);
             uniform(gl, program, "u_contrast_pivot", CONTRAST_PIVOT);
-            uniform(gl, program, "u_hard_whites", tone.hard_whites);
+            uniform(gl, program, "u_hard_whites", tone.whites());
+            uniform(gl, program, "u_white_light", tone.white_light());
             uniform(gl, program, "u_colored_whites", tone.colored_whites);
             uniform(gl, program, "u_gray_dark", tone.gray_dark);
             for (name, [a, b, c]) in ["u_color_red", "u_color_blue"].into_iter().zip(tone.color_matrix()) {

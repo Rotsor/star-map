@@ -42,7 +42,7 @@ On starmapexplorer.com, `/var/www/starmap/gaia-dr4` is a link to `/mnt/HC_Volume
 
 **Hotkeys** go by the label of a key where it is a Latin letter, and else by its place, so they work with a Cyrillic layout too ([keys.rs](../src/web/keys.rs)). The keys to fly with always go by their places. In the desktop app, egui does the first part itself.
 
-The shaders repeat calculations of the desktop app: [draw.wgsl](../src/web/draw.wgsl) those of [night_sky.rs](../src/night_sky.rs), and [stars.wgsl](../src/web/stars.wgsl) the brightness of stars. **Changes there have to be made in both places.**
+The shaders repeat calculations of the desktop app: [draw.wgsl](../src/web/draw.wgsl) those of [night_sky.rs](../src/night_sky.rs), and [stars.wgsl](../src/web/stars.wgsl) the brightness of stars. **Changes there have to be made in both places.** [tone.md](tone.md) has the rules for tone mapping and spill.
 
 ## Measured (2026-12-27)
 

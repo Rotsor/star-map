@@ -1,9 +1,17 @@
 // Compresses the light of the night sky to screen colors, like `SHOW_FRAGMENT_SHADER` in `src/night_gpu.rs`.
-// `other` is the light to add from pixels that are too bright, or black.
+// `other` is the light to add from pixels that are too bright.
 
 fn tone_map(at: vec2i) -> vec3f {
-    let last = vec2i(textureDimensions(other)) - 1;
-    return fit(compress_color(exposed_at(at)) + textureLoad(other, clamp(at, vec2i(0), last), 0).rgb);
+    var sum = light_of(at);
+    if (show.has_spill != 0u) {
+        // The end of `Tone::spill_over`
+        sum *= min(show.white_light / max(dot(sum.rgb, LUMINANCE), 1e-9), 1.0);
+        let last = vec2i(textureDimensions(other)) - 1;
+        let more = textureLoad(other, clamp(at, vec2i(0), last), 0).rgb * show.white_light;
+        sum += vec4f(more, dot(more, LUMINANCE));
+    }
+    // `Tone::apply`
+    return fit(compress_color(expose(sum)));
 }
 
 // `dither_step` in `src/night_sky.rs`

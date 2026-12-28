@@ -1,5 +1,6 @@
 // Spreads light that is too bright for its pixel, like `Tone::spill_over` in `src/night_sky.rs`. Each entry
-// point is one step. They read `light` and draw to another image of the same or the next level.
+// point is one step. They read `light` and draw to another image of the same or the next level. In all of them,
+// 1 is the light of a white pixel.
 
 @group(0) @binding(3) var rooms: texture_2d<f32>;
 @group(0) @binding(4) var coarser_rooms: texture_2d<f32>;
@@ -37,24 +38,17 @@ fn fill(light: vec3f, room: f32) -> Fill {
     return Fill(share / max(whole, 1.0), 1.0 - min(whole, 1.0));
 }
 
-// `Tone::too_bright`, without the light of the haze.
 @fragment
 fn too_bright(in: Spill) -> @location(0) vec4f {
-    let at = vec2i(floor(in.position.xy));
-    let c = exposed_at(at);
-    let lum = dot(c, LUMINANCE);
-    if (lum <= 1.0) { return vec4f(0.0); }
-    var haze_lum = 0.0;
-    if (show.haze_cell_px != 0.0) { haze_lum = dot(expose(haze_at(vec2f(at) + 0.5), 0.0), LUMINANCE); }
-    let more = lum - max(haze_lum, 1.0);
-    return vec4f(clamp(c * (more / lum * in.factor), vec3f(0.0), vec3f(MAX_SPILL)), 0.0);
+    let c = light_of(vec2i(floor(in.position.xy))).rgb / show.white_light;
+    let part = 1.0 - 1.0 / max(dot(c, LUMINANCE), 1.0);
+    return vec4f(min(c * (part * in.factor), vec3f(MAX_SPILL)), 0.0);
 }
 
-// `Tone::room`
 @fragment
 fn room(in: Spill) -> @location(0) vec4f {
-    let c = exposed_at(vec2i(floor(in.position.xy)));
-    return vec4f(1.0 - compress(dot(c, LUMINANCE)), 0.0, 0.0, 0.0);
+    let c = light_of(vec2i(floor(in.position.xy))).rgb / show.white_light;
+    return vec4f(1.0 - min(dot(c, LUMINANCE), 1.0), 0.0, 0.0, 0.0);
 }
 
 fn blur(position: vec4f, direction: vec2i) -> vec4f {

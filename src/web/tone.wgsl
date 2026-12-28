@@ -9,6 +9,7 @@ struct Show {
     sky: vec3f,
     full_color_lum: f32,
     dither: u32,
+    // The third is `Tone::whites`.
     contrast: f32, contrast_pivot: f32, hard_whites: f32,
     colored_whites: f32, gray_dark: f32,
     // Size of a pixel of the haze in pixels of the image, or 0 if there is none.
@@ -17,6 +18,10 @@ struct Show {
     color_matrix: array<vec4f, 2>,
     // `Tone::spill_factors`
     spill_factors: array<vec4f, 2>,
+    // `Tone::white_light`
+    white_light: f32,
+    has_spill: u32,
+    unused: vec2f,
 }
 @group(0) @binding(0) var<uniform> show: Show;
 @group(0) @binding(1) var light: texture_2d<f32>;
@@ -68,7 +73,9 @@ fn compress(light: f32) -> f32 {
 }
 
 // `Tone::expose`
-fn expose(sum: vec3f, colored: f32) -> vec3f {
+fn expose(light: vec4f) -> vec3f {
+    let sum = light.rgb;
+    let colored = light.a;
     let lum = dot(sum, LUMINANCE);
     if (lum <= 0.0) { return show.sky; }
     var seen = 1.0;
@@ -84,12 +91,13 @@ fn expose(sum: vec3f, colored: f32) -> vec3f {
     return show.sky + max(lum + vec3f(red, green, blue) * seen, vec3f(0.0)) * gain;
 }
 
-// All light at a pixel, with the haze, which only the web version has.
-fn exposed_at(at: vec2i) -> vec3f {
+// All light at a pixel, with the haze, which only the web version has. Nothing else reads either of them, so no
+// step can treat the haze in another way than the stars.
+fn light_of(at: vec2i) -> vec4f {
     let last = vec2i(textureDimensions(light)) - 1;
     // Half floats can overflow to infinity.
     let all = min(textureLoad(light, clamp(at, vec2i(0), last), 0), vec4f(1e6));
-    return expose(all.rgb + haze_at(vec2f(at) + 0.5), all.a);
+    return all + vec4f(haze_at(vec2f(at) + 0.5), 0.0);
 }
 
 // `Tone::compress_color`
