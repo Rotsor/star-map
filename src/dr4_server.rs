@@ -913,11 +913,18 @@ mod tests {
         let s = set_up_as("chunks", true);
         assert!(s.cubes.len() > 600);
         let server = TestServer::start(&s.files(), Behavior::default());
+        // Without failures, neighbours are downloaded together. A chunk that keeps failing is downloaded alone, so
+        // their number of requests differs from time to time.
+        let (packed, _, downloads) = open_server(&server.url, &s.dir.join("other"), s.online.clone(), None).unwrap();
+        s.download_all(&downloads);
+        s.compare(&packed);
+        let (requests, chunks) = (server.requests(), s.cubes.len());
+        assert!(requests < chunks / 10, "{requests} requests for {chunks} chunks");
+        drop(downloads);
         let (packed, _, downloads) = s.open(&server).unwrap();
         server.set_behavior(Behavior { fail_every: 5, ..Default::default() });
         s.download_all(&downloads);
         s.compare(&packed);
-        assert!(server.requests() < s.cubes.len(), "neighbours are downloaded together");
         // Without a network, all of it is still there.
         s.online.store(false, Ordering::SeqCst);
         drop(downloads);
