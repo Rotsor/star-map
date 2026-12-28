@@ -969,9 +969,9 @@ mod tests {
         }
         let requests = server.requests() - before;
         assert!(requests < 150, "{requests} requests");
-        // But they do not give up. On a busy computer, this takes a while.
+        // But they do not give up, and say why. On a busy computer, this takes a while.
         let start = Instant::now();
-        while server.requests() - before < 6 {
+        while server.requests() - before < 6 || downloads.error().is_none() {
             assert!(start.elapsed() < Duration::from_secs(10), "only {requests} requests");
             downloads.set_wanted(&s.cubes);
             std::thread::sleep(Duration::from_millis(1));
