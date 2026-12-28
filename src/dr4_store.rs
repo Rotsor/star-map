@@ -973,7 +973,7 @@ mod tests {
             let stars: Vec<Vec<Star3D>> = leaves
                 .map(|n| load_cube(&store, n.cube, 5, Dr4Distances::All).unwrap())
                 .collect();
-            (index, format!("{stars:?}"))
+            (index, stars)
         };
         let (plain, dust) = (load("plain.db", LAYOUTS[0]), load("dust.db", LAYOUTS[1]));
         assert_ne!(plain.0.version, dust.0.version);

@@ -38,7 +38,7 @@ struct Stage {
     yaw_step: f64,
     /// Load everything the stage shows before it starts, to measure drawing alone.
     preload: bool,
-    /// Changes to the usual looks of stars in the night sky.
+    /// Changes to the usual looks of stars.
     looks: fn(&mut Gaia3DSettings),
 }
 
@@ -90,6 +90,11 @@ fn stages() -> Vec<Stage> {
         Stage { looks: |s| s.night_star_blur = STAR_BLURS.1, ..night("+6 EV, 4 pt blur", 6.0, None) },
         Stage { looks: |s| s.night_tone.contrast = CONTRASTS.0, ..night("+6 EV, low contrast", 6.0, None) },
         Stage { looks: |s| s.night_tone = Tone::SOFT, ..night("+6 EV, soft tone", 6.0, None) },
+        // The only stage for the jitter experiment, which matters little by now.
+        Stage {
+            looks: |s| s.transverse_jitter_experiment = true,
+            ..viz("jitter experiment", sun, 240.0, 11.0, 0.05)
+        },
     ]
 }
 
@@ -103,6 +108,7 @@ impl Stage {
         let s = &mut state.settings;
         (s.night_glow_start, s.night_glow_strength) = (usual.night_glow_start, usual.night_glow_strength);
         (s.night_star_blur, s.night_tone) = (usual.night_star_blur, usual.night_tone);
+        s.transverse_jitter_experiment = usual.transverse_jitter_experiment;
         (self.looks)(s);
         state.settings.realistic_photometry = self.exposure_ev.is_some();
         state.settings.exposure_ev = self.exposure_ev.unwrap_or(0.0);
@@ -157,7 +163,6 @@ impl Tour {
         if let Some(i) = choice.and_then(|v| v.parse::<usize>().ok()) {
             state.set_dr4_distances(*Dr4Distances::CHOICES.get(i).context("no such choice")?);
         }
-        state.settings.transverse_jitter_experiment = args.iter().any(|a| a == "--jitter");
         println!(
             "Startup: {:.0} ms with {} files",
             start.elapsed().as_secs_f64() * 1e3,

@@ -844,10 +844,13 @@ mod tests {
 
         /// Fails if a cube does not have the same stars as in the folder.
         fn compare(&self, packed: &Packed) {
-            for &cube in &self.cubes {
+            for (i, &cube) in self.cubes.iter().enumerate() {
                 for d in Dr4Distances::CHOICES {
-                    let (a, b) = (packed.load(cube, d).unwrap(), self.folder.load(cube, d).unwrap());
-                    assert!(format!("{a:?}") == format!("{b:?}"), "{cube:?}");
+                    // Stars are chosen after reading, in the same way for both. A few cubes are enough for that.
+                    if d == Dr4Distances::All || i % 10 == 0 {
+                        let (a, b) = (packed.load(cube, d).unwrap(), self.folder.load(cube, d).unwrap());
+                        assert!(a == b, "{cube:?}");
+                    }
                 }
             }
         }

@@ -1495,12 +1495,11 @@ mod tests {
                 .map(|(x, y, ppp)| shown_area(light, &tone, ppp, (x, y)))
                 .collect();
             let mean = areas.iter().sum::<f32>() / areas.len() as f32;
-            for area in areas {
+            for area in &areas {
                 assert!((area / mean - 1.0).abs() < 0.08, "{area} instead of {mean} for {light}");
             }
             // The same screen, where a moving star would flicker.
-            let at = |i: usize| shown_area(light, &tone, 1.0, ((i % 5) as f32 * 0.8, (i / 5) as f32 * 0.8));
-            let (least, most) = (0..25).map(at).fold((f32::MAX, 0.0_f32), |(a, b), v| (a.min(v), b.max(v)));
+            let (least, most) = areas[..25].iter().fold((f32::MAX, 0.0_f32), |(a, b), v| (a.min(*v), b.max(*v)));
             assert!(most / least < 1.05, "from {least} to {most} for {light}");
         }
     }

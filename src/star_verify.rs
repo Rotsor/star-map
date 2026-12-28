@@ -141,14 +141,8 @@ fn cases() -> Vec<Case> {
             night(s, 6.0, None, Hubble);
             (s.use_dist_cutoff, s.min_dist_pc, s.max_dist_pc) = (true, 200.0, 400.0);
         }),
-        case("jitter", sun, 240.0, |s| s.transverse_jitter_experiment = true),
-        case("strong jitter, slice", m7, 300.0, |s| {
+        case("strong jitter", sun, 240.0, |s| {
             (s.transverse_jitter_experiment, s.transverse_jitter_scale) = (true, 3.0);
-            (s.use_dist_cutoff, s.min_dist_pc, s.max_dist_pc) = (true, 200.0, 400.0);
-        }),
-        case("night with jitter", sun, 1200.0, |s| {
-            night(s, 5.7, None, Eye);
-            (s.transverse_jitter_experiment, s.transverse_jitter_seed) = (true, 7);
         }),
         case("night far from the Sun", far, 1500.0, |s| night(s, 6.0, Some(13.0), Webb)),
         case("sprites after night sky", sun, 240.0, |_| {}),

@@ -654,9 +654,9 @@ mod tests {
         }
     }
 
-    fn sorted(mut stars: Vec<Star3D>) -> String {
+    fn sorted(mut stars: Vec<Star3D>) -> Vec<Star3D> {
         stars.sort_by_key(|s| s.catalog_id);
-        format!("{stars:?}")
+        stars
     }
 
     #[test]

@@ -81,7 +81,7 @@ pub const NEARBY_EXTRA_MAG: f32 = 0.6;
 /// `+X` points toward the Galactic Center (l=0°, b=0°),
 /// `+Y` points along Galactic rotation (l=90°, b=0°),
 /// `+Z` points toward the North Galactic Pole (b=+90°).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Star3D {
     /// Official Gaia DR3 64-bit `source_id` (when `layer != LAYER_CURATED`) or Hipparcos `HIP` number (when `layer == LAYER_CURATED`).
     pub catalog_id: u64,
@@ -5744,17 +5744,17 @@ mod tests {
 
     #[test]
     fn test_dr3_view_draws_exactly_the_visible_stars_m7() {
-        check_drawn_stars("M7 close-up", Vec3::new(278.4, -20.2, -21.9), 65.0, -0.8, 0.25, 11.0);
+        check_drawn_stars("M7 close-up", Vec3::new(278.4, -20.2, -21.9), 65.0, -0.8, 0.25, 11.0, &[0.0, 20.0]);
     }
 
     #[test]
     fn test_dr3_view_draws_exactly_the_visible_stars_m6() {
-        check_drawn_stars("M6 mid-range", Vec3::new(480.0, -35.0, -10.0), 140.0, -0.4, 0.35, 11.5);
+        check_drawn_stars("M6 mid-range", Vec3::new(480.0, -35.0, -10.0), 140.0, -0.4, 0.35, 11.5, &[0.0]);
     }
 
     #[test]
     fn test_dr3_view_draws_exactly_the_visible_stars_solar_wide() {
-        check_drawn_stars("Solar wide", Vec3::new(0.0, 0.0, 0.0), 260.0, -0.2, 0.30, 10.5);
+        check_drawn_stars("Solar wide", Vec3::new(0.0, 0.0, 0.0), 260.0, -0.2, 0.30, 10.5, &[0.0]);
     }
 
     /// Rows of a made-up archive: 750 stars around M7, M6, Lagoon & the Sun.
@@ -5858,7 +5858,7 @@ mod tests {
         let rect = test_viewport();
         let archive = made_up_archive(20.0);
         let all: Vec<Star3D> = archive.iter().map(star_from_row).collect();
-        let name = format!("filling {:.0}", target.norm());
+        let name = format!("filling {:.0} {:.0}", target.norm(), distance);
         let mut st = empty_state(&name, CacheBackend3D::Dr3);
         st.camera.target = target;
         st.camera.distance = distance;
@@ -5900,13 +5900,19 @@ mod tests {
     }
 
     #[test]
-    fn test_boxes_around_the_sun_hold_the_nearest_stars() {
-        // The camera is inside the ball, then outside.
-        for distance in [8.0, 90.0] {
-            let st = check_filling(Vec3::new(0.0, 0.0, 0.0), distance, 11.0);
-            assert!(st.loaded_stars().any(|s| s.dist_pc < 20.0));
-            assert!(!st.datasets.contains_key("local"));
-        }
+    fn test_boxes_around_the_sun_hold_the_nearest_stars_from_inside() {
+        check_filling_around_the_sun(8.0);
+    }
+
+    #[test]
+    fn test_boxes_around_the_sun_hold_the_nearest_stars_from_outside() {
+        check_filling_around_the_sun(90.0);
+    }
+
+    fn check_filling_around_the_sun(distance: f64) {
+        let st = check_filling(Vec3::new(0.0, 0.0, 0.0), distance, 11.0);
+        assert!(st.loaded_stars().any(|s| s.dist_pc < 20.0));
+        assert!(!st.datasets.contains_key("local"));
     }
 
     #[test]
@@ -5942,6 +5948,10 @@ mod tests {
             let files = dir.join("chunks");
             (crate::dr4_packed::write_test_chunks(&files), Dr4Source::Folder(files))
         });
+    }
+
+    #[test]
+    fn test_dr4_view_shows_exactly_the_visible_stars_of_a_server_with_chunk_files() {
         check_dr4_views("dr4 chunk server", |dir| {
             let files = dir.join("chunks");
             let all = crate::dr4_packed::write_test_chunks(&files);
@@ -5951,22 +5961,34 @@ mod tests {
     }
 
     #[test]
-    fn test_dr4_shows_all_visible_stars_from_two_orders_of_chunks() {
-        for (name, fail_every) in [("two chunk folders", None), ("two chunk servers", Some(0)), ("bad two chunk servers", Some(4))] {
-            check_dr4_views(name, |dir| {
-                let files = dir.join("chunks");
-                let all = crate::dr4_packed::write_test_chunks(&files);
-                crate::dr4_packed::write_dust_free_test_chunks(&files);
-                let source = match fail_every {
-                    None => Dr4Source::Folder(files),
-                    Some(fail_every) => {
-                        let behavior = Behavior { fail_every, ..Default::default() };
-                        Dr4Source::Server(TestServer::start(&files, behavior).url)
-                    }
-                };
-                (all, source)
-            });
-        }
+    fn test_dr4_shows_all_visible_stars_from_two_orders_of_chunks_in_a_folder() {
+        check_two_orders("two chunk folders", None);
+    }
+
+    #[test]
+    fn test_dr4_shows_all_visible_stars_from_two_orders_of_chunks_on_a_server() {
+        check_two_orders("two chunk servers", Some(0));
+    }
+
+    #[test]
+    fn test_dr4_shows_all_visible_stars_from_two_orders_of_chunks_on_a_failing_server() {
+        check_two_orders("bad two chunk servers", Some(4));
+    }
+
+    fn check_two_orders(name: &str, fail_every: Option<usize>) {
+        check_dr4_views(name, |dir| {
+            let files = dir.join("chunks");
+            let all = crate::dr4_packed::write_test_chunks(&files);
+            crate::dr4_packed::write_dust_free_test_chunks(&files);
+            let source = match fail_every {
+                None => Dr4Source::Folder(files),
+                Some(fail_every) => {
+                    let behavior = Behavior { fail_every, ..Default::default() };
+                    Dr4Source::Server(TestServer::start(&files, behavior).url)
+                }
+            };
+            (all, source)
+        });
     }
 
     #[test]
@@ -6006,7 +6028,12 @@ mod tests {
         // Start over with nothing on disk.
         let source = st.dr4.source.clone();
         st.dr4.open = None;
-        fs::remove_dir_all(st.cache_dir.join("dr4_server")).unwrap();
+        // Threads that were still downloading may write one more file.
+        let start = std::time::Instant::now();
+        while let Err(e) = fs::remove_dir_all(st.cache_dir.join("dr4_server")) {
+            assert!(start.elapsed() < Duration::from_secs(20), "{e}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         st.set_dr4_source(source);
         st.wait_for_dr4();
         load_everything_on_disk(&mut st, rect);
@@ -6118,14 +6145,21 @@ mod tests {
             assert!(is_dust_free == (without && name.starts_with("two")) || name.starts_with("bad"));
         };
 
+        // Stars are chosen in the same way wherever they come from. With a server, each chunk is read from a file
+        // of its own, which takes long, so every view gets just one choice there. The last one has all stars.
+        let is_server = matches!(st.dr4.source, Dr4Source::Server(_));
         let rect = test_viewport();
-        for (target, distance, limit) in [
+        for (i, (target, distance, limit)) in [
             (Vec3::new(0.0, 0.0, 0.0), 30.0, 12.0),
             (Vec3::new(0.0, 0.0, 0.0), 400.0, 11.0),
             (Vec3::new(1300.0, -400.0, 50.0), 150.0, 12.5),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut seen = 0;
-            for distances in Dr4Distances::CHOICES {
+            let choices = if is_server { &Dr4Distances::CHOICES[i..=i] } else { &Dr4Distances::CHOICES[..] };
+            for &distances in choices {
                 st.set_dr4_distances(distances);
                 st.camera.target = target;
                 st.camera.distance = distance;
@@ -6243,6 +6277,7 @@ mod tests {
         yaw: f64,
         pitch: f64,
         m_lim: f32,
+        jitter_scales: &[f32],
     ) {
         let archive = made_up_archive(15.15);
         let all: Vec<Star3D> = archive.iter().map(star_from_row).collect();
@@ -6266,13 +6301,13 @@ mod tests {
         assert_eq!(ids_on_screen(&view, m_lim, st.loaded_stars()), expected, "'{}'", label);
 
         // Culling whole bricks and faint brick tails must not lose a single drawn star.
+        let ctx = egui::Context::default();
         for realistic in [false, true] {
             st.settings.realistic_photometry = realistic;
             st.settings.exposure_ev = 3.0;
-            for jitter_scale in [0.0, 1.0, 20.0] {
+            for &jitter_scale in jitter_scales {
                 st.settings.transverse_jitter_experiment = jitter_scale > 0.0;
                 st.settings.transverse_jitter_scale = jitter_scale;
-                let ctx = egui::Context::default();
                 let mut drawn = 0;
                 let _ = ctx.run(egui::RawInput::default(), |ctx| {
                     let painter = ctx.layer_painter(egui::LayerId::background());

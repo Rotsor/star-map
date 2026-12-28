@@ -235,8 +235,7 @@ USAGE:
     roman-star-map --download-views               Download all stars that --verify-gpu-stars shows, or with --tour those of --bench-3d
     roman-star-map --bench-3d [dr3|dr4]          Headless 3D frame-time benchmark over the local cache (zero network)
     roman-star-map --bench-3d-window [dr3|dr4]   The same benchmark in a real window, including the GPU. Add --preload to wait
-                                                  for all stars before each stage, --dr4-distances <0|1|2> to choose DR4 stars,
-                                                  and --jitter for the jitter experiment
+                                                  for all stars before each stage, and --dr4-distances <0|1|2> to choose DR4 stars
     roman-star-map --bench-3d-switch              Frame times while switching between DR3 and DR4
     roman-star-map --verify-gpu-stars [dr3|dr4]  Check that stars look the same projected on the GPU and on the CPU
     roman-star-map --probe-esa <file>             Time ESA queries for patches of sky (format: src/tap_probe.rs)

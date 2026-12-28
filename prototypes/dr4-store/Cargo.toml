@@ -21,3 +21,10 @@ zstd = "0.14.6"
 
 [profile.release]
 opt-level = 3
+
+# One test spends nearly all of the time computing. The dependencies do little there.
+[profile.test]
+opt-level = 2
+
+[profile.test.package."*"]
+opt-level = 0

@@ -55,3 +55,20 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+# The tests compute whole images and read many stars, which takes several times as long without this.
+[profile.test]
+# Level 1 would use generic code of the dependencies as they have it: not optimized.
+opt-level = 2
+
+# Optimizing all dependencies would double the time of the first build, so only those that work a lot.
+[profile.test.package."*"]
+opt-level = 0
+
+[profile.test.package]
+cdshealpix.opt-level = 2
+egui.opt-level = 2
+epaint.opt-level = 2
+libsqlite3-sys.opt-level = 2
+rayon-core.opt-level = 2
+zstd-sys.opt-level = 2
