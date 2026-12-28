@@ -41,6 +41,24 @@ A special case is easy to check by eye: **an even area looks the same with and w
 
 Where the bounds are not exact: `Contrast` above 1 makes the darkest part of the curve bend the other way, so there stars can be a little brighter than haze, also without spill. The rule about even areas holds for every setting.
 
+## Large discs
+
+The last of the images that light spreads in has pixels as large as 64 on the screen. Two things keep them from showing:
+
+- **Room fills up gradually** (`Tone::fill`), by `x / √(1 + x²)` where `x` is the light for the room. With a hard limit instead, a disc is a group of full pixels with corners.
+- **The way back is smooth.** All images but the finest are enlarged with a cubic B-spline (`SPILL_SMOOTH`).
+
+## Labels and menus
+
+With `Over Menus and Labels`, light spills as if it did that in the eye, which sees labels and menus too. The processor's version does not have this.
+
+1. Labels and menus are drawn to an image of their own, which also has how much of the sky they cover.
+2. Only light that nothing covers can spill. What is outside the view has none.
+3. A label or menu counts as the light that would look as bright (`light_like`, the inverse of the curve). It gets light by the same two rules as the sky, so a white label gets none.
+4. It keeps its own color, and only the difference that the light makes is added.
+
+Nothing covers most of the sky, and there every step is the same as without this.
+
 ## The tests
 
 In `night_sky.rs`:
@@ -50,6 +68,7 @@ In `night_sky.rs`:
 | `test_spill_leaves_even_light_alone` | Even areas do not change, for all settings |
 | `test_stars_are_never_brighter_than_haze_with_the_same_light` | Both bounds, for random fields of stars |
 | `test_spill_makes_no_light` | The sum does not grow |
+| `test_large_discs_are_round` | The large pixels do not show |
 
 `--verify-gpu-stars` compares the OpenGL version with the one on the processor. Nothing compares the web version automatically, so look at it after a change.
 

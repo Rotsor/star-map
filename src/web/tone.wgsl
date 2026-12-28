@@ -21,13 +21,18 @@ struct Show {
     // `Tone::white_light`
     white_light: f32,
     has_spill: u32,
-    unused: vec2f,
+    // How far the images for spilled light reach beyond that of the stars on the left and at the top.
+    around: vec2i,
+    // Whether light spills over labels and menus.
+    over_menus: u32,
 }
 @group(0) @binding(0) var<uniform> show: Show;
 @group(0) @binding(1) var light: texture_2d<f32>;
 @group(0) @binding(2) var other: texture_2d<f32>;
 @group(0) @binding(5) var haze: texture_2d<f32>;
 @group(0) @binding(6) var haze_sampler: sampler;
+// Labels and menus, and how much of the sky they cover, if light spills over them. See `interface.rs`.
+@group(0) @binding(7) var menus: texture_2d<f32>;
 
 // One triangle around the whole viewport.
 fn viewport_corner(v: u32) -> vec4f {
@@ -136,4 +141,46 @@ fn fit(c: vec3f) -> vec3f {
     faded *= lum / max(dot(faded, LUMINANCE), 1e-9);
     let part = min((1.0 - lum) / max(largest(faded) - lum, 1e-6), 1.0);
     return clamp(lum + (faded - lum) * part, vec3f(0.0), vec3f(1.0));
+}
+
+// `Tone::apply`
+fn apply(light: vec4f) -> vec3f {
+    return fit(compress_color(expose(light)));
+}
+
+// The share of white that this light still lacks.
+fn room_beside(light: vec4f) -> f32 {
+    return 1.0 - min(dot(light.rgb, LUMINANCE) / show.white_light, 1.0);
+}
+
+fn is_sky(at: vec2i) -> bool {
+    return all(at >= vec2i(0)) && all(at < vec2i(textureDimensions(light)));
+}
+
+fn srgb_from_linear(c: vec3f) -> vec3f {
+    return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c < vec3f(0.0031308));
+}
+
+fn linear_from_srgb(c: vec3f) -> vec3f {
+    return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c < vec3f(0.04045));
+}
+
+fn menus_px(px: vec2i) -> vec4f {
+    return textureLoad(menus, clamp(px, vec2i(0), vec2i(textureDimensions(menus)) - 1), 0);
+}
+
+// What egui makes of the sky by drawing labels and menus on it.
+fn below_menus(shown: vec3f, over: vec4f) -> vec3f {
+    return min(linear_from_srgb(srgb_from_linear(shown) * (1.0 - over.a) + over.rgb), vec3f(1.0));
+}
+
+// White light that looks as bright as this color, the inverse of `apply`. So labels and menus can get more light
+// in the same way as the sky.
+fn light_like(shown: vec3f) -> vec4f {
+    let s = min(dot(shown, LUMINANCE), 1.0);
+    let w = show.hard_whites * show.hard_whites;
+    let exposed = 2.0 * s / (1.0 - s + sqrt((1.0 - s) * (1.0 - s) + 4.0 * w * s));
+    let own = max(exposed - dot(show.sky, LUMINANCE), 0.0);
+    let all = show.contrast_pivot * pow(own / show.contrast_pivot, 1.0 / show.contrast);
+    return vec4f(min(all, show.white_light));
 }

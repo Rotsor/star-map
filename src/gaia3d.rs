@@ -2083,6 +2083,9 @@ pub struct Gaia3DSettings {
     pub night_star_colors: bool,
     /// How the finished image of the night sky gets its shades on the screen.
     pub night_tone: crate::night_sky::Tone,
+    /// Let light that spills over do so on labels and menus too, as if it did that in the eye. What they
+    /// cover does not spill.
+    pub night_lights_menus: bool,
     /// Night-Sky image pixels per screen pixel in each direction. Below 1 is faster but blurred.
     pub night_resolution: f32,
     /// How finely the light of all stars that are too faint for a dot is drawn, from 0 (not at all) to
@@ -2137,6 +2140,7 @@ impl Default for Gaia3DSettings {
             night_star_blur: 0.0,
             night_star_colors: true,
             night_tone: crate::night_sky::Tone::NATURAL,
+            night_lights_menus: true,
             night_resolution: 1.0,
             night_haze_quality: 2.0,
             brightness: 1.05,
@@ -2158,6 +2162,11 @@ impl Default for Gaia3DSettings {
 }
 
 impl Gaia3DSettings {
+    /// Whether the light of the night sky has to wait for labels and menus.
+    pub fn spills_over_menus(&self) -> bool {
+        self.night_lights_menus && self.night_tone.spill > 0.0
+    }
+
     /// Limit on the relative parallax error. The top end of the slider means no limit.
     #[inline]
     pub fn plx_err_limit_pct(&self) -> Option<f32> {

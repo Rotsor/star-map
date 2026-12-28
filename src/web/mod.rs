@@ -8,6 +8,7 @@
 //! - [`state`] decides what to load for the current view, and [`view`] what to draw of it.
 //! - [`gpu`] has the stars in video memory and draws them with WebGPU. Its shaders do most of the work.
 //! - [`haze`] is a test of the haze of the Milky Way, and [`timers`] measures how long it takes.
+//! - [`interface`] draws labels and menus to an image, so that light can spill over them.
 //! - [`keys`] makes hotkeys work in all keyboard layouts.
 //! - [`app`] is the window with its panels. Most of that is shared with the desktop app.
 //!
@@ -25,6 +26,8 @@ mod app;
 mod gpu;
 #[cfg(target_arch = "wasm32")]
 mod haze;
+#[cfg(target_arch = "wasm32")]
+mod interface;
 #[cfg(target_arch = "wasm32")]
 mod loader;
 #[cfg(target_arch = "wasm32")]

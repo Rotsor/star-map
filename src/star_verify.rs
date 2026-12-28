@@ -7,8 +7,8 @@ use crate::bench3d::for_each_tour_view;
 use crate::gaia_boxes::BoxKey;
 use crate::gaia_box_jobs::plan_box_jobs;
 use crate::gaia3d::{
-    render_gaia_3d_viewport, CacheBackend3D, ErrorBarMode, Gaia3DSettings, Gaia3DState, Star3D,
-    NIGHT_MAG_LIMITS,
+    render_gaia_3d_viewport, CacheBackend3D, ErrorBarMode, Gaia3DSettings, Gaia3DState,
+    MissingDataVizMode, Star3D, NIGHT_MAG_LIMITS,
 };
 use crate::night_sky::{StarGlow, Tone, GLOW_STARTS, MAX_GLOW_STRENGTH};
 use crate::wcs::Vec3;
@@ -45,6 +45,13 @@ struct Case {
 fn night(s: &mut Gaia3DSettings, exposure_ev: f32, limit: Option<f32>, glow: StarGlow) {
     s.realistic_photometry = true;
     (s.exposure_ev, s.night_mag_limit, s.night_glow) = (exposure_ev, limit, glow);
+}
+
+/// Labels cover light that spills over menus, which only the GPU takes into account.
+fn without_labels(s: &mut Gaia3DSettings) {
+    (s.show_landmarks, s.show_constellations, s.always_show_sun) = (false, false, false);
+    (s.show_galactic_grid, s.show_cutoff_rings, s.show_m7_guide) = (false, false, false);
+    (s.show_data_end, s.missing_viz_mode) = (false, MissingDataVizMode::Off);
 }
 
 fn cases() -> Vec<Case> {
@@ -137,6 +144,18 @@ fn cases() -> Vec<Case> {
             s.night_resolution = 0.75;
             s.night_tone = Tone { spill: 0.8, spill_growth: 0.9, colored_whites: 0.6, ..Tone::SOFT };
         }),
+        case("night, light on menus", sun, 0.02, |s| {
+            night(s, 6.0, None, Eye);
+            (s.night_lights_menus, s.night_star_colors) = (true, true);
+            s.night_tone = Tone { spill: 1.0, spill_growth: 0.8, ..Tone::VIVID };
+            without_labels(s);
+        }),
+        case("night, menus at 75%", sun, 0.02, |s| {
+            night(s, 5.0, None, Round);
+            (s.night_lights_menus, s.night_resolution) = (true, 0.75);
+            s.night_tone = Tone { spill: 0.8, spill_growth: 0.9, colored_whites: 0.6, ..Tone::SOFT };
+            without_labels(s);
+        }),
         case("night distance slice", sun, 0.02, |s| {
             night(s, 6.0, None, Hubble);
             (s.use_dist_cutoff, s.min_dist_pc, s.max_dist_pc) = (true, 200.0, 400.0);
@@ -155,6 +174,8 @@ fn aim(state: &mut Gaia3DState, case: &Case, ids_dir: Option<&Path>) {
     state.settings = Gaia3DSettings::default();
     // Most cases are about the light itself, where a plain tone hides less.
     (state.settings.night_star_colors, state.settings.night_tone) = (false, Tone::SOFT);
+    // The CPU cannot do this.
+    state.settings.night_lights_menus = false;
     (case.adjust)(&mut state.settings);
     (state.camera.yaw, state.camera.pitch) = (-0.78, 0.42);
     let position = |s: &Star3D| Vec3::new(s.x as f64, s.y as f64, s.z as f64);
@@ -240,7 +261,13 @@ impl Verify {
         let night_sky = self.state.settings.realistic_photometry;
         let tolerance = if night_sky { NIGHT_TOLERANCE } else { SPRITE_TOLERANCE };
         let (mut sum, mut bad, mut worst) = (0_u64, 0_usize, 0_u8);
-        for (a, b) in gpu.pixels.iter().zip(&cpu.pixels) {
+        // There is always some text at the top and at the bottom, which then covers light.
+        let rows = if self.state.settings.night_lights_menus { cpu.size[1] / 10 } else { 0 };
+        let shown = |image: &egui::ColorImage| {
+            let end = image.pixels.len() - rows * image.size[0];
+            image.pixels[rows * image.size[0]..end].to_vec()
+        };
+        for (a, b) in shown(&gpu).iter().zip(&shown(cpu)) {
             let diff = (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
             sum += diff as u64;
             bad += (diff > tolerance) as usize;

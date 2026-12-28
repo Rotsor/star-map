@@ -126,6 +126,32 @@ pub const SPILL_LEVELS: usize = 7;
 pub const MAX_SPILL: f32 = 60_000.0;
 /// Less room than this in a pixel counts as this much, because half floats are not exact enough.
 pub const MIN_ROOM: f32 = 1e-3;
+/// Pixels of an image of the sky that would fit on the screen left of, above, right of and below it, up to
+/// `max_side` in total. Light spills over labels and menus there.
+pub fn pixels_around(
+    screen: egui::Vec2,
+    origin: egui::Pos2,
+    [width, height]: [usize; 2],
+    px_per_point: f32,
+    max_side: usize,
+) -> [usize; 4] {
+    let beside = |screen: f32, origin: f32, size: usize| {
+        let most = max_side.saturating_sub(size);
+        let before = ((origin * px_per_point).ceil().max(0.0) as usize).min(most);
+        let after = ((screen - origin) * px_per_point).ceil().max(0.0) as usize;
+        (before, after.saturating_sub(size).min(most - before))
+    };
+    let (left, right) = beside(screen.x, origin.x, width);
+    let (top, bottom) = beside(screen.y, origin.y, height);
+    [left, top, right, bottom]
+}
+
+/// How much a pixel gets from four pixels in a row of the next level, on the way back. It is between the
+/// middle two, a quarter of a pixel away from the third. The smooth one is a cubic B-spline: these pixels
+/// are large on the screen, and lines between them would show.
+pub const SPILL_SMOOTH: [f32; 4] = [1.0 / 384.0, 121.0 / 384.0, 235.0 / 384.0, 27.0 / 384.0];
+/// The same for the full resolution, where straight lines do and most of the work is.
+pub const SPILL_FINEST: [f32; 4] = [0.0, 0.25, 0.75, 0.0];
 
 /// Shares of light for a pixel and its neighbors at 1, 2 and 3 pixels: a normal distribution.
 pub fn spill_weights() -> [f32; 4] {
@@ -292,11 +318,15 @@ impl Tone {
     }
 
     /// The light that fits into the room, relative to the room, and the share of the room that is left.
+    ///
+    /// Room fills up gradually. If all light were used until there is no room left, large discs would get
+    /// the corners of the few large pixels that they are made of.
     #[inline]
     fn fill(&self, light: [f32; 3], room: f32) -> ([f32; 3], f32) {
-        let share = light.map(|c| c / room.max(MIN_ROOM));
-        let whole = luminance(share);
-        (share.map(|c| c / whole.max(1.0)), 1.0 - whole.min(1.0))
+        let wanted = light.map(|c| c / room.max(MIN_ROOM));
+        let whole = luminance(wanted);
+        let used = 1.0 / (1.0 + whole * whole).sqrt();
+        (wanted.map(|c| c * used), 1.0 - whole * used)
     }
 
     /// The light of each pixel after what is too bright for it has gone to the pixels around it. This comes before
@@ -406,17 +436,18 @@ impl Tone {
                 if let Some((filled, rooms)) = &coarser {
                     // The middle of the pixel is a quarter of a coarser one away from the middle of that.
                     let (x0, y0) = ((x - 1).div_euclid(2), (y - 1).div_euclid(2));
-                    let [fx, fy] = [x, y].map(|v| if v.rem_euclid(2) == 0 { 0.75 } else { 0.25 });
+                    let parts = if levels.is_empty() { SPILL_FINEST } else { SPILL_SMOOTH };
+                    let [px, py] = [x, y].map(|v| {
+                        let [a, b, c, d] = parts;
+                        if v.rem_euclid(2) == 0 { [a, b, c, d] } else { [d, c, b, a] }
+                    });
                     let (mut more, mut of) = ([0.0; 3], 0.0);
-                    for (i, j, part) in [
-                        (0, 0, (1.0 - fx) * (1.0 - fy)),
-                        (1, 0, fx * (1.0 - fy)),
-                        (0, 1, (1.0 - fx) * fy),
-                        (1, 1, fx * fy),
-                    ] {
-                        let (light, room) = (filled.at(x0 + i, y0 + j), rooms.at(x0 + i, y0 + j));
-                        (0..3).for_each(|c| more[c] += part * light[c]);
-                        of += part * room;
+                    for (j, py) in (-1..).zip(py).filter(|(_, part)| *part > 0.0) {
+                        for (i, px) in (-1..).zip(px).filter(|(_, part)| *part > 0.0) {
+                            let (light, room) = (filled.at(x0 + i, y0 + j), rooms.at(x0 + i, y0 + j));
+                            (0..3).for_each(|c| more[c] += px * py * light[c]);
+                            of += px * py * room;
+                        }
                     }
                     (0..3).for_each(|c| share[c] += left * more[c] / of.max(MIN_ROOM));
                 }
@@ -1553,6 +1584,45 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_pixels_around_an_image_fill_the_screen() {
+        let screen = egui::vec2(1000.0, 600.0);
+        let around = |origin, size, ppp, max| pixels_around(screen, origin, size, ppp, max);
+        assert_eq!(around(egui::Pos2::ZERO, [1000, 600], 1.0, 8192), [0; 4]);
+        assert_eq!(around(egui::pos2(300.0, 0.0), [700, 570], 1.0, 8192), [300, 0, 0, 30]);
+        assert_eq!(around(egui::pos2(300.0, 10.0), [525, 420], 0.75, 8192), [225, 8, 0, 23]);
+        assert_eq!(around(egui::pos2(300.0, 0.0), [700, 570], 1.0, 800), [100, 0, 0, 30]);
+    }
+
+    #[test]
+    fn test_large_discs_are_round() {
+        const SIZE: usize = 1024;
+        // So large that they are made of a few pixels of the last level.
+        for (spill_growth, light) in [(0.5, 100_000.0), (1.0, 3_000.0), (1.0, 100_000.0)] {
+            for (dx, dy) in [(0.5, 0.5), (32.3, 20.6)] {
+                let tone = Tone { spill_growth, ..ALL_SPILLS };
+                let optics = optics(StarGlow::Round, 1, 0.0, 1.0);
+                let star = PointLight { x: 512.0 + dx, y: 512.0 + dy, flux: light, rgb: WHITE };
+                let mut rows = vec![0.0; SIZE * SIZE * 4];
+                Band { rows: &mut rows, width: SIZE, top: 0 }.add_dot(&optics, &star);
+                let shown = shown(&tone, &pixels(&rows), SIZE);
+                // The least and the most on each circle around the star, as shades of the screen.
+                let mut circles = vec![(1.0_f32, 0.0_f32); 480];
+                for (i, color) in shown.iter().enumerate() {
+                    let (x, y) = ((i % SIZE) as f32 + 0.5 - star.x, (i / SIZE) as f32 + 0.5 - star.y);
+                    let radius = x.hypot(y);
+                    if radius > 12.0 && radius < 480.0 && radius.fract() < 0.1 {
+                        let shade = linear_to_srgb(color[1]) / 255.0;
+                        let (least, most) = &mut circles[radius as usize];
+                        (*least, *most) = (least.min(shade), most.max(shade));
+                    }
+                }
+                let uneven = circles.iter().map(|(least, most)| most - least).fold(0.0, f32::max);
+                assert!(uneven < 0.05, "{uneven} for {light}, {spill_growth} at {dx}, {dy}");
             }
         }
     }

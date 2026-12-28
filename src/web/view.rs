@@ -13,7 +13,7 @@ use crate::gaia3d::{
     bp_rp_to_rgb, ErrorBarMode, Gaia3DFrameStats, Gaia3DSettings, Star3D, View3D, DISTANCE_FROM_SPECTRUM,
     DISTANCE_GUESSED, LAYER_CURATED, LAYER_DR4, LAYER_DR4_NEARBY, NEARBY_EXTRA_MAG, SPRITE_PAD,
 };
-use crate::night_sky::{Optics, FLUX_ONE_MAG, MAX_HALO_POINTS, MAX_SPIKE_POINTS};
+use crate::night_sky::{pixels_around, Optics, FLUX_ONE_MAG, MAX_HALO_POINTS, MAX_SPIKE_POINTS};
 use crate::wcs::Vec3;
 use bytemuck::Zeroable;
 use std::collections::{HashMap, VecDeque};
@@ -475,7 +475,12 @@ pub fn render_night_sky(
     let resolution = s.night_resolution.clamp(0.1, 1.0);
     let ppp = (screen_ppp * resolution).min((max_side - 1.0) / extent.max_elem().max(1.0));
     let size = [extent.x, extent.y].map(|v| ((v * ppp).ceil() as u32).max(1));
-    let image = NightImage { origin_px: origin_px.into(), size, scale: ppp / screen_ppp, tone: s.night_tone };
+    let around = s.spills_over_menus().then(|| {
+        let size = size.map(|n| n as usize);
+        pixels_around(ctx.screen_rect().size(), origin, size, ppp, max_side as usize).map(|n| n as u32)
+    });
+    let scale = ppp / screen_ppp;
+    let image = NightImage { origin_px: origin_px.into(), size, scale, around, tone: s.night_tone };
 
     let optics = Optics::new(s, ppp);
     let faintest_mag = s.faintest_night_mag();

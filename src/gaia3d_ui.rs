@@ -495,8 +495,9 @@ pub fn view_cards(
     // Only the night sky has this step.
     if gaia3d.settings.realistic_photometry {
         let exposure_ev = gaia3d.settings.exposure_ev;
-        tone_card(ui, &mut gaia3d.settings.night_tone, exposure_ev);
-        spill_card(ui, &mut gaia3d.settings.night_tone);
+        let settings = &mut gaia3d.settings;
+        tone_card(ui, &mut settings.night_tone, exposure_ev);
+        spill_card(ui, &mut settings.night_tone, &mut settings.night_lights_menus);
     }
 
     // 3b. Missing Data Visualization Card
@@ -798,7 +799,7 @@ fn tone_card(ui: &mut egui::Ui, tone: &mut Tone, exposure_ev: f32) {
 }
 
 /// The card for light that is too bright for its pixel. This works with every tone.
-fn spill_card(ui: &mut egui::Ui, tone: &mut Tone) {
+fn spill_card(ui: &mut egui::Ui, tone: &mut Tone, lights_menus: &mut bool) {
     let color = egui::Color32::from_rgb(255, 214, 150);
     layer_card(ui, tone.spill > 0.0, color, |ui| {
         ui.horizontal(|ui| {
@@ -823,6 +824,9 @@ fn spill_card(ui: &mut egui::Ui, tone: &mut Tone) {
         slider(ui, &mut tone.spill, 0.0..=1.0, "Amount", "How much of the light beyond full white goes to the pixels around it. At 0, it is lost. With hard whites, more light is beyond that");
         ui.add_enabled_ui(tone.spill > 0.0, |ui| {
             slider(ui, &mut tone.spill_growth, SPILL_GROWTHS.0..=SPILL_GROWTHS.1, "Growth", "How much larger stars get with more light. At 1, nearly all of their light is shown, and the brightest ones are huge. At 0.5, a star with 16 times the light has 4 times the area");
+            ui.checkbox(lights_menus, "Over Menus and Labels").on_hover_text(
+                "Let the light spill over labels and menus too, as if it did that in your eyes. Stars behind them do not spill any",
+            );
         });
     });
 }
@@ -870,7 +874,7 @@ pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec
     let c = &gaia3d.camera;
     let s = &gaia3d.settings;
     format!(
-        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} gstart={:.2} blur={:.2} gcolor={} tone={} res={:.2} haze={:.1} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
+        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} gstart={:.2} blur={:.2} gcolor={} tone={} menus={} res={:.2} haze={:.1} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
         c.target.x,
         c.target.y,
         c.target.z,
@@ -890,6 +894,7 @@ pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec
         s.night_star_blur,
         s.night_star_colors as u8,
         format_tone(&s.night_tone),
+        s.night_lights_menus as u8,
         s.night_resolution,
         s.night_haze_quality,
         s.viz_mag_limit,
@@ -956,6 +961,7 @@ pub fn apply_view(gaia3d: &mut Gaia3DState, cfg: &str) -> (bool, Option<bool>) {
                 "blur" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_star_blur = val.clamp(STAR_BLURS.0, STAR_BLURS.1); },
                 "gcolor" => gaia3d.settings.night_star_colors = b,
                 "tone" => if let Some(tone) = parse_tone(v) { gaia3d.settings.night_tone = tone; },
+                "menus" => gaia3d.settings.night_lights_menus = b,
                 "res" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_resolution = val.clamp(0.25, 1.0); },
                 "haze" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_haze_quality = val.clamp(0.0, MAX_HAZE_QUALITY); },
                 "mlim" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.viz_mag_limit = val; },

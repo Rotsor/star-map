@@ -610,11 +610,15 @@ impl NightImage {
         let max_side = ctx.input(|i| i.max_texture_side) as f32;
         let resolution = settings.night_resolution.clamp(0.1, 1.0);
         let ppp = (screen_ppp * resolution).min((max_side - 1.0) / extent.max_elem().max(1.0));
+        let size = [extent.x, extent.y].map(|v| ((v * ppp).ceil() as usize).max(1));
         Self {
             origin,
-            size: [extent.x, extent.y].map(|v| ((v * ppp).ceil() as usize).max(1)),
+            size,
             px_per_point: ppp,
             is_full_resolution: ppp == screen_ppp,
+            around: settings.spills_over_menus().then(|| {
+                night_sky::pixels_around(ctx.screen_rect().size(), origin, size, ppp, max_side as usize)
+            }),
         }
     }
 }
@@ -694,6 +698,11 @@ pub fn render_night_sky(
             let glows = collect_lights(state, view, &image, far, &far_bricks, glow_mag, add_glows);
             let scene = Arc::new(StarScene::new(state, view, near, &near_bricks));
             stats.stars_drawn += state.star_counter.update(ctx, &scene);
+            if image.around.is_some() {
+                // On top of all labels, menus and tooltips, which come later.
+                let top = egui::LayerId::new(egui::Order::Debug, egui::Id::new("spilled light"));
+                ctx.layer_painter(top).add(vram.light_up_shape(ctx, image, state.settings.night_tone));
+            }
             painter.add(vram.night_shape(ctx, scene, NightFrame { image, optics, glows }));
         }
         None => {

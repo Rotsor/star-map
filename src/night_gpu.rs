@@ -5,13 +5,18 @@
 //! 3. [`NightGpu::spill_over`] spreads light that is too bright for its pixel, if the user wants that.
 //! 4. [`NightGpu::show`] compresses the sum to screen colors.
 //!
+//! If the light spills over labels and menus too, these have to be there first: they cover some of the
+//! light, and what is left spreads over everything. So after step 2, [`NightGpu::start_interface`] makes
+//! egui draw all that follows to an image, and steps 3 and 4 come last, when that is done.
+//!
 //! The first row of the float image is the top one, so all pixel positions are the same as on the CPU.
 //! `--verify-gpu-stars` compares the results.
 
 use crate::eye_pattern::{self, EyePattern};
 use crate::night_sky::{
     spill_weights, GlowQuad, Optics, Tone, CONTRAST_PIVOT, DOT_PEAK, FADE_POWER, FULL_COLOR_LUM, MAX_HALO_POINTS,
-    MAX_SPIKE_POINTS, MAX_SPILL, MIN_ROOM, SKY, SPIKE_HALF_WIDTH_PX, SPIKE_SIGMA_PX, SPILL_LEVELS, SUBPIXELS,
+    MAX_SPIKE_POINTS, MAX_SPILL, MIN_ROOM, SKY, SPIKE_HALF_WIDTH_PX, SPIKE_SIGMA_PX, SPILL_FINEST,
+    SPILL_LEVELS, SPILL_SMOOTH, SUBPIXELS,
 };
 use crate::star_gpu::link_program;
 use crate::star_vram::{check_errors, STAR_GLSL};
@@ -21,6 +26,8 @@ use eframe::glow::{self, HasContext as _};
 /// Half floats: about 53 MB near 4K. Each addition rounds to about 1/2048 of the sum, which does not show,
 /// and [`SHOW_FRAGMENT_SHADER`] takes care of overflows next to a star. `RGBA32F` looks the same.
 const LIGHT_FORMAT: u32 = glow::RGBA16F;
+/// Labels and menus, with colors as on the screen. Alpha is how much of the sky they cover.
+const INTERFACE_FORMAT: u32 = glow::RGBA8;
 
 /// Where the image of the night sky is on screen, for both ways of drawing it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,6 +40,9 @@ pub struct NightImage {
     pub px_per_point: f32,
     /// Whether image pixels are screen pixels. Any filtering could then only blur.
     pub is_full_resolution: bool,
+    /// If light spills over labels and menus, how many pixels of the same size there are on the screen
+    /// left of, above, right of and below the image.
+    pub around: Option<[usize; 4]>,
 }
 
 const DOT_VERTEX_SHADER: &str = r#"
@@ -316,6 +326,64 @@ vec3 fit(vec3 c) {
     float part = min((1.0 - lum) / max(largest(faded) - lum, 1e-6), 1.0);
     return clamp(lum + (faded - lum) * part, 0.0, 1.0);
 }
+// Tone::apply()
+vec3 apply(vec4 light) {
+    return fit(compress_color(expose(light)));
+}
+// The share of white that this light still lacks.
+float room_beside(vec4 light) {
+    return 1.0 - min(dot(light.rgb, LUMINANCE) / u_white_light, 1.0);
+}
+// The end of Tone::spill_over(), for light that fills this part of the room.
+vec4 with_spill(vec4 light, vec3 share) {
+    vec3 more = share * room_beside(light) * u_white_light;
+    light *= min(u_white_light / max(dot(light.rgb, LUMINANCE), 1e-9), 1.0);
+    return light + vec4(more, dot(more, LUMINANCE));
+}
+
+uniform float u_screen_height_px;
+uniform vec2 u_origin_px;
+// Image pixels per screen pixel.
+uniform float u_scale;
+uniform bool u_filter;
+uniform bool u_has_interface;
+uniform highp sampler2D u_interface;
+// How far the images for spilled light reach beyond that of the stars on the left and at the top.
+uniform ivec2 u_around;
+
+vec3 srgb_from_linear(vec3 c) {
+    return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, vec3(lessThan(c, vec3(0.0031308))));
+}
+vec3 linear_from_srgb(vec3 c) {
+    return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, vec3(lessThan(c, vec3(0.04045))));
+}
+vec4 interface_px(ivec2 px) {
+    ivec2 size = textureSize(u_interface, 0);
+    px = clamp(px, ivec2(0), size - 1);
+    return texelFetch(u_interface, ivec2(px.x, size.y - 1 - px.y), 0);
+}
+// Labels and menus at this place on the screen, whose first row is the top one.
+vec4 interface_at(vec2 screen_px) {
+    if (!u_filter) return interface_px(ivec2(floor(screen_px)));
+    ivec2 at = ivec2(floor(screen_px - 0.5));
+    vec2 f = fract(screen_px - 0.5);
+    vec4 above = mix(interface_px(at), interface_px(at + ivec2(1, 0)), f.x);
+    vec4 below = mix(interface_px(at + ivec2(0, 1)), interface_px(at + ivec2(1, 1)), f.x);
+    return mix(above, below, f.y);
+}
+// What egui makes of the sky by drawing labels and menus on it.
+vec3 below_interface(vec3 shown, vec4 over) {
+    return min(linear_from_srgb(srgb_from_linear(shown) * (1.0 - over.a) + over.rgb), 1.0);
+}
+// White light that looks as bright as this color, the inverse of apply(). So labels and menus can get more
+// light in the same way as the sky.
+vec4 light_like(vec3 shown) {
+    float s = min(dot(shown, LUMINANCE), 1.0);
+    float w = u_hard_whites * u_hard_whites;
+    float exposed = 2.0 * s / (1.0 - s + sqrt((1.0 - s) * (1.0 - s) + 4.0 * w * s));
+    exposed = max(exposed - dot(u_sky, LUMINANCE), 0.0);
+    return vec4(min(u_contrast_pivot * pow(exposed / u_contrast_pivot, 1.0 / u_contrast), u_white_light));
+}
 "#;
 
 /// The steps of [`Tone::spill_over`], one after the other.
@@ -330,12 +398,29 @@ uniform int u_step;
 uniform float u_factor;
 uniform ivec2 u_direction;
 uniform bool u_has_coarser;
+uniform bool u_is_finest;
 uniform highp sampler2D u_level;
 uniform highp sampler2D u_room;
 uniform highp sampler2D u_coarser;
 uniform highp sampler2D u_coarser_room;
 out vec4 f_color;
 
+bool is_sky(ivec2 at) {
+    return all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, textureSize(u_light, 0)));
+}
+// Labels and menus at a pixel of the first level.
+vec4 interface_over(ivec2 at) {
+    return u_has_interface ? interface_at((vec2(at - u_around) + 0.5) / u_scale + u_origin_px) : vec4(0.0);
+}
+// The light at a pixel of the first level that no label or menu covers.
+vec3 given(ivec2 at) {
+    return is_sky(at - u_around) ? light_of(at - u_around).rgb * (1.0 - interface_over(at).a) : vec3(0.0);
+}
+float room_at(ivec2 at) {
+    vec4 light = is_sky(at - u_around) ? light_of(at - u_around) : vec4(0.0);
+    vec4 over = interface_over(at);
+    return room_beside(over == vec4(0.0) ? light : light_like(below_interface(apply(light), over)));
+}
 vec3 near(highp sampler2D image, ivec2 at) {
     return texelFetch(image, clamp(at, ivec2(0), textureSize(image, 0) - 1), 0).rgb;
 }
@@ -346,10 +431,11 @@ vec3 light_at(highp sampler2D image, ivec2 at) {
 }
 // Tone::fill()
 void fill(vec3 light, float room, out vec3 filled, out float left) {
-    vec3 share = light / max(room, MIN_ROOM);
-    float whole = dot(share, LUMINANCE);
-    filled = share / max(whole, 1.0);
-    left = 1.0 - min(whole, 1.0);
+    vec3 wanted = light / max(room, MIN_ROOM);
+    float whole = dot(wanted, LUMINANCE);
+    float used = 1.0 / sqrt(1.0 + whole * whole);
+    filled = wanted * used;
+    left = 1.0 - whole * used;
 }
 void main() {
     ivec2 at = ivec2(gl_FragCoord.xy);
@@ -358,10 +444,10 @@ void main() {
     float left;
     if (u_step == TOO_BRIGHT) {
         // Of what a white pixel has.
-        vec3 c = light_of(at).rgb / u_white_light;
-        sum = min(c * (1.0 - 1.0 / max(dot(c, LUMINANCE), 1.0)) * u_factor, MAX_SPILL);
+        sum = given(at) / u_white_light;
+        sum = min(sum * (1.0 - 1.0 / max(dot(sum, LUMINANCE), 1.0)) * u_factor, MAX_SPILL);
     } else if (u_step == ROOM) {
-        sum = vec3(1.0 - min(dot(light_of(at).rgb, LUMINANCE) / u_white_light, 1.0));
+        sum = vec3(room_at(at));
     } else if (u_step == BLUR) {
         sum = near(u_level, at) * SPILL_WEIGHTS[0];
         for (int i = 1; i < 4; i++) {
@@ -380,50 +466,65 @@ void main() {
         float room = near(u_room, at).r;
         fill(near(u_level, at), room, share, left);
         if (u_has_coarser) {
-            vec2 p = (vec2(at) + 0.5) * 0.5 - 0.5;
-            ivec2 corner = ivec2(floor(p));
-            vec2 f = fract(p);
+            ivec2 corner = (at + 1) / 2 - 2;
+            vec4 parts = u_is_finest ? SPILL_FINEST : SPILL_SMOOTH;
+            vec4 across = (at.x & 1) == 0 ? parts : parts.wzyx;
+            vec4 down = (at.y & 1) == 0 ? parts : parts.wzyx;
             vec3 more = vec3(0.0);
             float of = 0.0;
-            for (int i = 0; i < 4; i++) {
-                ivec2 next = ivec2(i & 1, i >> 1);
-                vec2 part = mix(1.0 - f, f, vec2(next));
-                more += part.x * part.y * near(u_coarser, corner + next);
-                of += part.x * part.y * near(u_coarser_room, corner + next).r;
+            int first = u_is_finest ? 1 : 0;
+            for (int j = first; j < 4 - first; j++) {
+                for (int i = first; i < 4 - first; i++) {
+                    float part = across[i] * down[j];
+                    more += part * near(u_coarser, corner + ivec2(i, j));
+                    of += part * near(u_coarser_room, corner + ivec2(i, j)).r;
+                }
             }
             share += left * more / max(of, MIN_ROOM);
         }
-        sum = share * room;
+        // The show shader multiplies the finest level, because it knows the room more exactly.
+        sum = u_is_finest ? share : share * room;
     }
     f_color = vec4(sum, 0.0);
 }
 "#;
 
 const SHOW_FRAGMENT_SHADER: &str = r#"
-uniform float u_screen_height_px;
-uniform vec2 u_origin_px;
-// Image pixels per screen pixel.
-uniform float u_scale;
-uniform bool u_filter;
 uniform bool u_dither;
 uniform bool u_has_spill;
 uniform highp sampler2D u_spill;
 out vec4 f_color;
 
-vec3 tone_map(ivec2 at) {
-    vec4 light = light_of(at);
-    if (u_has_spill) {
-        // The end of Tone::spill_over()
-        light *= min(u_white_light / max(dot(light.rgb, LUMINANCE), 1e-9), 1.0);
-        ivec2 last = textureSize(u_spill, 0) - 1;
-        vec3 more = texelFetch(u_spill, clamp(at, ivec2(0), last), 0).rgb * u_white_light;
-        light += vec4(more, dot(more, LUMINANCE));
-    }
-    // Tone::apply()
-    return fit(compress_color(expose(light)));
+// The part of the room at this image pixel that spilled light fills.
+vec3 spilled(ivec2 at) {
+    if (!u_has_spill) return vec3(0.0);
+    ivec2 last = textureSize(u_spill, 0) - 1;
+    return texelFetch(u_spill, clamp(at + u_around, ivec2(0), last), 0).rgb;
 }
-vec3 srgb_from_linear(vec3 c) {
-    return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, vec3(lessThan(c, vec3(0.0031308))));
+vec3 tone_map(ivec2 at, bool has_spill) {
+    vec4 light = light_of(at);
+    return apply(has_spill ? with_spill(light, spilled(at)) : light);
+}
+// The sky without labels and menus.
+vec3 sky_at(vec2 px, bool has_spill) {
+    if (!u_filter) return tone_map(ivec2(floor(px)), has_spill);
+    // The CPU's image is filtered after tone mapping too. Before, bright stars would grow.
+    vec2 p = px - 0.5;
+    ivec2 at = ivec2(floor(p));
+    vec2 f = fract(p);
+    vec3 above = mix(tone_map(at, has_spill), tone_map(at + ivec2(1, 0), has_spill), f.x);
+    vec3 below = mix(tone_map(at + ivec2(0, 1), has_spill), tone_map(at + ivec2(1, 1), has_spill), f.x);
+    return mix(above, below, f.y);
+}
+// The part of the room that spilled light fills.
+vec3 share_at(vec2 px) {
+    if (!u_filter) return spilled(ivec2(floor(px)));
+    vec2 p = px - 0.5;
+    ivec2 at = ivec2(floor(p));
+    vec2 f = fract(p);
+    vec3 above = mix(spilled(at), spilled(at + ivec2(1, 0)), f.x);
+    vec3 below = mix(spilled(at + ivec2(0, 1)), spilled(at + ivec2(1, 1)), f.x);
+    return mix(above, below, f.y);
 }
 // dither_step()
 float dither_step(ivec2 px) {
@@ -436,17 +537,15 @@ float dither_step(ivec2 px) {
 void main() {
     vec2 screen_px = vec2(gl_FragCoord.x, u_screen_height_px - gl_FragCoord.y);
     vec2 px = (screen_px - u_origin_px) * u_scale;
+    vec4 over = u_has_interface ? interface_px(ivec2(floor(screen_px))) : vec4(0.0);
     vec3 c;
-    if (u_filter) {
-        // The CPU's image is filtered after tone mapping too. Before, bright stars would grow.
-        vec2 p = px - 0.5;
-        ivec2 at = ivec2(floor(p));
-        vec2 f = fract(p);
-        vec3 above = mix(tone_map(at), tone_map(at + ivec2(1, 0)), f.x);
-        vec3 below = mix(tone_map(at + ivec2(0, 1)), tone_map(at + ivec2(1, 1)), f.x);
-        c = mix(above, below, f.y);
+    if (over == vec4(0.0)) {
+        c = sky_at(px, u_has_spill);
     } else {
-        c = tone_map(ivec2(floor(px)));
+        // Labels and menus keep their colors, and only get what the light adds.
+        c = below_interface(sky_at(px, false), over);
+        vec4 light = light_like(c);
+        c = clamp(c + apply(with_spill(light, share_at(px))) - apply(light), 0.0, 1.0);
     }
     c = srgb_from_linear(c);
     if (u_dither) c += dither_step(ivec2(floor(screen_px - u_origin_px))) / 255.0;
@@ -454,7 +553,7 @@ void main() {
 }
 "#;
 
-/// The float image that light is added up in.
+/// An image to draw to. Most are for light, in [`LIGHT_FORMAT`].
 struct LightImage {
     framebuffer: glow::Framebuffer,
     texture: glow::Texture,
@@ -463,7 +562,7 @@ struct LightImage {
 
 impl LightImage {
     /// Leaves the image bound for drawing.
-    unsafe fn new(gl: &glow::Context, size: [usize; 2]) -> Result<Self> {
+    unsafe fn new(gl: &glow::Context, size: [usize; 2], format: u32) -> Result<Self> {
         let [width, height] = size.map(|v| v as i32);
         // SAFETY: plain OpenGL calls on the caller's context.
         unsafe {
@@ -477,15 +576,15 @@ impl LightImage {
             };
             let image = Self { framebuffer, texture, size };
             let pixels = glow::PixelUnpackData::Slice(None);
-            let (format, rgba) = (LIGHT_FORMAT as i32, glow::RGBA);
-            gl.tex_image_2d(glow::TEXTURE_2D, 0, format, width, height, 0, rgba, glow::FLOAT, pixels);
+            let (rgba, float) = (glow::RGBA, glow::FLOAT);
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, format as i32, width, height, 0, rgba, float, pixels);
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
             let (target, place) = (glow::TEXTURE_2D, glow::COLOR_ATTACHMENT0);
             gl.framebuffer_texture_2d(glow::FRAMEBUFFER, place, target, Some(texture), 0);
             let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
             let made = check_errors(gl, "creating the night sky image").and_then(|()| match status {
                 glow::FRAMEBUFFER_COMPLETE => Ok(()),
-                _ => Err(anyhow!("drawing to float images is not supported (0x{:04X})", status)),
+                _ => Err(anyhow!("drawing to images is not supported (0x{:04X} for 0x{:04X})", status, format)),
             });
             match made {
                 Ok(()) => Ok(image),
@@ -524,6 +623,15 @@ pub struct NightGpu {
     /// Images for each level of [`Tone::spill_over`], or none while no light spills: the light that has come
     /// there, the sum with all coarser levels, and the room for light.
     spill: Vec<[LightImage; 3]>,
+    /// All that egui draws after the sky, while light spills over it. As large as the screen.
+    interface: Option<LightImage>,
+}
+
+/// The screen that an image is shown on.
+#[derive(Clone, Copy)]
+pub struct Screen {
+    pub size_px: [u32; 2],
+    pub px_per_point: f32,
 }
 
 /// Set a `float` uniform.
@@ -592,6 +700,11 @@ impl NightGpu {
         let spill_consts = format!(
             "const float MAX_SPILL = {MAX_SPILL:?};\nconst float MIN_ROOM = {MIN_ROOM:?};\nconst float SPILL_WEIGHTS[4] = float[4]({w0:?}, {w1:?}, {w2:?}, {w3:?});\n"
         );
+        let vec4 = |name: &str, [a, b, c, d]: [f32; 4]| {
+            format!("const vec4 {name} = vec4({a:?}, {b:?}, {c:?}, {d:?});\n")
+        };
+        let spill_consts =
+            spill_consts + &vec4("SPILL_SMOOTH", SPILL_SMOOTH) + &vec4("SPILL_FINEST", SPILL_FINEST);
         let spill_program = link_program(
             gl,
             SHOW_VERTEX_SHADER,
@@ -624,6 +737,7 @@ impl NightGpu {
                 light: None,
                 spill_program,
                 spill: Vec::new(),
+                interface: None,
             })
         }
     }
@@ -644,12 +758,20 @@ impl NightGpu {
         }
     }
 
-    /// Free the float image, which takes far more video memory than everything else here.
+    /// Free the images, which take far more video memory than everything else here.
     pub fn release_image(&mut self, gl: &glow::Context) {
         self.release_spill(gl);
-        if let Some(light) = self.light.take() {
+        for image in [self.light.take(), self.interface.take()].into_iter().flatten() {
             // SAFETY: the image was created on this context.
-            unsafe { light.release(gl) };
+            unsafe { image.release(gl) };
+        }
+    }
+
+    /// Free the image for labels and menus.
+    pub fn release_interface(&mut self, gl: &glow::Context) {
+        if let Some(image) = self.interface.take() {
+            // SAFETY: the image was created on this context.
+            unsafe { image.release(gl) };
         }
     }
 
@@ -671,7 +793,7 @@ impl NightGpu {
             if let Some(light) = &self.light {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(light.framebuffer));
             } else {
-                self.light = Some(LightImage::new(gl, size)?);
+                self.light = Some(LightImage::new(gl, size, LIGHT_FORMAT)?);
             }
             gl.disable(glow::SCISSOR_TEST);
             gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0; 4]);
@@ -783,10 +905,68 @@ impl NightGpu {
         Ok(())
     }
 
-    /// Set the uniforms of [`TONE_GLSL`] for the current program, and bind the light to texture unit 0.
-    unsafe fn set_tone(gl: &glow::Context, program: glow::Program, light: &LightImage, tone: &Tone) {
+    /// Direct all that egui draws from now on to an image, until the caller binds another framebuffer. It
+    /// starts with what is on the screen already. The clip rectangle of the caller is where the sky will be.
+    pub fn start_interface(
+        &mut self,
+        gl: &glow::Context,
+        screen: Option<glow::Framebuffer>,
+        size_px: [u32; 2],
+    ) -> Result<()> {
+        let size = size_px.map(|v| v as usize);
+        // SAFETY: plain OpenGL calls on the current context.
+        unsafe {
+            if let Some(image) = self.interface.take_if(|image| image.size != size) {
+                image.release(gl);
+            }
+            let image = match self.interface.take() {
+                Some(image) => image,
+                None => LightImage::new(gl, size, INTERFACE_FORMAT)?,
+            };
+            let [width, height] = size.map(|v| v as i32);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, screen);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(image.framebuffer));
+            let (color, nearest) = (glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, color, nearest);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(image.framebuffer));
+            // The screen may have no alpha, and whatever is there covers the sky.
+            gl.color_mask(false, false, false, true);
+            gl.clear_buffer_f32_slice(glow::COLOR, 0, &[1.0; 4]);
+            gl.color_mask(true, true, true, true);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0; 4]);
+            self.interface = Some(image);
+        }
+        check_errors(gl, "preparing to light up the menus")
+    }
+
+    /// Set the uniforms of [`TONE_GLSL`] for the current program, and bind the light to texture unit 0 and
+    /// labels and menus to unit 5.
+    unsafe fn set_tone(
+        &self,
+        gl: &glow::Context,
+        program: glow::Program,
+        light: &LightImage,
+        tone: &Tone,
+        image: &NightImage,
+        screen: Screen,
+    ) {
+        let interface = self.interface.as_ref().filter(|_| image.around.is_some());
         // SAFETY: the caller made `program` current on this context.
         unsafe {
+            let place = |name: &str| gl.get_uniform_location(program, name);
+            gl.active_texture(glow::TEXTURE5);
+            gl.bind_texture(glow::TEXTURE_2D, interface.map(|image| image.texture));
+            gl.uniform_1_i32(place("u_interface").as_ref(), 5);
+            gl.uniform_1_i32(place("u_has_interface").as_ref(), interface.is_some() as i32);
+            let [left, top, ..] = image.around.unwrap_or_default();
+            gl.uniform_2_i32(place("u_around").as_ref(), left as i32, top as i32);
+            uniform(gl, program, "u_screen_height_px", screen.size_px[1] as f32);
+            let origin = (image.origin.to_vec2() * screen.px_per_point).round();
+            gl.uniform_2_f32(place("u_origin_px").as_ref(), origin.x, origin.y);
+            uniform(gl, program, "u_scale", image.px_per_point / screen.px_per_point);
+            gl.uniform_1_i32(place("u_filter").as_ref(), !image.is_full_resolution as i32);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(light.texture));
             gl.uniform_1_i32(gl.get_uniform_location(program, "u_light").as_ref(), 0);
@@ -807,11 +987,19 @@ impl NightGpu {
 
     /// Work out where the light goes that is too bright for its pixel, as [`Tone::spill_over`] does. The
     /// caller has to restore framebuffer and viewport, also after an error.
-    pub fn spill_over(&mut self, gl: &glow::Context, tone: &Tone, px_per_point: f32) -> Result<()> {
-        let Some(size) = self.light.as_ref().map(|light| light.size).filter(|_| tone.spill > 0.0) else {
+    pub fn spill_over(
+        &mut self,
+        gl: &glow::Context,
+        tone: &Tone,
+        image: &NightImage,
+        screen: Screen,
+    ) -> Result<()> {
+        if self.light.is_none() || tone.spill <= 0.0 {
             self.release_spill(gl);
             return Ok(());
-        };
+        }
+        let [left, top, right, bottom] = image.around.unwrap_or_default();
+        let size = [image.size[0] + left + right, image.size[1] + top + bottom];
         if self.spill.first().is_some_and(|[image, ..]| image.size != size) {
             self.release_spill(gl);
         }
@@ -822,7 +1010,7 @@ impl NightGpu {
                 if self.spill.len() == level {
                     let mut images = Vec::new();
                     for _ in 0..3 {
-                        match LightImage::new(gl, level_size) {
+                        match LightImage::new(gl, level_size, LIGHT_FORMAT) {
                             Ok(image) => images.push(image),
                             Err(e) => {
                                 images.into_iter().for_each(|image| image.release(gl));
@@ -839,7 +1027,7 @@ impl NightGpu {
             gl.use_program(Some(program));
             gl.disable(glow::BLEND);
             gl.bind_vertex_array(Some(self.empty_vao));
-            Self::set_tone(gl, program, light, tone);
+            self.set_tone(gl, program, light, tone, image, screen);
             let place = |name: &str| gl.get_uniform_location(program, name);
             gl.uniform_1_i32(place("u_level").as_ref(), 1);
             gl.uniform_1_i32(place("u_room").as_ref(), 2);
@@ -847,6 +1035,7 @@ impl NightGpu {
             gl.uniform_1_i32(place("u_coarser_room").as_ref(), 4);
             let (step, factor) = (place("u_step"), place("u_factor"));
             let (direction, has_coarser) = (place("u_direction"), place("u_has_coarser"));
+            let is_finest = place("u_is_finest");
             let bind = |unit: u32, image: Option<&LightImage>| {
                 gl.active_texture(glow::TEXTURE0 + unit);
                 gl.bind_texture(glow::TEXTURE_2D, image.map(|image| image.texture));
@@ -859,7 +1048,7 @@ impl NightGpu {
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
             };
             // The numbers of the steps are those in the shader.
-            for (level, value) in tone.spill_factors(px_per_point).into_iter().enumerate() {
+            for (level, value) in tone.spill_factors(image.px_per_point).into_iter().enumerate() {
                 let [light, sum, room] = &self.spill[level];
                 gl.uniform_1_f32(factor.as_ref(), value);
                 if level == 0 {
@@ -879,27 +1068,21 @@ impl NightGpu {
             for level in (0..SPILL_LEVELS).rev() {
                 let coarser = self.spill.get(level + 1);
                 gl.uniform_1_i32(has_coarser.as_ref(), coarser.is_some() as i32);
+                gl.uniform_1_i32(is_finest.as_ref(), (level == 0) as i32);
                 let [light, sum, room] = &self.spill[level];
                 let (more, of) = (coarser.map(|images| &images[1]), coarser.map(|images| &images[2]));
                 draw(3, [Some(light), Some(room), more, of], sum);
             }
-            (1..5).for_each(|unit| bind(unit, None));
+            (1..6).for_each(|unit| bind(unit, None));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_vertex_array(None);
         }
         check_errors(gl, "spreading bright light")
     }
 
-    /// Tone-map the image onto the current framebuffer. The caller has set the clip rectangle and a
-    /// viewport of the whole screen, which is `screen_height_px` high.
-    pub fn show(
-        &self,
-        gl: &glow::Context,
-        image: &NightImage,
-        screen_ppp: f32,
-        screen_height_px: u32,
-        tone: &Tone,
-    ) {
+    /// Tone-map the image onto the current framebuffer, together with labels and menus if light spills over
+    /// them. The caller has set the clip rectangle and a viewport of the whole screen.
+    pub fn show(&self, gl: &glow::Context, image: &NightImage, screen: Screen, tone: &Tone) {
         let Some(light) = &self.light else {
             return;
         };
@@ -908,26 +1091,20 @@ impl NightGpu {
         unsafe {
             gl.disable(glow::BLEND);
             gl.use_program(Some(program));
-            Self::set_tone(gl, program, light, tone);
+            self.set_tone(gl, program, light, tone, image, screen);
             let spill = self.spill.first().map(|[_, sum, _]| sum.texture);
             gl.uniform_1_i32(gl.get_uniform_location(program, "u_has_spill").as_ref(), spill.is_some() as i32);
             gl.uniform_1_i32(gl.get_uniform_location(program, "u_spill").as_ref(), 1);
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, spill);
-            uniform(gl, program, "u_screen_height_px", screen_height_px as f32);
-            let origin = (image.origin.to_vec2() * screen_ppp).round();
-            let location = gl.get_uniform_location(program, "u_origin_px");
-            gl.uniform_2_f32(location.as_ref(), origin.x, origin.y);
-            uniform(gl, program, "u_scale", image.px_per_point / screen_ppp);
-            let filter = gl.get_uniform_location(program, "u_filter");
-            gl.uniform_1_i32(filter.as_ref(), !image.is_full_resolution as i32);
             gl.uniform_1_i32(gl.get_uniform_location(program, "u_dither").as_ref(), tone.dither as i32);
             gl.bind_vertex_array(Some(self.empty_vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_vertex_array(None);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            for unit in [glow::TEXTURE5, glow::TEXTURE1, glow::TEXTURE0] {
+                gl.active_texture(unit);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
             gl.enable(glow::BLEND);
         }
     }

@@ -8,12 +8,13 @@
 struct Spill {
     @builtin(position) position: vec4f,
     @location(0) @interpolate(flat) factor: f32,
+    @location(1) @interpolate(flat) level: u32,
 }
 
 // The number of the instance is that of the level.
 @vertex
 fn spill_vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) level: u32) -> Spill {
-    return Spill(viewport_corner(v), show.spill_factors[level >> 2u][level & 3u]);
+    return Spill(viewport_corner(v), show.spill_factors[level >> 2u][level & 3u], level);
 }
 
 fn near(image: texture_2d<f32>, at: vec2i) -> vec3f {
@@ -33,22 +34,44 @@ struct Fill {
 
 // `Tone::fill`
 fn fill(light: vec3f, room: f32) -> Fill {
-    let share = light / max(room, MIN_ROOM);
-    let whole = dot(share, LUMINANCE);
-    return Fill(share / max(whole, 1.0), 1.0 - min(whole, 1.0));
+    let wanted = light / max(room, MIN_ROOM);
+    let whole = dot(wanted, LUMINANCE);
+    let used = 1.0 / sqrt(1.0 + whole * whole);
+    return Fill(wanted * used, 1.0 - whole * used);
 }
 
+// Labels and menus at a pixel of the image of the stars.
+fn menus_at(at: vec2i) -> vec4f {
+    if (show.over_menus == 0u) { return vec4f(0.0); }
+    let screen_px = (vec2f(at) + 0.5) / show.scale + show.origin_px;
+    if (show.filtered == 0u) { return menus_px(vec2i(floor(screen_px))); }
+    let corner = vec2i(floor(screen_px - 0.5));
+    let f = fract(screen_px - 0.5);
+    return mix(
+        mix(menus_px(corner), menus_px(corner + vec2i(1, 0)), f.x),
+        mix(menus_px(corner + vec2i(0, 1)), menus_px(corner + vec2i(1, 1)), f.x),
+        f.y,
+    );
+}
+
+// Without the light behind labels and menus.
 @fragment
 fn too_bright(in: Spill) -> @location(0) vec4f {
-    let c = light_of(vec2i(floor(in.position.xy))).rgb / show.white_light;
+    let at = vec2i(floor(in.position.xy)) - show.around;
+    if (!is_sky(at)) { return vec4f(0.0); }
+    let c = light_of(at).rgb * (1.0 - menus_at(at).a) / show.white_light;
     let part = 1.0 - 1.0 / max(dot(c, LUMINANCE), 1.0);
     return vec4f(min(c * (part * in.factor), vec3f(MAX_SPILL)), 0.0);
 }
 
 @fragment
 fn room(in: Spill) -> @location(0) vec4f {
-    let c = light_of(vec2i(floor(in.position.xy))).rgb / show.white_light;
-    return vec4f(1.0 - min(dot(c, LUMINANCE), 1.0), 0.0, 0.0, 0.0);
+    let at = vec2i(floor(in.position.xy)) - show.around;
+    var sky = vec4f(0.0);
+    if (is_sky(at)) { sky = light_of(at); }
+    let over = menus_at(at);
+    if (any(over != vec4f(0.0))) { sky = light_like(below_menus(apply(sky), over)); }
+    return vec4f(room_beside(sky), 0.0, 0.0, 0.0);
 }
 
 fn blur(position: vec4f, direction: vec2i) -> vec4f {
@@ -100,18 +123,24 @@ fn coarser_room(in: Spill) -> @location(0) vec4f {
 @fragment
 fn fill_level(in: Spill) -> @location(0) vec4f {
     let at = vec2i(floor(in.position.xy));
-    let p = (vec2f(at) + 0.5) * 0.5 - 0.5;
-    let corner = vec2i(floor(p));
-    let f = fract(p);
+    let corner = (at + 1) / 2 - 2;
+    let is_finest = in.level == 0u;
+    let parts = select(SPILL_SMOOTH, SPILL_FINEST, is_finest);
+    let across = select(parts.wzyx, parts, (at.x & 1) == 0);
+    let down = select(parts.wzyx, parts, (at.y & 1) == 0);
+    let first = select(0, 1, is_finest);
     var more = vec3f(0.0);
     var space = 0.0;
-    for (var i = 0; i < 4; i++) {
-        let next = vec2i(i & 1, i >> 1u);
-        let part = mix(1.0 - f, f, vec2f(next));
-        more += part.x * part.y * near(other, corner + next);
-        space += part.x * part.y * near(coarser_rooms, corner + next).r;
+    for (var j = first; j < 4 - first; j++) {
+        for (var i = first; i < 4 - first; i++) {
+            let part = across[i] * down[j];
+            more += part * near(other, corner + vec2i(i, j));
+            space += part * near(coarser_rooms, corner + vec2i(i, j)).r;
+        }
     }
     let own = near(rooms, at).r;
     let filled = fill(near(light, at), own);
-    return vec4f((filled.share + filled.left * more / max(space, MIN_ROOM)) * own, 0.0);
+    let share = filled.share + filled.left * more / max(space, MIN_ROOM);
+    // `show.wgsl` multiplies the finest level, because it knows the room more exactly.
+    return vec4f(select(share * own, share, is_finest), 0.0);
 }

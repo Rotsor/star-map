@@ -453,6 +453,7 @@ impl eframe::App for App {
         if copy_view {
             self.copy_view(ctx, now);
         }
+        self.gaia3d.gpu.light_up(ctx);
         self.update_address(ctx, now);
         if self.stats {
             self.publish_stats(now);

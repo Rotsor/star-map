@@ -6,12 +6,13 @@
 
 use super::decode::GPU_STAR;
 use super::haze::{HazeGpu, HazeView};
+use super::interface::{Drawing, Interface};
 use super::timers::Timers;
 use crate::eye_pattern::{self, EyePattern};
 use crate::gaia3d::star_sprite_image;
 use crate::night_sky::{
     spill_weights, Dot, Optics, Tone, CONTRAST_PIVOT, DOT_PEAK, FADE_POWER, FULL_COLOR_LUM, MAX_SPILL, MIN_ROOM, SKY,
-    SPIKE_HALF_WIDTH_PX, SPIKE_SIGMA_PX, SPILL_LEVELS, SUBPIXELS,
+    SPIKE_HALF_WIDTH_PX, SPIKE_SIGMA_PX, SPILL_FINEST, SPILL_LEVELS, SPILL_SMOOTH, SUBPIXELS,
 };
 use bytemuck::{Pod, Zeroable};
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, RenderState};
@@ -210,14 +211,17 @@ struct Readbacks {
 }
 
 /// Everything that a painting callback needs. It is made anew only when some of it changes.
-struct Painter {
+pub struct Painter {
     sprites: [wgpu::RenderPipeline; 2],
     bars: wgpu::RenderPipeline,
     show: wgpu::RenderPipeline,
+    lit: wgpu::RenderPipeline,
     stars_group: wgpu::BindGroup,
     textures_group: wgpu::BindGroup,
     result: wgpu::Buffer,
     show_group: Option<wgpu::BindGroup>,
+    spill_steps: [wgpu::RenderPipeline; 7],
+    spill_order: Rc<Vec<SpillStep>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -225,17 +229,39 @@ pub enum Layer {
     Sprites,
     ErrorBars,
     NightSky,
+    /// Light that spills over everything, if it spills over labels and menus. It has to come last.
+    SpilledLight,
 }
 
 thread_local! {
     /// What [`PaintStars`] paints with. egui only takes callbacks that could move between threads, which
     /// buffers in a browser cannot.
     static PAINTER: RefCell<Option<Rc<Painter>>> = const { RefCell::new(None) };
+    /// The labels and menus of this frame, until they are drawn.
+    static DRAWING: RefCell<Option<Drawing>> = const { RefCell::new(None) };
 }
 
 struct PaintStars(Layer);
 
 impl CallbackTrait for PaintStars {
+    fn prepare(
+        &self,
+        _: &wgpu::Device,
+        _: &wgpu::Queue,
+        _: &egui_wgpu::ScreenDescriptor,
+        encoder: &mut wgpu::CommandEncoder,
+        _: &mut CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        // By now, egui has uploaded all letters.
+        if self.0 == Layer::SpilledLight {
+            if let (Some(drawing), Some(painter)) = (DRAWING.take(), PAINTER.with_borrow(Clone::clone)) {
+                drawing.draw(encoder);
+                spill_over(encoder, &painter.spill_steps, &painter.spill_order);
+            }
+        }
+        Vec::new()
+    }
+
     fn paint(
         &self,
         info: egui::PaintCallbackInfo,
@@ -246,24 +272,31 @@ impl CallbackTrait for PaintStars {
         // Shaders compute positions on the whole screen.
         let [width, height] = info.screen_size_px;
         pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
-        if self.0 == Layer::NightSky {
-            if let Some(group) = &painter.show_group {
-                pass.set_pipeline(&painter.show);
+        painter.paint(self.0, pass);
+    }
+}
+
+impl Painter {
+    /// Paint on something as large as the screen.
+    pub fn paint(&self, layer: Layer, pass: &mut wgpu::RenderPass<'static>) {
+        if matches!(layer, Layer::NightSky | Layer::SpilledLight) {
+            if let Some(group) = &self.show_group {
+                pass.set_pipeline(if layer == Layer::NightSky { &self.show } else { &self.lit });
                 pass.set_bind_group(0, group, &[]);
                 pass.draw(0..3, 0..1);
             }
             return;
         }
-        pass.set_bind_group(0, &painter.stars_group, &[]);
-        pass.set_bind_group(1, &painter.textures_group, &[]);
-        if self.0 == Layer::ErrorBars {
-            pass.set_pipeline(&painter.bars);
-            pass.draw_indirect(&painter.result, DRAW_BARS);
+        pass.set_bind_group(0, &self.stars_group, &[]);
+        pass.set_bind_group(1, &self.textures_group, &[]);
+        if layer == Layer::ErrorBars {
+            pass.set_pipeline(&self.bars);
+            pass.draw_indirect(&self.result, DRAW_BARS);
             return;
         }
-        for (pipeline, arguments) in painter.sprites.iter().zip([DRAW_0, DRAW_1]) {
+        for (pipeline, arguments) in self.sprites.iter().zip([DRAW_0, DRAW_1]) {
             pass.set_pipeline(pipeline);
-            pass.draw_indirect(&painter.result, arguments);
+            pass.draw_indirect(&self.result, arguments);
         }
     }
 }
@@ -331,7 +364,9 @@ struct Show {
     spill_factors: [f32; 8],
     white_light: f32,
     has_spill: u32,
-    unused: [f32; 2],
+    around: [i32; 2],
+    over_menus: u32,
+    unused: [u32; 3],
 }
 
 /// Where the image of the night sky is on screen.
@@ -343,6 +378,9 @@ pub struct NightImage {
     pub size: [u32; 2],
     /// Image pixels per screen pixel.
     pub scale: f32,
+    /// If light spills over labels and menus, how many pixels of the same size there are on the screen
+    /// left of, above, right of and below the image.
+    pub around: Option<[u32; 4]>,
     pub tone: Tone,
 }
 
@@ -385,6 +423,8 @@ pub struct StarGpu {
     eye: Option<u32>,
     eye_view: Image,
     light: Option<Light>,
+    /// Shows only the light that has spilled, on top of everything.
+    lit: wgpu::RenderPipeline,
     /// The steps of `spill.wgsl`: too bright, coarser, blur across, blur down, fill, room, coarser room.
     spill_steps: [wgpu::RenderPipeline; 7],
     spill_layout: wgpu::BindGroupLayout,
@@ -392,7 +432,12 @@ pub struct StarGpu {
     /// all coarser levels, and the room for light.
     spill: Vec<[Image; 3]>,
     /// All steps in order. They stay the same as long as the images do, including that of the haze.
-    spill_order: Vec<SpillStep>,
+    spill_order: Rc<Vec<SpillStep>>,
+    /// Whether the last night sky needs [`Self::light_up`].
+    over_menus: bool,
+    interface: Interface,
+    /// The callbacks from [`Self::layer`] in this frame.
+    layers: Vec<(*const (), Layer)>,
     /// Browsers free memory of the graphics card only when they collect garbage, which can take minutes.
     /// So everything large goes here when it is replaced, and is destroyed before the next frame.
     old: Vec<Old>,
@@ -500,6 +545,11 @@ impl StarGpu {
              const MIN_ROOM = {MIN_ROOM:?};\n\
              const SPILL_WEIGHTS = array<f32, 4>({w0:?}, {w1:?}, {w2:?}, {w3:?});\n",
         );
+        let vec4 = |name: &str, [a, b, c, d]: [f32; 4]| {
+            format!("const {name} = vec4f({a:?}, {b:?}, {c:?}, {d:?});\n")
+        };
+        let spill_constants =
+            spill_constants + &vec4("SPILL_SMOOTH", SPILL_SMOOTH) + &vec4("SPILL_FINEST", SPILL_FINEST);
         let spill_shader = shader([&spill_constants, tone, include_str!("spill.wgsl")].concat());
 
         let layout = |entries: &[wgpu::BindGroupLayoutEntry]| {
@@ -561,6 +611,7 @@ impl StarGpu {
             texture(2, false),
             texture(5, true),
             sampler(6),
+            texture(7, false),
         ]);
         let spill_layout = layout(&[
             buffer(0, S::VERTEX_FRAGMENT, uniform),
@@ -570,6 +621,7 @@ impl StarGpu {
             texture(4, false),
             texture(5, true),
             sampler(6),
+            texture(7, false),
         ]);
 
         let pipeline_layout = |bind_group_layouts: &[&wgpu::BindGroupLayout]| {
@@ -639,6 +691,17 @@ impl StarGpu {
         let show_only = pipeline_layout(&[&show_layout]);
         let spill_only = pipeline_layout(&[&spill_layout]);
         let show = render(&show_shader, &show_only, names, screen, None, list);
+        // Never brighter than white, and the screen stays opaque.
+        let part = |src_factor, dst_factor| wgpu::BlendComponent {
+            src_factor,
+            dst_factor,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let light = wgpu::BlendState {
+            color: part(wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrc),
+            alpha: part(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
+        };
+        let lit = render(&show_shader, &show_only, ["everywhere", "lit_fragment"], screen, Some(light), list);
         let steps =
             ["too_bright", "coarser", "blur_across", "blur_down", "fill_level", "room", "coarser_room"];
         let spill_steps = steps
@@ -714,6 +777,7 @@ impl StarGpu {
             sprites,
             bars,
             show,
+            lit,
             sprite_view: sprite.create_view(&Default::default()),
             sampler,
             dot: None,
@@ -724,7 +788,10 @@ impl StarGpu {
             spill_steps,
             spill_layout,
             spill: Vec::new(),
-            spill_order: Vec::new(),
+            spill_order: Rc::default(),
+            over_menus: false,
+            interface: Interface::new(state),
+            layers: Vec::new(),
             old: Vec::new(),
             black_view,
             shown: None,
@@ -762,7 +829,7 @@ impl StarGpu {
                 self.old.extend(self.hazes[!dust_free as usize].take().into_iter().flat_map(HazeGpu::retire));
             }
             (self.haze_view, self.painter, self.last) = (None, None, None);
-            self.spill_order.clear();
+            self.spill_order = Rc::default();
         }
     }
 
@@ -989,7 +1056,7 @@ impl StarGpu {
             let (view, is_new) = gpu.prepare(image, cell_px);
             if is_new || self.haze_view.is_none() {
                 (self.haze_view, self.painter) = (Some(view), None);
-                self.spill_order.clear();
+                self.spill_order = Rc::default();
             }
         }
         let mut spill_factors = [0.0; 8];
@@ -1014,12 +1081,16 @@ impl StarGpu {
             spill_factors,
             white_light: image.tone.white_light(),
             has_spill: (image.tone.spill > 0.0) as u32,
-            unused: [0.0; 2],
+            around: image.around.map_or([0; 2], |[left, top, ..]| [left as i32, top as i32]),
+            over_menus: image.around.is_some() as u32,
+            unused: [0; 3],
         });
+        self.over_menus = night.is_some_and(|(image, _)| image.around.is_some());
         if let Some((image, optics)) = night {
             self.prepare_night(image, &optics.dot, optics.eye.as_deref());
         }
-        let spills = night.is_some_and(|(image, _)| image.tone.spill > 0.0);
+        // Labels and menus have to be known first, see `light_up`.
+        let spills = night.is_some_and(|(image, _)| image.tone.spill > 0.0 && image.around.is_none());
         let new_look = show.filter(|show| self.shown != Some(*show));
         if let Some(show) = new_look {
             self.shown = Some(show);
@@ -1080,7 +1151,7 @@ impl StarGpu {
         }
         if spill_changed {
             // It needs the haze.
-            self.spill_over(&mut encoder);
+            spill_over(&mut encoder, &self.spill_steps, &self.spill_order);
         }
         let buffer = self.fetch(&mut encoder, frame.mode);
         self.queue.submit([encoder.finish()]);
@@ -1130,13 +1201,16 @@ impl StarGpu {
             self.painter = None;
         }
         let spills = image.tone.spill > 0.0;
-        if is_new || spills == self.spill.is_empty() {
-            let halves = std::iter::successors(Some(image.size), |s| Some(s.map(|n| n.div_ceil(2))));
+        let [left, top, right, bottom] = image.around.unwrap_or_default();
+        let whole = [image.size[0] + left + right, image.size[1] + top + bottom];
+        let last = self.spill.first().map(|[image, ..]| [image.texture.width(), image.texture.height()]);
+        if is_new || last != spills.then_some(whole) {
+            let halves = std::iter::successors(Some(whole), |s| Some(s.map(|n| n.div_ceil(2))));
             let levels = if spills { SPILL_LEVELS } else { 0 };
             let images = halves.take(levels).map(|size| [size; 3].map(float_image)).collect();
             let replaced = std::mem::replace(&mut self.spill, images);
             self.old.extend(replaced.into_iter().flatten().map(Old::Image));
-            self.spill_order.clear();
+            self.spill_order = Rc::default();
             self.painter = None;
         }
         if spills && self.spill_order.is_empty() {
@@ -1145,8 +1219,8 @@ impl StarGpu {
     }
 
     /// The steps that spread light which is too bright for its pixel, as `Tone::spill_over` does.
-    fn order_spill(&self) -> Vec<SpillStep> {
-        let Some(light) = &self.light else { return Vec::new() };
+    fn order_spill(&self) -> Rc<Vec<SpillStep>> {
+        let Some(light) = &self.light else { return Rc::default() };
         let black = &self.black_view;
         let mut steps = Vec::new();
         let mut step = |pipeline: usize, level: usize, from: [&wgpu::TextureView; 4], to: &wgpu::TextureView| {
@@ -1161,6 +1235,10 @@ impl StarGpu {
             entries.push(wgpu::BindGroupEntry { binding: 5, resource: haze });
             let sampler = wgpu::BindingResource::Sampler(&self.sampler);
             entries.push(wgpu::BindGroupEntry { binding: 6, resource: sampler });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(self.menus_view()),
+            });
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &self.spill_layout,
@@ -1184,26 +1262,39 @@ impl StarGpu {
             let [more, of] = self.spill.get(level + 1).map_or([black; 2], |[_, sum, room]| [sum, room]);
             step(4, level, [bright, more, room, of], sum);
         }
-        steps
+        Rc::new(steps)
     }
 
-    fn spill_over(&self, encoder: &mut wgpu::CommandEncoder) {
-        for step in &self.spill_order {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("too bright light"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &step.to,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.spill_steps[step.pipeline]);
-            pass.set_bind_group(0, &step.group, &[]);
-            pass.draw(0..3, step.level..step.level + 1);
+    /// Labels and menus, or nothing.
+    fn menus_view(&self) -> &wgpu::TextureView {
+        self.interface.image.as_ref().map_or(&self.black_view.view, |image| &image.view)
+    }
+
+    /// Spill the light of the night sky over all that has been painted in this frame, if the user wants
+    /// that. To be called when everything has been painted.
+    pub fn light_up(&mut self, ctx: &egui::Context) {
+        let layers = std::mem::take(&mut self.layers);
+        let is_new = if self.over_menus {
+            let size = (ctx.screen_rect().size() * ctx.pixels_per_point()).round();
+            self.interface.resize([size.x as u32, size.y as u32], &mut self.old)
+        } else {
+            let image = self.interface.image.take();
+            let had_one = image.is_some();
+            self.old.extend(image.map(Old::Image));
+            had_one
+        };
+        if is_new {
+            self.spill_order = self.order_spill();
+            self.painter = None;
+        }
+        if self.over_menus {
+            let painter = self.painter();
+            DRAWING.set(self.interface.prepare(ctx, &layers, painter, &mut self.old));
+            let top = egui::LayerId::new(egui::Order::Debug, egui::Id::new("spilled light"));
+            let shape = self.layer(ctx.screen_rect(), Layer::SpilledLight);
+            ctx.layer_painter(top).add(shape);
+            // The next frame can have another callback at the same address.
+            self.layers.clear();
         }
     }
 
@@ -1232,6 +1323,9 @@ impl StarGpu {
             sprites: self.sprites.clone(),
             bars: self.bars.clone(),
             show: self.show.clone(),
+            lit: self.lit.clone(),
+            spill_steps: self.spill_steps.clone(),
+            spill_order: self.spill_order.clone(),
             stars_group: group(&self.stars_layout, &[
                 (0, self.drawing.frame.as_entire_binding()),
                 (1, self.palette.as_entire_binding()),
@@ -1255,6 +1349,7 @@ impl StarGpu {
                     (2, texture(self.spill.first().map_or(&self.black_view, |[_, sum, _]| sum))),
                     (5, texture(self.haze_view.as_ref().unwrap_or(&self.no_haze))),
                     (6, wgpu::BindingResource::Sampler(&self.sampler)),
+                    (7, texture(self.menus_view())),
                 ])
             }),
         });
@@ -1266,6 +1361,41 @@ impl StarGpu {
     pub fn layer(&mut self, rect: egui::Rect, layer: Layer) -> egui::Shape {
         let painter = self.painter();
         PAINTER.set(Some(painter));
-        egui_wgpu::Callback::new_paint_callback(rect, PaintStars(layer)).into()
+        let callback = egui_wgpu::Callback::new_paint_callback(rect, PaintStars(layer));
+        self.layers.push((Arc::as_ptr(&callback.callback) as *const (), layer));
+        callback.into()
     }
+}
+
+/// Draw the steps that spread light which is too bright for its pixel.
+fn spill_over(encoder: &mut wgpu::CommandEncoder, pipelines: &[wgpu::RenderPipeline; 7], order: &[SpillStep]) {
+    for step in order {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("too bright light"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &step.to,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&pipelines[step.pipeline]);
+        pass.set_bind_group(0, &step.group, &[]);
+        pass.draw(0..3, step.level..step.level + 1);
+    }
+}
+
+/// A buffer for the same purpose with room for `bytes`, if this one is too small.
+pub fn grown_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer, bytes: u64) -> Option<wgpu::Buffer> {
+    (buffer.size() < bytes).then(|| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: bytes.max(2 * buffer.size()),
+            usage: buffer.usage(),
+            mapped_at_creation: false,
+        })
+    })
 }

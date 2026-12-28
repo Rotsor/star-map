@@ -12,8 +12,8 @@
 //! If anything fails, [`StarVram::failure`] says why and the caller goes back to the CPU path.
 
 use crate::gaia3d::{Star3D, SPRITE_PAD};
-use crate::night_gpu::{NightGpu, NightImage};
-use crate::night_sky::{GlowQuad, Optics};
+use crate::night_gpu::{NightGpu, NightImage, Screen};
+use crate::night_sky::{GlowQuad, Optics, Tone};
 use crate::star_bricks::StarBrick;
 use crate::star_gpu::FRAGMENT_SHADER;
 use crate::star_render::{Jitter, StarScene, VisibleBrick, BRIGHT_LUM};
@@ -203,6 +203,8 @@ struct Memory {
     /// Data Viz and Night-Sky mode need different things, so one can fail without the other.
     sprite_failure: Option<String>,
     night_failure: Option<String>,
+    /// The framebuffer that egui painted to, while it paints to [`NightGpu::start_interface`] instead.
+    screen: Option<Option<glow::Framebuffer>>,
 }
 
 /// What Realistic Night-Sky mode draws in addition to the stars of a [`StarScene`].
@@ -268,6 +270,14 @@ impl StarVram {
     ) -> egui::Shape {
         self.shape(ctx, scene.view.rect, move |memory, gl, info| {
             memory.draw_night_sky(gl, info, &scene, &frame)
+        }, |memory| &mut memory.night_failure)
+    }
+
+    /// Shape that shows a night sky with [`NightImage::around`], together with all that egui has painted
+    /// since, and spills light over everything. It has to come last.
+    pub fn light_up_shape(&self, ctx: &egui::Context, image: NightImage, tone: Tone) -> egui::Shape {
+        self.shape(ctx, ctx.screen_rect(), move |memory, gl, info| {
+            memory.light_up(gl, info, &image, &tone)
         }, |memory| &mut memory.night_failure)
     }
 
@@ -622,17 +632,52 @@ impl Memory {
         // the callback is restored here, whether adding up the light worked or not.
         unsafe {
             let screen = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
-            let added = self.add_up_light(gl, &mut night, scene, frame);
+            let added = self.add_up_light(gl, &mut night, scene, frame, Screen::of(info));
             gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
             let [width, height] = info.screen_size_px;
             gl.viewport(0, 0, width as i32, height as i32);
             gl.enable(glow::SCISSOR_TEST);
-            if added.is_ok() {
-                night.show(gl, &frame.image, info.pixels_per_point, height, &scene.settings.night_tone);
-            }
+            let shown = added.and_then(|()| {
+                if frame.image.around.is_none() {
+                    night.release_interface(gl);
+                    night.show(gl, &frame.image, Screen::of(info), &scene.settings.night_tone);
+                    return Ok(());
+                }
+                let started = night.start_interface(gl, screen, info.screen_size_px);
+                match started {
+                    Ok(()) => self.screen = Some(screen),
+                    Err(_) => gl.bind_framebuffer(glow::FRAMEBUFFER, screen),
+                }
+                started
+            });
             // Kept in any case, so that `release` finds it.
             self.night = Some(night);
-            added
+            shown
+        }
+    }
+
+    fn light_up(
+        &mut self,
+        gl: &glow::Context,
+        info: &egui::PaintCallbackInfo,
+        image: &NightImage,
+        tone: &Tone,
+    ) -> Result<()> {
+        let (Some(screen), Some(night)) = (self.screen.take(), &mut self.night) else {
+            return Ok(());
+        };
+        let _ = check_errors(gl, "");
+        // SAFETY: plain OpenGL calls on the current context. All that egui does not restore is restored.
+        unsafe {
+            gl.disable(glow::SCISSOR_TEST);
+            let spilled = night.spill_over(gl, tone, image, Screen::of(info));
+            gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
+            let [width, height] = info.screen_size_px;
+            gl.viewport(0, 0, width as i32, height as i32);
+            gl.enable(glow::SCISSOR_TEST);
+            // Without the spilled light if that has failed, because the menus are not on the screen yet.
+            night.show(gl, image, Screen::of(info), tone);
+            spilled
         }
     }
 
@@ -643,6 +688,7 @@ impl Memory {
         night: &mut NightGpu,
         scene: &StarScene,
         NightFrame { image, optics, glows }: &NightFrame,
+        screen: Screen,
     ) -> Result<()> {
         night.start_image(gl, image.size)?;
         let program = night.start_dots(gl, optics, &scene.settings)?;
@@ -656,9 +702,17 @@ impl Memory {
         });
         self.draw_points(gl, scene, |visible| visible.len);
         night.add_glows(gl, optics, glows)?;
-        night.spill_over(gl, &scene.settings.night_tone, image.px_per_point)?;
+        if image.around.is_none() {
+            night.spill_over(gl, &scene.settings.night_tone, image, screen)?;
+        }
         // Some drivers only report now that they cannot blend floats.
         check_errors(gl, "drawing the night sky")
+    }
+}
+
+impl Screen {
+    fn of(info: &egui::PaintCallbackInfo) -> Self {
+        Self { size_px: info.screen_size_px, px_per_point: info.pixels_per_point }
     }
 }
 
