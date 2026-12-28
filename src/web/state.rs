@@ -2,7 +2,8 @@
 
 use super::decode::{BrickHeader, ChunksJob, HazeJob, Identity, IdentifyJob, GPU_STAR, ORDER};
 use super::gpu::{StarGpu, MODE_COUNT};
-use super::haze::{BOTH_FIT, HazeGpu, HazeHeader};
+use super::haze::{BOTH_FIT, HazeGpu, HazeHeader, NextPieces};
+use super::pieces::Request;
 use super::hipparcos::HipparcosStar;
 use super::loader::{Failure, FileError, Loader, Output, Part};
 use super::view::{passes_cutoffs, Frames, PickedStar};
@@ -40,10 +41,12 @@ const KEPT_STARS: u32 = 1 << 23;
 /// What the haze needs first, see [`super::haze`]. The map works without it.
 /// The second one is for views without dust.
 const HAZE_FILES: [&str; 2] = ["dust/haze.json", "nodust/haze.json"];
-/// Pages of the haze to load with one job, about 6 KB each, and jobs at the same time, with and without
+/// Pages of the haze to load pieces of with one job, about 6 KB each, and jobs at the same time, with and without
 /// stars to load.
 const HAZE_PAGES: usize = 64;
 const HAZE_JOBS: [usize; 2] = [2, 8];
+/// More jobs for pieces of pages that were downloaded before.
+const HELD_JOBS: usize = 6;
 /// What the page needs first. `web/index.html` knows where they are.
 const FIRST_FILES: [&str; 3] = ["dust/manifest.json", "dust/root.bin", "hipparcos.json"];
 /// The first two of the files for views without dust.
@@ -156,7 +159,8 @@ enum Job {
     Identify(StarKey),
     /// Sizes of all pages of the haze. As above, there is one for each kind of files.
     HazeIndex { dust_free: bool },
-    Haze { dust_free: bool, pages: Vec<u32> },
+    /// `is_held` if nothing has to be downloaded.
+    Haze { dust_free: bool, pages: Vec<(u32, Vec<Request>)>, is_held: bool },
 }
 
 /// Position of a star, which tells it from all others.
@@ -595,7 +599,7 @@ impl Gaia3DState {
                 Job::Pages { dust_free, pages } => pages.iter().for_each(|&p| {
                     self.pages_in_flight.remove(&(*dust_free, p));
                 }),
-                Job::Haze { dust_free, pages } => {
+                Job::Haze { dust_free, pages, .. } => {
                     self.gpu.hazes[*dust_free as usize].iter_mut().for_each(|h| h.is_back(pages));
                 }
                 _ => {}
@@ -634,7 +638,7 @@ impl Gaia3DState {
         self.ctx.request_repaint();
     }
 
-    fn take_in(&mut self, job: Job, Output { header, stars }: Output) -> Result<()> {
+    fn take_in(&mut self, job: Job, Output { header, stars, pages: packed }: Output) -> Result<()> {
         match job {
             Job::Pages { dust_free, pages } => {
                 let Some(open) = self.dr4.index_of(dust_free) else { return Ok(()) };
@@ -650,10 +654,12 @@ impl Gaia3DState {
             Job::HazeIndex { dust_free } => {
                 self.gpu.hazes[dust_free as usize].as_mut().map_or(Ok(()), |haze| haze.set_index(&stars))
             }
-            Job::Haze { dust_free, pages } => {
+            Job::Haze { dust_free, pages, .. } => {
                 if let Some(haze) = &mut self.gpu.hazes[dust_free as usize] {
-                    let data = stars.chunks_exact(crate::haze_tree::PAGE_BYTES);
-                    pages.iter().zip(data).for_each(|(&page, data)| haze.upload(page, data));
+                    if let Some(packed) = packed {
+                        haze.hold(&pages, &packed);
+                    }
+                    haze.insert(&pages, &stars);
                     self.gpu.draw_again();
                 }
                 Ok(())
@@ -833,48 +839,54 @@ impl Gaia3DState {
             }
             let header = header.clone();
             let (device, queue) = self.gpu.device();
-            let made = HazeGpu::new(device, queue, self.ctx.clone(), header, dust_free);
+            let made = HazeGpu::new(device, queue, self.ctx.clone(), header);
             self.gpu.hazes[dust_free as usize] = Some(made);
         }
         let Some(haze) = &mut self.gpu.hazes[dust_free as usize] else { return };
-        haze.grow(quality);
-        if haze.take_wanted() {
+        let is_job = |j: &&Job, held| matches!(j, Job::Haze { is_held, .. } if *is_held == held);
+        let mut held = self.jobs.values().filter(|j| is_job(j, true)).count();
+        let mut running = self.jobs.values().filter(|j| is_job(j, false) || matches!(j, Job::HazeIndex { .. })).count();
+        let most = HAZE_JOBS[!is_loading as usize];
+        if (held >= HELD_JOBS && running >= most) || self.loader.is_busy(true) {
+            // What the last frame needs can wait. The next one says it again.
+            return;
+        }
+        let is_coarser = haze.take_wanted();
+        haze.grow();
+        if is_coarser {
             self.gpu.draw_again();
             self.ctx.request_repaint();
             return;
         }
-        let mut running = self.jobs.values().filter(|j| matches!(j, Job::HazeIndex { .. } | Job::Haze { .. })).count();
-        while running < HAZE_JOBS[!is_loading as usize] && !self.loader.is_busy(true) {
-            let (job, work, parts) = if !haze.has_index() {
+        while (held < HELD_JOBS || running < most) && !self.loader.is_busy(true) {
+            let (job, work, parts, data) = if !haze.has_index() {
                 if running > 0 {
                     return;
                 }
                 let (file, range) = haze.header().index();
                 let part = part(open, format!("{file}.bin"), &file, String::new(), range);
-                (Job::HazeIndex { dust_free }, HazeJob::Index(haze.header().num_pages()), vec![part])
+                (Job::HazeIndex { dust_free }, HazeJob::Index(haze.header().num_pages()), vec![part], None)
             } else {
-                let pages = haze.next_pages(HAZE_PAGES);
-                if pages.is_empty() {
-                    return;
-                }
-                let to_part = |&page: &u32| {
+                let free = [held < HELD_JOBS, running < most];
+                let Some(NextPieces { pages, held: data }) = haze.next_pieces(HAZE_PAGES, free) else { return };
+                let to_part = |&(page, _): &(u32, Vec<Request>)| {
                     let (file, range) = haze.place(page);
                     part(open, format!("{file}.bin"), &file, page.to_string(), range)
                 };
                 let parts: Vec<Part> = pages.iter().map(to_part).collect();
                 let below_chunks = haze.header().layers_below(0)[1];
-                let list = pages.iter().zip(&parts);
-                let list = list.map(|(&p, part)| (p, part.bytes, haze.header().layers_below(p)[0])).collect();
-                (Job::Haze { dust_free, pages }, HazeJob::Pages(list, below_chunks), parts)
+                let list = pages.iter().map(|p| haze.describe(p)).collect();
+                (Job::Haze { dust_free, pages, is_held: data.is_some() }, HazeJob::Pages(list, below_chunks), parts, data)
             };
-            match self.loader.start("haze", &work, [Some(&parts), None], &version(open), !online) {
+            let files = [Some(&parts[..]), None];
+            match self.loader.start_with("haze", &work, files, &version(open), !online, data.as_ref()) {
                 Ok(id) => self.jobs.insert(id, job),
                 Err(e) => {
                     self.dr4.error = Some(format!("{e:#}"));
                     return;
                 }
             };
-            running += 1;
+            *if data.is_some() { &mut held } else { &mut running } += 1;
         }
     }
 

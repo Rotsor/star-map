@@ -1,18 +1,21 @@
 //! The haze of the Milky Way in video memory. `haze.wgsl` chooses and draws it, see `docs/dr4/haze.md`.
 //!
-//! The file is far too large to load all of it. While the graphics card goes down the trees, it lists the
-//! pages that the view needs, and [`HazeGpu::next_pages`] says which of those to load next. Until they are
-//! there, it draws the larger blobs above them.
+//! The files are far too large to load all of them. While the graphics card goes down the trees, it lists the
+//! pieces that the view needs, and [`HazeGpu::next_pieces`] says which of those to load next. Until they are
+//! there, it draws the larger blobs above them. The files have pages with many pieces, but only the needed
+//! ones get to the graphics card, see [`super::pieces`].
 //!
 //! Views without dust have their own chunk files with their own haze, see [`super::gpu::StarGpu::use_haze`].
 
 use super::decode::next_coarser;
 use super::gpu::{stars_shader, Frame, GpuBrick, Image, NightImage, Old, CHUNK};
-use crate::haze_tree::{FORMAT, MAX_PAGES, NODE, PAGE_BYTES, PAGE_PAIRS};
+use super::decode::HazePage;
+use super::pieces::{Changes, Missed, Pieces, Request};
+use crate::haze_tree::{FORMAT, MAX_PAGES, NODE, PAGE_BYTES, PAGE_PAIRS, PIECE_BYTES};
 use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -26,18 +29,21 @@ const COPIES: [u32; 2] = [2, 4];
 const SCALE: f32 = 512.0;
 /// More than any tree is deep.
 const MAX_DEPTH: usize = 32;
-/// Least and most video memory for pages.
-const POOL_BYTES: [u64; 2] = [128 << 20, 1 << 30];
-pub const MOST_BYTES: u64 = POOL_BYTES[1];
+/// Most video memory for pages and pieces.
+pub const MOST_BYTES: u64 = 512 << 20;
+/// Pieces that fit at first. Room for more is only made for views that need it.
+const LEAST_PIECES: usize = 1 << 16;
 /// Up to this quality, the pages for views with and without dust both stay in video memory.
 pub const BOTH_FIT: f32 = 3.5;
-/// Nodes in video memory for each that a frame can look at, and for each blob that it can draw. Those take 4
-/// bytes each.
-const PER_VISITED: u64 = 4;
-const PER_CHOSEN: u64 = 8;
-/// Pages that a frame can ask for. More than fit in video memory, so that those that are needed never replace
-/// each other.
-const MAX_WANTED: usize = 1 << 16;
+/// Least and most nodes that a frame can look at, and blobs that it can draw. Those take 4 bytes each.
+const VISITED: [u64; 2] = [1 << 20, 1 << 23];
+const CHOSEN: [u64; 2] = [1 << 19, 1 << 22];
+/// Pieces that a frame can ask for. The next ones ask for the others.
+const MAX_WANTED: usize = 1 << 15;
+const WANTED: usize = 16;
+/// Compressed pages to keep, because the next frames often need more pieces of them. That is about 80 MB. The browser
+/// keeps the others on disk.
+const MAX_HELD: usize = 16_384;
 /// `State` in the shader without its list.
 const STATE: usize = 32;
 /// Pages that are this close to each other in a file are worth a common request.
@@ -74,6 +80,11 @@ pub struct HazeHeader {
 }
 
 impl HazeHeader {
+    /// The number of pages with blobs of whole chunks.
+    fn above(&self) -> usize {
+        self.layers[self.below_chunks] as usize
+    }
+
     pub fn is_known(&self) -> bool {
         self.format == FORMAT
             && self.layers.is_sorted()
@@ -111,21 +122,12 @@ struct Detail {
     tolerance: f32,
     /// Points per pixel of the image.
     cell: f32,
-    /// Video memory for pages. Views need about 120 MB, 180 MB, 270 MB, 420 MB and so on.
-    pool: u64,
 }
 
 fn detail(quality: f32) -> Detail {
-    let [least, most] = POOL_BYTES;
     Detail {
         tolerance: 32.0 * 0.25f32.powf(quality),
         cell: if quality < 1.5 { 8.0 } else if quality < 3.5 { 4.0 } else { 2.0 },
-        pool: match quality {
-            q if q <= 1.0 => least,
-            q if q <= 2.0 => 2 * least,
-            q if q <= 4.0 => 4 * least,
-            _ => most,
-        },
     }
 }
 
@@ -187,26 +189,48 @@ struct Rest {
     draw: wgpu::RenderPipeline,
 }
 
-/// A page in video memory.
-#[derive(Clone, Copy)]
-struct Place {
-    page: u32,
-    /// The last list that had it.
-    last_wanted: u64,
+/// What brings pieces to their places, see `place.wgsl`. The buffers grow when needed.
+struct Arrivals {
+    layout: wgpu::BindGroupLayout,
+    link: wgpu::ComputePipeline,
+    place: wgpu::ComputePipeline,
+    links: wgpu::Buffer,
+    places: wgpu::Buffer,
+    pieces: wgpu::Buffer,
 }
 
-/// Pages that a frame needed, and how much they matter.
+/// What a frame needed.
 #[derive(Default)]
 struct Wanted {
-    lists: u64,
-    /// `HazeGpu::coarser` of that frame.
+    /// The number of the frame.
+    frame: u64,
+    /// `HazeGpu::coarser` of it.
     coarser: f32,
     /// Nodes that it had to look at, and blobs that it had to draw, whether or not there was room.
     visited: u32,
     chosen: u32,
-    pages: Vec<(u32, f32)>,
+    /// How many pieces and pages were missing. The list has only some if there are too many.
+    num_missed: u32,
+    missed: Vec<Missed>,
+    /// A bit for each place that it used.
+    in_use: Vec<u32>,
     free: Vec<wgpu::Buffer>,
     made: usize,
+    /// The last frame could not tell what it needed, because all buffers were on their way.
+    is_unknown: bool,
+}
+
+/// A compressed page.
+struct Held {
+    data: js_sys::Uint8Array,
+    /// The last frame that needed something of it.
+    last_used: u64,
+}
+
+/// Pages with the pieces to load of them, and the compressed pages one after the other if they are here.
+pub struct NextPieces {
+    pub pages: Vec<(u32, Vec<Request>)>,
+    pub held: Option<js_sys::Uint8Array>,
 }
 
 /// The images, for one size of the view.
@@ -222,7 +246,7 @@ struct Images {
     add_group: wgpu::BindGroup,
 }
 
-/// Buffers that grow with the quality.
+/// Buffers that grow with what views need.
 struct Pool {
     nodes: wgpu::Buffer,
     visited: wgpu::Buffer,
@@ -249,24 +273,22 @@ pub struct HazeGpu {
     queue: wgpu::Queue,
     ctx: egui::Context,
     header: HazeHeader,
-    without_dust: bool,
     /// Where each page starts if all files are put together, and the end.
     offsets: Vec<u64>,
 
-    places: Vec<Option<Place>>,
-    /// Those to use next, until there is a new list. See [`Self::oldest_places`].
-    unneeded: Vec<usize>,
-    by_page: HashMap<u32, usize>,
-    in_flight: HashSet<u32>,
-    /// Pages to load for the last list, the most important ones first.
-    missing: Vec<u32>,
+    pieces: Pieces,
+    held: HashMap<u32, Held>,
+    /// Pages that are being downloaded. More pieces of them have to wait for that.
+    downloading: HashSet<u32>,
     wanted: Arc<Mutex<Wanted>>,
-    /// The last list that was looked at.
-    lists: u64,
+    /// The last frame whose list was looked at, and how much it needed: pieces, visited and chosen.
+    seen: u64,
+    needed: [u64; 3],
     /// The tolerance is this many times that of the quality, see [`next_coarser`].
     coarser: f32,
     /// The share of the room that the last frame needed.
     need: f32,
+    arrivals: Arrivals,
     own: Own,
     rest: Rest,
     /// See `StarGpu::old`.
@@ -275,7 +297,7 @@ pub struct HazeGpu {
     pool: Option<Pool>,
     uniform: wgpu::Buffer,
     tables: wgpu::Buffer,
-    is_listed: wgpu::Buffer,
+    marks: wgpu::Buffer,
     state: wgpu::Buffer,
     next_step: wgpu::Buffer,
     prepare: wgpu::ComputePipeline,
@@ -307,7 +329,7 @@ fn texture(device: &wgpu::Device, [width, height]: [u32; 2]) -> wgpu::Texture {
 }
 
 impl HazeGpu {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, ctx: egui::Context, header: HazeHeader, without_dust: bool) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, ctx: egui::Context, header: HazeHeader) -> Self {
         use wgpu::{BufferUsages as U, ShaderStages as S};
         let source = wgpu::ShaderSource::Wgsl(include_str!("haze.wgsl").into());
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("haze"), source });
@@ -315,10 +337,11 @@ impl HazeGpu {
             device.create_buffer(&wgpu::BufferDescriptor { label: Some("haze"), size, usage, mapped_at_creation: false })
         };
         let uniform = buffer(std::mem::size_of::<HazeFrame>() as u64, U::UNIFORM | U::COPY_DST);
-        let pages = header.num_pages();
-        let tables = buffer(4 * (pages + MAX_CHUNKS) as u64, U::STORAGE | U::COPY_DST);
-        let is_listed = buffer(4 * pages as u64, U::STORAGE | U::COPY_DST);
-        let state = buffer((STATE + 8 * MAX_WANTED) as u64, U::STORAGE | U::COPY_DST | U::COPY_SRC);
+        let above = header.above();
+        let tables = buffer(4 * (above + MAX_CHUNKS) as u64, U::STORAGE | U::COPY_DST);
+        // Until there is a pool.
+        let marks = buffer(4 * above as u64, U::STORAGE | U::COPY_DST | U::COPY_SRC);
+        let state = buffer((STATE + WANTED * MAX_WANTED) as u64, U::STORAGE | U::COPY_DST | U::COPY_SRC);
         let next_step = buffer(32, U::STORAGE | U::INDIRECT);
 
         let is_uniform = wgpu::BufferBindingType::Uniform;
@@ -455,6 +478,32 @@ impl HazeGpu {
             places: HashMap::new(),
             free: Vec::new(),
         };
+        let place_layout = layout(&[
+            entry(0, S::COMPUTE, storage(false)),
+            entry(1, S::COMPUTE, storage(true)),
+            entry(2, S::COMPUTE, storage(true)),
+            entry(3, S::COMPUTE, storage(true)),
+        ]);
+        let source = wgpu::ShaderSource::Wgsl(include_str!("place.wgsl").into());
+        let place_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("haze"), source });
+        let of_place = |name| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&pipeline_layout(&place_layout)),
+                module: &place_shader,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let arrivals = Arrivals {
+            link: of_place("change_links"),
+            place: of_place("place"),
+            links: buffer(1 << 14, U::STORAGE | U::COPY_DST),
+            places: buffer(1 << 12, U::STORAGE | U::COPY_DST),
+            pieces: buffer(1 << 18, U::STORAGE | U::COPY_DST),
+            layout: place_layout,
+        };
         let draw_layout = layout(&[entry(0, S::VERTEX, is_uniform), entry(11, S::VERTEX, storage(true))]);
         let source = wgpu::ShaderSource::Wgsl([&stars_shader(), include_str!("rest.wgsl")].concat().into());
         let rest_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("haze"), source });
@@ -490,24 +539,23 @@ impl HazeGpu {
             queue: queue.clone(),
             ctx,
             header,
-            without_dust,
             offsets: Vec::new(),
-            places: Vec::new(),
-            unneeded: Vec::new(),
-            by_page: HashMap::new(),
-            in_flight: HashSet::new(),
-            missing: Vec::new(),
+            pieces: Pieces::new(above),
+            held: HashMap::new(),
+            downloading: HashSet::new(),
             wanted: Arc::default(),
-            lists: 0,
+            seen: 0,
+            needed: [0; 3],
             coarser: 1.0,
             need: 0.0,
+            arrivals,
             own,
             rest,
             old: Vec::new(),
             pool: None,
             uniform,
             tables,
-            is_listed,
+            marks,
             state,
             next_step,
             add_layout,
@@ -522,42 +570,68 @@ impl HazeGpu {
     /// Everything large that it has, to be destroyed.
     pub fn retire(self) -> Vec<Old> {
         let Rest { bricks, list, .. } = self.rest;
-        let buffers = [bricks, list, self.own.bricks, self.own.nodes, self.tables, self.is_listed].map(Old::Buffer);
+        let Arrivals { links, places, pieces, .. } = self.arrivals;
+        let buffers = [bricks, list, self.own.bricks, self.own.nodes, self.tables, self.marks, links, places, pieces];
+        let buffers = buffers.map(Old::Buffer);
         let pool = self.pool.into_iter().flat_map(Pool::retire);
         self.old.into_iter().chain(buffers).chain(pool).chain(self.images.into_iter().flat_map(Images::retire)).collect()
     }
 
     // ------------------------------------------------------------------ Pages
 
-    /// Make room for the pages that this quality needs.
-    pub fn grow(&mut self, quality: f32) {
-        use wgpu::BufferUsages as U;
+    /// How many pieces, nodes to look at and blobs to draw can fit at most.
+    fn most(&self) -> [u64; 3] {
         let limits = self.device.limits();
-        let most = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
-        let pool = detail(quality).pool;
-        // More light gets here without dust, so more places need small blobs.
-        let pool = if self.without_dust { (pool + pool / 2).min(MOST_BYTES) } else { pool };
-        let room = (most.min(pool) / PAGE_BYTES as u64).min(self.header.num_pages() as u64);
-        if room as usize <= self.places.len() {
+        let bytes = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size).min(MOST_BYTES);
+        let above = (self.header.above() * PAGE_BYTES) as u64;
+        [bytes.saturating_sub(above) / PIECE_BYTES as u64, VISITED[1], CHOSEN[1]]
+    }
+
+    /// Make room for what the last frame needed.
+    pub fn grow(&mut self) {
+        use wgpu::BufferUsages as U;
+        let most = self.most();
+        let now = self.pool.as_ref().map_or([0; 3], |p| {
+            [self.pieces.num_places() as u64, p.visited.size() / 4, p.chosen.size() / 4]
+        });
+        let least = [LEAST_PIECES as u64, VISITED[0], CHOSEN[0]];
+        // Copying takes a moment, so there is some more room each time.
+        let next: [u64; 3] = std::array::from_fn(|i| {
+            let is_enough = now[i] >= least[i].min(most[i]) && (self.needed[i] * 8 <= now[i] * 7 || now[i] >= most[i]);
+            if is_enough { now[i] } else { least[i].max(self.needed[i] * 3 / 2).max(now[i]).min(most[i]) }
+        });
+        if next == now {
             return;
         }
         let buffer = |size: u64, usage| {
             let descriptor = wgpu::BufferDescriptor { label: Some("haze"), size, usage, mapped_at_creation: false };
             self.device.create_buffer(&descriptor)
         };
-        let nodes = buffer(room * PAGE_BYTES as u64, U::STORAGE | U::COPY_DST | U::COPY_SRC);
-        let num_nodes = room * 2 * PAGE_PAIRS as u64;
-        let visited = buffer(4 * (num_nodes / PER_VISITED), U::STORAGE | U::COPY_DST);
-        let chosen = buffer(4 * (num_nodes / PER_CHOSEN), U::STORAGE);
-        if let Some(old) = &self.pool {
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            encoder.copy_buffer_to_buffer(&old.nodes, 0, &nodes, 0, old.nodes.size());
-            self.queue.submit([encoder.finish()]);
+        let mut old = self.pool.take();
+        let (mut nodes, mut visited, mut chosen) = (None, None, None);
+        if let Some(Pool { nodes: a, visited: b, chosen: c, .. }) = old.take() {
+            (nodes, visited, chosen) = (Some(a), Some(b), Some(c));
         }
-        let replaced = self.pool.replace(self.make_pool(nodes, visited, chosen));
-        self.old.extend(replaced.into_iter().flat_map(Pool::retire));
-        self.places.resize(room as usize, None);
-        self.unneeded.clear();
+        if next[0] != now[0] || nodes.is_none() {
+            let bytes = (self.header.above() * PAGE_BYTES) as u64 + next[0] * PIECE_BYTES as u64;
+            let larger = buffer(bytes, U::STORAGE | U::COPY_DST | U::COPY_SRC);
+            let words = self.header.above() as u64 + next[0].div_ceil(32);
+            let bits = buffer(4 * words, U::STORAGE | U::COPY_DST | U::COPY_SRC);
+            if let Some(old) = nodes.replace(larger) {
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_buffer(&old, 0, nodes.as_ref().unwrap(), 0, old.size());
+                self.queue.submit([encoder.finish()]);
+                self.old.push(Old::Buffer(old));
+            }
+            self.old.push(Old::Buffer(std::mem::replace(&mut self.marks, bits)));
+            self.pieces.grow(next[0] as usize);
+        }
+        for (list, (now, next)) in [&mut visited, &mut chosen].into_iter().zip(now.into_iter().zip(next).skip(1)) {
+            if next != now || list.is_none() {
+                self.old.extend(list.replace(buffer(4 * next, U::STORAGE | U::COPY_DST)).map(Old::Buffer));
+            }
+        }
+        self.pool = Some(self.make_pool(nodes.unwrap(), visited.unwrap(), chosen.unwrap()));
     }
 
     /// A pool with these buffers.
@@ -571,7 +645,7 @@ impl HazeGpu {
             (3, &visited),
             (4, &self.state),
             (5, &chosen),
-            (10, &self.is_listed),
+            (10, &self.marks),
             (12, own),
         ];
         let prepare_buffers = [(3, &visited), (4, &self.state), (5, &chosen), (6, &self.next_step)];
@@ -595,7 +669,7 @@ impl HazeGpu {
 
     /// Whether anything can be drawn.
     pub fn is_ready(&self) -> bool {
-        self.by_page.contains_key(&0)
+        self.pieces.is_loaded(0)
     }
 
     pub fn has_index(&self) -> bool {
@@ -612,7 +686,8 @@ impl HazeGpu {
             at
         }));
         // The top of the trees, at once. Everything else follows from views.
-        self.missing = (0..self.header.layers.get(3).map_or(1, |&l| l.min(128))).collect();
+        let first = self.header.layers.get(3).map_or(1, |&l| l.min(128));
+        self.pieces.want_pages(0..first.min(self.header.above() as u32));
         Ok(())
     }
 
@@ -623,13 +698,14 @@ impl HazeGpu {
         (self.header.file(format_args!("{file:04}")), from - start..to - start)
     }
 
-    pub fn loaded_pages(&self) -> usize {
-        self.by_page.len()
+    /// Pieces in video memory.
+    pub fn loaded_pieces(&self) -> usize {
+        self.pieces.num_loaded()
     }
 
-    /// Pages that the view needs and that are not loaded, and those that are on their way.
-    pub fn unloaded_pages(&self) -> (usize, usize) {
-        (self.missing.len(), self.in_flight.len())
+    /// Pieces that the view needs and that are not loaded, and those that are on their way.
+    pub fn unloaded_pieces(&self) -> (usize, usize) {
+        self.pieces.num_unloaded()
     }
 
     /// The quality that fits, if it is less than this one.
@@ -637,9 +713,16 @@ impl HazeGpu {
         (self.coarser > 1.0).then(|| (quality - self.coarser.log(4.0)).max(0.0))
     }
 
-    /// The share of the room for pages that is needed.
+    /// The share of the room at most that is needed.
     pub fn need(&self) -> f32 {
         self.need
+    }
+
+    /// The bytes that the last view used of [`Self::bytes`].
+    pub fn bytes_in_use(&self) -> u64 {
+        let [pieces, visited, chosen] = self.needed;
+        let above = (self.header.above() * PAGE_BYTES) as u64;
+        above + pieces * PIECE_BYTES as u64 + 4 * (visited + chosen) + self.own.places.len() as u64 * OWN_BYTES
     }
 
     /// Video memory in bytes, without the images.
@@ -654,125 +737,156 @@ impl HazeGpu {
 
     /// Look at what the last frame asked for. Returns whether the haze has to be drawn again.
     pub fn take_wanted(&mut self) -> bool {
-        let wanted = self.wanted.lock().unwrap();
+        let mut wanted = self.wanted.lock().unwrap();
+        if wanted.is_unknown && !wanted.free.is_empty() {
+            wanted.is_unknown = false;
+            return true;
+        }
         // That of a frame with another tolerance says nothing about the next ones.
-        if wanted.lists == self.lists || wanted.coarser != self.coarser {
+        if wanted.frame <= self.seen || wanted.coarser != self.coarser {
             return false;
         }
-        self.lists = wanted.lists;
-        self.unneeded.clear();
-        let mut missing = Vec::new();
-        for &(page, matters) in &wanted.pages {
-            match self.by_page.get(&page) {
-                Some(&at) => {
-                    if let Some(place) = &mut self.places[at] {
-                        place.last_wanted = self.lists;
-                    }
-                }
-                None => missing.push((page, matters)),
-            }
-        }
-        if wanted.pages.len() >= MAX_WANTED {
-            // Some that are needed may not be in the list, and would be replaced.
-            missing.clear();
-        }
-        missing.sort_by(|a, b| b.1.total_cmp(&a.1));
-        self.missing = missing.into_iter().map(|m| m.0).collect();
-        let Some(pool) = &self.pool else { return false };
-        let share = |n: usize, room: u64| n as f32 / room.max(1) as f32;
-        self.need = share(wanted.pages.len(), self.places.len() as u64)
-            .max(share(wanted.visited as usize, pool.visited.size() / 4))
-            .max(share(wanted.chosen as usize, pool.chosen.size() / 4));
-        let is_complete = self.missing.is_empty() && self.in_flight.is_empty();
+        self.seen = wanted.frame;
+        self.pieces.take_wanted(wanted.frame, &wanted.in_use, &wanted.missed);
+        let in_use: u32 = wanted.in_use.iter().map(|w| w.count_ones()).sum();
+        self.needed = [in_use as u64 + wanted.num_missed as u64, wanted.visited as u64, wanted.chosen as u64];
+        drop(wanted);
+        let most = self.most();
+        self.need = (0..3).map(|i| self.needed[i] as f32 / most[i].max(1) as f32).fold(0.0, f32::max);
+        let is_complete = self.pieces.num_unloaded() == (0, 0);
         let before = self.coarser;
         self.coarser = next_coarser(before, self.need, is_complete);
         if self.coarser > before {
             // Much of this is not needed any more.
-            self.missing.clear();
+            self.pieces.forget_missing();
         }
         self.coarser != before
     }
 
-    /// About this many pages to load now, in the order of the file. Neighbors of the most important ones that
-    /// are needed as well come along, because one request for all of them takes hardly longer.
-    pub fn next_pages(&mut self, enough: usize) -> Vec<u32> {
-        let unneeded = self.places.iter().filter(|p| p.is_none_or(|p| p.last_wanted < self.lists)).count();
-        let room = unneeded.saturating_sub(self.in_flight.len()).min(2 * enough);
-        let is_free = |p: &u32| !self.in_flight.contains(p) && !self.by_page.contains_key(p);
-        self.missing.retain(is_free);
-        let mut free: BTreeSet<u32> = self.missing.iter().copied().collect();
-        let mut pages = Vec::new();
-        for &first in &self.missing {
-            if pages.len() >= enough.min(room) {
-                break;
-            }
-            if !free.remove(&first) {
-                continue;
-            }
-            pages.push(first);
-            let (mut low, mut high) = (first, first);
-            while pages.len() < room {
-                if let Some(&next) = free.range(high..=high + NEAR_PAGES).next() {
-                    high = next;
-                } else if let Some(&next) = free.range(low.saturating_sub(NEAR_PAGES)..low).next_back() {
-                    low = next;
-                } else {
-                    break;
-                }
-                let next = if free.remove(&high) { high } else { low };
-                free.remove(&next);
-                pages.push(next);
-            }
+    /// What to load now, of about this many pages. Pages that are here come first. For the others, neighbors that are
+    /// needed as well come along, because one request for all of them takes hardly longer. `free` says whether there may
+    /// be another job for either kind.
+    pub fn next_pieces(&mut self, enough: usize, free: [bool; 2]) -> Option<NextPieces> {
+        let held = &self.held;
+        let pages = if free[0] {
+            self.pieces.next(2 * enough, |page| held.contains_key(&page).then_some(0))
+        } else {
+            Vec::new()
+        };
+        if pages.is_empty() && !free[1] {
+            return None;
         }
-        self.in_flight.extend(&pages);
-        pages.sort_unstable();
-        pages
+        if pages.is_empty() {
+            let downloading = &self.downloading;
+            let can_wait = |page| held.contains_key(&page) || downloading.contains(&page);
+            let pages = self.pieces.next(enough, |page| (!can_wait(page)).then_some(NEAR_PAGES));
+            self.downloading.extend(pages.iter().map(|p| p.0));
+            return (!pages.is_empty()).then_some(NextPieces { pages, held: None });
+        }
+        let frame = self.pieces.frame();
+        let bytes = pages.iter().map(|(page, _)| self.held[page].data.length()).sum();
+        let (all, mut at) = (js_sys::Uint8Array::new_with_length(bytes), 0);
+        for (page, _) in &pages {
+            let held = self.held.get_mut(page).unwrap();
+            held.last_used = frame;
+            all.set(&held.data, at);
+            at += held.data.length();
+        }
+        Some(NextPieces { pages, held: Some(all) })
+    }
+
+    /// What a worker needs to know about these pages: compressed bytes, the first page of the layer below, and which
+    /// pieces, or `None` for whole pages.
+    pub fn describe(&self, (page, requests): &(u32, Vec<Request>)) -> HazePage {
+        let first = |r: &Request| r.key % PAGE_PAIRS as u32;
+        HazePage {
+            page: *page,
+            bytes: (self.offsets[*page as usize + 1] - self.offsets[*page as usize]) as u32,
+            next: self.header.layers_below(*page)[0],
+            pieces: (!self.pieces.is_above(*page)).then(|| requests.iter().map(first).collect()),
+        }
     }
 
     /// The job is over, whether it worked or not.
-    pub fn is_back(&mut self, pages: &[u32]) {
-        pages.iter().for_each(|p| {
-            self.in_flight.remove(p);
-        });
+    pub fn is_back(&mut self, pages: &[(u32, Vec<Request>)]) {
+        for (page, requests) in pages {
+            self.pieces.is_back(requests);
+            self.downloading.remove(page);
+        }
+    }
+
+    /// Keep these compressed pages, which are one after the other.
+    pub fn hold(&mut self, pages: &[(u32, Vec<Request>)], data: &js_sys::Uint8Array) {
+        let (last_used, mut at) = (self.pieces.frame(), 0);
+        for &(page, _) in pages {
+            let end = at + (self.offsets[page as usize + 1] - self.offsets[page as usize]) as u32;
+            if !self.pieces.is_above(page) {
+                self.held.insert(page, Held { data: data.slice(at, end), last_used });
+            }
+            at = end;
+        }
+        if self.held.len() > MAX_HELD {
+            let mut ages: Vec<u64> = self.held.values().map(|h| h.last_used).collect();
+            let (_, &mut oldest, _) = ages.select_nth_unstable(MAX_HELD / 4);
+            self.held.retain(|_, h| h.last_used > oldest);
+        }
     }
 
     fn write_table(&self, at: usize, words: &[u32]) {
         self.queue.write_buffer(&self.tables, 4 * at as u64, bytemuck::cast_slice(words));
     }
 
-    /// Some places that are free or whose pages the last list did not have. The best one to use comes last.
-    fn oldest_places(&self) -> Vec<usize> {
-        // Looking at all of them for each page would take longer than anything else in a frame.
-        const ENOUGH: usize = 1024;
-        let age = |p: &Option<Place>| p.map_or(0, |p| p.last_wanted + 1);
-        let all = self.places.iter().map(age).enumerate();
-        let mut places: Vec<(u64, usize)> = all.filter(|(_, a)| *a <= self.lists).map(|(i, a)| (a, i)).collect();
-        if places.len() > ENOUGH {
-            places.select_nth_unstable(ENOUGH);
-            places.truncate(ENOUGH);
+    /// Take in what a worker has unpacked. The next frame brings it to the graphics card.
+    pub fn insert(&mut self, pages: &[(u32, Vec<Request>)], mut data: &[u8]) {
+        let Some(pool) = &self.pool else { return };
+        for (page, requests) in pages {
+            if self.pieces.is_above(*page) {
+                let Some((this, rest)) = data.split_at_checked(PAGE_BYTES) else { return };
+                data = rest;
+                self.queue.write_buffer(&pool.nodes, *page as u64 * PAGE_BYTES as u64, this);
+                self.write_table(*page as usize, &[1]);
+                self.pieces.insert_page(*page);
+                continue;
+            }
+            for request in requests {
+                let Some((this, rest)) = data.split_at_checked(PIECE_BYTES) else { return };
+                data = rest;
+                self.pieces.insert(request, this);
+            }
         }
-        places.sort_unstable_by(|a, b| b.cmp(a));
-        places.into_iter().map(|(_, i)| i).collect()
     }
 
-    /// Move a page to the graphics card, instead of the one that was not needed for the longest time.
-    pub fn upload(&mut self, page: u32, data: &[u8]) {
-        if self.by_page.contains_key(&page) {
-            return;
+    /// Record that everything that has arrived gets to its place.
+    fn place_arrivals(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let Changes { links, places, data } = self.pieces.begin_frame();
+        let Some(pool) = self.pool.as_ref().filter(|_| !links.is_empty()) else { return };
+        let mut list = vec![[links.len() as u32, 0]];
+        list.extend(&links);
+        let arrivals = &mut self.arrivals;
+        for (buffer, bytes) in [
+            (&mut arrivals.links, bytemuck::cast_slice(&list)),
+            (&mut arrivals.places, bytemuck::cast_slice(&places)),
+            (&mut arrivals.pieces, &data[..]),
+        ] {
+            if buffer.size() < bytes.len() as u64 {
+                let (size, usage) = ((bytes.len() as u64).next_power_of_two(), buffer.usage());
+                let descriptor = wgpu::BufferDescriptor { label: Some("haze"), size, usage, mapped_at_creation: false };
+                let larger = self.device.create_buffer(&descriptor);
+                self.old.push(Old::Buffer(std::mem::replace(buffer, larger)));
+            }
+            self.queue.write_buffer(buffer, 0, bytes);
         }
-        let Some(pool) = &self.pool else { return };
-        if self.unneeded.is_empty() {
-            self.unneeded = self.oldest_places();
+        let arrivals = &self.arrivals;
+        let buffers = [(0, &pool.nodes), (1, &arrivals.links), (2, &arrivals.places), (3, &arrivals.pieces)];
+        let group = self.group(&arrivals.layout, &buffers);
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_bind_group(0, &group, &[]);
+        pass.set_pipeline(&arrivals.link);
+        pass.dispatch_workgroups((links.len() as u32).div_ceil(64), 1, 1);
+        if !places.is_empty() {
+            pass.set_pipeline(&arrivals.place);
+            pass.dispatch_workgroups(places.len() as u32, 1, 1);
         }
-        let Some(at) = self.unneeded.pop() else { return };
-        if let Some(old) = self.places[at] {
-            self.by_page.remove(&old.page);
-            self.write_table(old.page as usize, &[0]);
-        }
-        self.queue.write_buffer(&pool.nodes, (at * PAGE_BYTES) as u64, data);
-        self.write_table(page as usize, &[at as u32 + 1]);
-        self.places[at] = Some(Place { page, last_wanted: self.lists });
-        self.by_page.insert(page, at);
     }
 
     /// Give each chunk with dots a place for its blobs. Returns what to make them with, if there are any, and how
@@ -782,7 +896,7 @@ impl HazeGpu {
         with_dots: &[(u32, GpuBrick)],
         [palette, stars, order]: [&wgpu::Buffer; 3],
     ) -> Option<(wgpu::BindGroup, u32)> {
-        let first = self.header.num_pages();
+        let first = self.header.above();
         // More would not fit in one call of the shader, and are more stars than fit.
         let with_dots = &with_dots[..with_dots.len().min(65_535)];
         let now: HashSet<u32> = with_dots.iter().map(|(chunk, _)| *chunk).collect();
@@ -958,8 +1072,9 @@ impl HazeGpu {
         [palette, stars, order]: [&wgpu::Buffer; 3],
         times: impl Fn(u32) -> Option<(&'a wgpu::QuerySet, u32, u32)>,
     ) {
+        self.place_arrivals(encoder);
         let cell_px = Self::cell_px(frame, view.quality);
-        let first_chunk = self.header.num_pages();
+        let first_chunk = self.header.above();
         let tolerance = detail(view.quality).tolerance * self.coarser;
         let images = self.images(image.size, cell_px);
         let mut levels = [[0.0; 4]; 8];
@@ -990,12 +1105,11 @@ impl HazeGpu {
         let Some(pool) = &self.pool else { return };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         // The pairs at the top of the trees, which are in the first page.
-        let first = PAGE_PAIRS * self.by_page.get(&0).copied().unwrap_or(0);
-        let tops = self.header.tops.iter().map(|&t| 2 * (first as u32 + t));
+        let tops = self.header.tops.iter().map(|&t| 2 * t);
         let tops: Vec<u32> = tops.flat_map(|t| [t, t + 1]).collect();
         self.queue.write_buffer(&pool.visited, 0, bytemuck::cast_slice(&tops));
         self.queue.write_buffer(&self.state, 0, bytemuck::cast_slice(&[tops.len() as u32, 0, 0, 0, 0, 0, 0, 0]));
-        encoder.clear_buffer(&self.is_listed, 0, None);
+        encoder.clear_buffer(&self.marks, 0, None);
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1071,18 +1185,24 @@ impl HazeGpu {
         }
     }
 
-    /// Record that the list of pages comes back. Returns what [`Self::read_wanted`] needs.
+    /// Record that the list of pieces comes back. Returns what [`Self::read_wanted`] needs.
     pub fn copy_wanted(&self, encoder: &mut wgpu::CommandEncoder) -> Option<wgpu::Buffer> {
         let mut wanted = self.wanted.lock().unwrap();
+        let size = self.state.size() + self.marks.size();
+        let free = wanted.free.len();
+        wanted.free.retain(|b| b.size() == size);
+        wanted.made -= free - wanted.free.len();
         let buffer = wanted.free.pop().or_else(|| {
             let more = wanted.made < MAX_READBACKS;
             wanted.made += more as usize;
             let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
-            let size = self.state.size();
             let descriptor = wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false };
             more.then(|| self.device.create_buffer(&descriptor))
-        })?;
-        encoder.copy_buffer_to_buffer(&self.state, 0, &buffer, 0, buffer.size());
+        });
+        wanted.is_unknown = buffer.is_none();
+        let buffer = buffer?;
+        encoder.copy_buffer_to_buffer(&self.state, 0, &buffer, 0, self.state.size());
+        encoder.copy_buffer_to_buffer(&self.marks, 0, &buffer, self.state.size(), self.marks.size());
         Some(buffer)
     }
 
@@ -1090,7 +1210,8 @@ impl HazeGpu {
     pub fn read_wanted(&self, buffer: Option<wgpu::Buffer>) {
         let Some(buffer) = buffer else { return };
         let (shared, mapped, ctx) = (self.wanted.clone(), buffer.clone(), self.ctx.clone());
-        let coarser = self.coarser;
+        let (coarser, frame) = (self.coarser, self.pieces.frame());
+        let marks = self.state.size() as usize + 4 * self.header.above();
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |outcome| {
             let mut wanted = shared.lock().unwrap();
             if outcome.is_err() {
@@ -1099,16 +1220,19 @@ impl HazeGpu {
             }
             {
                 let data = mapped.slice(..).get_mapped_range();
-                let word = |i: usize| u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap());
-                (wanted.coarser, wanted.visited, wanted.chosen) = (coarser, word(0), word(3));
-                let count = word(4) as usize;
-                let float = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
-                let list = data[STATE..].chunks_exact(8).take(count);
-                wanted.pages = list.map(|b| (float(&b[..4]) as u32, float(&b[4..]))).collect();
+                let words: &[u32] = bytemuck::cast_slice(&data);
+                let word = |i: usize| words[i];
+                (wanted.frame, wanted.coarser, wanted.visited, wanted.chosen) = (frame, coarser, word(0), word(3));
+                wanted.num_missed = word(4);
+                let missed = |i: usize| {
+                    let at = STATE / 4 + WANTED / 4 * i;
+                    Missed { key: word(at), parent: word(at + 1), matters: f32::from_bits(word(at + 2)) }
+                };
+                wanted.missed = (0..(word(4) as usize).min(MAX_WANTED)).map(missed).collect();
+                wanted.in_use = words[marks / 4..].to_vec();
             }
             mapped.unmap();
             wanted.free.push(mapped);
-            wanted.lists += 1;
             ctx.request_repaint();
         });
     }

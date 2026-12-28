@@ -23,8 +23,11 @@ pub const PAGE_PAIRS: usize = 1 << PAIR_BITS;
 const PAIR_BITS: u32 = 9;
 pub const NODE: usize = 32;
 pub const PAGE_BYTES: usize = 2 * PAGE_PAIRS * NODE;
+/// A piece is what a view needs at a time below chunks: a [`Unit`], with room for all pairs of its three levels.
+pub const PIECE_PAIRS: usize = 7;
+pub const PIECE_BYTES: usize = 2 * PIECE_PAIRS * NODE;
 /// Most pages that fit in [`Node::children`].
-pub const MAX_PAGES: usize = 1 << (29 - PAIR_BITS);
+pub const MAX_PAGES: usize = 1 << (28 - PAIR_BITS);
 
 /// Bits of the last word of a node for the graphics card. Below them is the pair of its halves, counted
 /// through all pages.
@@ -33,6 +36,8 @@ pub const HAS_CHILDREN: u32 = 1 << 31;
 pub const ABOVE_CHUNKS: u32 = 1 << 30;
 /// A blob of one whole chunk, with its number.
 pub const IS_CHUNK: u32 = 1 << 29;
+/// The pair is counted through video memory instead, or through a piece while that is on its way there.
+pub const DIRECT: u32 = 1 << 28;
 
 /// Light with a center and a standard deviation along each axis.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -246,8 +251,20 @@ pub const MAX_PAGE_DATA: usize = HEADER + PAGE_PAIRS * (2 * BLOB + PAIR + 1 + 2 
 
 /// Unpack a page for the graphics card. The pairs of the layers below it count from `next`, or for halves
 /// of a chunk from `below_chunks`. `out` has [`PAGE_BYTES`].
-pub fn read_page(mut data: &[u8], page: u32, next: u32, below_chunks: u32, out: &mut [u8]) -> Result<()> {
+pub fn read_page(data: &[u8], page: u32, next: u32, below_chunks: u32, out: &mut [u8]) -> Result<()> {
     ensure!(out.len() == PAGE_BYTES, "wrong size for a page of the haze");
+    read(data, page, next, below_chunks, None, out)
+}
+
+/// Like [`read_page`], but only the units that begin with these pairs, in order. `out` has [`PIECE_BYTES`] for each.
+// The program that writes the files includes this file, and only needs whole pages.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn read_pieces(data: &[u8], page: u32, next: u32, firsts: &[u32], out: &mut [u8]) -> Result<()> {
+    ensure!(out.len() == firsts.len() * PIECE_BYTES, "wrong size for pieces of the haze");
+    read(data, page, next, 0, Some(firsts), out)
+}
+
+fn read(mut data: &[u8], page: u32, next: u32, below_chunks: u32, firsts: Option<&[u32]>, out: &mut [u8]) -> Result<()> {
     let head = records::<HEADER>(&mut data, 1)?(0);
     let word = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap());
     let (num_units, num_pairs) = (word(0) as usize, word(4) as usize);
@@ -278,17 +295,32 @@ pub fn read_page(mut data: &[u8], page: u32, next: u32, below_chunks: u32, out: 
     };
 
     let mut pair = 0;
+    // How many of `firsts` were there.
+    let mut found = 0;
     // Blobs whose halves come next, and how far below the top of the unit those are.
     let mut waiting = std::collections::VecDeque::new();
     for unit in 0..num_units {
         // Not needed if its halves are stored by themselves.
-        let whole = if has_extra { Blob::default() } else { blob(unit) };
+        let first = pair;
+        let is_wanted = firsts.is_none_or(|f| f.get(found) == Some(&(first as u32)));
+        // Where its first pair goes, and what its pairs are counted from.
+        let (start, base) = match firsts {
+            Some(_) => (found * PIECE_PAIRS, DIRECT),
+            None => (first, page << PAIR_BITS | first as u32),
+        };
+        let whole = if has_extra || !is_wanted { Blob::default() } else { blob(unit) };
         waiting.push_back((whole, 1));
         // Pairs of this unit that are known so far.
         let mut end = pair + 1;
         while let Some((whole, level)) = waiting.pop_front() {
             ensure!(pair < num_pairs, "a page of the haze is damaged");
-            let both = if has_extra { [blob(2 * pair), blob(2 * pair + 1)] } else { halves(&whole, &codes(pair)) };
+            let to = start + pair - first;
+            ensure!(firsts.is_none() || !is_wanted || pair - first < PIECE_PAIRS, "a page of the haze is damaged");
+            let both = match (is_wanted, has_extra) {
+                (false, _) => [Blob::default(); 2],
+                (true, true) => [blob(2 * pair), blob(2 * pair + 1)],
+                (true, false) => halves(&whole, &codes(pair)),
+            };
             for (n, blob) in both.into_iter().enumerate() {
                 let bits = flags(pair)[0] >> (2 * n);
                 let (has_children, is_chunk) = (bits & 1 == 1, bits & 2 == 2);
@@ -300,7 +332,7 @@ pub fn read_page(mut data: &[u8], page: u32, next: u32, below_chunks: u32, out: 
                 if has_children {
                     last |= HAS_CHILDREN;
                     if level < levels && !is_chunk {
-                        last |= page << PAIR_BITS | end as u32;
+                        last |= base + (end - first) as u32;
                         end += 1;
                         waiting.push_back((blob, level + 1));
                     } else {
@@ -310,15 +342,25 @@ pub fn read_page(mut data: &[u8], page: u32, next: u32, below_chunks: u32, out: 
                         last |= (target + (first << PAIR_BITS)) & (IS_CHUNK - 1);
                     }
                 }
+                if !is_wanted {
+                    continue;
+                }
                 let extra = if has_extra { u32::from_le_bytes(extra(2 * pair + n)) } else { 0 };
-                let at = (2 * pair + n) * NODE;
+                let at = (2 * to + n) * NODE;
                 node(&blob, extra, last, &mut out[at..at + NODE]);
             }
             pair += 1;
         }
+        if firsts.is_some() && is_wanted {
+            out[2 * (start + pair - first) * NODE..2 * (start + PIECE_PAIRS) * NODE].fill(0);
+            found += 1;
+        }
     }
     ensure!(pair == num_pairs && far.is_empty(), "a page of the haze is damaged");
-    out[2 * pair * NODE..].fill(0);
+    match firsts {
+        Some(firsts) => ensure!(found == firsts.len(), "a page of the haze lacks a piece"),
+        None => out[2 * pair * NODE..].fill(0),
+    }
     Ok(())
 }
 
@@ -447,5 +489,48 @@ mod tests {
         let data = write_page(&[&units[0]], 2, &[33]);
         read_page(&data, 0, 2, 0, &mut out).unwrap();
         assert_eq!(u32::from_le_bytes(out[2 * NODE + 28..][..4].try_into().unwrap()), HAS_CHILDREN | 2 << 9 | 33);
+    }
+
+    #[test]
+    fn test_pieces_are_the_same_as_in_the_whole_page() {
+        let below = |has_children| Half { kind: Kind::Below, blob: Blob::default(), has_children };
+        let unit = |i: u32, nodes: &[[Half; 2]]| {
+            let (a, b) = (blob(i), blob(i + 1));
+            let whole = join(&a, &b);
+            Unit { whole, pairs: nodes.iter().map(|&nodes| Pair { code: split(&whole, &a, &b).0, nodes }).collect() }
+        };
+        let (more, end) = (below(true), below(false));
+        // The first one has all three levels, the second one two, and the last one only one.
+        let units = [
+            unit(1, &[[more, more], [more, more], [more, more], [more, end], [more, more], [end, more], [more, more]]),
+            unit(20, &[[end, more], [end, end]]),
+            unit(30, &[[end, end]]),
+        ];
+        let far: Vec<u32> = (0..6).map(|i| 50 + 7 * i).collect();
+        let data = write_page(&units.iter().collect::<Vec<_>>(), 3, &far);
+        let mut page = vec![1; PAGE_BYTES];
+        read_page(&data, 5, 8, 0, &mut page).unwrap();
+        for (firsts, pairs) in [(&[0u32, 7, 9][..], &[7usize, 2, 1][..]), (&[7], &[2]), (&[0, 9], &[7, 1]), (&[], &[])] {
+            let mut pieces = vec![1; firsts.len() * PIECE_BYTES];
+            read_pieces(&data, 5, 8, firsts, &mut pieces).unwrap();
+            for ((&first, &pairs), piece) in firsts.iter().zip(pairs).zip(pieces.chunks_exact(PIECE_BYTES)) {
+                for (n, node) in piece.chunks_exact(NODE).enumerate() {
+                    if n >= 2 * pairs {
+                        assert!(node.iter().all(|&b| b == 0));
+                        continue;
+                    }
+                    let same = &page[(2 * first as usize + n) * NODE..][..NODE];
+                    assert_eq!(node[..NODE - 4], same[..NODE - 4]);
+                    let last = |b: &[u8]| u32::from_le_bytes(b[NODE - 4..].try_into().unwrap());
+                    let expected = if last(node) & DIRECT == 0 {
+                        last(node)
+                    } else {
+                        (last(node) & !DIRECT) + (5 << PAIR_BITS) + first
+                    };
+                    assert_eq!(last(same), expected);
+                }
+            }
+        }
+        assert!(read_pieces(&data, 5, 8, &[3], &mut [0; PIECE_BYTES]).is_err(), "nothing begins there");
     }
 }

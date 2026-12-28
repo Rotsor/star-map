@@ -7,7 +7,7 @@
 //!   (`web/worker.js`) that [`loader`] gives work to.
 //! - [`state`] decides what to load for the current view, and [`view`] what to draw of it.
 //! - [`gpu`] has the stars in video memory and draws them with WebGPU. Its shaders do most of the work.
-//! - [`haze`] is a test of the haze of the Milky Way, and [`timers`] measures how long it takes.
+//! - [`haze`] has the haze of the Milky Way, [`pieces`] says which parts of it to keep in video memory, and [`timers`] measures how long it takes.
 //! - [`interface`] draws labels and menus to an image, so that light can spill over them.
 //! - [`keys`] makes hotkeys work in all keyboard layouts.
 //! - [`app`] is the window with its panels. Most of that is shared with the desktop app.
@@ -19,6 +19,9 @@ mod decode;
 pub mod hipparcos;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod keys;
+#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod pieces;
 
 #[cfg(target_arch = "wasm32")]
 mod app;
