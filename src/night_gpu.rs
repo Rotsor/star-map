@@ -47,6 +47,7 @@ pub struct NightImage {
 
 const DOT_VERTEX_SHADER: &str = r#"
 uniform float u_faintest_mag;
+uniform float u_fade_steepness;
 uniform float u_flux_one_mag;
 uniform float u_exposure_ev;
 uniform float u_invisible;
@@ -107,7 +108,7 @@ void main() {
     if (!star_in_front(rel, depth, app_mag) || app_mag >= u_faintest_mag) return;
 
     // exposed_flux()
-    float t = clamp(u_faintest_mag - app_mag, 0.0, 1.0);
+    float t = clamp((u_faintest_mag - app_mag) * u_fade_steepness, 0.0, 1.0);
     float fade = t * t * (3.0 - 2.0 * t);
     float flux = fade * exp2(-0.4 * 3.32192809489 * (app_mag - u_flux_one_mag) + u_exposure_ev);
     // What the glow leaves, per pixel instead of per square point.
@@ -829,6 +830,7 @@ impl NightGpu {
                 gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), value);
             };
             uniform(gl, program, "u_faintest_mag", settings.faintest_night_mag());
+            uniform(gl, program, "u_fade_steepness", settings.night_fade_steepness());
             uniform(gl, program, "u_flux_one_mag", crate::night_sky::FLUX_ONE_MAG);
             uniform(gl, program, "u_exposure_ev", settings.exposure_ev);
             uniform(gl, program, "u_invisible", optics.invisible);

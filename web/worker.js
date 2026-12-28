@@ -14,9 +14,11 @@ const MAX_GAP = { haze: 16000 };
 
 const NEW_FILES = "The server has other star files now. Please reload the page";
 
-// Addresses of star files count from the page, which is one folder up.
-const PAGE = new URL("..", location.href);
+// Parts are kept under the address that they once had, so that they are still found when the files move.
+const KEPT = new URL("../gaia-dr4/", location.href);
 
+// The addresses of the folders with the two sets of files. `web/index.html` knows them.
+let folders;
 let ready;
 let keep;
 // Whether the server still has the star files that the page has the index of, for each `manifest.json`.
@@ -24,7 +26,9 @@ const checked = new Map();
 const running = new Map();
 
 onmessage = ({ data }) => {
-  if (data.module) {
+  if (data.folders) {
+    folders = data.folders;
+  } else if (data.module) {
     ready = init({ module_or_path: data.module });
     keep = openStorage(`gaia-dr4-${data.version}`, data.tidy).catch(() => null);
   } else if (data.cancel !== undefined) {
@@ -98,8 +102,10 @@ function writeKept({ db, inUse }, kind, parts) {
   for (const [key, data] of parts) all.objectStore(kind + inUse[kind]).put(data, key);
 }
 
-// With other files, the parts would be in other places. Asked once, at the same time as the first stars.
+// With other files, the parts would be in other places. Asked once, at the same time as the first stars. Not
+// needed for files in folders that are named after their contents.
 function checkVersion(url, version) {
+  if (/\/(haze|stars)-[0-9a-f]+\//.test(url)) return Promise.resolve();
   const manifest = new URL("manifest.json", url).href;
   if (!checked.has(manifest)) {
     checked.set(manifest, isStillThere(manifest, version).catch(e => {
@@ -151,8 +157,8 @@ const total = files => files.flat().reduce((sum, part) => sum + (part ? part.byt
 // The bytes of neighboring parts of a file, one after the other.
 async function read(parts, version, signal, offline, again, report, kind) {
   const maxGap = MAX_GAP[kind] ?? 0;
-  const full = address => new URL(address, PAGE).href;
-  parts = parts.map(part => ({ ...part, url: full(part.url), key: full(part.key) }));
+  const address = url => url.replace(/^\w+\//, set => folders[set.slice(0, -1)]);
+  parts = parts.map(part => ({ ...part, url: address(part.url), key: new URL(part.key, KEPT).href }));
   const store = kind === "haze" ? "haze" : "stars";
   const storage = await keep;
   let kept = [];
@@ -181,8 +187,7 @@ async function read(parts, version, signal, offline, again, report, kind) {
       runs.push({ url: part.url, start: part.offset, end: part.offset + part.bytes, parts: [part] });
     }
   }
-  // The folder of haze files is named after their contents.
-  const isRightVersion = kind === "haze" ? Promise.resolve() : checkVersion(runs[0].url, version);
+  const isRightVersion = checkVersion(runs[0].url, version);
   // Reported below.
   isRightVersion.catch(() => {});
   const arrived = [];

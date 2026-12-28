@@ -1,9 +1,7 @@
-// The light of loaded stars that is not in their dots, for the haze. `stars.wgsl` comes before this, and
-// `rest` in `haze.wgsl` draws the list.
+// The light of the stars of Hipparcos that is not in their dots, for the haze, because no blob has these stars.
+// `stars.wgsl` comes before this, and `rest` in `haze.wgsl` draws the list.
 //
-// This takes longer than drawing the same stars as dots, so it is only for few of them: chunks close to the
-// camera whose finest blobs would be too blurry, chunks whose stars differ a lot in brightness, and the stars
-// of Hipparcos, which no blob has.
+// This takes longer than drawing the same stars as dots, so it is not for the stars of chunks.
 
 struct List {
     // Arguments for drawing: vertices, instances, first vertex, first instance.
@@ -37,7 +35,7 @@ fn list_rest(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) 
     let s = read_star(star, brick);
     if (!s.shown || s.depth <= 0.05) { return; }
     // The opposite of the fade in `exposed_flux`.
-    let t = clamp(frame.faintest_mag - s.app_mag, 0.0, 1.0);
+    let t = clamp((frame.faintest_mag - s.app_mag) * frame.fade_steepness, 0.0, 1.0);
     let rest = 1.0 - t * t * (3.0 - 2.0 * t);
     let px = on_screen(s.rel);
     let margin = 16.0 * frame.px_per_point;

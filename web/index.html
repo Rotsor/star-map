@@ -55,30 +55,61 @@
   }
   // The first files are needed in any case, so start with them while the program is still loading. Those about
   // Gaia can be replaced on the server, so ask each time whether they are still the same.
-  const starFiles = {
-    "manifest.json": "gaia-dr4/manifest.json",
-    "root.bin": "gaia-dr4/root.bin",
-    "hipparcos.json": "PROGRAM/hipparcos.json",
-    // The same stars in an order that suits views without dust. The server may lack these.
-    "without-dust/manifest.json": "gaia-dr4/without-dust/manifest.json",
-    "without-dust/root.bin": "gaia-dr4/without-dust/root.bin",
-    // The light of all faint stars. The server may lack it, too.
-    "haze.json": "gaia-dr4/haze.json",
-    "without-dust/haze.json": "gaia-dr4/without-dust/haze.json",
-  };
-  async function getStarFile(name) {
-    const response = await fetch(starFiles[name], { cache: name === "hipparcos.json" ? "default" : "no-cache" });
+  //
+  // Where they are. This can be the address of another server, if it allows this page to read parts of files.
+  const STARS = new URL("gaia-dr4/", location.href).href;
+  // Those for views with dust, and the same stars in an order that suits views without it.
+  const folders = { dust: `${STARS}dust/`, nodust: `${STARS}nodust/` };
+  const oldFolders = { dust: STARS, nodust: `${STARS}without-dust/` };
+  // The server may lack the light of all faint stars (haze), and all that is without dust.
+  const starFiles = [
+    "dust/manifest.json", "dust/root.bin", "hipparcos.json", "dust/haze.json",
+    "nodust/manifest.json", "nodust/root.bin", "nodust/haze.json",
+  ];
+  async function fetchFile(url, cache) {
+    const response = await fetch(url, { cache });
     if (!response.ok) {
       const error = new Error(`The server answered ${response.status}`);
       throw Object.assign(error, { isMissing: response.status === 404 });
     }
     return response.arrayBuffer();
   }
+  async function fetchManifest(set) {
+    const folder = folders[set];
+    try {
+      return await fetchFile(`${folder}manifest.json`, "no-cache");
+    } catch (e) {
+      if (!e.isMissing) throw e;
+      if (set === "dust") {
+        Object.assign(folders, oldFolders);
+      } else {
+        await manifests.get("dust")?.catch(() => {});
+      }
+      if (folders[set] === folder) throw e;
+      return fetchFile(`${folders[set]}manifest.json`, "no-cache");
+    }
+  }
+  // The last ones that were asked for. They say where the other files are.
+  const manifests = new Map();
+  function getManifest(set) {
+    const file = fetchManifest(set);
+    manifests.set(set, file);
+    return file;
+  }
+  async function getStarFile(name) {
+    if (name === "hipparcos.json") return fetchFile("PROGRAM/hipparcos.json", "default");
+    const [set, file] = name.split("/");
+    if (file === "manifest.json") return getManifest(set);
+    const manifest = JSON.parse(new TextDecoder().decode(await (manifests.get(set) ?? getManifest(set))));
+    // The names of older files do not say which version they are.
+    if (file === "haze.json" || manifest.format === "dr4-chunks-2") return fetchFile(folders[set] + file, "no-cache");
+    return fetchFile(`${folders[set]}stars-${manifest.checksum}/${file}`, "force-cache");
+  }
   const early = new Map();
   if (navigator.gpu) {
-    for (const name in starFiles) {
+    for (const name of starFiles) {
       // Views without dust say so in the address.
-      if (name.startsWith("without-dust/") && !location.hash.includes("nodust=1")) continue;
+      if (name.startsWith("nodust/") && !location.hash.includes("nodust=1")) continue;
       const file = getStarFile(name);
       // `loadStarFile` reports errors.
       file.catch(() => {});
@@ -91,7 +122,9 @@
     return file;
   }
   function makeStarWorker() {
-    return new Worker("PROGRAM/worker.js", { type: "module" });
+    const worker = new Worker("PROGRAM/worker.js", { type: "module" });
+    worker.postMessage({ folders });
+    return worker;
   }
 </script>
 <script type="module">

@@ -1,0 +1,58 @@
+[
+  {
+    "name": "earth",
+    "view": "tx=0&ty=0&tz=0&dist=0.02&yaw=-0.07&pitch=0.08&fov=50&ev=3&nodust=0"
+  },
+  {
+    "name": "earth-nodust",
+    "view": "tx=0&ty=0&tz=0&dist=0.02&yaw=-0.07&pitch=0.08&fov=50&ev=3&nodust=1"
+  },
+  {
+    "name": "towards-center",
+    "view": "tx=1000&ty=300&tz=20&dist=0.02&yaw=0.1&pitch=0.05&fov=50&ev=2&nodust=0"
+  },
+  {
+    "name": "above-disk",
+    "view": "tx=-3000&ty=0&tz=3000&dist=0.02&yaw=0&pitch=0.6&fov=50&ev=2&nodust=0"
+  },
+  {
+    "name": "in-disk",
+    "view": "tx=1500&ty=-1500&tz=-100&dist=0.02&yaw=2.5&pitch=-0.1&fov=50&ev=2&nodust=0"
+  },
+  {
+    "name": "pleiades",
+    "view": "tx=-167.930&ty=28.444&tz=-43.379&dist=40.092&yaw=0.2355&pitch=0.2555&fov=50.00&ev=6.50&nodust=0"
+  },
+  {
+    "name": "among-stars-nodust",
+    "view": "tx=1489.312&ty=413.109&tz=36.583&dist=33.250&yaw=2.4903&pitch=0.0680&fov=50.00&ev=8.00&nodust=1"
+  },
+  {
+    "name": "flicker-nodust",
+    "view": "tx=-69.793&ty=-377.683&tz=30.727&dist=0.020&yaw=12.5985&pitch=0.1905&fov=50.00&ev=5.80&nodust=1"
+  },
+  {
+    "name": "blue-stars-nodust",
+    "view": "tx=165.912&ty=-341.599&tz=87.838&dist=0.020&yaw=12.3580&pitch=-0.3425&fov=50.00&ev=5.80&nodust=1"
+  },
+  {
+    "name": "random-1",
+    "view": "tx=6&ty=70&tz=-12&dist=0.02&yaw=-2.688&pitch=-0.118&fov=50&ev=5&nodust=0"
+  },
+  {
+    "name": "random-2-nodust",
+    "view": "tx=53&ty=33&tz=31&dist=0.02&yaw=-1.385&pitch=-0.393&fov=50&ev=3&nodust=1"
+  },
+  {
+    "name": "random-3",
+    "view": "tx=305&ty=1340&tz=86&dist=0.02&yaw=1.863&pitch=-0.368&fov=50&ev=5&nodust=0"
+  },
+  {
+    "name": "star-in-haze-nodust",
+    "view": "tx=56.999&ty=543.812&tz=16.569&dist=0.02&yaw=-10.418&pitch=-0.31&fov=50&ev=8&nodust=1"
+  },
+  {
+    "name": "star-as-dot-nodust",
+    "view": "tx=56.272&ty=544.927&tz=16.995&dist=0.02&yaw=-10.418&pitch=-0.31&fov=50&ev=8&nodust=1"
+  }
+]

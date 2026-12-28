@@ -4,7 +4,7 @@
 
 [Does it work everywhere?](#does-it-work-everywhere) and [Does it stay calm while flying?](#does-it-stay-calm-while-flying) are about an earlier simulation, which had smaller trees.
 
-It builds on the [chunk files](chunks.md) (`dr4-chunks-2`).
+It builds on the [chunk files](chunks.md).
 
 ## The problem
 
@@ -52,7 +52,7 @@ No single size of blob works. Large ones are blurry up close, and small ones are
 
 Otherwise its two halves are looked at. So detail goes where there is much light in a large blob, wherever the camera is. The tolerance is the one setting for speed against sharpness: the `Haze Quality` slider.
 
-**The finest level is the stars themselves.** Down to single stars, the file would need 2 billion nodes. It stops at about 4 stars, with 500 million nodes, and the chunk files already have the rest. Where even the smallest blobs are too blurry for the tolerance, the chunk is loaded, and each of its stars is added to the haze at its own place. The simulation below stopped at 5 million nodes and had no such stars.
+**The finest blobs have about 4 stars.** Down to single stars, the file would need 2 billion nodes instead of 500 million. Close to the camera, even the smallest blobs can be blurry. They stay that way: stars that should be sharp are dots, and `Faintest Star` says which ones are ([why](#no-single-stars)).
 
 ## Does it work everywhere?
 
@@ -131,39 +131,55 @@ This was measured with still pictures. Only the app can show how it feels.
 | 4,200 pc away, above the disk | 2.0% | 0.6% | 1.8% |
 | 2,100 pc away in the disk | 1.8% | 0.6% | 1.9% |
 
-**Blobs lose the light that is in dots.** All stars of a chunk have about the same absolute magnitude. So the distance of a blob says how bright its stars appear, and from that how much of their light is in dots. The blob keeps the rest. No star has to be looked at for this. There were three versions:
+### How stars and blobs share the light
+
+**The light of a dot must not be in a blob too.** There were four versions:
 
 1. All blobs of a chunk were dimmed alike, by the share of its light that was in dots. The sum was right, but some of it was in the wrong place, next to bright stars.
 2. The rest of each star was drawn by itself, as a soft spot. That is exact, but with many dots it took longer than drawing the same stars as dots would.
-3. **Now each blob has its own share, by its distance.** Only few chunks are still drawn star by star: those whose stars differ by more than 4 magnitudes, which are the brightest and the faintest ones, unless they have hardly any light for their size on screen, and those that are [too blurry](#blurry-chunks).
+3. **Then each blob had its own share, by its distance**, and in chunks with stars of very different brightness, small blobs showed where the dots were. That was still an estimate. A star could become a dot while its light stayed in the haze.
+4. **Now chunks with dots get blobs of their own**, made of exactly the stars that are not dots ([chunk_haze.wgsl](../../src/web/chunk_haze.wgsl)). All stars of such a chunk are in video memory anyway. A web worker puts them in an order in which each half, quarter and so on of them is compact. For every frame, the graphics card adds up the light, center, size and color of 256 small groups of up to 8 stars, and joins them to a tree like the one in the files. So nothing is subtracted, and nothing is estimated.
 
-Without the exception for chunks with very different stars, the error 2,100 pc away in the disk was 4.3% instead of 2.0%.
+The last step needs no new files, and no haze pages below chunks with dots. Measured at 1440 × 900 without dust at quality 4, on the graphics card of the developer:
 
-| | Star by star | Now |
+| | Estimate | Exact |
 |---|---:|---:|
-| Error in 32-point cells at +2 EV, quality 2: Earth | 7.0% | 7.0% |
+| Light of the haze in 14 views, `Faintest Star` at 8 | 98.7 to 100.2% | 99.7 to 100.1% |
+| Worst [score](perfect-frames.md#how-it-compares) of these views | 6.9 | 2.9 |
+| Time for a frame, 2.3 million stars loaded | 4.7 ms | 4.7 ms |
+| Time for a frame, 12.4 million stars loaded | 6.0 ms | 6.0 ms |
+| Download for these two | 150 and 135 MB | 144 and 118 MB |
+
+It costs 16 KB of video memory for each chunk with dots, and 4 bytes for each star.
+
+**A star is either a dot or haze.** With `Fade at limit`, stars within half a magnitude of the limit are partly both, so that they appear slowly while flying. Both parts together are the light of one star.
+
+### No single stars
+
+The haze used to load the stars of chunks close to the camera whose smallest blobs would be blurry, and to add them one by one. So there were blurry spots of single stars, even with `Faintest Star` at `None`. For the graphics card, such a star takes longer than a dot, and it looks worse.
+
+Now it does not load any stars. Chunks without dots are blobs from the files, and chunks with dots are blobs of up to 8 stars, which are smooth too. Only the stars of Hipparcos that Gaia does not have are still added one by one, because no blob has them.
+
+At +2 EV, quality 2 and dots to magnitude 11, compared with the old haze at quality 5:
+
+| Error in 32-point cells | Before | Now |
+|---|---:|---:|
+| Earth | 3.3% | 3.3% |
 | 1,000 pc towards the center | 3.3% | 3.4% |
-| 4,200 pc away, above the disk | 2.0% | 2.0% |
-| 2,100 pc away in the disk | 1.8% | 2.0% |
-| Earth, quality 5 | 1.6% | 1.6% |
-| Haze per frame from Earth, 1.9 million dots to magnitude 13 | 3.1 ms | 0.6 ms |
-| The same without dust, 12.5 million dots | 13 ms | 2.7 ms |
+| 4,200 pc away, above the disk | 1.7% | 2.5% |
+| 2,100 pc away in the disk | 1.8% | 2.2% |
 
-Other ways to deal with these chunks, at magnitude 13 in the four views: without their blobs, 15 to 29% of the light of the haze is missing. With all of their light, there is 11 to 74% too much. Drawing all of their stars as dots takes about 1.8 ms and makes the picture grainy.
-
-A star within one magnitude of the limit is still partly a dot and partly haze, on purpose, so that it does not pop up while flying. Both parts together are the light of one star.
-
-### Blurry chunks
-
-This was found when all chunks with a possible dot were drawn star by star, and only those. In a view of the Pleiades with `Faintest Star` at 4, most of the cluster was in one chunk without any dot. Its smallest blobs are far too blurry for such bright stars, so the cluster was a smear. A small step forward made one star of the chunk a dot, and suddenly all of them were separate spots.
-
-Now a chunk is split if its light times the square of its size on screen is more than 32,768 times the tolerance, whether or not it has dots. That is where a blob with a 512th of its light and an eighth of its size would just be sharp enough. Because stars are not spread evenly, about 0.5% of the light in view stays in blobs that are too blurry. With half that limit it would be almost none, but twice as many chunks would have to be split.
-
-- **It costs downloads, not time:** 5 MB more for the opening view at quality 2, 27 MB at quality 4 and 36 MB at quality 5.
-- **They come last**, after the stars for dots. Until then, their blobs are drawn.
-- **Loading them does not depend on where the user has been:** the graphics card lists the ones that it misses, and the app applies the same rule to those that are there.
+The sum of the light stays within 1.1% in all of them. The view of the Pleiades with `Faintest Star` at 4 loads 0.13 million stars instead of 2 million, and 78 MB instead of 97 MB. Its haze has 0.4% more light than with single stars.
 
 **`Faintest Star` goes down to 2, and to `None` below that.** Then no star is a dot, and all light is in the haze. In the desktop app, which has no haze, it ends at 2.
+
+[Perfect frames](perfect-frames.md) test all of this against every single star.
+
+### When a view needs more than fits
+
+At most 1 GB of blobs is in video memory. At quality 5 without dust and in a large window, some views need a third more than that, and more nodes than a frame can look at. Which ones were left out changed from frame to frame, so blobs flickered, and pages were loaded and replaced without an end.
+
+Now the tolerance is raised until everything needs less than 97% of the room: pages, nodes to look at, and blobs to draw. It only goes down again when all is loaded and less than 75% are needed, in steps that add less than what is left, so it does not go back and forth (`next_coarser` in [decode.rs](../../src/web/decode.rs)). The panel shows the video memory in use, and which quality fits if it is less than the chosen one. In the view where this was found, 2,560 pixels wide, that is 4.0 instead of 5. It is complete after 8 seconds, instead of never.
 
 ### Stripes
 
@@ -189,7 +205,7 @@ A flight of ten seconds from that place at quality 5 loads 200 MB and used to ha
 
 ### Without dust
 
-`Remove dust` shows other chunk files, those in `without-dust`, and they have their own haze. It has the light and color that each star would have without dust. The haze changes at the same moment as the stars. Up to quality 3.5, both stay in video memory, so changing back takes no time.
+`Remove dust` shows other chunk files, those in `nodust`, and they have their own haze. It has the light and color that each star would have without dust. The haze changes at the same moment as the stars. Up to quality 3.5, both stay in video memory, so changing back takes no time.
 
 More light gets to the camera without dust, so more places need small blobs, and this haze gets half as much video memory again. Compared with the true sum of all stars without dust, at +2 EV:
 
@@ -201,7 +217,7 @@ More light gets to the camera without dust, so more places need small blobs, and
 | 4,200 pc away, above the disk, quality 2 | 99.9% | 1.2% | 5% |
 | 2,100 pc away in the disk, quality 2 | 99.9% | 1.4% | 6% |
 
-If the server lacks the files in `without-dust`, there is no haze without dust.
+If the server lacks the files in `nodust`, there is no haze without dust.
 
 **Dots and haze still add up** with the tone mapping that dots go through. The same view with no dots, 8,757 dots and 246,896 dots has the same light to within 0.5%.
 
@@ -213,7 +229,7 @@ Guesses. With settings that hide stars, there is no haze. The slider is then dis
 
 ## The files
 
-`haze.json` and the folder `haze-<id>` lie next to the other files and belong to one set of them, by checksum. The 33 GB sets do not have to be built or uploaded again. There is a haze for the usual files, and one in `without-dust`. **`dr4-store chunks` makes both** right after the stars, so that they are uploaded together, and `verify-chunks` checks them too. For chunk files that are already there, `dr4-store haze --chunks <folder>` makes only the haze, from `render.bin`, in one to two minutes. It checks that no light is lost and that every part can be reached.
+`haze.json` and the folder `haze-<id>` lie next to the other files and belong to one set of them, by checksum. The 33 GB sets do not have to be built or uploaded again. There is a haze for the usual files, and one in `nodust`. **`dr4-store chunks` makes both** right after the stars, so that they are uploaded together, and `verify-chunks` checks them too. For chunk files that are already there, `dr4-store haze --chunks <folder>` makes only the haze, from the render files, in one to two minutes. It checks that no light is lost and that every part can be reached.
 
 It has **2.5 GB** in 594 files, for 500 million nodes, 5 bytes each:
 
@@ -239,7 +255,7 @@ The plan is Cloudflare with its storage R2. It [does not keep files](https://dev
 - **`haze-<id>/index.bin`** (0.5 MB) has the sizes of all pages.
 - **`haze.json`** says in which file each page is. It is the only file that is replaced, so caches have to ask for it each time. Cloudflare does not keep JSON files by default.
 
-This was not tested with Cloudflare yet. If the files get a domain of their own, the bucket needs a CORS rule that allows the header `Range`.
+[web.md](../web.md#cloudflare-r2) has the settings. This was not tested with Cloudflare yet.
 
 **Smaller pages would not help much.** A view looks at about 12% of the pairs in the pages it loads. With half as many pairs per page, the opening view needs 33 instead of 39 MB for the haze, but 46% more requests, and takes as long. Smaller gaps between pages in a request save 5 MB for 45% more requests.
 
@@ -247,9 +263,9 @@ This was not tested with Cloudflare yet. If the files get a domain of their own,
 
 Only in the realistic night sky. Data Viz stays as it is.
 
-1. **Choose.** A compute shader goes down all trees at the same time, level by level. The desktop app has no compute shaders and would have to go down the trees on the CPU, for 750,000 nodes at quality 2. A chunk that is in memory but neither needed for dots nor too blurry counts as haze. Otherwise the picture would depend on where the user has been before.
+1. **Choose.** A compute shader goes down all trees at the same time, level by level. The desktop app has no compute shaders and would have to go down the trees on the CPU, for 750,000 nodes at quality 2. Whether the stars of a chunk are in memory makes no difference for the haze, so the picture does not depend on where the user has been before.
 2. **Add up blobs** in light images with 1/8 of the resolution (1/4 from quality 2, 1/2 from quality 4), and then half as much each time. Each blob goes into the one where it is 1 to 2 pixels wide (standard deviation), so large blobs cost no more than small ones. The images are then enlarged smoothly and added up. Each blob is a soft ellipse with the light `L / (d² + size²)`, so flying through one does not flash. Half floats have few digits, so eight copies of the images share the blobs and are added up at the end.
-3. **Add the light of few chunks star by star** to the finest of these images: `(1 - fade) * flux` of each star, spread over the four pixels around it. The descent skips these chunks. In all others with dots, it takes the light of the dots away from the blobs.
+3. **Take the light of dots away** from the blobs of their chunks. The stars of Hipparcos have no blobs, so their light is added to the finest of these images one by one: `(1 - fade) * flux` of each star, spread over the four pixels around it.
 4. **Combine.** The last shader adds the smoothly enlarged haze to the light of the dots, before it compresses the sum to screen colors.
 
 The three renderers have to agree, as today: `src/web/*.wgsl`, `src/night_gpu.rs`, and `src/night_sky.rs` on the CPU as the reference.
@@ -313,7 +329,7 @@ Voxels would be the better choice if the map ever gets **dust that dims what is 
 4. **Desktop app:** OpenGL and CPU, compared by `--verify-gpu-stars`.
 5. **Without dust:** a second set of haze files, and the app changes between the two. **Done.**
 
-**Later:** cut `render.bin`, `detail.bin` and `index.bin` for a CDN, like [the haze](#for-a-cdn). The desktop app reads them too.
+**Since then**, the [star files](chunks.md#the-files) are cut, too.
 
 It is done when:
 

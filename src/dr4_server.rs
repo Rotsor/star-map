@@ -6,7 +6,7 @@
 //! there, with or without a network. Files of different versions are kept apart by the checksum in their
 //! manifest, and nothing is kept that does not match `index.bin`.
 
-use crate::dr4_chunks::{ROOT_FILE, WITHOUT_DUST};
+use crate::dr4_chunks::{OLD_SETS, ROOT_FILE, SETS};
 use crate::dr4_packed::{
     own_index_path, read_chunk_index, Contents, Manifest, Packed, Part, ReadBlocks, OCTREE_FILE,
 };
@@ -448,8 +448,10 @@ impl Shared {
             let blocks = first..missing.last().unwrap_or(first) + 1;
             let range = self.contents.range(part, blocks.clone());
             let start = range.start;
-            let size = self.contents.file_size(part);
-            let data = self.server.get_range(part.file_name(), range, size)?;
+            let mut data = Vec::new();
+            for piece in self.contents.files[part as usize].pieces(range) {
+                data.extend(self.server.get_range(piece.path, piece.range, piece.size)?);
+            }
             let mut result = Ok(());
             for i in blocks {
                 let block = &self.contents.blocks[i];
@@ -457,7 +459,7 @@ impl Shared {
                 let data = &data[(range.start - start) as usize..(range.end - start) as usize];
                 let checked = self.contents.check_block(i, part, data);
                 let saved = checked.and_then(|()| self.cache.save(part, i, data));
-                result = result.and(saved.with_context(|| part.file_name()));
+                result = result.and(saved.with_context(|| part.name()));
             }
             result?;
         }
@@ -553,7 +555,7 @@ const MAX_ROOT_BYTES: u64 = 20_000_000;
 /// The list of blocks, and the index that `--index-dr4` made.
 fn open_octree(
     server: &Server,
-    manifest: Manifest,
+    manifest: &Manifest,
     dir: &Path,
     cache_dir: &Path,
 ) -> Result<(Contents, Dr4Map)> {
@@ -587,15 +589,15 @@ fn open_octree(
 }
 
 /// The index of chunk files. All of it, so that places seen before can be shown without a network.
-fn open_chunk_index(server: &Server, manifest: Manifest, dir: &Path) -> Result<(Contents, Dr4Map)> {
+fn open_chunk_index(server: &Server, manifest: &Manifest, dir: &Path) -> Result<(Contents, Dr4Map)> {
     let files = [dir.join(ROOT_FILE), dir.join("index.bin")];
-    let known = || read_chunk_index(&manifest, &std::fs::read(&files[0])?, &std::fs::read(&files[1])?);
+    let known = || read_chunk_index(manifest, &std::fs::read(&files[0])?, &std::fs::read(&files[1])?);
     let index = match known() {
         Ok(index) => index,
         Err(_) => {
-            let root = server.get(ROOT_FILE, MAX_ROOT_BYTES)?;
-            let pages = server.get("index.bin", manifest.index_bytes())?;
-            let index = read_chunk_index(&manifest, &root, &pages)?;
+            let root = server.get(&manifest.path(ROOT_FILE), MAX_ROOT_BYTES)?;
+            let pages = server.get(&manifest.path("index.bin"), manifest.index_bytes())?;
+            let index = read_chunk_index(manifest, &root, &pages)?;
             save(&files[0], &root)?;
             save(&files[1], &pages)?;
             index
@@ -637,8 +639,10 @@ fn open_with_limit(
             save(&known_manifest, &manifest)?;
             manifest
         }
-        // The app can do without these files.
-        Err(e) if e.is::<NotThere>() && server.url.ends_with(WITHOUT_DUST) => return Err(e),
+        // The files can be in another folder, or the app can do without them.
+        Err(e) if e.is::<NotThere>() && [SETS[0], SETS[1], OLD_SETS[1]].iter().any(|s| server.url.ends_with(&format!("/{s}"))) => {
+            return Err(e)
+        }
         // Fine for now: this is looked at again before the first block is downloaded.
         Err(e) => std::fs::read(&known_manifest).map_err(|_| e)?,
     };
@@ -647,9 +651,9 @@ fn open_with_limit(
     std::fs::create_dir_all(&dir)?;
 
     let (contents, index) = if manifest.has_chunks() {
-        open_chunk_index(&server, manifest, &dir)?
+        open_chunk_index(&server, &manifest, &dir)?
     } else {
-        open_octree(&server, manifest, &dir, cache_dir)?
+        open_octree(&server, &manifest, &dir, cache_dir)?
     };
     let contents = Arc::new(contents);
     let cache = Arc::new(Cache::open(&root, &contents, limit)?);
@@ -925,7 +929,8 @@ mod tests {
         // Files that are not what they should be are noticed when they are opened. Single wrong numbers in the
         // index are not always.
         for (file, at) in [("root.bin", 40), ("index.bin", 2), ("manifest.json", 60)] {
-            let path = s.files().join(file);
+            let folder = if file == "manifest.json" { String::new() } else { crate::star_files::folder(0xcd) };
+            let path = s.files().join(folder + file);
             let good = std::fs::read(&path).unwrap();
             let mut bad = good.clone();
             bad[at] ^= 0x55;
@@ -1094,7 +1099,7 @@ mod tests {
         let s = set_up("limit");
         let server = TestServer::start(&s.files(), Behavior::default());
         let blocks = s.folder.contents.blocks.len();
-        let all = s.folder.contents.file_size(Part::Render) + s.folder.contents.file_size(Part::Detail);
+        let all = s.folder.contents.files.iter().map(|f| f.bytes()).sum::<u64>();
         let open = |limit| {
             open_with_limit(&server.url, &s.dir.join("cache"), s.online.clone(), None, limit).unwrap().2
         };

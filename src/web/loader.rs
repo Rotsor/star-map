@@ -26,6 +26,7 @@ extern "C" {
 /// A part of a file on the server.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Part {
+    /// Path that begins with one of [`crate::dr4_chunks::SETS`].
     pub url: String,
     /// Under which name the browser keeps it.
     pub key: String,

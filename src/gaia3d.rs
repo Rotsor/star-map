@@ -2092,6 +2092,8 @@ pub struct Gaia3DSettings {
     pub night_lights_menus: bool,
     /// Night-Sky image pixels per screen pixel in each direction. Below 1 is faster but blurred.
     pub night_resolution: f32,
+    /// Let stars fade out within half a magnitude of the limit on both sides, instead of ending there.
+    pub night_fade: bool,
     /// How finely the light of all stars that are too faint for a dot is drawn, from 0 (not at all) to
     /// [`MAX_HAZE_QUALITY`]. Each step allows blobs of half the size. Only the web version has it so far.
     pub night_haze_quality: f32,
@@ -2146,6 +2148,7 @@ impl Default for Gaia3DSettings {
             night_tone: crate::night_sky::Tone::USUAL,
             night_lights_menus: true,
             night_resolution: 1.0,
+            night_fade: false,
             night_haze_quality: 2.0,
             brightness: 1.05,
             star_size: 1.0,
@@ -2206,10 +2209,21 @@ impl Gaia3DSettings {
         self.night_mag_limit.unwrap_or(6.5 + self.exposure_ev * 0.752575)
     }
 
-    /// Where stars have faded out completely in Realistic Night-Sky mode.
+    /// Where no star is visible any more in Realistic Night-Sky mode.
     #[inline]
     pub fn faintest_night_mag(&self) -> f32 {
-        if self.has_no_dots() { -100.0 } else { self.limiting_mag() + 0.5 }
+        if self.has_no_dots() {
+            -100.0
+        } else {
+            self.limiting_mag() + if self.night_fade { 0.5 } else { 0.0 }
+        }
+    }
+
+    /// From [`Self::faintest_night_mag`] to stars this share of a magnitude brighter, they fade in. See
+    /// `night_sky::exposed_flux`. Without the fade, it is far less than the steps of magnitudes.
+    #[inline]
+    pub fn night_fade_steepness(&self) -> f32 {
+        if self.night_fade { 1.0 } else { 1e6 }
     }
 
     pub fn has_no_dots(&self) -> bool {
@@ -2486,6 +2500,9 @@ pub struct Gaia3DState {
     pub star_vram: Option<StarVram>,
     pub star_counter: StarCounter,
     pub(crate) night_texture: Option<egui::TextureHandle>,
+    /// The perfect view that is being made.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub perfect_view: Option<crate::perfect_view::Job>,
     tx: Sender<FetchResult>,
     rx: Receiver<FetchResult>,
     hpx_tx: Sender<(BoxJob, BoxResult)>,
@@ -2548,6 +2565,8 @@ impl Gaia3DState {
             star_vram: None,
             star_counter: StarCounter::default(),
             night_texture: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            perfect_view: None,
             tx,
             rx,
             hpx_tx,
@@ -5978,8 +5997,7 @@ mod tests {
     fn check_two_orders(name: &str, fail_every: Option<usize>) {
         check_dr4_views(name, |dir| {
             let files = dir.join("chunks");
-            let all = crate::dr4_packed::write_test_chunks(&files);
-            crate::dr4_packed::write_dust_free_test_chunks(&files);
+            let all = crate::dr4_packed::write_both_test_chunks(&files, crate::dr4_chunks::SETS);
             let source = match fail_every {
                 None => Dr4Source::Folder(files),
                 Some(fail_every) => {
@@ -5995,8 +6013,7 @@ mod tests {
     fn test_dr4_keeps_its_stars_while_other_files_are_opened() {
         let mut st = empty_state("dr4 switches", CacheBackend3D::Dr3);
         let files = st.cache_dir.join("chunks");
-        crate::dr4_packed::write_test_chunks(&files);
-        crate::dr4_packed::write_dust_free_test_chunks(&files);
+        crate::dr4_packed::write_both_test_chunks(&files, crate::dr4_chunks::SETS);
         let server = TestServer::start(&files, Behavior::default());
         let rect = test_viewport();
         st.dr4.source = Dr4Source::Server(server.url.clone());
@@ -6082,7 +6099,7 @@ mod tests {
         st.set_offline_mode(false);
         st.set_without_dust(false);
         st.wait_for_dr4();
-        fs::remove_dir_all(files.join(crate::dr4_chunks::WITHOUT_DUST)).unwrap();
+        fs::remove_dir_all(files.join(crate::dr4_chunks::SETS[1])).unwrap();
         st.set_without_dust(true);
         st.wait_for_dr4();
         assert!(st.dr4.is_without_dust() && !is_dust_free(&st));
@@ -6229,7 +6246,8 @@ mod tests {
         st.set_offline_mode(false);
         st.update_visible_cell_streaming(rect, 1.0);
         st.wait_for_dr4();
-        assert_eq!((st.dr4.problem(), server.requests()), (None, 3));
+        // The lists, after a look for the newer folders.
+        assert_eq!((st.dr4.problem(), server.requests()), (None, 4));
         st.set_offline_mode(true);
         for _ in 0..5 {
             st.poll_background(1.0);
@@ -6238,7 +6256,7 @@ mod tests {
         }
         let missing = st.active_unloaded_count();
         assert!(missing > 10 && st.active_streaming_unloaded_count() == 0);
-        assert_eq!((server.requests(), st.active_queue_len(), st.disk_loads_pending), (3, 0, 0));
+        assert_eq!((server.requests(), st.active_queue_len(), st.disk_loads_pending), (4, 0, 0));
         let view = st.camera.build_view(rect);
         let boxes = collect_unloaded_boxes(&st, view.eye);
         assert_eq!(boxes.len(), missing, "every missing cube is marked");
@@ -6250,10 +6268,10 @@ mod tests {
         st.settings.stream_visible_cells = false;
         st.update_visible_cell_streaming(rect, 1.0);
         std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(server.requests(), 3);
+        assert_eq!(server.requests(), 4);
         st.settings.stream_visible_cells = true;
         load_everything_on_disk(&mut st, rect);
-        assert!(server.requests() > 3 && st.active_unloaded_count() == 0);
+        assert!(server.requests() > 4 && st.active_unloaded_count() == 0);
         assert!(st.loaded_stars().count() > 1_000);
         let _ = fs::remove_dir_all(&st.cache_dir);
     }
@@ -6304,7 +6322,7 @@ mod tests {
         let ctx = egui::Context::default();
         for realistic in [false, true] {
             st.settings.realistic_photometry = realistic;
-            st.settings.exposure_ev = 3.0;
+            st.settings.exposure_ev = 4.0;
             for &jitter_scale in jitter_scales {
                 st.settings.transverse_jitter_experiment = jitter_scale > 0.0;
                 st.settings.transverse_jitter_scale = jitter_scale;

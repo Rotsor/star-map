@@ -3,6 +3,7 @@
 
 mod build;
 mod chunks;
+mod frames;
 mod haze;
 #[allow(dead_code)]
 #[path = "../../../src/haze_tree.rs"]
@@ -15,6 +16,9 @@ mod simulate;
 mod sky;
 mod source_cdn;
 mod source_tap;
+#[allow(dead_code)]
+#[path = "../../../src/star_files.rs"]
+mod star_files;
 mod store;
 
 use anyhow::{anyhow, Context, Result};
@@ -34,11 +38,14 @@ dr4-store build   --cache DIR --out DIR (--all yes | --region R | --sky L,B) [--
                                                                make packed files straight from the cache
 dr4-store chunks  --cache DIR --out DIR (--all yes | --region R | --sky L,B) [--jobs 12] [--bands both|seen|free|middle]
                                                                make everything that the app reads, straight from the
-                                                               cache: chunk files and their haze, and in the folder
-                                                               `without-dust` both for views without dust. With other
-                                                               bands than `both`, only one set
+                                                               cache: chunk files and their haze, for views with dust
+                                                               in the folder `dust`, and for others in `nodust`. With
+                                                               other bands than `both`, only one set, without a folder
 dr4-store haze    --chunks DIR [--out DIR] [--stars 4]          only the haze for chunk files that are there: the light
                                                                of all stars as trees of blobs, down to this many stars
+dr4-store perfect-frames --chunks DIR --views FILE --hipparcos FILE --out DIR [--jobs 8]
+                                                               add up every star in some views, to compare the web
+                                                               version with, see docs/dr4/perfect-frames.md
 dr4-store verify-chunks --out DIR [--against DIR]               read both sets and their haze back, compare with packed
                                                                files
 dr4-store layout-sample --packed DIR --out F                    take 1 star in 16 from packed files ...
@@ -121,7 +128,7 @@ fn main() -> Result<()> {
             let (out, jobs) = (Path::new(a.need("out")?), a.num("jobs", 12)?);
             let sets = match a.get("bands").unwrap_or("both") {
                 "both" => {
-                    vec![(chunks::Bands::Seen, out.to_path_buf()), (chunks::Bands::Free, out.join(chunks::WITHOUT_DUST))]
+                    chunks::SETS.map(|(bands, folder)| (bands, out.join(folder))).to_vec()
                 }
                 bands => vec![(chunks::Bands::parse(bands)?, out.to_path_buf())],
             };
@@ -139,11 +146,21 @@ fn main() -> Result<()> {
             let chunks = Path::new(a.need("chunks")?);
             haze::build(chunks, a.get("out").map_or(chunks, Path::new), a.num("stars", HAZE_STARS)?, a.num("jobs", 12)?)
         }
+        "perfect-frames" => frames::build(
+            Path::new(a.need("chunks")?),
+            Path::new(a.need("views")?),
+            Path::new(a.need("hipparcos")?),
+            Path::new(a.need("out")?),
+            a.num("jobs", 8)?,
+        ),
         "verify-chunks" => {
             let out = Path::new(a.need("out")?);
-            let without_dust = out.join(chunks::WITHOUT_DUST);
-            let sets = [Some(out), without_dust.exists().then_some(&without_dust)];
-            for out in sets.into_iter().flatten() {
+            let mut sets: Vec<PathBuf> =
+                chunks::SETS.iter().map(|(_, folder)| out.join(folder)).filter(|s| s.exists()).collect();
+            if sets.is_empty() {
+                sets.push(out.to_path_buf());
+            }
+            for out in &sets {
                 println!("reading {}", out.display());
                 chunks::verify(out, a.get("against").map(Path::new), a.num("jobs", 12)?)?;
                 haze::verify(out)?;

@@ -568,9 +568,9 @@ impl StarGlow {
 
 /// Light of a star on the image, with exposure and limiting magnitude applied.
 pub fn exposed_flux(app_mag: f32, settings: &Gaia3DSettings) -> f32 {
-    // Stars fade out around the limiting magnitude. What is in memory beyond it depends on where the
+    // Stars fade out around the limiting magnitude, or end there. What is in memory beyond it depends on where the
     // user has been before, so it must not show.
-    let t = (settings.faintest_night_mag() - app_mag).clamp(0.0, 1.0);
+    let t = ((settings.faintest_night_mag() - app_mag) * settings.night_fade_steepness()).clamp(0.0, 1.0);
     let fade = t * t * (3.0 - 2.0 * t);
     fade * 10.0_f32.powf(-0.4 * (app_mag - FLUX_ONE_MAG)) * 2.0_f32.powf(settings.exposure_ev)
 }
@@ -699,6 +699,32 @@ impl Dot {
         (&self.table[sub * width..][..width], self.table[(SUBPIXELS + sub) * width + reach])
     }
 
+    /// Spread the light of each pixel like a star in its middle. Light that would leave the image stays at its edge.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn blur(&self, light: &[[f32; 4]], [width, height]: [usize; 2]) -> Vec<[f32; 4]> {
+        let middle = self.max_reach as isize;
+        // Half a subpixel off the center to each side, so that the result is not off to one.
+        let half = SUBPIXELS / 2;
+        let rows = [half - 1, half].map(|sub| &self.table[sub * self.width()..][..self.width()]);
+        let sum: f32 = rows.iter().flat_map(|row| row.iter()).sum();
+        let shares: Vec<f32> = rows[0].iter().zip(rows[1]).map(|(a, b)| (a + b) / sum).collect();
+        let along = |from: &[[f32; 4]], dx: isize, dy: isize| -> Vec<[f32; 4]> {
+            let (w, h) = (width as isize, height as isize);
+            let at = |i: usize| {
+                let (x, y) = (i as isize % w, i as isize / w);
+                let mut out = [0.0; 4];
+                for (d, share) in (-middle..).zip(&shares) {
+                    let (x, y) = ((x + d * dx).clamp(0, w - 1), (y + d * dy).clamp(0, h - 1));
+                    let px = from[(y * w + x) as usize];
+                    (0..4).for_each(|c| out[c] += share * px[c]);
+                }
+                out
+            };
+            (0..from.len()).into_par_iter().map(at).collect()
+        };
+        along(&along(light, 1, 0), 0, 1)
+    }
+
     /// Pixels to draw on each side of the central one.
     fn reach(&self, light: f32, invisible: f32) -> usize {
         let largest = &self.table[2 * SUBPIXELS * self.width()..];
@@ -770,7 +796,7 @@ impl Optics {
     }
 
     /// Smallest flux with a visible glow.
-    fn glow_flux(&self) -> f32 {
+    pub fn glow_flux(&self) -> f32 {
         let hidden = (1.0 + self.hidden_radius2 / self.halo_scale_px.powi(2)).powf(1.5);
         let halo = hidden / (self.halo_peak * self.eye_max).max(1e-12);
         let spikes = self.spike_lines.iter().map(|l| 1.0 / l.peak.max(1e-12));
@@ -981,7 +1007,15 @@ impl Band<'_> {
 
 /// Draw `stars` into an image of `width` x `height` pixels.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn render(
+pub fn render(stars: &[PointLight], size: [usize; 2], optics: &Optics, tone: &Tone) -> Vec<egui::Color32> {
+    render_with(None, stars, size, optics, tone)
+}
+
+/// The same, for stars in front of other light. That is per square point, like all light, and exposed. Its fourth
+/// number says how much light has its color seen in any case, see [`Tone::expose`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_with(
+    behind: Option<&[[f32; 4]]>,
     stars: &[PointLight],
     [width, height]: [usize; 2],
     optics: &Optics,
@@ -1016,7 +1050,10 @@ pub fn render(
 
     let bands = dots.into_iter().zip(glows).collect::<Vec<_>>();
     let add_up = |rows: &mut [f32], top: usize, (dots, glows): &(Vec<u32>, Vec<u32>)| {
-        rows.fill(0.0);
+        match behind {
+            Some(light) => rows.copy_from_slice(light[top * width..][..rows.len() / 4].as_flattened()),
+            None => rows.fill(0.0),
+        }
         let mut band = Band { rows, width, top: top as isize };
         for i in dots {
             band.add_dot(optics, &stars[*i as usize]);
@@ -1174,9 +1211,15 @@ mod tests {
     fn test_stars_beyond_the_limiting_magnitude_are_dark() {
         for ev in [0.0, 3.0, 6.0] {
             for night_mag_limit in [None, Some(5.0), Some(13.5)] {
-                let s = Gaia3DSettings { night_mag_limit, ..settings(ev) };
+                let s = Gaia3DSettings { night_mag_limit, night_fade: true, ..settings(ev) };
                 assert_eq!(exposed_flux(s.faintest_night_mag(), &s), 0.0);
                 assert!(exposed_flux(s.limiting_mag(), &s) > 0.0);
+                // Without the fade, they have all of their light up to the limit.
+                let sharp = Gaia3DSettings { night_fade: false, ..s };
+                let (below, above) = (s.limiting_mag() - 0.001, s.limiting_mag());
+                assert_eq!(exposed_flux(above, &sharp), 0.0);
+                let half = exposed_flux(below, &s) / exposed_flux(below, &sharp);
+                assert!((half - 0.5).abs() < 0.01, "{half}");
             }
         }
     }

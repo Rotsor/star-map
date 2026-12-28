@@ -14,6 +14,8 @@ const MAG_STEP: usize = 64;
 /// color, the quality and nothing, then the magnitude with the parallax error above it. `stars.wgsl` reads
 /// them.
 pub const GPU_STAR: usize = 16;
+/// Bytes per star for [`space_order`].
+pub const ORDER: usize = 4;
 /// Parallax errors on the graphics card count tenths of a microarcsecond for stars of Gaia.
 pub const GAIA_ERR_STEP: f32 = 1e-4;
 
@@ -35,13 +37,6 @@ pub struct BrickHeader {
     pub max_sigma: f32,
     /// Where the distances are from, see [`kind_of`]. It is the same for all stars.
     pub kind: usize,
-    /// As one blob of the haze: the light from a distance of 1 pc, its center, and the mean variance along the
-    /// axes. See `haze_tree.rs`.
-    pub light: f64,
-    pub center: [f64; 3],
-    pub variance: f64,
-    /// The absolute magnitude of a star with the mean light of all of them.
-    pub typical_mag: f64,
     mags: Vec<u16>,
 }
 
@@ -53,19 +48,6 @@ impl BrickHeader {
             (lo - self.step - lo.abs() * 1e-6, hi + self.step + hi.abs() * 1e-6)
         };
         (side(0), side(1), side(2))
-    }
-
-    /// How blurry it would be as one blob: its light times the square of its size on screen. `blur` in `haze.wgsl`.
-    pub fn blur(&self, eye: Vec3, focal_points: f64) -> f64 {
-        let [x, y, z] = self.center;
-        let d2 = Vec3::new(x - eye.x, y - eye.y, z - eye.z).norm().powi(2) + self.variance;
-        self.light / d2 * (self.variance / d2) * focal_points * focal_points
-    }
-
-    /// By how many magnitudes its brightest star and one of the last ones differ.
-    #[cfg_attr(test, allow(dead_code))]
-    pub fn mag_spread(&self) -> f64 {
-        self.mags.first().zip(self.mags.last()).map_or(0.0, |(a, b)| (b - a) as f64 / 1000.0)
     }
 
     /// A number of leading stars that has all those brighter than this absolute magnitude.
@@ -93,6 +75,20 @@ pub fn distance_sigma(distance: f64, err_mas: f64) -> f64 {
     0.5 * (far - 1000.0 / (plx + err_mas))
 }
 
+/// How much blurrier blobs may be than the quality allows, so that all that a view needs fits on the graphics card.
+/// `need` is the share of the room that the view needs with `coarser`, and `is_complete` says that nothing is
+/// missing any more. Without this, parts would replace each other all the time.
+pub fn next_coarser(coarser: f32, need: f32, is_complete: bool) -> f32 {
+    if need > 0.97 {
+        coarser * (need / 0.85).powf(1.5).clamp(1.25, 4.0)
+    } else if need < 0.75 && is_complete {
+        // This adds less than what is left, or it would go back and forth.
+        (coarser / 1.25).max(1.0)
+    } else {
+        coarser
+    }
+}
+
 /// Add the records of stars to `out`, which come with the brightest first.
 pub fn pack(
     stars: &[PlacedStar],
@@ -104,7 +100,6 @@ pub fn pack(
 ) -> BrickHeader {
     let kind = stars.first().map_or(0, |s| kind_of(s.quality));
     let (mut most, mut max_sigma) = ([0u32; 3], 0.0f64);
-    let (mut light, mut sums, mut squares) = (0.0, [0.0f64; 3], 0.0);
     out.reserve(stars.len() * GPU_STAR);
     for s in stars {
         most = std::array::from_fn(|i| most[i].max(s.steps[i]));
@@ -112,13 +107,6 @@ pub fn pack(
             let at = |i: usize| corner[i] + s.steps[i] as f64 * step;
             let distance = Vec3::new(at(0), at(1), at(2)).norm();
             max_sigma = max_sigma.max(distance_sigma(distance, s.err as f64 * err_step as f64));
-        }
-        let flux = 10f64.powf(-0.4 * (crate::dr4_store::abs_mag(s.mag) - 5.0 - 2.5));
-        light += flux;
-        for i in 0..3 {
-            let at = s.steps[i] as f64 * step;
-            sums[i] += flux * at;
-            squares += flux * at * at;
         }
         let [x, y, z] = s.steps;
         let words = [
@@ -129,7 +117,6 @@ pub fn pack(
         ];
         out.extend(words.into_iter().flat_map(u32::to_le_bytes));
     }
-    let mean = sums.map(|v| v / f64::max(light, 1e-300));
     BrickHeader {
         stars: stars.len(),
         corner,
@@ -140,10 +127,6 @@ pub fn pack(
         without_dust: false,
         max_sigma: max_sigma as f32,
         kind,
-        light,
-        typical_mag: 7.5 - 2.5 * (light / stars.len().max(1) as f64).max(1e-30).log10(),
-        center: std::array::from_fn(|i| corner[i] + mean[i]),
-        variance: ((squares / f64::max(light, 1e-300) - mean.iter().map(|v| v * v).sum::<f64>()) / 3.0).max(0.0),
         mags: stars.iter().step_by(MAG_STEP).map(|s| s.mag).collect(),
     }
 }
@@ -155,7 +138,31 @@ pub struct ChunksJob {
     pub without_dust: bool,
 }
 
-/// The stars of all chunks of a job, one after the other. `detail` is only needed for parallax errors.
+/// Divide stars into halves, and those again, eight times, so that each half is compact. Returns the numbers of the
+/// stars, those of each part next to each other. `chunk_haze.wgsl` makes blobs of them.
+pub fn space_order(stars: &[PlacedStar]) -> Vec<u32> {
+    fn divide(stars: &[PlacedStar], order: &mut [u32], levels: usize) {
+        if levels == 0 || order.len() < 2 {
+            return;
+        }
+        let (mut lo, mut hi) = ([u32::MAX; 3], [0; 3]);
+        for &n in order.iter() {
+            let at = stars[n as usize].steps;
+            (lo, hi) = (std::array::from_fn(|i| at[i].min(lo[i])), std::array::from_fn(|i| at[i].max(hi[i])));
+        }
+        let axis = (0..3).max_by_key(|&i| hi[i] - lo[i]).unwrap();
+        let half = order.len() / 2;
+        order.select_nth_unstable_by_key(half, |&n| stars[n as usize].steps[axis]);
+        let (first, second) = order.split_at_mut(half);
+        divide(stars, first, levels - 1);
+        divide(stars, second, levels - 1);
+    }
+    let mut order: Vec<u32> = (0..stars.len() as u32).collect();
+    divide(stars, &mut order, 8);
+    order
+}
+
+/// The stars of all chunks of a job, one after the other, and then [`space_order`] of each. `detail` is only needed for parallax errors.
 pub fn load_chunks(
     job: &ChunksJob,
     mut render: &[u8],
@@ -167,7 +174,8 @@ pub fn load_chunks(
         Ok(this)
     }
     let all: usize = job.chunks.iter().map(|(stars, _)| *stars as usize).sum();
-    let mut out = Vec::with_capacity(all * GPU_STAR);
+    let mut out = Vec::with_capacity(all * (GPU_STAR + ORDER));
+    let mut orders = Vec::with_capacity(all * ORDER);
     let mut headers = Vec::with_capacity(job.chunks.len());
     let mut placed = Vec::new();
     for &(stars, bytes) in &job.chunks {
@@ -187,8 +195,10 @@ pub fn load_chunks(
         }
         let corner = [chunk.corner.x, chunk.corner.y, chunk.corner.z];
         let header = pack(&placed, corner, chunk.step, GAIA_ERR_STEP, details.is_some(), &mut out);
+        orders.extend(space_order(&placed).into_iter().flat_map(u32::to_le_bytes));
         headers.push(BrickHeader { without_dust: job.without_dust, ..header });
     }
+    out.append(&mut orders);
     Ok((headers, out))
 }
 
@@ -287,17 +297,53 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     #[test]
-    fn test_blur_of_a_chunk_is_that_of_one_blob() {
-        // Two equal stars of absolute magnitude 0, 2 pc apart, seen from 100 pc.
-        let mag = (0..=u16::MAX).min_by(|&a, &b| abs_mag(a).abs().total_cmp(&abs_mag(b).abs())).unwrap();
-        let star = |x| PlacedStar { steps: [x, 0, 0], mag, color: 0, quality: 0, err: 0 };
-        let header = pack(&[star(0), star(200)], [10.0, 0.0, 0.0], 0.01, 1.0, false, &mut Vec::new());
-        assert!((header.center[0] - 11.0).abs() < 1e-9 && header.center[1].abs() < 1e-9);
-        // The variance is 1 along one axis.
-        assert!((header.variance - 1.0 / 3.0).abs() < 1e-9);
-        let blur = header.blur(Vec3::new(111.0, 0.0, 0.0), 1000.0);
-        let expected = 2.0 * 1000.0 / 1e4 * (1.0 / 3.0 / 1e4) * 1000.0f64.powi(2);
-        assert!((blur / expected - 1.0).abs() < 1e-3, "{blur} instead of {expected}");
+    fn test_parts_of_a_chunk_are_compact() {
+        let mut seed = 1u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 12
+        };
+        for num_stars in [0, 1, 2, 63, 64, 100, 2048] {
+            let place = |_| PlacedStar { steps: [random(), random(), random()], mag: 0, color: 0, quality: 0, err: 0 };
+            let stars: Vec<PlacedStar> = (0..num_stars).map(place).collect();
+            let order = space_order(&stars);
+            let mut all = order.clone();
+            all.sort_unstable();
+            assert!(all.into_iter().eq(0..num_stars as u32));
+            if num_stars == 2048 {
+                // Four of these 64 parts lie along each axis.
+                for part in order.chunks(32) {
+                    let side = |i: usize| {
+                        let along = || part.iter().map(|&n| stars[n as usize].steps[i]);
+                        along().max().unwrap() - along().min().unwrap()
+                    };
+                    assert!((0..3).all(|i| side(i) < 1 << 19), "{:?} of 2^20", [side(0), side(1), side(2)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_haze_settles_on_blobs_that_fit() {
+        // Four times the tolerance leaves about half to two thirds of the pages.
+        for power in [0.2, 0.3, 0.5, 0.8] {
+            let mut coarser = 1.0;
+            // The camera goes to places that need different amounts of room.
+            for all in [0.3, 1.1, 3.0, 0.9, 1.6, 0.96, 0.2f32] {
+                let need = |coarser: f32| all * coarser.powf(-power);
+                let steps: Vec<f32> = (0..60)
+                    .map(|_| {
+                        coarser = next_coarser(coarser, need(coarser), true);
+                        coarser
+                    })
+                    .collect();
+                assert!(steps[40..].iter().all(|&c| c == coarser), "back and forth at {all}, {power}: {steps:?}");
+                assert!(need(coarser) <= 0.97 && (coarser == 1.0 || need(coarser) >= 0.75), "{all}, {power}");
+            }
+            assert_eq!(coarser, 1.0);
+        }
+        // Before everything is there, a view can need more than it seems.
+        assert_eq!(next_coarser(2.0, 0.1, false), 2.0);
     }
 
     #[test]
@@ -317,8 +363,10 @@ mod tests {
         write_test_chunks(&dir);
         let (packed, index) = open_folder(&dir, &dir, &AtomicU64::new(0)).unwrap();
         let Dr4Map::Chunks(index) = index else { panic!("not chunk files") };
-        let [render, detail, pages] =
-            ["render.bin", "detail.bin", "index.bin"].map(|n| std::fs::read(dir.join(n)).unwrap());
+        let [pages, render, detail] = index
+            .files
+            .clone()
+            .map(|list| list.iter().flat_map(|(path, _)| std::fs::read(dir.join(path)).unwrap()).collect::<Vec<u8>>());
 
         // Pages can also be read one by one.
         let mut other = index.clone();
@@ -345,6 +393,8 @@ mod tests {
             let (render, detail) = (part(0, &render), part(1, &detail));
             let (headers, stars) = load_chunks(&job, &render, Some(&detail)).unwrap();
             assert!(load_chunks(&job, &render[1..], None).is_err());
+            let (stars, orders) = stars.split_at(stars.len() / (GPU_STAR + ORDER) * GPU_STAR);
+            assert_eq!(orders.len(), headers.iter().map(|h| h.stars * ORDER).sum::<usize>());
             let mut words = stars.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
             for (n, (h, (cube, _))) in headers.iter().zip(neighbours).enumerate() {
                 let mut wanted = packed.load_as(*cube, Dr4Distances::All, without_dust).unwrap();

@@ -29,6 +29,8 @@ mod haze_tree;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod night_sky;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod star_files;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod wcs;
 mod web;
 
@@ -50,6 +52,7 @@ mod gaia_hpx;
 mod hips;
 mod landmarks;
 mod night_gpu;
+mod perfect_view;
 mod renderer;
 mod roman_tiles;
 mod star_bricks;
@@ -135,6 +138,19 @@ fn main() -> Result<()> {
             anyhow::bail!("--export-hipparcos needs the folder with the DR4 files and a file to write");
         };
         return web::hipparcos::export(&data_root, Path::new(dir), Path::new(out));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--perfect-view") {
+        let (Some(view), Some(out)) = (args.get(i + 1), args.get(i + 2)) else {
+            anyhow::bail!("--perfect-view needs the text of Copy View in quotes, and a file to write");
+        };
+        return perfect_view::run(&data_root, view, Path::new(out));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--perfect-views") {
+        let (Some(list), Some(out)) = (args.get(i + 1), args.get(i + 2)) else {
+            anyhow::bail!("--perfect-views needs a list of views, and a folder to write to");
+        };
+        let against = args.iter().position(|a| a == "--against").and_then(|i| args.get(i + 1));
+        return perfect_view::run_list(&data_root, Path::new(list), Path::new(out), against.map(Path::new));
     }
     if args.iter().any(|a| a == "--measure-dr4") {
         return bench3d::measure_dr4(&data_root);
@@ -230,6 +246,9 @@ USAGE:
     roman-star-map --index-dr4 <folder>           Write octree.bin next to packed files, which a web server needs
     roman-star-map --export-hipparcos <folder> <file> Write web/hipparcos.json, the stars that Gaia DR4 in <folder> lacks
                                                   (see docs/web.md)
+    roman-star-map --perfect-view <view> <file>   Render a view with every star of a --dr4-source folder, as JPEG and OpenEXR.
+                                                  <view> is the text of Copy View, or a link
+    roman-star-map --perfect-views <list> <folder> [--against <frames>]  The same for the test views in a JSON file
     roman-star-map --measure-dr4                  How many bytes of the DR4 files the views of --bench-3d need
     roman-star-map --verify-boxes [place]         Live check: downloaded boxes vs. direct ESA queries, star by star
     roman-star-map --download-views               Download all stars that --verify-gpu-stars shows, or with --tour those of --bench-3d

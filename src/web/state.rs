@@ -1,14 +1,14 @@
 //! Which stars to load for the current view, and everything that the page remembers.
 
-use super::decode::{BrickHeader, ChunksJob, HazeJob, Identity, IdentifyJob};
+use super::decode::{BrickHeader, ChunksJob, HazeJob, Identity, IdentifyJob, GPU_STAR, ORDER};
 use super::gpu::{StarGpu, MODE_COUNT};
 use super::haze::{BOTH_FIT, HazeGpu, HazeHeader};
 use super::hipparcos::HipparcosStar;
 use super::loader::{Failure, FileError, Loader, Output, Part};
-use super::view::{is_too_blurry, passes_cutoffs, Frames, PickedStar};
+use super::view::{passes_cutoffs, Frames, PickedStar};
 use crate::constellations::{all_constellations, Constellation};
 use crate::controls::Controls;
-use crate::dr4_chunks::{ChunkIndex, WITHOUT_DUST};
+use crate::dr4_chunks::{ChunkIndex, SETS};
 use crate::dr4_packed::Manifest;
 use crate::dr4_store::{Dr4Cube, Dr4Distances, Dr4Version};
 use crate::gaia3d::{
@@ -19,8 +19,6 @@ use crate::wcs::Vec3;
 use anyhow::{ensure, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Where the chunk files are, next to the page. `web/index.html` also knows it.
-const DR4_URL: &str = "gaia-dr4/";
 /// Most neighboring chunks to load with one job, about 1.4 MB, and most pages of the index.
 const MAX_CHUNKS: usize = 64;
 /// A job goes on with chunks from elsewhere until it has this many. Most have few neighbors that are needed
@@ -41,15 +39,15 @@ const UPLOAD_BYTES: usize = 6 << 20;
 const KEPT_STARS: u32 = 1 << 23;
 /// What the haze needs first, see [`super::haze`]. The map works without it.
 /// The second one is for views without dust.
-const HAZE_FILES: [&str; 2] = ["haze.json", "without-dust/haze.json"];
+const HAZE_FILES: [&str; 2] = ["dust/haze.json", "nodust/haze.json"];
 /// Pages of the haze to load with one job, about 6 KB each, and jobs at the same time, with and without
 /// stars to load.
 const HAZE_PAGES: usize = 64;
 const HAZE_JOBS: [usize; 2] = [2, 8];
 /// What the page needs first. `web/index.html` knows where they are.
-const FIRST_FILES: [&str; 3] = ["manifest.json", "root.bin", "hipparcos.json"];
-/// The first two of the files in [`WITHOUT_DUST`].
-const DUST_FREE_FILES: [&str; 2] = ["without-dust/manifest.json", "without-dust/root.bin"];
+const FIRST_FILES: [&str; 3] = ["dust/manifest.json", "dust/root.bin", "hipparcos.json"];
+/// The first two of the files for views without dust.
+const DUST_FREE_FILES: [&str; 2] = ["nodust/manifest.json", "nodust/root.bin"];
 
 /// Stars in video memory that belong together.
 pub struct Brick {
@@ -269,8 +267,6 @@ pub struct Gaia3DState {
     planned: u64,
     /// Chunks that frames before this one needed last, and when. The oldest is at the end.
     unneeded: (u64, Vec<(u64, Dr4Cube)>),
-    /// Chunks that the haze would rather have as stars.
-    chunks_to_split: Vec<u32>,
 }
 
 impl Gaia3DState {
@@ -336,7 +332,6 @@ impl Gaia3DState {
             shown_haze_quality: 0.0,
             planned: 0,
             unneeded: (0, Vec::new()),
-            chunks_to_split: Vec::new(),
             ctx,
         };
         state.selected_landmark = state.landmarks.iter().position(|l| l.id == "solar_system");
@@ -457,7 +452,6 @@ impl Gaia3DState {
         let is_complete = self.missing.is_empty() && self.missing_pages.is_empty();
         if is_complete || self.stars_in_view >= switch.stars || now >= until {
             self.shows_dust_free = open.dust_free;
-            self.chunks_to_split.clear();
             self.gpu.use_haze(open.dust_free, self.settings.night_haze_quality <= BOTH_FIT);
             self.switch = None;
             self.epoch += 1;
@@ -554,7 +548,7 @@ impl Gaia3DState {
         self.dr4.open = Some(index);
         let mut stars = Vec::new();
         let header = super::view::hipparcos_brick(&hipparcos, &mut stars);
-        if let Some(start) = self.upload(&stars) {
+        if let Some(start) = self.upload(&stars, &[]) {
             self.hipparcos_brick = Some(Brick { header, start, is_hipparcos: true, last_needed: u64::MAX });
         }
         self.hipparcos = hipparcos;
@@ -571,7 +565,7 @@ impl Gaia3DState {
                 self.haze_files[kind] = header.filter(HazeHeader::is_known).map_or(HazeFile::Missing, HazeFile::Known);
                 continue;
             }
-            if name.starts_with(WITHOUT_DUST) {
+            if name.starts_with(SETS[1]) {
                 self.take_in_dust_free(name, file, now);
                 continue;
             }
@@ -671,15 +665,18 @@ impl Gaia3DState {
             Job::Chunks { cubes, .. } => {
                 let headers: Vec<BrickHeader> = serde_json::from_str(&header)?;
                 ensure!(headers.len() == cubes.len(), "a web worker lost some chunks");
-                let mut rest = &stars[..];
+                let num_stars: usize = headers.iter().map(|h| h.stars).sum();
+                let (mut rest, mut orders) = stars.split_at(num_stars * GPU_STAR);
                 for (cube, header) in cubes.into_iter().zip(headers) {
-                    let (this, others) = rest.split_at(header.stars * super::decode::GPU_STAR);
+                    let (this, others) = rest.split_at(header.stars * GPU_STAR);
                     rest = others;
+                    let (order, others) = orders.split_at(header.stars * ORDER);
+                    orders = others;
                     self.failures.remove(&cube);
                     if let Some(old) = self.chunks.remove(&cube) {
                         self.gpu.release(old.start, old.header.stars);
                     }
-                    if let Some(start) = self.upload(this) {
+                    if let Some(start) = self.upload(this, order) {
                         let last_needed = self.frame;
                         let brick = Brick { header, start, is_hipparcos: false, last_needed };
                         self.chunks.insert(cube, brick);
@@ -691,10 +688,10 @@ impl Gaia3DState {
     }
 
     /// Move stars to the graphics card, instead of those that were not needed for the longest time.
-    fn upload(&mut self, stars: &[u8]) -> Option<u32> {
+    fn upload(&mut self, stars: &[u8], order: &[u8]) -> Option<u32> {
         let mut may_grow = false;
         loop {
-            if let Some(start) = self.gpu.upload(stars, KEPT_STARS, may_grow) {
+            if let Some(start) = self.gpu.upload(stars, order, KEPT_STARS, may_grow) {
                 return Some(start);
             }
             if self.unneeded.0 != self.frame {
@@ -799,6 +796,10 @@ impl Gaia3DState {
         }
     }
 
+    pub fn shows_haze(&self) -> bool {
+        self.haze_quality() > 0.0
+    }
+
     /// 0 if there is none.
     fn haze_quality(&self) -> f32 {
         let is_shown = self.settings.realistic_photometry && self.gpu.haze().is_some() && self.no_haze_because().is_none();
@@ -809,6 +810,7 @@ impl Gaia3DState {
     fn launch_haze(&mut self, online: bool) {
         let quality = self.settings.night_haze_quality;
         if std::mem::replace(&mut self.shown_haze_quality, quality) != quality {
+            self.gpu.hazes.iter_mut().flatten().for_each(HazeGpu::forget_what_fits);
             self.gpu.draw_again();
         }
         let is_loading = !self.missing.is_empty() || !self.missing_pages.is_empty();
@@ -836,11 +838,10 @@ impl Gaia3DState {
         }
         let Some(haze) = &mut self.gpu.hazes[dust_free as usize] else { return };
         haze.grow(quality);
-        if haze.take_wanted() && haze.chunks_to_split() != self.chunks_to_split {
-            self.chunks_to_split = haze.chunks_to_split().to_vec();
-            // The next frame plans with them.
-            self.signature = None;
+        if haze.take_wanted() {
+            self.gpu.draw_again();
             self.ctx.request_repaint();
+            return;
         }
         let mut running = self.jobs.values().filter(|j| matches!(j, Job::HazeIndex { .. } | Job::Haze { .. })).count();
         while running < HAZE_JOBS[!is_loading as usize] && !self.loader.is_busy(true) {
@@ -849,7 +850,7 @@ impl Gaia3DState {
                     return;
                 }
                 let (file, range) = haze.header().index();
-                let part = part(open, &file, String::new(), range);
+                let part = part(open, format!("{file}.bin"), &file, String::new(), range);
                 (Job::HazeIndex { dust_free }, HazeJob::Index(haze.header().num_pages()), vec![part])
             } else {
                 let pages = haze.next_pages(HAZE_PAGES);
@@ -858,7 +859,7 @@ impl Gaia3DState {
                 }
                 let to_part = |&page: &u32| {
                     let (file, range) = haze.place(page);
-                    part(open, &file, page.to_string(), range)
+                    part(open, format!("{file}.bin"), &file, page.to_string(), range)
                 };
                 let parts: Vec<Part> = pages.iter().map(to_part).collect();
                 let below_chunks = haze.header().layers_below(0)[1];
@@ -898,31 +899,6 @@ impl Gaia3DState {
             });
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut wanted: Vec<Dr4Cube> = ranked.into_iter().map(|(_, cube)| cube).collect();
-        // Those that only the haze needs come last. The graphics card does not ask for those that are there.
-        let quality = self.haze_quality();
-        let mut for_haze = HashSet::new();
-        // During a switch, the haze is still that of the other files.
-        if quality > 0.0 && open.dust_free == self.shows_dust_free {
-            let known: HashSet<Dr4Cube> = wanted.iter().copied().collect();
-            let blurry = self.chunks.iter().filter(|(cube, brick)| {
-                cube.is_dust_free() == open.dust_free
-                    && is_too_blurry(view, brick, quality)
-                    && frustum.touches(brick.header.aabb())
-            });
-            for_haze.extend(blurry.map(|(cube, _)| *cube));
-            for (page, cube) in self.chunks_to_split.iter().filter_map(|&n| open.numbered(n)) {
-                match cube {
-                    Some(cube) => _ = for_haze.insert(cube),
-                    None if !self.missing_pages.contains(&page) => self.missing_pages.push(page),
-                    None => {}
-                }
-            }
-            for_haze.retain(|cube| !known.contains(cube));
-            let mut more: Vec<Dr4Cube> = for_haze.iter().copied().collect();
-            more.sort_unstable_by_key(|cube| cube.chunk_number());
-            wanted.extend(more);
-        }
-
         // Only as many as fit on the graphics card.
         let room = self.gpu.max_stars().saturating_sub(self.hipparcos.len());
         let mut room = (room as f64 * self.usable) as u64;
@@ -943,7 +919,7 @@ impl Gaia3DState {
         let mut missing: Vec<Dr4Cube> = wanted.iter().copied().filter(is_missing).collect();
         missing.sort_by_key(|c| self.failures.get(c).copied().unwrap_or(0));
         let unloaded: Vec<Dr4Cube> =
-            wanted.iter().copied().chain(too_many).filter(|c| !self.chunks.contains_key(c) && !for_haze.contains(c)).collect();
+            wanted.iter().copied().chain(too_many).filter(|c| !self.chunks.contains_key(c)).collect();
         let wanted: HashSet<Dr4Cube> = wanted.into_iter().collect();
         // Stars with the other look stay until they are replaced, unless none of the chunk should be visible.
         let (gpu, dust_free) = (&mut self.gpu, open.dust_free);
@@ -989,7 +965,7 @@ impl Gaia3DState {
             // Neighbors become one request.
             pages.sort_unstable();
             let parts: Vec<Part> =
-                pages.iter().map(|&p| part(open, "index", format!("p{p}"), open.pages[p].range())).collect();
+                pages.iter().filter_map(|&p| star_part(open, 0, format!("p{p}"), open.pages[p].range())).collect();
             let job: Vec<(usize, u32)> =
                 pages.iter().zip(&parts).map(|(&p, part)| (open.pages[p].num_chunks(), part.bytes)).collect();
             match self.loader.start("pages", &job, [Some(&parts), None], &version(open), !online) {
@@ -1139,17 +1115,24 @@ fn version(index: &ChunkIndex) -> String {
     format!("{checksum:016x}")
 }
 
-fn part(open: &ChunkIndex, file: &str, name: String, range: std::ops::Range<u64>) -> Part {
-    let folder = if open.dust_free { format!("{WITHOUT_DUST}/") } else { String::new() };
-    let url = format!("{DR4_URL}{folder}{file}.bin");
-    let (offset, bytes) = (range.start, (range.end - range.start) as u32);
-    Part { key: format!("{url}/{}/{name}", version(open)), url, offset, bytes }
+/// The browser keeps a part by its name in a list, no matter which file it is from. These names stay as they once
+/// were, so that visitors keep what they have.
+fn part(open: &ChunkIndex, path: String, list: &str, name: String, range: std::ops::Range<u64>) -> Part {
+    let kept_in = if open.dust_free { "without-dust/" } else { "" };
+    let key = format!("{kept_in}{list}.bin/{}/{name}", version(open));
+    Part { key, url: format!("{}/{path}", SETS[open.dust_free as usize]), offset: range.start, bytes: (range.end - range.start) as u32 }
 }
 
-/// Where chunks are in `render.bin` (0) or `detail.bin` (1).
+/// A part of the index (0), the render (1) or the detail files (2). Must be within a page.
+fn star_part(open: &ChunkIndex, list: usize, name: String, range: std::ops::Range<u64>) -> Option<Part> {
+    let piece = open.files[list].pieces(range).next()?;
+    Some(part(open, piece.path.to_string(), ["index", "render", "detail"][list], name, piece.range))
+}
+
+/// Where chunks are in the render (0) or the detail files (1).
 fn parts_of(open: &ChunkIndex, cubes: &[Dr4Cube], file: usize) -> Vec<Part> {
     let at = |&cube: &Dr4Cube| {
-        Some(part(open, ["render", "detail"][file], cube.chunk_number()?.to_string(), open.range(cube, file)?))
+        star_part(open, 1 + file, cube.chunk_number()?.to_string(), open.range(cube, file)?)
     };
     cubes.iter().filter_map(at).collect()
 }

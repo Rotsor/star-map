@@ -10,7 +10,7 @@
 //! For chunk files that suit views without dust, it is the light that the stars would have without dust.
 
 use crate::build::parallel;
-use crate::chunks::{free, free_color, read_at, read_root, CHUNK_ENTRY, FORMAT};
+use crate::chunks::{free, free_color, ChunkFiles, CHUNK_ENTRY};
 use crate::haze_tree::{self as tree, far_halves, split, Blob, Half, Kind, Pair, Unit, PAGE_PAIRS, PAIR};
 use crate::pack::{shuffle, unshuffle};
 use anyhow::{ensure, Context, Result};
@@ -33,7 +33,7 @@ const BATCH: usize = 16384;
 /// larger than some limit (512 MB at Cloudflare).
 const MAX_FILE: usize = 4 << 20;
 
-type V = [f64; 3];
+pub type V = [f64; 3];
 
 /// A blob of whole chunks.
 #[derive(Clone, Copy)]
@@ -49,12 +49,12 @@ struct Node {
     children: Option<[u32; 2]>,
 }
 
-fn light_of(mag: u16) -> f64 {
+pub fn light_of(mag: u16) -> f64 {
     10f64.powf(-0.4 * (mag as f64 / 1000.0 - 20.0 - 5.0 - FLUX_ONE_MAG))
 }
 
 /// Linear red and blue for each stored colour, for a luminance of 1. As `bp_rp_to_rgb` in the app.
-fn red_and_blue(code: u8) -> [f32; 2] {
+pub fn red_and_blue(code: u8) -> [f32; 2] {
     const STOPS: [(f32, [f32; 3]); 7] = [
         (-0.50, [145.0, 188.0, 255.0]),
         (0.00, [198.0, 222.0, 255.0]),
@@ -342,53 +342,52 @@ pub fn verify(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Position, stored magnitude, and color, quality and dust of the stars of a chunk, from its part of the render file.
+pub fn unpack(chunk: &[u8], count: usize) -> Result<Vec<(V, u16, [u8; 4])>> {
+    let data = zstd::bulk::decompress(chunk, HEAD + count * RENDER)?;
+    ensure!(data.len() == HEAD + count * RENDER && count <= MAX_STARS, "a chunk has the wrong size");
+    let corner: V = std::array::from_fn(|i| f64::from_le_bytes(data[8 * i..8 * i + 8].try_into().unwrap()));
+    let step = 2f64.powi(data[24] as i8 as i32);
+    let mut mag = 0u16;
+    let stars = unshuffle::<RENDER>(&data[HEAD..]).into_iter().map(|b| {
+        mag = mag.wrapping_add(u16::from_le_bytes([b[9], b[10]]));
+        let steps = |i: usize| u32::from_le_bytes([b[3 * i], b[3 * i + 1], b[3 * i + 2], 0]) as f64;
+        (std::array::from_fn(|i| corner[i] + steps(i) * step), mag, [b[11], b[12], b[13], b[14]])
+    });
+    Ok(stars.collect())
+}
+
 pub fn build(dir: &Path, out: &Path, few: usize, jobs: usize) -> Result<()> {
     let start = Instant::now();
-    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?;
-    ensure!(manifest["format"] == FORMAT, "unknown format {}", manifest["format"]);
+    let files = ChunkFiles::open(dir)?;
+    let (manifest, pages) = (&files.manifest, &files.pages);
     ensure!((1..=MAX_STARS).contains(&few), "--stars is out of range");
     let without_dust = manifest["bands"] == "free";
     let halvings = (0..).take_while(|h| MAX_STARS >> h > few).count();
     let layers_below = halvings.div_ceil(LEVELS_BELOW);
-    let pages = read_root(&std::fs::read(dir.join("root.bin"))?)?;
-    let mut offsets = vec![(0u32, 0u64, 0u64)];
-    for p in &pages {
-        let (chunk, index, render) = offsets.last().unwrap();
-        offsets.push((chunk + p.chunks as u32, index + p.bytes[0] as u64, render + p.bytes[1] as u64));
-    }
-    let open = |name: &str| std::fs::File::open(dir.join(name)).with_context(|| name.to_string());
-    let (index_file, render_file) = (open("index.bin")?, open("render.bin")?);
+    let mut first_chunks = vec![0u32];
+    pages.iter().for_each(|p| first_chunks.push(first_chunks.last().unwrap() + p.chunks as u32));
     let colors: Vec<[f32; 2]> = (0..=255).map(red_and_blue).collect();
     let lights: Vec<f64> = (0..=u16::MAX).map(light_of).collect();
 
     let found = Mutex::new(Vec::new());
     parallel(pages.len(), jobs, |n| {
-        let (page, (first_chunk, index_at, render_at)) = (&pages[n], offsets[n]);
+        let (page, first_chunk) = (&pages[n], first_chunks[n]);
         if page.group >> 4 > 1 {
             return Ok(()); // Guesses.
         }
-        let index = read_at(&index_file, index_at, page.bytes[0] as usize)?;
-        let index = zstd::bulk::decompress(&index, CHUNK_ENTRY * page.chunks as usize)?;
-        let render = read_at(&render_file, render_at, page.bytes[1] as usize)?;
+        let index = zstd::bulk::decompress(&files.read(n, 0)?, CHUNK_ENTRY * page.chunks as usize)?;
+        let render = files.read(n, 1)?;
         let mut render = &render[..];
         let (mut nodes, mut stars, mut light) = (Vec::new(), Vec::new(), 0.0);
         for (i, e) in unshuffle::<CHUNK_ENTRY>(&index).into_iter().enumerate() {
             let u16_at = |i: usize| u16::from_le_bytes([e[i], e[i + 1]]);
             let (count, (this, rest)) = (u16_at(16) as usize, render.split_at(u16_at(18) as usize));
             render = rest;
-            let data = zstd::bulk::decompress(this, HEAD + count * RENDER)?;
-            ensure!(data.len() == HEAD + count * RENDER && count <= MAX_STARS, "a chunk has the wrong size");
-            let corner: V = std::array::from_fn(|i| f64::from_le_bytes(data[8 * i..8 * i + 8].try_into().unwrap()));
-            let step = 2f64.powi(data[24] as i8 as i32);
-            let mut mag = 0u16;
             stars.clear();
-            stars.extend(unshuffle::<RENDER>(&data[HEAD..]).into_iter().map(|b| {
-                mag = mag.wrapping_add(u16::from_le_bytes([b[9], b[10]]));
-                let p = std::array::from_fn(|i| {
-                    corner[i] + u32::from_le_bytes([b[3 * i], b[3 * i + 1], b[3 * i + 2], 0]) as f64 * step
-                });
+            stars.extend(unpack(this, count)?.into_iter().map(|(p, mag, look)| {
                 let (mag, color) =
-                    if without_dust { (free(mag, b[14]), free_color(b[11], b[13])) } else { (mag, b[11]) };
+                    if without_dust { (free(mag, look[3]), free_color(look[0], look[2])) } else { (mag, look[0]) };
                 Star { p, light: lights[mag as usize], color: colors[color as usize] }
             }));
             light += stars.iter().map(|s| s.light).sum::<f64>();

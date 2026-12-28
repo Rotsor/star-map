@@ -4,7 +4,7 @@
 //! `cull.wgsl` makes the list of stars to draw from them. That list stays as it is until the camera, the
 //! settings or the loaded stars change, so egui can repaint its panels without any work for the stars.
 
-use super::decode::GPU_STAR;
+use super::decode::{GPU_STAR, ORDER};
 use super::haze::{HazeGpu, HazeView};
 use super::interface::{Drawing, Interface};
 use super::timers::Timers;
@@ -59,7 +59,8 @@ pub struct Frame {
     pub max_kind: u32,
     pub jitter_scale: f32,
     pub jitter_seed: u32,
-    pub unused_2: u32,
+    /// `Gaia3DSettings::night_fade_steepness`
+    pub fade_steepness: f32,
     pub mode: u32,
     pub pointer_px: [f32; 2],
     pub num_bricks: u32,
@@ -390,6 +391,8 @@ pub struct StarGpu {
     ctx: egui::Context,
 
     stars: wgpu::Buffer,
+    /// See [`super::decode::space_order`].
+    order: wgpu::Buffer,
     /// Stars that fit now, and at most.
     capacity: u32,
     max_stars: u32,
@@ -754,6 +757,7 @@ impl StarGpu {
         });
         Self {
             stars: make_buffer(&device, capacity as u64 * GPU_STAR as u64, U::STORAGE | U::COPY_DST | U::COPY_SRC),
+            order: make_buffer(&device, capacity as u64 * ORDER as u64, U::STORAGE | U::COPY_DST | U::COPY_SRC),
             capacity,
             max_stars,
             free: FreeSpans(BTreeMap::from([(0, capacity)])),
@@ -813,12 +817,34 @@ impl StarGpu {
         self.last = None;
     }
 
-    pub fn haze(&self) -> Option<&HazeGpu> {
-        self.hazes[self.haze_in_use].as_ref()
+    /// For tests: copy the light of the dots (0) or the haze (1) of the last frame for the CPU, as half floats. Calls
+    /// `done` with the width in pixels, the bytes per row, and the data.
+    pub fn read_image(&self, which: usize, done: impl FnOnce(u32, u32, Vec<u8>) + Send + 'static) {
+        let dots = self.light.as_ref().map(|light| &light.view.texture);
+        let Some(image) = [dots, self.haze().and_then(HazeGpu::image)][which] else { return };
+        let size = image.size();
+        let row = (8 * size.width).next_multiple_of(256);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (row * size.height) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None };
+        let to = wgpu::TexelCopyBufferInfo { buffer: &buffer, layout };
+        encoder.copy_texture_to_buffer(image.as_image_copy(), to, size);
+        self.queue.submit([encoder.finish()]);
+        let mapped = buffer.clone();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |outcome| {
+            if outcome.is_ok() {
+                done(size.width, row, mapped.slice(..).get_mapped_range().to_vec());
+            }
+        });
     }
 
-    pub fn haze_mut(&mut self) -> Option<&mut HazeGpu> {
-        self.hazes[self.haze_in_use].as_mut()
+    pub fn haze(&self) -> Option<&HazeGpu> {
+        self.hazes[self.haze_in_use].as_ref()
     }
 
     /// Show the haze of the other files from now on. Unless `keeps_other`, the current one makes room for it.
@@ -844,12 +870,13 @@ impl StarGpu {
 
     /// Video memory for stars in bytes.
     pub fn star_bytes(&self) -> u64 {
-        self.capacity as u64 * GPU_STAR as u64
+        self.capacity as u64 * (GPU_STAR + ORDER) as u64
     }
 
     /// Put stars into video memory. Returns where they are, or `None` if there is no room. Beyond `enough` stars,
-    /// room is only added if `may_grow`.
-    pub fn upload(&mut self, data: &[u8], enough: u32, may_grow: bool) -> Option<u32> {
+    /// room is only added if `may_grow`. `order` is from [`super::decode::space_order`], or empty for stars that no
+    /// blob has.
+    pub fn upload(&mut self, data: &[u8], order: &[u8], enough: u32, may_grow: bool) -> Option<u32> {
         let len = (data.len() / GPU_STAR) as u32;
         if len == 0 {
             return Some(0);
@@ -863,18 +890,21 @@ impl StarGpu {
             }
         };
         self.queue.write_buffer(&self.stars, start as u64 * GPU_STAR as u64, data);
+        self.queue.write_buffer(&self.order, start as u64 * ORDER as u64, order);
         self.last = None;
         Some(start)
     }
 
     fn grow(&mut self, by: u32) {
         let capacity = self.capacity.saturating_mul(2).max(self.capacity + by).min(self.max_stars);
-        let larger = make_buffer(&self.device, capacity as u64 * GPU_STAR as u64, self.stars.usage());
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&self.stars, 0, &larger, 0, self.star_bytes());
+        for (buffer, bytes) in [(&mut self.stars, GPU_STAR), (&mut self.order, ORDER)] {
+            let larger = make_buffer(&self.device, capacity as u64 * bytes as u64, buffer.usage());
+            encoder.copy_buffer_to_buffer(buffer, 0, &larger, 0, buffer.size());
+            self.old.push(Old::Buffer(std::mem::replace(buffer, larger)));
+        }
         self.queue.submit([encoder.finish()]);
         self.free.give_back(self.capacity, capacity - self.capacity);
-        self.old.push(Old::Buffer(std::mem::replace(&mut self.stars, larger)));
         self.capacity = capacity;
         self.painter = None;
     }
@@ -1139,7 +1169,7 @@ impl StarGpu {
         let (mut times, mut wanted) = (None, None);
         if let (Some((view, (image, _))), Some(gpu), false) = (haze, &mut self.hazes[self.haze_in_use], is_same) {
             let timers = self.timers.as_ref();
-            let buffers = [&self.palette, &self.stars];
+            let buffers = [&self.palette, &self.stars, &self.order];
             for _ in 1..self.haze_repeats {
                 let mut again = self.device.create_command_encoder(&Default::default());
                 gpu.draw(&mut again, &frame, image, view, buffers, |_| None);
@@ -1189,7 +1219,9 @@ impl StarGpu {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: LIGHT_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             Image::new(texture)

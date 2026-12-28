@@ -441,6 +441,8 @@ pub fn view_cards(
             if (limit - auto_or_set).abs() > 0.06 {
                 gaia3d.settings.night_mag_limit = Some(if limit < NIGHT_MAG_LIMITS.0 { NO_DOTS } else { limit });
             }
+            let fade = egui::RichText::new("Fade at limit").size(10.0);
+            ui.checkbox(&mut gaia3d.settings.night_fade, fade).on_hover_text(FADE_HELP);
             ui.horizontal(|ui| {
                 let text = egui::RichText::new("Auto limit (follows exposure)").size(10.0);
                 ui.selectable_value(&mut gaia3d.settings.night_mag_limit, None, text)
@@ -717,6 +719,8 @@ const FAINTEST_HELP: &str = "Stars fainter than this are not drawn as dots, and 
 #[cfg(not(target_arch = "wasm32"))]
 const FAINTEST_HELP: &str = "Stars fainter than this are neither loaded nor drawn. Far beyond Auto they are too dim to see one by one, but add up to the haze of the Milky Way. Every magnitude more loads two to three times as many stars";
 
+const FADE_HELP: &str = "Let stars fade out within half a magnitude of the limit on both sides. While you fly, they then appear slowly instead of all at once";
+
 const DUST_HELP: &str = "Show stars with the brightness and color that they would have without the dust in front of them, as Gaia estimates it. Stars without an estimate stay as they are. Many more stars become bright enough, so views need more data";
 const NO_DUST_DATA: &str = "Only the newer DR4 files (chunk files) know which stars become bright enough without dust";
 
@@ -874,7 +878,7 @@ pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec
     let c = &gaia3d.camera;
     let s = &gaia3d.settings;
     format!(
-        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} glow={} glare={:.2} gstart={:.2} blur={:.2} gcolor={} tone={} menus={} res={:.2} haze={:.1} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
+        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} fade={} glow={} glare={:.2} gstart={:.2} blur={:.2} gcolor={} tone={} menus={} res={:.2} haze={:.1} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
         c.target.x,
         c.target.y,
         c.target.z,
@@ -885,6 +889,7 @@ pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec
         if s.realistic_photometry { "hdr" } else { "dataviz" },
         s.exposure_ev,
         s.night_mag_limit.map_or("auto".to_string(), |m| format!("{m:.1}")),
+        s.night_fade as u8,
         match s.night_glow {
             StarGlow::Eye => format!("eye:{}", s.night_eye_seed),
             glow => glow.config_key().to_string(),
@@ -959,6 +964,7 @@ pub fn apply_view(gaia3d: &mut Gaia3DState, cfg: &str) -> (bool, Option<bool>) {
                 "glare" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_glow_strength = val; },
                 "gstart" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_glow_start = val.clamp(GLOW_STARTS.0, GLOW_STARTS.1); },
                 "blur" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_star_blur = val.clamp(STAR_BLURS.0, STAR_BLURS.1); },
+                "fade" => gaia3d.settings.night_fade = b,
                 "gcolor" => gaia3d.settings.night_star_colors = b,
                 "tone" => if let Some(tone) = parse_tone(v) { gaia3d.settings.night_tone = tone; },
                 "menus" => gaia3d.settings.night_lights_menus = b,
@@ -1099,7 +1105,43 @@ pub fn hotkeys(
 #[derive(Default)]
 pub struct StatusClicks {
     pub copy_view: bool,
+    /// Only in the desktop app, because it needs files with all stars.
+    pub perfect_view: bool,
     pub toggle_offline: bool,
+}
+
+/// Starts a perfect view, or shows how far it is. Returns whether to start one.
+#[cfg(not(target_arch = "wasm32"))]
+fn perfect_view_button(
+    ui: &mut egui::Ui,
+    job: &mut Option<crate::perfect_view::Job>,
+    toast_msg: &mut Option<(String, f64)>,
+    now: f64,
+) -> bool {
+    if let Some(result) = job.as_ref().and_then(|j| j.result()) {
+        let is_cancelled = job.take().is_some_and(|j| j.is_cancelled());
+        *toast_msg = Some(match result {
+            Ok(path) => (format!("Saved {}", path.display()), now + 20.0),
+            Err(_) if is_cancelled => ("Stopped the perfect view".to_string(), now + 2.5),
+            Err(e) => (format!("{e:#}"), now + 20.0),
+        });
+    }
+    let Some(job) = job else {
+        return ui
+            .small_button("Perfect View")
+            .on_hover_text(
+                "Save this view with the light of every single star, however faint, as a JPEG file and as an OpenEXR file with \
+                 the light before exposure and tone. This takes seconds up to a minute, and needs a folder with all stars as the source \
+                 of Gaia DR4. It does not limit distances to a slice or a focus.",
+            )
+            .clicked();
+    };
+    let text = format!("Perfect View {:.0}% ✖", 100.0 * job.progress.share());
+    if ui.small_button(text).on_hover_text("Stop").clicked() {
+        job.cancel();
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    false
 }
 
 /// What the bar below the 3D map shows.
@@ -1121,6 +1163,10 @@ pub fn status_bar(
         .clicked()
     {
         clicks.copy_view = true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        clicks.perfect_view = perfect_view_button(ui, &mut gaia3d.perfect_view, toast_msg, now);
     }
     if ui
         .small_button("★ Just M7 [M]")

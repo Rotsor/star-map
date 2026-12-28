@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
+const MEMORY_HELP: &str = "Memory of the graphics card that is set aside for stars and for the haze of the Milky Way. Parts that a view does not need stay until there is no room for others. If the haze needs more than fits, it gets a bit blurrier";
 /// The panel starts closed on screens narrower than this, in points.
 const NARROW: f32 = 760.0;
 /// How long a view has to stay the same before the address of the page follows.
@@ -308,6 +309,19 @@ impl App {
             let megabytes = g.downloaded as f64 / 1e6;
             let numbers = format!("{millions:.2} M stars loaded • {megabytes:.0} MB downloaded");
             ui.label(mono(numbers, DIM));
+            let haze: u64 = g.gpu.hazes.iter().flatten().map(|h| h.bytes()).sum();
+            let [stars, haze] = [g.gpu.star_bytes(), haze].map(|b| b as f64 / 1e6);
+            let mut memory = format!("GPU memory: {stars:.0} MB stars");
+            if let Some(shown) = g.gpu.haze().filter(|_| haze > 0.0) {
+                let used = 100.0 * shown.need().min(1.0);
+                memory += &format!(" • {haze:.0} MB haze, {used:.0}% in use");
+            }
+            ui.label(mono(memory, DIM)).on_hover_text(MEMORY_HELP);
+            let quality = g.settings.night_haze_quality;
+            if let Some(fits) = g.gpu.haze().filter(|_| g.shows_haze()).and_then(|h| h.quality_that_fits(quality)) {
+                let text = format!("This view needs more haze than fits on the graphics card. Shown at quality {fits:.1} instead of {quality:.1}");
+                ui.label(RichText::new(text).size(9.5).color(WARN));
+            }
             if g.is_full {
                 let text = "This view has more stars than fit on the graphics card. Zoom in, or show fewer";
                 ui.label(RichText::new(text).size(9.5).color(BAD));
@@ -353,13 +367,13 @@ impl App {
                 let _ = js_sys::Reflect::set(window.as_ref().unwrap(), &"starMapReset".into(), &false.into());
             }
         }
-        // And this to get the image of the haze.
-        if flag("starMapReadHaze").is_some_and(|f| f.is_truthy()) {
-            let _ = js_sys::Reflect::set(window.as_ref().unwrap(), &"starMapReadHaze".into(), &false.into());
-            if let Some(haze) = g.gpu.haze() {
-                haze.read(|width, row, data| {
+        // And these to get the light of the dots and of the haze.
+        for (which, (ask, answer)) in [("starMapReadDots", "starMapDots"), ("starMapReadHaze", "starMapHaze")].into_iter().enumerate() {
+            if flag(ask).is_some_and(|f| f.is_truthy()) {
+                let _ = js_sys::Reflect::set(window.as_ref().unwrap(), &ask.into(), &false.into());
+                g.gpu.read_image(which, move |width, row, data| {
                     let image = js_sys::Array::of3(&width.into(), &row.into(), &js_sys::Uint8Array::from(&data[..]));
-                    let _ = js_sys::Reflect::set(&js_sys::global(), &"starMapHaze".into(), &image);
+                    let _ = js_sys::Reflect::set(&js_sys::global(), &answer.into(), &image);
                 });
             }
         }
@@ -375,6 +389,8 @@ impl App {
             "haze_pages": g.gpu.haze().map(|h| h.loaded_pages()),
             "haze_unloaded": g.gpu.haze().map(|h| h.unloaded_pages()),
             "haze_quality": g.settings.night_haze_quality,
+            "haze_need": g.gpu.haze().map(|h| h.need()),
+            "haze_fits": g.gpu.haze().and_then(|h| h.quality_that_fits(g.settings.night_haze_quality)),
             "haze_visited": times.visited,
             "haze_blobs": times.blobs,
             "time": now,

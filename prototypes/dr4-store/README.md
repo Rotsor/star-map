@@ -8,9 +8,11 @@ Run it from this folder. To make all files for a server, which are two sets of [
 cargo run --release -- fetch         --cache <cache folder> --all yes
 cargo run --release -- chunks        --cache <cache folder> --out <new folder> --all yes
 cargo run --release -- verify-chunks --out <new folder> [--against <packed files>]
+# The light of every star in some views, to compare the web version with, see docs/dr4/perfect-frames.md
+cargo run --release -- perfect-frames --chunks <new folder> --views perfect-frames.json --hipparcos ../../web/hipparcos.json --out <frames>
 ```
 
-The second set is for views without dust, in the folder `without-dust` next to the first. See [Without dust](../../docs/dr4/chunks.md#without-dust). `--bands seen` or `--bands free` makes only one of them.
+The first set is in the folder `dust`, and the second one, for views without dust, in `nodust`. See [Without dust](../../docs/dr4/chunks.md#without-dust). `--bands seen` or `--bands free` makes only one of them.
 
 `cargo run --release -- haze --chunks <chunk files>` makes only the haze, for chunk files that are already there.
 

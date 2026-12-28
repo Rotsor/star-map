@@ -1,7 +1,7 @@
 //! Where the 3D map reads Gaia DR4 from: one setting that is a folder with packed files, the address of a
 //! web server that has them, or a SQLite store.
 
-use crate::dr4_chunks::{self, ChunkIndex, WITHOUT_DUST};
+use crate::dr4_chunks::{self, ChunkIndex, OLD_SETS, SETS};
 use crate::dr4_packed::{open_folder, Packed};
 use crate::dr4_server::{open_server, Downloads, NotThere};
 use crate::dr4_store::{
@@ -52,13 +52,23 @@ impl Dr4Source {
             .unwrap_or_default()
     }
 
-    /// Where the files for views without dust are, if there are any.
-    fn without_dust(&self) -> Option<Self> {
+    /// Where the usual files (0) or those for views without dust (1) can be, first those in [`SETS`].
+    fn places(&self, set: usize) -> Vec<Self> {
+        let names = [SETS[set], OLD_SETS[set]];
         match self {
-            Self::Folder(dir) => Some(dir.join(WITHOUT_DUST)).filter(|d| d.is_dir()).map(Self::Folder),
-            Self::Server(url) => Some(Self::Server(format!("{url}/{WITHOUT_DUST}"))),
-            Self::Sqlite(_) => None,
+            Self::Folder(dir) => names.map(|n| dir.join(n)).into_iter().filter(|d| d.is_dir()).map(Self::Folder).collect(),
+            Self::Server(url) => names.map(|n| Self::Server(format!("{url}/{n}").trim_end_matches('/').to_string())).into(),
+            Self::Sqlite(_) => Vec::new(),
         }
+    }
+
+    /// The folder to read all stars from, for views with or without dust. Each set of files has all of them, so
+    /// the other one works too. `None` for sources that are no folder.
+    pub fn folder_for(&self, without_dust: bool) -> Option<PathBuf> {
+        let Self::Folder(dir) = self else { return None };
+        let sets = [without_dust as usize, !without_dust as usize].into_iter().flat_map(|set| self.places(set));
+        let found = sets.filter_map(|s| if let Self::Folder(dir) = s { Some(dir) } else { None });
+        found.into_iter().find(|dir| dir.join("manifest.json").is_file()).or_else(|| Some(dir.clone()))
     }
 
     /// Save what was typed in the panel for the next start. Nothing means the default.
@@ -168,7 +178,7 @@ impl Dr4Map {
         matches!(self, Self::Chunks(_))
     }
 
-    /// Whether these are the files in [`WITHOUT_DUST`].
+    /// Whether these are the files for views without dust.
     pub fn is_dust_free(&self) -> bool {
         matches!(self, Self::Chunks(index) if index.dust_free)
     }
@@ -260,10 +270,10 @@ impl OpenDr4 {
         online: Arc<AtomicBool>,
         repaint: Option<egui::Context>,
     ) -> Result<Option<Self>> {
-        let Some(source) = source.without_dust() else { return Ok(None) };
-        let mut open = match Self::open(&source, cache_dir, &AtomicU64::new(0), online, repaint) {
-            Err(e) if e.is::<NotThere>() => return Ok(None),
-            open => open?,
+        let mut open = match Self::open_first(source.places(1), cache_dir, &AtomicU64::new(0), &online, &repaint) {
+            None => return Ok(None),
+            Some(Err(e)) if e.is::<NotThere>() => return Ok(None),
+            Some(open) => open?,
         };
         let Dr4Map::Chunks(index) = &mut open.index else { return Ok(None) };
         index.dust_free = true;
@@ -273,6 +283,38 @@ impl OpenDr4 {
     /// `cache_dir` is where the app keeps its own files. `progress` counts the stars looked at, if the index
     /// has to be made first. Nothing is requested from a server while `online` is false.
     pub fn open(
+        source: &Dr4Source,
+        cache_dir: &Path,
+        progress: &AtomicU64,
+        online: Arc<AtomicBool>,
+        repaint: Option<egui::Context>,
+    ) -> Result<Self> {
+        Self::open_first(source.places(0), cache_dir, progress, &online, &repaint)
+            .unwrap_or_else(|| Self::open_place(source, cache_dir, progress, online, repaint))
+    }
+
+    /// The files in the first of these places that has any. `None` if there is no place.
+    fn open_first(
+        places: Vec<Dr4Source>,
+        cache_dir: &Path,
+        progress: &AtomicU64,
+        online: &Arc<AtomicBool>,
+        repaint: &Option<egui::Context>,
+    ) -> Option<Result<Self>> {
+        let mut error = None;
+        for place in places {
+            match Self::open_place(&place, cache_dir, progress, online.clone(), repaint.clone()) {
+                Ok(open) => return Some(Ok(open)),
+                // Without a network, only one of the places is known from before. What went wrong says more than
+                // that there is nothing.
+                Err(e) => error = error.filter(|e: &anyhow::Error| !e.is::<NotThere>()).or(Some(e)),
+            }
+        }
+        error.map(Err)
+    }
+
+    /// The files in one place.
+    fn open_place(
         source: &Dr4Source,
         cache_dir: &Path,
         progress: &AtomicU64,
@@ -379,6 +421,44 @@ pub fn run_check(source: &Dr4Source, against: Option<&Dr4Source>, cache_dir: &Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_both_sets_are_found_in_their_new_and_old_folders() {
+        use crate::dr4_server::test_server::{Behavior, TestServer};
+        let dir = std::env::temp_dir().join(format!("dr4_sets_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, folders) in [("new", SETS), ("old", OLD_SETS)] {
+            let (files, cache) = (dir.join(name), dir.join(name).join("cache"));
+            crate::dr4_packed::write_both_test_chunks(&files, folders);
+            let server = TestServer::start(&files, Behavior::default());
+            let online = Arc::new(AtomicBool::new(true));
+            let check = |source: &Dr4Source| {
+                let open = OpenDr4::open(source, &cache, &AtomicU64::new(0), online.clone(), None).unwrap();
+                let stars = open.index.num_stars(Dr4Distances::All);
+                let other = OpenDr4::open_dust_free(source, stars, &cache, online.clone(), None).unwrap().unwrap();
+                assert!(!open.index.is_dust_free() && other.index.is_dust_free());
+                assert_ne!(open.index.version(), other.index.version());
+            };
+            check(&Dr4Source::Folder(files.clone()));
+            let source = Dr4Source::Server(server.url.clone());
+            check(&source);
+            // Without a network, they are known from before.
+            online.store(false, std::sync::atomic::Ordering::SeqCst);
+            check(&source);
+            online.store(true, std::sync::atomic::Ordering::SeqCst);
+            // One of the two folders is fine, too.
+            let one = Dr4Source::Folder(files.join(folders[1]));
+            assert!(OpenDr4::open(&one, &cache, &AtomicU64::new(0), online.clone(), None).is_ok());
+            // Nothing is there any more.
+            std::fs::remove_dir_all(&files).unwrap();
+            for source in [source, Dr4Source::Folder(files.clone())] {
+                let other = dir.join("empty");
+                assert!(OpenDr4::open(&source, &other, &AtomicU64::new(0), online.clone(), None).is_err());
+                assert!(OpenDr4::open_dust_free(&source, 1, &other, online.clone(), None).unwrap().is_none());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_source_is_the_server_unless_another_one_is_saved() {

@@ -14,7 +14,7 @@ struct Frame {
     // The user's cutoffs: a sphere with its squared radius, distances from the Sun, and so on.
     focus: vec4f,
     dist_range: vec2f, max_plx_rel_err_pct: f32, max_kind: u32,
-    jitter_scale: f32, jitter_seed: u32, unused_2: u32, mode: u32,
+    jitter_scale: f32, jitter_seed: u32, fade_steepness: f32, mode: u32,
     pointer_px: vec2f, num_bricks: u32, bar_sigma: f32,
     // Data Viz mode
     mag_limit: f32, brightness: f32, star_size: f32, bright_lum: f32,
@@ -163,7 +163,7 @@ fn sprite_look(s: Star) -> Look {
 
 // `exposed_flux` in `src/night_sky.rs`
 fn exposed_flux(app_mag: f32) -> f32 {
-    let t = clamp(frame.faintest_mag - app_mag, 0.0, 1.0);
+    let t = clamp((frame.faintest_mag - app_mag) * frame.fade_steepness, 0.0, 1.0);
     let fade = t * t * (3.0 - 2.0 * t);
     return fade * exp2(-0.4 * 3.32192809489 * (app_mag - frame.flux_one_mag) + frame.exposure_ev);
 }

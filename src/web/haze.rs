@@ -6,8 +6,9 @@
 //!
 //! Views without dust have their own chunk files with their own haze, see [`super::gpu::StarGpu::use_haze`].
 
+use super::decode::next_coarser;
 use super::gpu::{stars_shader, Frame, GpuBrick, Image, NightImage, Old, CHUNK};
-use crate::haze_tree::{FORMAT, MAX_PAGES, PAGE_BYTES, PAGE_PAIRS};
+use crate::haze_tree::{FORMAT, MAX_PAGES, NODE, PAGE_BYTES, PAGE_PAIRS};
 use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
 use serde::Deserialize;
@@ -15,11 +16,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-/// The finest blobs of a chunk have about four stars. For a chunk with this many times the tolerance, those are too
-/// blurry as well, so its stars are drawn one by one. That is what a blob with a 512th of the light and an eighth
-/// of the size has. Stars are not spread evenly, so about 0.5% of the light stays too blurry. With half of this, it
-/// is almost none, but there are twice as many stars to load and draw.
-const COARSE: f32 = 32768.0;
 const MAX_LEVELS: usize = 8;
 /// Pixels around each image, `MARGIN` in the shader.
 const MARGIN: u32 = 2;
@@ -152,36 +148,33 @@ struct HazeFrame {
     focal_points: f32,
     num_levels: u32,
     first_chunk: u32,
-    coarse: f32,
-    unused: u32,
     target_px: [f32; 2],
-    unused_2: [f32; 2],
     levels: [[f32; 4]; 8],
-}
-
-/// The blobs of this chunk are left out, because all of its stars add their light one by one.
-pub const STAR_BY_STAR: u32 = 1;
-
-/// Some stars of this chunk are dots, so its blobs lose the share of their light that such stars have in dots.
-/// `abs_mag` is the typical one of its stars. In quarters of a magnitude, which `haze.wgsl` reads.
-pub fn dimmed(abs_mag: f64) -> u32 {
-    STAR_BY_STAR + 1 + ((abs_mag + 10.0) * 4.0).round().clamp(0.0, 126.0) as u32
-}
-
-/// The share of the light of stars that is not in dots, if this is their typical brightness as they appear.
-/// `rest_share` in `haze.wgsl`.
-pub fn rest_share(app_mag: f64, faintest_mag: f64) -> f64 {
-    let t = ((faintest_mag - app_mag - 0.5) / 1.63 + 0.5).clamp(0.0, 1.0);
-    1.0 - t * t * (3.0 - 2.0 * t)
 }
 
 /// What the haze needs to know about a view besides [`Frame`].
 pub struct HazeView {
     pub eye: [f32; 3],
     pub quality: f32,
-    /// Bricks in view whose stars add their light one by one, with all of their stars.
+    /// Bricks in view with the stars that no blob has, so they add their light one by one.
     pub bricks: Vec<GpuBrick>,
+    /// All loaded chunks with a star that could be a dot, wherever they are: their numbers, and all of their stars.
+    pub with_dots: Vec<(u32, GpuBrick)>,
 }
+
+/// The blobs of chunks with dots, see `chunk_haze.wgsl`. The buffers grow when needed.
+struct Own {
+    layout: wgpu::BindGroupLayout,
+    grow: wgpu::ComputePipeline,
+    bricks: wgpu::Buffer,
+    nodes: wgpu::Buffer,
+    /// Where the blobs of each chunk are, and places that are free again.
+    places: HashMap<u32, u32>,
+    free: Vec<u32>,
+}
+
+/// Bytes for the blobs of a chunk with dots.
+const OWN_BYTES: u64 = 512 * NODE as u64;
 
 /// What `rest.wgsl` works with. The buffers grow when needed.
 struct Rest {
@@ -206,8 +199,11 @@ struct Place {
 #[derive(Default)]
 struct Wanted {
     lists: u64,
-    /// Chunks whose stars are needed.
-    chunks: Vec<u32>,
+    /// `HazeGpu::coarser` of that frame.
+    coarser: f32,
+    /// Nodes that it had to look at, and blobs that it had to draw, whether or not there was room.
+    visited: u32,
+    chosen: u32,
     pages: Vec<(u32, f32)>,
     free: Vec<wgpu::Buffer>,
     made: usize,
@@ -267,9 +263,11 @@ pub struct HazeGpu {
     wanted: Arc<Mutex<Wanted>>,
     /// The last list that was looked at.
     lists: u64,
-    /// See [`Self::set_split`]. Then the chunks that are too blurry for blobs, loaded or not, in order.
-    split: Vec<(u32, u32)>,
-    chunks_to_split: Vec<u32>,
+    /// The tolerance is this many times that of the quality, see [`next_coarser`].
+    coarser: f32,
+    /// The share of the room that the last frame needed.
+    need: f32,
+    own: Own,
     rest: Rest,
     /// See `StarGpu::old`.
     pub old: Vec<Old>,
@@ -348,11 +346,13 @@ impl HazeGpu {
             entry(4, S::COMPUTE, storage(false)),
             entry(5, S::COMPUTE, storage(false)),
             entry(10, S::COMPUTE, storage(false)),
+            entry(12, S::COMPUTE, storage(true)),
         ]);
         let blobs_layout = layout(&[
             entry(0, S::VERTEX, is_uniform),
             entry(1, S::VERTEX, storage(true)),
             entry(7, S::VERTEX, storage(true)),
+            entry(12, S::VERTEX, storage(true)),
         ]);
         let add_layout = layout(&[
             entry(0, S::FRAGMENT, is_uniform),
@@ -430,6 +430,31 @@ impl HazeGpu {
             entry(3, S::COMPUTE, storage(true)),
             entry(4, S::COMPUTE, storage(false)),
         ]);
+        let own_layout = layout(&[
+            entry(0, S::COMPUTE, is_uniform),
+            entry(1, S::COMPUTE, is_uniform),
+            entry(2, S::COMPUTE, storage(true)),
+            entry(3, S::COMPUTE, storage(true)),
+            entry(4, S::COMPUTE, storage(true)),
+            entry(5, S::COMPUTE, storage(false)),
+        ]);
+        let source = wgpu::ShaderSource::Wgsl([&stars_shader(), include_str!("chunk_haze.wgsl")].concat().into());
+        let own_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("haze"), source });
+        let own = Own {
+            grow: device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("grow"),
+                layout: Some(&pipeline_layout(&own_layout)),
+                module: &own_shader,
+                entry_point: Some("grow"),
+                compilation_options: Default::default(),
+                cache: None,
+            }),
+            layout: own_layout,
+            bricks: buffer(1 << 16, U::STORAGE | U::COPY_DST),
+            nodes: buffer(64 * OWN_BYTES, U::STORAGE),
+            places: HashMap::new(),
+            free: Vec::new(),
+        };
         let draw_layout = layout(&[entry(0, S::VERTEX, is_uniform), entry(11, S::VERTEX, storage(true))]);
         let source = wgpu::ShaderSource::Wgsl([&stars_shader(), include_str!("rest.wgsl")].concat().into());
         let rest_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("haze"), source });
@@ -474,8 +499,9 @@ impl HazeGpu {
             missing: Vec::new(),
             wanted: Arc::default(),
             lists: 0,
-            split: Vec::new(),
-            chunks_to_split: Vec::new(),
+            coarser: 1.0,
+            need: 0.0,
+            own,
             rest,
             old: Vec::new(),
             pool: None,
@@ -496,7 +522,7 @@ impl HazeGpu {
     /// Everything large that it has, to be destroyed.
     pub fn retire(self) -> Vec<Old> {
         let Rest { bricks, list, .. } = self.rest;
-        let buffers = [bricks, list, self.tables, self.is_listed].map(Old::Buffer);
+        let buffers = [bricks, list, self.own.bricks, self.own.nodes, self.tables, self.is_listed].map(Old::Buffer);
         let pool = self.pool.into_iter().flat_map(Pool::retire);
         self.old.into_iter().chain(buffers).chain(pool).chain(self.images.into_iter().flat_map(Images::retire)).collect()
     }
@@ -528,15 +554,16 @@ impl HazeGpu {
             encoder.copy_buffer_to_buffer(&old.nodes, 0, &nodes, 0, old.nodes.size());
             self.queue.submit([encoder.finish()]);
         }
-        let group = |layout: &wgpu::BindGroupLayout, buffers: &[(u32, &wgpu::Buffer)]| {
-            let entries: Vec<_> = buffers
-                .iter()
-                .map(|(binding, b)| wgpu::BindGroupEntry { binding: *binding, resource: b.as_entire_binding() })
-                .collect();
-            let descriptor = wgpu::BindGroupDescriptor { label: Some("haze"), layout, entries: &entries };
-            self.device.create_bind_group(&descriptor)
-        };
+        let replaced = self.pool.replace(self.make_pool(nodes, visited, chosen));
+        self.old.extend(replaced.into_iter().flat_map(Pool::retire));
+        self.places.resize(room as usize, None);
+        self.unneeded.clear();
+    }
+
+    /// A pool with these buffers.
+    fn make_pool(&self, nodes: wgpu::Buffer, visited: wgpu::Buffer, chosen: wgpu::Buffer) -> Pool {
         let [prepare, descend, blobs] = &self.layouts;
+        let own = &self.own.nodes;
         let descend_buffers = [
             (0, &self.uniform),
             (1, &nodes),
@@ -545,19 +572,25 @@ impl HazeGpu {
             (4, &self.state),
             (5, &chosen),
             (10, &self.is_listed),
+            (12, own),
         ];
         let prepare_buffers = [(3, &visited), (4, &self.state), (5, &chosen), (6, &self.next_step)];
-        let replaced = self.pool.replace(Pool {
-            prepare_group: group(prepare, &prepare_buffers),
-            descend_group: group(descend, &descend_buffers),
-            blobs_group: group(blobs, &[(0, &self.uniform), (1, &nodes), (7, &chosen)]),
+        Pool {
+            prepare_group: self.group(prepare, &prepare_buffers),
+            descend_group: self.group(descend, &descend_buffers),
+            blobs_group: self.group(blobs, &[(0, &self.uniform), (1, &nodes), (7, &chosen), (12, own)]),
             nodes,
             visited,
             chosen,
-        });
-        self.old.extend(replaced.into_iter().flat_map(Pool::retire));
-        self.places.resize(room as usize, None);
-        self.unneeded.clear();
+        }
+    }
+
+    fn group(&self, layout: &wgpu::BindGroupLayout, buffers: &[(u32, &wgpu::Buffer)]) -> wgpu::BindGroup {
+        let entries: Vec<_> = buffers
+            .iter()
+            .map(|(binding, b)| wgpu::BindGroupEntry { binding: *binding, resource: b.as_entire_binding() })
+            .collect();
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("haze"), layout, entries: &entries })
     }
 
     /// Whether anything can be drawn.
@@ -599,25 +632,31 @@ impl HazeGpu {
         (self.missing.len(), self.in_flight.len())
     }
 
-    /// Chunks whose light times squared size in points is larger than this are drawn star by star.
-    pub fn coarse(quality: f32) -> f32 {
-        COARSE * detail(quality).tolerance
+    /// The quality that fits, if it is less than this one.
+    pub fn quality_that_fits(&self, quality: f32) -> Option<f32> {
+        (self.coarser > 1.0).then(|| (quality - self.coarser.log(4.0)).max(0.0))
     }
 
-    /// The largest light times squared size in points of a single blob.
-    pub fn tolerance(quality: f32) -> f32 {
-        detail(quality).tolerance
+    /// The share of the room for pages that is needed.
+    pub fn need(&self) -> f32 {
+        self.need
     }
 
-    /// Chunks that the last list of [`Self::take_wanted`] would rather have as stars.
-    pub fn chunks_to_split(&self) -> &[u32] {
-        &self.chunks_to_split
+    /// Video memory in bytes, without the images.
+    pub fn bytes(&self) -> u64 {
+        self.pool.as_ref().map_or(0, |p| p.nodes.size() + p.visited.size() + p.chosen.size() + self.own.nodes.size())
     }
 
-    /// Look at what the last frame asked for. Returns whether there was a new list.
+    /// For another quality.
+    pub fn forget_what_fits(&mut self) {
+        self.coarser = 1.0;
+    }
+
+    /// Look at what the last frame asked for. Returns whether the haze has to be drawn again.
     pub fn take_wanted(&mut self) -> bool {
         let wanted = self.wanted.lock().unwrap();
-        if wanted.lists == self.lists {
+        // That of a frame with another tolerance says nothing about the next ones.
+        if wanted.lists == self.lists || wanted.coarser != self.coarser {
             return false;
         }
         self.lists = wanted.lists;
@@ -633,14 +672,25 @@ impl HazeGpu {
                 None => missing.push((page, matters)),
             }
         }
-        self.chunks_to_split.clone_from(&wanted.chunks);
-        if wanted.pages.len() + wanted.chunks.len() >= MAX_WANTED {
+        if wanted.pages.len() >= MAX_WANTED {
             // Some that are needed may not be in the list, and would be replaced.
             missing.clear();
         }
         missing.sort_by(|a, b| b.1.total_cmp(&a.1));
         self.missing = missing.into_iter().map(|m| m.0).collect();
-        true
+        let Some(pool) = &self.pool else { return false };
+        let share = |n: usize, room: u64| n as f32 / room.max(1) as f32;
+        self.need = share(wanted.pages.len(), self.places.len() as u64)
+            .max(share(wanted.visited as usize, pool.visited.size() / 4))
+            .max(share(wanted.chosen as usize, pool.chosen.size() / 4));
+        let is_complete = self.missing.is_empty() && self.in_flight.is_empty();
+        let before = self.coarser;
+        self.coarser = next_coarser(before, self.need, is_complete);
+        if self.coarser > before {
+            // Much of this is not needed any more.
+            self.missing.clear();
+        }
+        self.coarser != before
     }
 
     /// About this many pages to load now, in the order of the file. Neighbors of the most important ones that
@@ -725,33 +775,62 @@ impl HazeGpu {
         self.by_page.insert(page, at);
     }
 
-    /// Loaded chunks with a star that could be a dot, or that would be too blurry, and what to do with them:
-    /// [`STAR_BY_STAR`], or [`dimmed`].
-    pub fn set_split(&mut self, mut split: Vec<(u32, u32)>) {
-        split.sort_unstable();
+    /// Give each chunk with dots a place for its blobs. Returns what to make them with, if there are any, and how
+    /// many. `frame` is the same as in [`Self::prepare_rest`], which has to come first.
+    fn prepare_own(
+        &mut self,
+        with_dots: &[(u32, GpuBrick)],
+        [palette, stars, order]: [&wgpu::Buffer; 3],
+    ) -> Option<(wgpu::BindGroup, u32)> {
         let first = self.header.num_pages();
-        // Both are in order, so this finds the differences in one go. Nearly all of them stay the same.
-        let (mut old, mut new) = (self.split.iter().peekable(), split.iter().peekable());
-        loop {
-            let (chunk, what) = match (old.peek(), new.peek()) {
-                (None, None) => break,
-                (Some(a), Some(b)) if a == b => {
-                    old.next();
-                    new.next();
-                    continue;
+        // More would not fit in one call of the shader, and are more stars than fit.
+        let with_dots = &with_dots[..with_dots.len().min(65_535)];
+        let now: HashSet<u32> = with_dots.iter().map(|(chunk, _)| *chunk).collect();
+        let gone: Vec<u32> = self.own.places.keys().copied().filter(|chunk| !now.contains(chunk)).collect();
+        for chunk in gone {
+            self.own.free.extend(self.own.places.remove(&chunk));
+            self.write_table(first + chunk as usize, &[0]);
+        }
+        let mut bricks = Vec::with_capacity(with_dots.len());
+        for (chunk, brick) in with_dots.iter().filter(|(chunk, _)| (*chunk as usize) < MAX_CHUNKS) {
+            let place = match self.own.places.get(chunk) {
+                Some(&place) => place,
+                None => {
+                    // All places up to the number of chunks are in use if none is free.
+                    let place = self.own.free.pop().unwrap_or(self.own.places.len() as u32);
+                    self.own.places.insert(*chunk, place);
+                    self.write_table(first + *chunk as usize, &[place + 1]);
+                    place
                 }
-                (Some(a), Some(b)) if a.0 == b.0 => {
-                    old.next();
-                    *new.next().unwrap()
-                }
-                (Some(a), b) if b.is_none_or(|b| a.0 < b.0) => (old.next().unwrap().0, 0),
-                _ => *new.next().unwrap(),
             };
-            if (chunk as usize) < MAX_CHUNKS {
-                self.write_table(first + chunk as usize, &[what]);
+            bricks.push(GpuBrick { first_chunk: place, ..*brick });
+        }
+        let larger = |buffer: &wgpu::Buffer, bytes: u64| {
+            // With some room, so that it does not happen for every few chunks.
+            let (size, usage) = ((bytes + bytes / 4).next_multiple_of(1 << 16), buffer.usage());
+            let descriptor = wgpu::BufferDescriptor { label: Some("haze"), size, usage, mapped_at_creation: false };
+            (buffer.size() < bytes).then(|| self.device.create_buffer(&descriptor))
+        };
+        let new_bricks = larger(&self.own.bricks, std::mem::size_of_val(&bricks[..]) as u64);
+        let num_places = self.own.places.len() + self.own.free.len();
+        let new_nodes = larger(&self.own.nodes, num_places as u64 * OWN_BYTES);
+        if let Some(new) = new_bricks {
+            self.old.push(Old::Buffer(std::mem::replace(&mut self.own.bricks, new)));
+        }
+        if let Some(new) = new_nodes {
+            self.old.push(Old::Buffer(std::mem::replace(&mut self.own.nodes, new)));
+            if let Some(Pool { nodes, visited, chosen, .. }) = self.pool.take() {
+                self.pool = Some(self.make_pool(nodes, visited, chosen));
             }
         }
-        self.split = split;
+        if bricks.is_empty() {
+            return None;
+        }
+        self.queue.write_buffer(&self.own.bricks, 0, bytemuck::cast_slice(&bricks));
+        let own = &self.own;
+        let buffers =
+            [(0, &self.rest.frame), (1, palette), (2, stars), (3, &own.bricks), (4, order), (5, &own.nodes)];
+        Some((self.group(&own.layout, &buffers), bricks.len() as u32))
     }
 
     // ------------------------------------------------------------------ Drawing
@@ -876,11 +955,12 @@ impl HazeGpu {
         frame: &Frame,
         image: NightImage,
         view: &HazeView,
-        [palette, stars]: [&wgpu::Buffer; 2],
+        [palette, stars, order]: [&wgpu::Buffer; 3],
         times: impl Fn(u32) -> Option<(&'a wgpu::QuerySet, u32, u32)>,
     ) {
         let cell_px = Self::cell_px(frame, view.quality);
         let first_chunk = self.header.num_pages();
+        let tolerance = detail(view.quality).tolerance * self.coarser;
         let images = self.images(image.size, cell_px);
         let mut levels = [[0.0; 4]; 8];
         levels[..images.levels.len()].copy_from_slice(&images.levels);
@@ -892,7 +972,7 @@ impl HazeGpu {
             right: frame.right,
             faintest_mag: frame.faintest_mag,
             up: frame.up,
-            tolerance: detail(view.quality).tolerance,
+            tolerance,
             forward: frame.forward,
             scale: SCALE * frame.px_per_point * frame.px_per_point,
             center_px: frame.center_px,
@@ -902,13 +982,11 @@ impl HazeGpu {
             focal_points: frame.focal_px / frame.px_per_point,
             num_levels: images.levels.len() as u32,
             first_chunk: first_chunk as u32,
-            coarse: Self::coarse(view.quality),
-            unused: 0,
             target_px: frame.target_px,
-            unused_2: [0.0; 2],
             levels,
         };
         let (rest_group, draw_group, rest_size) = self.prepare_rest(frame, &view.bricks, palette, stars);
+        let own = self.prepare_own(&view.with_dots, [palette, stars, order]);
         let Some(pool) = &self.pool else { return };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         // The pairs at the top of the trees, which are in the first page.
@@ -932,6 +1010,11 @@ impl HazeGpu {
                 pass.set_pipeline(&self.rest.choose);
                 pass.set_bind_group(0, &rest_group, &[]);
                 pass.dispatch_workgroups(rest_size.0, rest_size.1, 1);
+            }
+            if let Some((group, chunks)) = &own {
+                pass.set_pipeline(&self.own.grow);
+                pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups(*chunks, 1, 1);
             }
             for step in 0..=MAX_DEPTH {
                 pass.set_pipeline(&self.prepare);
@@ -1007,6 +1090,7 @@ impl HazeGpu {
     pub fn read_wanted(&self, buffer: Option<wgpu::Buffer>) {
         let Some(buffer) = buffer else { return };
         let (shared, mapped, ctx) = (self.wanted.clone(), buffer.clone(), self.ctx.clone());
+        let coarser = self.coarser;
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |outcome| {
             let mut wanted = shared.lock().unwrap();
             if outcome.is_err() {
@@ -1015,18 +1099,12 @@ impl HazeGpu {
             }
             {
                 let data = mapped.slice(..).get_mapped_range();
-                let count = u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
+                let word = |i: usize| u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap());
+                (wanted.coarser, wanted.visited, wanted.chosen) = (coarser, word(0), word(3));
+                let count = word(4) as usize;
                 let float = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
                 let list = data[STATE..].chunks_exact(8).take(count);
-                (wanted.pages, wanted.chunks) = (Vec::new(), Vec::new());
-                for (number, matters) in list.map(|b| (float(&b[..4]) as u32, float(&b[4..]))) {
-                    if matters < 0.0 {
-                        wanted.chunks.push(number);
-                    } else {
-                        wanted.pages.push((number, matters));
-                    }
-                }
-                wanted.chunks.sort_unstable();
+                wanted.pages = list.map(|b| (float(&b[..4]) as u32, float(&b[4..]))).collect();
             }
             mapped.unmap();
             wanted.free.push(mapped);
@@ -1035,32 +1113,12 @@ impl HazeGpu {
         });
     }
 
-    /// For tests: copy the haze of the last frame for the CPU, as half floats. Calls `done` with its width in
-    /// pixels, the bytes per row, and the data.
-    pub fn read(&self, done: impl FnOnce(u32, u32, Vec<u8>) + Send + 'static) {
-        let Some(images) = &self.images else { return };
-        let size = images.sum.texture.size();
-        let row = (8 * size.width).next_multiple_of(256);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (row * size.height) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None };
-        let to = wgpu::TexelCopyBufferInfo { buffer: &buffer, layout };
-        encoder.copy_texture_to_buffer(images.sum.texture.as_image_copy(), to, size);
-        self.queue.submit([encoder.finish()]);
-        let mapped = buffer.clone();
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |outcome| {
-            if outcome.is_ok() {
-                done(size.width, row, mapped.slice(..).get_mapped_range().to_vec());
-            }
-        });
+    /// For tests: the image of the haze, for `read_image`.
+    pub fn image(&self) -> Option<&wgpu::Texture> {
+        self.images.as_ref().map(|images| &images.sum.texture)
     }
 
-    /// Counts of the last frame: nodes looked at, and blobs drawn.
+    /// Counters of the last frame.
     pub fn state(&self) -> &wgpu::Buffer {
         &self.state
     }

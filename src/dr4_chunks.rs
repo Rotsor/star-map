@@ -7,6 +7,9 @@
 //! The brightest star can be another one once the dimming by dust is taken away. So the index has two of these
 //! magnitudes, and `without_dust` says which one counts.
 //!
+//! The stars are in two lists of bytes, `render` with what is needed to draw them, and `detail` with the rest.
+//! [`crate::star_files`] knows how these are cut into files.
+//!
 //! The index has two levels. `root.bin` lists the pages, each with a few hundred neighbouring chunks, and
 //! `index.bin` has the pages. The desktop app reads all of them, the web version only those that a view needs.
 
@@ -15,6 +18,7 @@ use crate::dr4_store::{
     abs_mag, distance_range, Aabb, BrightStar, Dr4Cube, Dr4Distances, Dr4Version, NEARBY_PC, NUM_DR4_TIERS,
 };
 use crate::gaia3d::ViewFrustum;
+use crate::star_files::StarFiles;
 use crate::wcs::Vec3;
 use anyhow::{ensure, Context, Result};
 use std::ops::Range;
@@ -22,16 +26,18 @@ use std::ops::Range;
 #[cfg(target_arch = "wasm32")]
 pub use crate::web::decompress;
 
-pub const FORMAT: &str = "dr4-chunks-2";
+pub const FORMAT: &str = "dr4-chunks-3";
+/// The same with one large file for each list, next to `manifest.json`.
+pub const UNCUT_FORMAT: &str = "dr4-chunks-2";
 #[cfg(not(target_arch = "wasm32"))]
 pub const ROOT_FILE: &str = "root.bin";
 const ROOT_MAGIC: &[u8] = b"DR4ROOT2";
 const PAGE_ENTRY: usize = 47;
 pub const CHUNK_ENTRY: usize = 22;
-/// Bytes per star in a chunk of `render.bin`, and before the first one.
+/// Bytes per star in a chunk of the render files, and before the first one.
 pub const RENDER: usize = 15;
 const HEAD: usize = 25;
-/// Bytes per star in a chunk of `detail.bin`.
+/// Bytes per star in a chunk of the detail files.
 pub const DETAIL: usize = 12;
 /// Most stars in a chunk, and chunks in a page. Only to notice damaged files.
 const MAX_STARS: usize = 1 << 14;
@@ -64,7 +70,7 @@ pub struct Chunk {
     /// Absolute magnitude of its brightest star, as stored: as it looks, and without dust.
     brightest: [u16; 2],
     pub stars: u16,
-    /// Compressed bytes in `render.bin` and `detail.bin`, and where they start in those of the page.
+    /// Compressed bytes in the render and the detail files, and where they start in those of the page.
     pub bytes: [u16; 2],
     at: [u32; 2],
 }
@@ -80,7 +86,7 @@ pub struct Page {
     /// Number of its first chunk, and how many it has.
     first: u32,
     num_chunks: u16,
-    /// Bytes in `index.bin`, `render.bin` and `detail.bin`, and where they start.
+    /// Bytes in the index, the render and the detail files, and where they start.
     bytes: [u32; 3],
     at: [u64; 3],
     /// Empty until the page is loaded.
@@ -122,9 +128,12 @@ impl Page {
     }
 }
 
-/// A folder next to the chunk files can have the same stars once more, in an order that suits views without
-/// dust. Those need about half as much of these files, and other views about twice as much.
-pub const WITHOUT_DUST: &str = "without-dust";
+/// The two sets of files, each in a folder of its own. The second one has the same stars in an order that suits
+/// views without dust. Those need about half as much of these files, and other views about twice as much.
+pub const SETS: [&str; 2] = ["dust", "nodust"];
+/// Where servers and folders with older files have them.
+#[cfg(not(target_arch = "wasm32"))]
+pub const OLD_SETS: [&str; 2] = ["", "without-dust"];
 
 /// Which chunks there are.
 #[derive(Debug, Clone, PartialEq)]
@@ -133,8 +142,10 @@ pub struct ChunkIndex {
     pub pages: Vec<Page>,
     /// Stars as bright as those in the Hipparcos catalog.
     pub bright: Vec<BrightStar>,
-    /// Whether these are the files in [`WITHOUT_DUST`]. All others leave this `false`.
+    /// Whether these are the files for views without dust. All others leave this `false`.
     pub dust_free: bool,
+    /// The index, the render and the detail files.
+    pub files: [StarFiles; 3],
 }
 
 impl ChunkIndex {
@@ -186,7 +197,8 @@ impl ChunkIndex {
                 BrightStar { x: f(0), y: f(1), z: f(2), g: f(3) }
             })
             .collect();
-        Ok(Self { version: manifest.version(), pages, bright, dust_free: false })
+        let files = manifest.star_files(pages.iter().map(|p| p.bytes))?;
+        Ok(Self { version: manifest.version(), pages, bright, dust_free: false, files })
     }
 
     /// Unpack a page of `index.bin`.
@@ -228,6 +240,15 @@ impl ChunkIndex {
         Ok(())
     }
 
+    /// The chunks of a page: their numbers, counted through all pages, their boxes, and the stored absolute
+    /// magnitudes of their brightest stars, as they look and without dust.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn chunks_of(&self, page: usize) -> impl Iterator<Item = (usize, Aabb, [u16; 2])> + '_ {
+        let page = &self.pages[page];
+        let chunks = page.chunks.iter().enumerate();
+        chunks.map(|(i, chunk)| (page.first as usize + i, page.aabb_of(chunk), chunk.brightest))
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn is_loaded(&self, page: usize) -> bool {
         !self.pages[page].chunks.is_empty()
@@ -245,15 +266,7 @@ impl ChunkIndex {
         self.find(cube).map(|(page, i)| &page.chunks[i])
     }
 
-    /// The page of the chunk with this number, and its key once the page is loaded.
-    #[cfg(target_arch = "wasm32")]
-    pub fn numbered(&self, number: u32) -> Option<(usize, Option<Dr4Cube>)> {
-        let at = self.pages.partition_point(|p| p.first <= number).checked_sub(1)?;
-        let (page, chunk) = (&self.pages[at], (number - self.pages[at].first) as usize);
-        (chunk < page.num_chunks()).then(|| (at, (chunk < page.chunks.len()).then(|| page.key(chunk, self.dust_free))))
-    }
-
-    /// Where a chunk is in `render.bin` (0) or `detail.bin` (1).
+    /// Where a chunk is in the render (0) or the detail files (1), counted through all of them.
     #[cfg(any(test, target_arch = "wasm32"))]
     pub fn range(&self, cube: Dr4Cube, file: usize) -> Option<Range<u64>> {
         let (page, i) = self.find(cube)?;
@@ -352,7 +365,7 @@ pub fn unpack_page(data: &[u8], chunks: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// An unpacked chunk of `render.bin`. The brightest star comes first.
+/// An unpacked chunk of the render files. The brightest star comes first.
 pub struct ChunkStars {
     /// Positions count from here, in galactic coordinates and parsecs.
     pub corner: Vec3,
@@ -445,7 +458,7 @@ impl ChunkStars {
     }
 }
 
-/// An unpacked chunk of `detail.bin`.
+/// An unpacked chunk of the detail files.
 pub fn unpack_details(compressed: &[u8], stars: usize) -> Result<Vec<u8>> {
     ensure!((1..=MAX_STARS).contains(&stars), "a chunk is damaged");
     let data = decompress(compressed, stars * DETAIL)?;
@@ -506,11 +519,12 @@ pub fn check_without_dust(index: &ChunkIndex, cube: Dr4Cube, stars: &[Star3D]) -
 }
 
 /// Write stars like `dr4-store chunks` does, but with small chunks and pages. Their records are those of the
-/// packed files. Returns the names of the files with their contents.
+/// packed files, and so are the files if they are cut. Returns the paths of the files with their contents.
 #[cfg(test)]
-pub fn test_files(stars: &[(Vec3, [u8; 14], [u8; DETAIL])], dust_free: bool) -> Vec<(&'static str, Vec<u8>)> {
+pub fn test_files(stars: &[(Vec3, [u8; 14], [u8; DETAIL])], dust_free: bool, is_cut: bool) -> Vec<(String, Vec<u8>)> {
     const STARS: usize = 100;
     const CHUNKS: usize = 7;
+    const FILE: usize = 80_000;
     type Record = (Vec3, [u8; 14], [u8; DETAIL]);
     fn shuffle<const N: usize>(list: &[[u8; N]], out: &mut Vec<u8>) {
         (0..N).for_each(|b| out.extend(list.iter().map(|e| e[b])));
@@ -632,15 +646,36 @@ pub fn test_files(stars: &[(Vec3, [u8; 14], [u8; DETAIL])], dust_free: bool) -> 
     shuffle(&bright, &mut root);
     let mut sealed = (root.len() as u32).to_le_bytes().to_vec();
     sealed.extend(zip(&root));
-    let manifest = serde_json::json!({
-        "format": FORMAT, "stars": stars.len(), "chunks": num_chunks, "checksum": if dust_free { "00000000000000ce" } else { "00000000000000cd" },
+    let checksum = if dust_free { 0xce } else { 0xcd };
+    let mut manifest = serde_json::json!({
+        "format": UNCUT_FORMAT, "stars": stars.len(), "chunks": num_chunks, "checksum": format!("{checksum:016x}"),
         "index_bytes": index.len(), "render_bytes": render.len(), "detail_bytes": detail.len(),
     });
-    vec![
-        ("render.bin", render),
-        ("detail.bin", detail),
-        ("index.bin", index),
-        (ROOT_FILE, sealed),
-        ("manifest.json", manifest.to_string().into()),
-    ]
+    let mut files = vec![("index.bin".to_string(), index), (ROOT_FILE.to_string(), sealed)];
+    if is_cut {
+        manifest["format"] = FORMAT.into();
+        for (list, data, i) in [("render", render, 39), ("detail", detail, 43)] {
+            let (mut firsts, mut this) = (Vec::new(), Vec::new());
+            let mut at = 0;
+            for (n, page) in pages.iter().enumerate() {
+                let bytes = u32_at(page, i) as usize;
+                if firsts.is_empty() || this.len() + bytes > FILE {
+                    if !firsts.is_empty() {
+                        files.push((crate::star_files::file_name(list, firsts.len() - 1), std::mem::take(&mut this)));
+                    }
+                    firsts.push(n);
+                }
+                this.extend(&data[at..at + bytes]);
+                at += bytes;
+            }
+            files.push((crate::star_files::file_name(list, firsts.len() - 1), this));
+            manifest["files"][list] = firsts.into();
+        }
+        let folder = crate::star_files::folder(checksum);
+        files.iter_mut().for_each(|f| f.0 = format!("{folder}{}", f.0));
+    } else {
+        files.extend([("render.bin".to_string(), render), ("detail.bin".to_string(), detail)]);
+    }
+    files.push(("manifest.json".to_string(), manifest.to_string().into()));
+    files
 }

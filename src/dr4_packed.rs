@@ -12,7 +12,8 @@
 
 use crate::dr4_chunks;
 use crate::dr4_store::{is_valid_cell, Dr4Cube, Dr4Version, DETAIL};
-use anyhow::{ensure, Context, Result};
+use crate::star_files::{self, StarFiles};
+use anyhow::{bail, ensure, Context, Result};
 use std::ops::Range;
 
 desktop! {
@@ -46,10 +47,10 @@ pub enum Part {
 impl Part {
     pub const BOTH: [Self; 2] = [Self::Render, Self::Detail];
 
-    pub fn file_name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
-            Self::Render => "render.bin",
-            Self::Detail => "detail.bin",
+            Self::Render => "render",
+            Self::Detail => "detail",
         }
     }
 }
@@ -74,14 +75,16 @@ impl Block {
 }
 
 /// What the app needs from `manifest.json`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Manifest {
     pub checksum: u64,
     stars: u64,
     /// Or chunks.
     blocks: u64,
-    /// Sizes of `index.bin`, `render.bin` and `detail.bin`, if these are chunk files.
+    /// Bytes of the index, the render and the detail files, if these are chunk files.
     chunk_files: Option<[u64; 3]>,
+    /// The first page of each render file, and of each detail file. `None` if each is a single file.
+    firsts: Option<[Vec<u32>; 2]>,
 }
 
 impl Manifest {
@@ -92,12 +95,19 @@ impl Manifest {
         let checksum = manifest["checksum"].as_str().and_then(|s| u64::from_str_radix(s, 16).ok());
         let checksum = checksum.context("manifest.json has no checksum")?;
         if let Some(format) = manifest["format"].as_str() {
-            ensure!(format == dr4_chunks::FORMAT, "the DR4 files have the unknown format {format}");
+            let firsts = match format {
+                dr4_chunks::FORMAT => {
+                    let list = |name: &str| serde_json::from_value(manifest["files"][name].clone());
+                    Some([list("render")?, list("detail")?])
+                }
+                dr4_chunks::UNCUT_FORMAT => None,
+                _ => bail!("the DR4 files have the unknown format {format}"),
+            };
             let [stars, blocks, index, render, detail] =
                 ["stars", "chunks", "index_bytes", "render_bytes", "detail_bytes"].map(|n| number(&manifest[n]));
             let (blocks, chunk_files) = (blocks?, Some([index?, render?, detail?]));
             ensure!(blocks < 1 << 26, "manifest.json has too many chunks");
-            return Ok(Self { checksum, stars: stars?, blocks, chunk_files });
+            return Ok(Self { checksum, stars: stars?, blocks, chunk_files, firsts });
         }
         for (record, bytes) in [("render_record", RENDER), ("detail_record", DETAIL)] {
             let found = number(&manifest[record]["bytes"])?;
@@ -105,19 +115,45 @@ impl Manifest {
         }
         let (stars, blocks) = (number(&manifest["stars"])?, number(&manifest["blocks"])?);
         ensure!(blocks < 1 << 26, "manifest.json has too many blocks");
-        Ok(Self { checksum, stars, blocks, chunk_files: None })
+        Ok(Self { checksum, stars, blocks, chunk_files: None, firsts: None })
     }
 
-    pub fn has_chunks(self) -> bool {
+    /// Path of one of the files that belong to it.
+    pub fn path(&self, file: &str) -> String {
+        if self.has_versioned_names() { star_files::folder(self.checksum) + file } else { file.to_string() }
+    }
+
+    /// Whether the names of the other files say which version they are.
+    pub fn has_versioned_names(&self) -> bool {
+        self.firsts.is_some()
+    }
+
+    /// The index, the render and the detail files, given the bytes of each page in them.
+    pub fn star_files(&self, pages: impl Iterator<Item = [u32; 3]> + Clone) -> Result<[StarFiles; 3]> {
+        let single = |list: &str, i: usize| {
+            StarFiles::single(self.path(&format!("{list}.bin")), self.chunk_files.map_or(0, |bytes| bytes[i]))
+        };
+        let index = single("index", 0);
+        let Some([render, detail]) = &self.firsts else {
+            return Ok([index, single("render", 1), single("detail", 2)]);
+        };
+        let folder = star_files::folder(self.checksum);
+        let cut = |list: &str, firsts: &[u32], i: usize| {
+            StarFiles::cut(&folder, list, firsts, pages.clone().map(|p| p[i] as u64))
+        };
+        Ok([index, cut("render", render, 1)?, cut("detail", detail, 2)?])
+    }
+
+    pub fn has_chunks(&self) -> bool {
         self.chunk_files.is_some()
     }
 
     /// Whether these are the numbers of stars and chunks, and the sizes of the chunk files.
-    pub fn is_about(self, stars: u64, chunks: u64, bytes: [u64; 3]) -> bool {
+    pub fn is_about(&self, stars: u64, chunks: u64, bytes: [u64; 3]) -> bool {
         (self.stars, self.blocks, self.chunk_files) == (stars, chunks, Some(bytes))
     }
 
-    pub fn version(self) -> Dr4Version {
+    pub fn version(&self) -> Dr4Version {
         if self.has_chunks() {
             return Dr4Version::Chunks { checksum: self.checksum, stars: self.stars, chunks: self.blocks };
         }
@@ -125,7 +161,7 @@ impl Manifest {
     }
 
     /// Size of `index.bin`.
-    pub fn index_bytes(self) -> u64 {
+    pub fn index_bytes(&self) -> u64 {
         self.chunk_files.map_or(self.blocks * ENTRY_BYTES as u64, |[index, ..]| index)
     }
 }
@@ -135,11 +171,13 @@ impl Manifest {
 pub struct Contents {
     pub version: Dr4Version,
     pub checksum: u64,
+    /// Offsets count through all files of a [`Part`].
     pub blocks: Vec<Block>,
+    pub files: [StarFiles; 2],
 }
 
 impl Contents {
-    pub fn read(manifest: Manifest, index: &[u8]) -> Result<Self> {
+    pub fn read(manifest: &Manifest, index: &[u8]) -> Result<Self> {
         ensure!(
             index.len() as u64 == manifest.index_bytes(),
             "index.bin does not have the {} blocks of manifest.json",
@@ -175,12 +213,16 @@ impl Contents {
                 && blocks.iter().map(|b| b.stars as u64).sum::<u64>() == manifest.stars,
             "index.bin is damaged"
         );
-        Ok(Self { version: manifest.version(), checksum: manifest.checksum, blocks })
+        let files = Part::BOTH.map(|part| {
+            let bytes = blocks.last().map_or(0, |b| b.range(part).end);
+            StarFiles::single(format!("{}.bin", part.name()), bytes)
+        });
+        Ok(Self { version: manifest.version(), checksum: manifest.checksum, blocks, files })
     }
 
     /// The same for chunk files. All pages of the index have to be loaded.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn of_chunks(manifest: Manifest, index: &dr4_chunks::ChunkIndex) -> Self {
+    pub fn of_chunks(manifest: &Manifest, index: &dr4_chunks::ChunkIndex) -> Self {
         let mut offsets = [0u64; 2];
         let blocks = index.chunks().map(|(cube, chunk)| {
             let bytes = chunk.bytes.map(u32::from);
@@ -188,7 +230,13 @@ impl Contents {
             (0..2).for_each(|i| offsets[i] += bytes[i] as u64);
             block
         });
-        Self { version: manifest.version(), checksum: manifest.checksum, blocks: blocks.collect() }
+        let [_, render, detail] = index.files.clone();
+        Self {
+            version: manifest.version(),
+            checksum: manifest.checksum,
+            blocks: blocks.collect(),
+            files: [render, detail],
+        }
     }
 
     fn has_chunks(&self) -> bool {
@@ -207,16 +255,11 @@ impl Contents {
         }
     }
 
-    /// Where neighbouring blocks are in one of the files.
+    /// Where neighbouring blocks are, counted through all files of this part.
     pub fn range(&self, part: Part, blocks: Range<usize>) -> Range<u64> {
         let blocks = &self.blocks[blocks];
         let start = blocks.first().map_or(0, |b| b.range(part).start);
         start..blocks.last().map_or(start, |b| b.range(part).end)
-    }
-
-    /// Size of one of the files.
-    pub fn file_size(&self, part: Part) -> u64 {
-        self.blocks.last().map_or(0, |b| b.range(part).end)
     }
 
     /// The blocks that may have stars of a cube. A cell can go on in several blocks, and the first star of a
@@ -253,7 +296,7 @@ pub fn read_chunk_index(manifest: &Manifest, root: &[u8], index: &[u8]) -> Resul
 
 /// The packed files in a local folder.
 pub struct Folder {
-    files: [File; 2],
+    files: [Vec<File>; 2],
 }
 
 impl Folder {
@@ -265,20 +308,21 @@ impl Folder {
             std::fs::read(path(name)).with_context(|| format!("cannot read {}", path(name).display()))
         };
         let manifest = Manifest::read(&read("manifest.json")?)?;
-        let index = read("index.bin")?;
+        let index = read(&manifest.path("index.bin"))?;
         let (contents, chunks) = if manifest.has_chunks() {
-            let index = read_chunk_index(&manifest, &read(dr4_chunks::ROOT_FILE)?, &index)?;
-            (Contents::of_chunks(manifest, &index), Some(index))
+            let index = read_chunk_index(&manifest, &read(&manifest.path(dr4_chunks::ROOT_FILE))?, &index)?;
+            (Contents::of_chunks(&manifest, &index), Some(index))
         } else {
-            (Contents::read(manifest, &index)?, None)
+            (Contents::read(&manifest, &index)?, None)
         };
-        let open = |part: Part| -> Result<File> {
-            let path = path(part.file_name());
+        let open_file = |(name, wanted): (&str, u64)| -> Result<File> {
+            let path = path(name);
             let file = File::open(&path).with_context(|| format!("cannot read {}", path.display()))?;
-            let (size, wanted) = (file.metadata()?.len(), contents.file_size(part));
+            let size = file.metadata()?.len();
             ensure!(size == wanted, "{} has {size} bytes instead of {wanted}", path.display());
             Ok(file)
         };
+        let open = |part: Part| contents.files[part as usize].iter().map(open_file).collect::<Result<Vec<_>>>();
         Ok((Self { files: [open(Part::Render)?, open(Part::Detail)?] }, contents, chunks))
     }
 }
@@ -287,8 +331,13 @@ impl ReadBlocks for Folder {
     fn read(&self, contents: &Contents, part: Part, blocks: Range<usize>) -> Result<Vec<u8>> {
         let range = contents.range(part, blocks);
         let mut out = vec![0; (range.end - range.start) as usize];
-        read_exact_at(&self.files[part as usize], &mut out, range.start)
-            .with_context(|| format!("cannot read {}", part.file_name()))?;
+        let mut left = &mut out[..];
+        for piece in contents.files[part as usize].pieces(range) {
+            let (this, others) = left.split_at_mut((piece.range.end - piece.range.start) as usize);
+            read_exact_at(&self.files[part as usize][piece.number], this, piece.range.start)
+                .with_context(|| format!("cannot read {}", piece.path))?;
+            left = others;
+        }
         Ok(out)
     }
 }
@@ -474,6 +523,18 @@ impl Packed {
         Ok(stars)
     }
 
+    /// What there is to draw of neighboring chunks, one after the other.
+    pub fn each_chunk(&self, chunks: Range<usize>, mut found: impl FnMut(&dr4_chunks::ChunkStars)) -> Result<()> {
+        let data = self.source.read(&self.contents, Part::Render, chunks.clone())?;
+        let mut left = &data[..];
+        for block in &self.contents.blocks[chunks] {
+            let (this, rest) = left.split_at(block.bytes[0] as usize);
+            left = rest;
+            found(&dr4_chunks::ChunkStars::new(this, block.stars as usize)?);
+        }
+        Ok(())
+    }
+
     /// Look at every star once, to choose later which cubes to load. `progress` counts the stars.
     pub fn make_index(&self, progress: &AtomicU64) -> Result<Dr4Index> {
         /// Blocks to read at once.
@@ -605,17 +666,33 @@ pub fn write_test_files(dir: &Path) -> Vec<Star3D> {
 /// The same stars as chunk files.
 #[cfg(test)]
 pub fn write_test_chunks(dir: &Path) -> Vec<Star3D> {
-    write_test_chunks_as(dir, false)
+    write_test_chunks_as(dir, false, true)
 }
 
-/// The same stars in the other order.
+/// Chunk files as they were before they were cut.
 #[cfg(test)]
-pub fn write_dust_free_test_chunks(dir: &Path) {
-    write_test_chunks_as(&dir.join(dr4_chunks::WITHOUT_DUST), true);
+pub fn write_uncut_test_chunks(dir: &Path) -> Vec<Star3D> {
+    write_test_chunks_as(dir, false, false)
+}
+
+/// The same stars in both orders.
+#[cfg(test)]
+pub fn write_both_test_chunks(dir: &Path, folders: [&str; 2]) -> Vec<Star3D> {
+    write_test_chunks_as(&dir.join(folders[1]), true, true);
+    write_test_chunks_as(&dir.join(folders[0]), false, true)
 }
 
 #[cfg(test)]
-fn write_test_chunks_as(dir: &Path, dust_free: bool) -> Vec<Star3D> {
+fn write_files(dir: &Path, files: Vec<(String, Vec<u8>)>) {
+    for (name, data) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+    }
+}
+
+#[cfg(test)]
+fn write_test_chunks_as(dir: &Path, dust_free: bool, is_cut: bool) -> Vec<Star3D> {
     let (fragments, stars) = crate::dr4_store::test_stars(RENDER);
     let mut records = Vec::new();
     for ((cell, _), (render, detail)) in &fragments {
@@ -628,10 +705,7 @@ fn write_test_chunks_as(dir: &Path, dust_free: bool) -> Vec<Star3D> {
             records.push((position, r, d.try_into().unwrap()));
         }
     }
-    std::fs::create_dir_all(dir).unwrap();
-    for (name, data) in dr4_chunks::test_files(&records, dust_free) {
-        std::fs::write(dir.join(name), data).unwrap();
-    }
+    write_files(dir, dr4_chunks::test_files(&records, dust_free, is_cut));
     stars
 }
 
@@ -711,6 +785,37 @@ mod tests {
         old.version = other;
         old.save(&files.join(OCTREE_FILE)).unwrap();
         assert_eq!(open("d"), (first, 60_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cut_chunk_files_have_the_same_stars_as_uncut_ones() {
+        let dir = folder("cut");
+        write_uncut_test_chunks(&dir.join("uncut"));
+        write_test_chunks(&dir.join("cut"));
+        let open = |name: &str| match open_folder(&dir.join(name), &dir, &AtomicU64::new(0)).unwrap() {
+            (packed, Dr4Map::Chunks(index)) => (packed, index),
+            _ => panic!("not chunk files"),
+        };
+        let ((uncut, _), (cut, index)) = (open("uncut"), open("cut"));
+        assert_eq!(uncut.contents.blocks, cut.contents.blocks);
+        assert_eq!(uncut.contents.version, cut.contents.version);
+        for part in Part::BOTH {
+            let sizes: Vec<u64> = cut.contents.files[part as usize].iter().map(|f| f.1).collect();
+            assert!(sizes.len() > 3, "{sizes:?}");
+            assert_eq!(uncut.contents.files[part as usize].bytes(), sizes.iter().sum::<u64>());
+            // Also across the ends of files.
+            let blocks = cut.contents.blocks.len();
+            for from in (0..blocks).step_by(40) {
+                let run = from..(from + 64).min(blocks);
+                let read = |p: &Packed| p.source.read(&p.contents, part, run.clone()).unwrap();
+                assert!(read(&uncut) == read(&cut), "{run:?}");
+            }
+        }
+        for (cube, _) in index.chunks() {
+            let load = |p: &Packed| format!("{:?}", p.load(cube, Dr4Distances::All).unwrap());
+            assert_eq!(load(&uncut), load(&cut));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

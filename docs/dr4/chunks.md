@@ -59,17 +59,17 @@ The bands can go by any of three magnitudes, which decides what each way to look
 - `free`: bands without dust. The usual views need about twice as much as with `seen`.
 - `middle`: one set of files for both. The usual views need 1.3 to 1.5 times as much as with `seen`, and larger views without dust 1.2 to 2.2 times as much as with `free`.
 
-**So there are two sets of files**, `seen` and `free`. That saves the most traffic, for 33 GB more on the server. The second set is in the folder `without-dust` next to the files of the first:
+**So there are two sets of files**, `seen` and `free`. That saves the most traffic, for 33 GB more on the server. Each has a folder:
 
 ```
-gaia-dr4/               render.bin, detail.bin, index.bin, root.bin, manifest.json   (seen)
-                        haze.json, and the folder haze-<id>
-gaia-dr4/without-dust/  the same                                                    (free)
+gaia-dr4/dust/     manifest.json, and the folder stars-<checksum>   (seen)
+                   haze.json, and the folder haze-<id>
+gaia-dr4/nodust/   the same                                         (free)
 ```
 
 - The app opens the second set when dust is first removed, and the first one again when it comes back. The web page keeps both open, and their stars in video memory, so going back takes no time. The desktop app has one open at a time.
 - The stars that are shown stay until the others are there, but no longer than 3 s after the other index is open.
-- Without this folder, or if its files have another number of stars, the first set is used for both, which takes longer. If the server does not answer, the stars stay as they are, and the app tries again.
+- Without the second folder, or if its files have another number of stars, the first set is used for both, which takes longer. If the server does not answer, the stars stay as they are, and the app tries again.
 - The same chunk number means other stars in the two sets, so the key of a chunk says which one it is from.
 
 ## What a view needs
@@ -93,14 +93,20 @@ Measured with `--measure-dr4` on the real files (`seen`) at 1440 × 900, `+ Spec
 
 | File | Size | |
 |---|---:|---|
-| `render.bin` | 18.5 GB | what is needed to draw, 10.0 bytes per star |
-| `detail.bin` | 14.7 GB | Gaia ID, parallax error and `G`, 7.9 bytes per star |
-| `index.bin` | 13.1 MB | 3,197 pages with 907,976 chunks |
-| `root.bin` | 310 KB | the list of pages, and the brightest stars |
-| `manifest.json` | 1 KB | format, sizes, and a checksum that names this version |
+| `stars-<checksum>/render-000.bin` and so on | 18.5 GB | what is needed to draw, 10.0 bytes per star |
+| `stars-<checksum>/detail-000.bin` and so on | 14.7 GB | Gaia ID, parallax error and `G`, 7.9 bytes per star |
+| `stars-<checksum>/index.bin` | 13.1 MB | 3,197 pages with 907,976 chunks |
+| `stars-<checksum>/root.bin` | 310 KB | the list of pages, and the brightest stars |
+| `manifest.json` | 2 KB | format, sizes, which pages are in which file, and a checksum that names this version |
 | `haze.json`, `haze-<id>/` | 2.5 GB | the light of all stars as soft blobs, see [haze.md](haze.md). Only the web page reads them, and works without them |
 
 A server only has to support HTTP ranges. It needs all these files in one folder, and nothing has to be prepared for it (`--index-dr4` is for packed files only).
+
+**Cut for a CDN.** The render and the detail files are two long lists of bytes, cut into files of at most 256 MiB (`dr4-chunks-3`). Cloudflare keeps no files of more than 512 MB close to the visitors, and smaller files would only be more of them. A page of the index is never divided, so a chunk is always in one file. `manifest.json` has the first page of each file, `"files": {"render": [0, …], "detail": [0, …]}`, and the other numbers count through all files as if they were one. [star_files.rs](../../src/star_files.rs) is the only code that knows better. The builder and both versions of the app share it.
+
+The folder is named after the checksum, so its files never change, and any cache may keep them forever. Only `manifest.json` and `haze.json` are replaced. New files can lie next to old ones until nobody has the old page open.
+
+**Older files.** `dr4-chunks-2` had the same data in `render.bin` and `detail.bin`, next to `manifest.json`, with the first set in `gaia-dr4` itself and the second one in `gaia-dr4/without-dust`. Both versions of the app still read these: they look for the new folders first.
 
 All numbers are little-endian. *By columns* means: the first bytes of all entries, then all second bytes, and so on.
 
@@ -114,7 +120,7 @@ All numbers are little-endian. *By columns* means: the first bytes of all entrie
 | 27 | u16 | brightest absolute magnitude, as `(M + 20) * 1000` |
 | 29 | u16 | the same without dust |
 | 31 | u32 | stars |
-| 35 | 3 × u32 | bytes in `index.bin`, `render.bin` and `detail.bin` |
+| 35 | 3 × u32 | bytes in the index, the render and the detail files |
 
 Pages follow each other in the files without gaps, so there are no offsets. The same goes for the chunks of a page.
 
@@ -125,9 +131,9 @@ Pages follow each other in the files without gaps, so there are no offsets. The 
 | 0 | 6 × u16 | box, as 65,535ths of the page's box, rounded outwards |
 | 12 | 2 × u16 | brightest absolute magnitude: as it looks, and without dust |
 | 16 | u16 | stars |
-| 18 | 2 × u16 | bytes in `render.bin` and `detail.bin` |
+| 18 | 2 × u16 | bytes in the render and the detail files |
 
-**A chunk of `render.bin`** is one zstd frame. It begins with 3 × f64, the corner that positions count from, and an i8, the power of two of their step. Then 15 bytes per star follow, by columns, the brightest star first:
+**A chunk of the render files** is one zstd frame. It begins with 3 × f64, the corner that positions count from, and an i8, the power of two of their step. Then 15 bytes per star follow, by columns, the brightest star first:
 
 | Byte | |
 |---:|---|
@@ -139,7 +145,7 @@ Pages follow each other in the files without gaps, so there are no offsets. The 
 
 A step is at most 0.05″ as seen from the Sun.
 
-**A chunk of `detail.bin`** is one zstd frame with 12 bytes per star, by columns and in the same order: u64 Gaia ID, u16 parallax error, u16 `G`.
+**A chunk of the detail files** is one zstd frame with 12 bytes per star, by columns and in the same order: u64 Gaia ID, u16 parallax error, u16 `G`.
 
 ## How they are made
 
@@ -149,7 +155,7 @@ cargo run --release -- chunks        --cache <gaia-columns> --out <new folder> -
 cargo run --release -- verify-chunks --out <new folder> [--against <packed files>]
 ```
 
-This makes everything that a server needs: both sets of files with their haze, in the arrangement [above](#without-dust). They need 71 GB, and up to 56 GB more while they are made. `--bands seen`, `free` or `middle` makes only one set.
+This makes everything that a server needs: both sets of files with their haze, in the arrangement [above](#without-dust). [web.md](../web.md#cloudflare-r2) says how to upload them. They need 71 GB, and up to 56 GB more while they are made. `--bands seen`, `free` or `middle` makes only one set.
 
 For each kind and band, space is cut in half until a part has at most 2,048 stars. The cut goes across the longest side of the part's box, at the star in the middle, so nearly all chunks are full and there is no grid. All of DR4 took 10 minutes from the cached columns, without downloads.
 
@@ -167,7 +173,7 @@ For each kind and band, space is cut in half until a part has at most 2,048 star
 | at most 4,096 stars per chunk | 2,048 | a third less for the first view, and 10 to 30% less for the others |
 | cubes cut in half | cut at the middle star, with tight boxes | chunks are full, and boxes have no empty space |
 | move the grid, so that the Sun is not on a corner | not needed | there is no grid |
-| one address per chunk, 1.3 million files | byte ranges in two files, as before | it was slower in the proposal's own test (3.1 instead of 2.7 s, and 0.6 instead of 0.35 s for the second time). With smaller chunks it would be 1.8 million files, and neighbours could not share a request. |
+| one address per chunk, 1.3 million files | byte ranges in a few large files, as before | it was slower in the proposal's own test (3.1 instead of 2.7 s, and 0.6 instead of 0.35 s for the second time). With smaller chunks it would be 1.8 million files, and neighbours could not share a request. |
 
 So the web version keeps its own cache in `web/worker.js`. Everything else that the proposal wanted to remove there is gone: the start files, `--export-web`, and the code that hid stars that were there twice.
 
@@ -175,4 +181,4 @@ So the web version keeps its own cache in `web/worker.js`. Everything else that 
 
 - Older versions of the desktop app cannot read chunk files, so the packed files are still at their old address. They can go when nobody uses these versions any more.
 - After that: remove packed files, `octree.bin` and `--index-dr4` from the desktop app. Until then it reads both formats.
-- The desktop app always loads `detail.bin`. It could wait until an ID or a parallax error is needed, as the web version does.
+- The desktop app always loads the detail files. It could wait until an ID or a parallax error is needed, as the web version does.

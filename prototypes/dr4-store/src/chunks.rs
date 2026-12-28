@@ -13,19 +13,21 @@ use crate::build::parallel;
 use crate::model::{place, Grid, Row, AG, DETAIL_BYTES, EBPMINRP, NO_DUST};
 use crate::pack::{in_order, shuffle, unshuffle};
 use crate::source_cdn::{self, SkyFile};
+use crate::star_files::{self, StarFiles, MAX_FILE};
 use anyhow::{ensure, Context, Result};
+use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Instant;
 
-pub const FORMAT: &str = "dr4-chunks-2";
+pub const FORMAT: &str = "dr4-chunks-3";
 pub const CHUNK_STARS: usize = 2048;
 const PAGE_CHUNKS: usize = 512;
 /// Fewer than [`PAGE_CHUNKS`], because parts are cut by a sample and have a few more or fewer stars.
 const PART_STARS: usize = 400 * CHUNK_STARS;
-/// Bytes per star in a chunk of `render.bin`.
+/// Bytes per star in a chunk of the render files.
 const RENDER: usize = 15;
 /// What comes before them: the corner that positions count from, and the power of two of their step.
 const HEAD: usize = 25;
@@ -125,8 +127,8 @@ pub fn free_color(color: u8, ebpminrp: u8) -> u8 {
     (color as f32 - steps).round().clamp(1.0, 255.0) as u8
 }
 
-/// The folder for the files that suit views without dust, next to the usual ones.
-pub const WITHOUT_DUST: &str = "without-dust";
+/// The folders with the files for views with and without dust.
+pub const SETS: [(Bands, &str); 2] = [(Bands::Seen, "dust"), (Bands::Free, "nodust")];
 
 /// Which absolute magnitude the bands go by. All of these files can be read in both ways, but not equally well.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,6 +462,107 @@ pub fn read_root(file: &[u8]) -> Result<Vec<Entry>> {
         .collect())
 }
 
+/// Writes a list of bytes to files of about the same size. Pages are never divided.
+struct Cutter<'a> {
+    folder: &'a Path,
+    list: &'static str,
+    most: u64,
+    file: Option<BufWriter<File>>,
+    /// In the last file.
+    bytes: u64,
+    /// The first page of each file.
+    firsts: Vec<u32>,
+}
+
+impl<'a> Cutter<'a> {
+    fn new(folder: &'a Path, list: &'static str, most: u64) -> Self {
+        Self { folder, list, most, file: None, bytes: 0, firsts: Vec::new() }
+    }
+
+    fn write<'b>(&mut self, page: usize, parts: impl Iterator<Item = &'b [u8]> + Clone) -> Result<()> {
+        let bytes: u64 = parts.clone().map(|p| p.len() as u64).sum();
+        if self.file.is_none() || self.bytes + bytes > self.most {
+            self.finish()?;
+            let path = self.folder.join(star_files::file_name(self.list, self.firsts.len()));
+            self.file = Some(BufWriter::with_capacity(1 << 20, File::create(path)?));
+            self.firsts.push(page as u32);
+            self.bytes = 0;
+        }
+        let file = self.file.as_mut().unwrap();
+        for part in parts {
+            file.write_all(part)?;
+        }
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        Ok(self.file.take().map_or(Ok(()), |mut f| f.flush())?)
+    }
+}
+
+/// Rename a folder with new files. A virus scanner may still be reading them, which stops this on Windows.
+fn rename(from: &Path, to: &Path) -> Result<()> {
+    for _ in 0..60 {
+        if std::fs::rename(from, to).is_ok() || to.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    ensure!(to.exists() && !from.exists(), "cannot rename {from:?} to {to:?}");
+    Ok(())
+}
+
+/// Chunk files to read from.
+pub struct ChunkFiles {
+    pub manifest: serde_json::Value,
+    pub pages: Vec<Entry>,
+    /// Where each page starts in the index, the render and the detail files, and the end of the last one.
+    pub offsets: Vec<[u64; 3]>,
+    lists: [(StarFiles, Vec<File>); 3],
+}
+
+impl ChunkFiles {
+    pub fn open(dir: &Path) -> Result<Self> {
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?;
+        ensure!(manifest["format"] == FORMAT, "unknown format {}", manifest["format"]);
+        let checksum = manifest["checksum"].as_str().and_then(|s| u64::from_str_radix(s, 16).ok());
+        let folder = star_files::folder(checksum.context("manifest.json has no checksum")?);
+        let pages = read_root(&std::fs::read(dir.join(&folder).join("root.bin"))?)?;
+        let mut offsets = vec![[0u64; 3]];
+        for p in &pages {
+            let last = offsets.last().unwrap();
+            offsets.push(std::array::from_fn(|i| last[i] + p.bytes[i] as u64));
+        }
+        let cut = |list: &str, i: usize| {
+            let firsts: Vec<u32> = serde_json::from_value(manifest["files"][list].clone())?;
+            StarFiles::cut(&folder, list, &firsts, pages.iter().map(|p| p.bytes[i] as u64))
+        };
+        let index = StarFiles::single(format!("{folder}index.bin"), offsets.last().unwrap()[0]);
+        let open = |list: StarFiles| -> Result<_> {
+            let open = |(path, bytes): (&str, u64)| {
+                let file = File::open(dir.join(path)).with_context(|| path.to_string())?;
+                ensure!(file.metadata()?.len() == bytes, "{path} has the wrong size");
+                Ok(file)
+            };
+            let files = list.iter().map(open).collect::<Result<_>>()?;
+            Ok((list, files))
+        };
+        let lists = [open(index)?, open(cut("render", 1)?)?, open(cut("detail", 2)?)?];
+        Ok(Self { manifest, pages, offsets, lists })
+    }
+
+    /// What the index (0), the render (1) or the detail files (2) have about a page.
+    pub fn read(&self, page: usize, list: usize) -> Result<Vec<u8>> {
+        let (names, files) = &self.lists[list];
+        let mut out = Vec::new();
+        for piece in names.pieces(self.offsets[page][list]..self.offsets[page + 1][list]) {
+            out.extend(read_at(&files[piece.number], piece.range.start, (piece.range.end - piece.range.start) as usize)?);
+        }
+        Ok(out)
+    }
+}
+
 pub struct Options<'a> {
     pub cache: &'a Path,
     pub out: &'a Path,
@@ -553,8 +656,11 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     println!("{rows} rows, {stored} stars, {unplaced} without distance");
     ensure!(!o.whole_sky || rows == crate::build::ALL_ROWS, "the whole table has other rows");
 
-    let file = |n: &str| -> Result<_> { Ok(BufWriter::with_capacity(1 << 20, std::fs::File::create(o.out.join(n))?)) };
-    let (mut rf, mut df, mut xf) = (file("render.bin")?, file("detail.bin")?, file("index.bin")?);
+    // Until its name is known.
+    let folder = o.out.join("stars-new");
+    std::fs::create_dir(&folder).context("cannot make stars-new, which must not exist")?;
+    let [mut rf, mut df] = ["render", "detail"].map(|list| Cutter::new(&folder, list, MAX_FILE));
+    let mut xf = BufWriter::new(File::create(folder.join("index.bin"))?);
     let (mut pages, mut bright, mut sum, mut layout) = (Vec::<Entry>::new(), Vec::new(), 0u64, 0u64);
     let worker = || {
         Ok(|i: usize| {
@@ -575,9 +681,9 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     in_order(o.jobs, parts, &worker, |n, found: Vec<(Page, Vec<u8>)>| {
         for (p, index) in found {
             let mut bytes = [index.len(), 0, 0];
+            rf.write(pages.len(), p.chunks.iter().map(|c| &c.render[..]))?;
+            df.write(pages.len(), p.chunks.iter().map(|c| &c.detail[..]))?;
             for c in &p.chunks {
-                rf.write_all(&c.render)?;
-                df.write_all(&c.detail)?;
                 bytes[1] += c.render.len();
                 bytes[2] += c.detail.len();
                 layout = mix_bytes(layout, &c.render);
@@ -601,22 +707,28 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
         }
         Ok(())
     })?;
-    for f in [&mut rf, &mut df, &mut xf] {
-        f.flush()?;
-    }
+    rf.finish()?;
+    df.finish()?;
+    xf.flush()?;
+    // Windows does not rename folders with open files.
+    drop(xf);
     let stars: u64 = pages.iter().map(|p| p.stars as u64).sum();
     ensure!((stars, sum) == (stored, identities), "the files hold other stars than were read");
     let root = write_root(&pages, &bright)?;
-    std::fs::write(o.out.join("root.bin"), &root)?;
+    std::fs::write(folder.join("root.bin"), &root)?;
     let chunks: u64 = pages.iter().map(|p| p.chunks as u64).sum();
     let bytes: [u64; 3] = std::array::from_fn(|i| pages.iter().map(|p| p.bytes[i] as u64).sum());
     let dust = |c: crate::model::DustCode| serde_json::json!({"step_mag": (c.step as f64 * 1e4).round() / 1e4, "code_of_zero": c.zero, "no_estimate": NO_DUST});
+    let checksum = mix_bytes(layout, &root);
+    rename(&folder, &o.out.join(star_files::folder(checksum)))?;
     let manifest = serde_json::json!({
         "format": FORMAT, "bands": o.bands.name(),
         "stars": stars, "chunks": chunks, "pages": pages.len(),
-        "checksum": format!("{:016x}", mix_bytes(layout, &root)),
+        "checksum": format!("{checksum:016x}"),
         "stars_checksum": format!("{sum:016x}"),
         "index_bytes": bytes[0], "render_bytes": bytes[1], "detail_bytes": bytes[2],
+        // The first page of each file.
+        "files": {"render": rf.firsts, "detail": df.firsts},
         "ebpminrp": dust(EBPMINRP), "ag": dust(AG),
         "note": "The format is described in docs/dr4/chunks.md. Magnitudes and colours are not corrected for dust, except brightest_free in the index.",
     });
@@ -625,6 +737,7 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     println!("{manifest:#}");
     let per = |b: u64| b as f64 / stars.max(1) as f64;
     println!("bytes per star: render {:.2}, detail {:.2}; root.bin has {} bytes", per(bytes[1]), per(bytes[2]), root.len());
+    println!("{} render files, {} detail files", rf.firsts.len(), df.firsts.len());
     println!("finished: {:.0} s", seconds());
     Ok(())
 }
@@ -640,25 +753,13 @@ fn is_picked(id: u64) -> bool {
 /// manifest. With packed files in `against`, both must have the same stars, in the same places.
 pub fn verify(dir: &Path, against: Option<&Path>, jobs: usize) -> Result<()> {
     let start = Instant::now();
-    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?;
-    ensure!(manifest["format"] == FORMAT, "unknown format {}", manifest["format"]);
+    let files = ChunkFiles::open(dir)?;
+    let (manifest, pages) = (&files.manifest, &files.pages);
     let bands = Bands::parse(manifest["bands"].as_str().unwrap_or("middle"))?;
-    let pages = read_root(&std::fs::read(dir.join("root.bin"))?)?;
-    let mut offsets = vec![[0u64; 3]];
-    for p in &pages {
-        let last = offsets.last().unwrap();
-        offsets.push(std::array::from_fn(|i| last[i] + p.bytes[i] as u64));
-    }
-    let files = ["index.bin", "render.bin", "detail.bin"].map(|n| std::fs::File::open(dir.join(n)));
-    let files: Vec<std::fs::File> = files.into_iter().collect::<std::io::Result<_>>()?;
-    for (i, f) in files.iter().enumerate() {
-        ensure!(f.metadata()?.len() == offsets.last().unwrap()[i], "a file has the wrong size");
-    }
     let total = Mutex::new((0u64, 0u64, Picked::new()));
     parallel(pages.len(), jobs, |n| {
-        let (page, at) = (&pages[n], offsets[n]);
-        let read = |i: usize| read_at(&files[i], at[i], page.bytes[i] as usize);
-        let (index, render, detail) = (read(0)?, read(1)?, read(2)?);
+        let page = &pages[n];
+        let (index, render, detail) = (files.read(n, 0)?, files.read(n, 1)?, files.read(n, 2)?);
         let index = unshuffle::<CHUNK_ENTRY>(&zstd::bulk::decompress(&index, CHUNK_ENTRY * page.chunks as usize)?);
         ensure!(index.len() == page.chunks as usize, "a page has the wrong size");
         let (mut render, mut detail) = (&render[..], &detail[..]);
@@ -731,7 +832,7 @@ pub fn verify(dir: &Path, against: Option<&Path>, jobs: usize) -> Result<()> {
     Ok(())
 }
 
-pub fn read_at(file: &std::fs::File, at: u64, bytes: usize) -> Result<Vec<u8>> {
+pub fn read_at(file: &File, at: u64, bytes: usize) -> Result<Vec<u8>> {
     let mut out = vec![0; bytes];
     #[cfg(unix)]
     std::os::unix::fs::FileExt::read_exact_at(file, &mut out, at)?;
@@ -797,6 +898,31 @@ mod tests {
         let volume = |c: &Chunk| (0..3).map(|i| c.bounds[1][i] - c.bounds[0][i]).product::<f64>();
         let whole = (0..3).map(|i| (page.bounds[1][i] - page.bounds[0][i]) as f64).product::<f64>();
         assert!(page.chunks.iter().map(volume).sum::<f64>() <= whole * 1.001, "boxes overlap");
+    }
+
+    #[test]
+    fn pages_are_never_divided_between_files() {
+        let dir = std::env::temp_dir().join(format!("dr4_store_cut_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cutter = Cutter::new(&dir, "render", 100);
+        // The last one is larger than a file should be.
+        let pages: Vec<Vec<u8>> = [60, 40, 1, 99, 100, 30, 80, 130].iter().zip(1u8..).map(|(&n, i)| vec![i; n]).collect();
+        for (i, page) in pages.iter().enumerate() {
+            cutter.write(i, page.chunks(7)).unwrap();
+        }
+        cutter.finish().unwrap();
+        assert_eq!(cutter.firsts, [0, 2, 4, 5, 6, 7]);
+        let list = StarFiles::cut("", "render", &cutter.firsts, pages.iter().map(|p| p.len() as u64)).unwrap();
+        let files: Vec<Vec<u8>> = list
+            .iter()
+            .map(|(path, bytes)| {
+                let data = std::fs::read(dir.join(path)).unwrap();
+                assert_eq!(data.len() as u64, bytes);
+                data
+            })
+            .collect();
+        assert_eq!(files.concat(), pages.concat());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

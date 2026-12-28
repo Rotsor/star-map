@@ -20,6 +20,8 @@ half = "2.7"
 eframe = "0.31"
 cdshealpix = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip"] }
+# For the light of perfect views.
+exr = "1.74"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rayon = "1.10"
 crossbeam-channel = "0.5"

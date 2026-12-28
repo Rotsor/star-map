@@ -6,10 +6,8 @@
 // next to each other in one texture. Each blob goes where it is one or two pixels wide. `add_levels` adds the
 // images up.
 //
-// The light of stars that are dots must not be in blobs too. The stars of nearly all chunks have about the same
-// absolute magnitude, so their distance says how much of their light is in dots, and `rest_share` takes that away
-// from the blobs. The other chunks are left out, and so are those close to the camera whose finest blobs would be
-// too blurry. `rest` draws the light of their stars one by one.
+// The light of stars that are dots must not be in blobs too. So chunks with dots have other blobs, which
+// `chunk_haze.wgsl` makes of all their other stars. `rest` only draws the few stars that no blob has.
 //
 // Half floats have few digits, and graphics cards round down. With hundreds of blobs on top of each other, a
 // tenth of the light would get lost. So there are several copies of the texture that share the blobs, and
@@ -24,8 +22,7 @@ struct Haze {
     center_px: vec2f, half_view: vec2f,
     atlas_px: vec2f, cell_px: f32, focal_points: f32,
     // Where the part of `tables` starts that is about chunks.
-    num_levels: u32, first_chunk: u32, coarse: f32, unused_0: u32,
-    target_px: vec2f, unused_2: vec2f,
+    num_levels: u32, first_chunk: u32, target_px: vec2f,
     // Corner and size of each image in the texture, with its margin. `atlas_px` is the size of one copy.
     levels: array<vec4f, 8>,
 }
@@ -43,30 +40,27 @@ const HAS_CHILDREN = 0x80000000u;
 const ABOVE_CHUNKS = 0x40000000u;
 const IS_CHUNK = 0x20000000u;
 const PAIR_BITS = 9u;
-// Lists of nodes have the place of each in `nodes`. The seven bits above it are 0, unless some stars of its chunk
-// are dots. Then they are the typical absolute magnitude of its stars in quarters from -10, plus 1.
-const AT_BITS = 25u;
-
-// The share of its light that is not in dots, for an entry of such a list. As `rest_share` in `haze.rs`.
-fn rest_share(entry: u32, d2: f32) -> f32 {
-    let code = entry >> AT_BITS;
-    if (code == 0u) { return 1.0; }
-    let app_mag = f32(code - 1u) * 0.25 - 10.0 + 2.5 * 0.30102999566 * log2(d2) - 5.0;
-    // This is the fade in `exposed_flux`, averaged over stars that differ by up to one magnitude.
-    let t = clamp((haze.faintest_mag - app_mag - 0.5) / 1.63 + 0.5, 0.0, 1.0);
-    return 1.0 - t * t * (3.0 - 2.0 * t);
-}
+// Lists of nodes have the place of each in `nodes`, or in `own_nodes` if this bit is set.
+const IS_OWN = 0x80000000u;
+// Blobs of each chunk in `own_nodes`.
+const OWN_NODES = 512u;
 
 struct State {
     tail: atomic<u32>, start: u32, end: u32, drawn: atomic<u32>,
     num_wanted: atomic<u32>, unused_0: u32, unused_1: u32, unused_2: u32,
-    // Pages that this view needs, loaded or not, and how much they matter. If that is negative, it is a chunk
-    // whose stars are needed, because its finest blobs are too blurry.
+    // Pages that this view needs, loaded or not, and how much they matter.
     wanted: array<vec2f>,
 }
 
 @group(0) @binding(0) var<uniform> haze: Haze;
 @group(0) @binding(1) var<storage, read> nodes: array<Node>;
+// The blobs of chunks with dots, from `chunk_haze.wgsl`.
+@group(0) @binding(12) var<storage, read> own_nodes: array<Node>;
+
+fn node_at(place: u32) -> Node {
+    if ((place & IS_OWN) != 0u) { return own_nodes[place & ~IS_OWN]; }
+    return nodes[place];
+}
 
 fn size_of(n: Node) -> vec3f {
     return vec3f(unpack2x16float(n.size), unpack2x16float(n.size_reach).x);
@@ -74,8 +68,8 @@ fn size_of(n: Node) -> vec3f {
 
 // ---------------------------------------------------------------------- Choosing
 
-// For each page, its place in `nodes`, counted from 1, or 0 if it is not loaded. Behind that, for each chunk what
-// `HazeGpu::set_split` says.
+// For each page, its place in `nodes`, counted from 1, or 0 if it is not loaded. Behind that, for each chunk with
+// dots its place in `own_nodes`, counted from 1, and 0 for all others.
 @group(0) @binding(2) var<storage, read> tables: array<u32>;
 // Nodes to look at, level after level.
 @group(0) @binding(3) var<storage, read_write> queue: array<u32>;
@@ -115,7 +109,15 @@ fn descend(@builtin(global_invocation_id) id: vec3u) {
     let i = state.start + id.x;
     if (i >= state.end) { return; }
     var at = queue[i];
-    let n = nodes[at & ((1u << AT_BITS) - 1u)];
+    var n = node_at(at);
+    if ((n.children & IS_CHUNK) != 0u) {
+        let chunk = (n.size_reach >> 16u) | ((n.color >> 16u) << 16u);
+        let own = tables[haze.first_chunk + chunk];
+        if (own != 0u) {
+            at = IS_OWN | (OWN_NODES * (own - 1u) + 1u);
+            n = node_at(at);
+        }
+    }
     if (n.light == 0.0) { return; }
     let is_above = (n.children & ABOVE_CHUNKS) != 0u;
     let rel = n.center - haze.eye;
@@ -124,25 +126,8 @@ fn descend(@builtin(global_invocation_id) id: vec3u) {
     if (is_outside(rel, reach)) { return; }
     let s2 = dot(size, size) / 3.0;
     let d2 = dot(rel, rel) + s2;
-    // The light times the square of its size on screen, in points. As in `Brick::blur`.
-    var share = rest_share(at, d2);
+    // The light times the square of its size on screen, in points.
     var blur = n.light / d2 * (s2 / d2) * haze.focal_points * haze.focal_points;
-    if ((n.children & IS_CHUNK) != 0u) {
-        let chunk = (n.size_reach >> 16u) | ((n.color >> 16u) << 16u);
-        let split = tables[haze.first_chunk + chunk];
-        // Its stars add their light one by one.
-        if (split == 1u) { return; }
-        if (split != 0u) {
-            at |= (split - 1u) << AT_BITS;
-            share = rest_share(at, d2);
-        }
-        if (blur * share > haze.coarse) {
-            let w = atomicAdd(&state.num_wanted, 1u);
-            if (w < arrayLength(&state.wanted)) { state.wanted[w] = vec2f(f32(chunk), -blur); }
-        }
-    }
-    blur *= share;
-    if (blur <= 0.0) { return; }
     var is_enough = blur <= haze.tolerance;
     if (is_above && is_enough) {
         // Not if one of its stars could be a dot. With some room for rounding.
@@ -159,6 +144,14 @@ fn descend(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let pair = n.children & (IS_CHUNK - 1u);
+    if ((at & IS_OWN) != 0u) {
+        let to = atomicAdd(&state.tail, 2u);
+        if (to + 1u < arrayLength(&queue)) {
+            queue[to] = IS_OWN | (2u * pair);
+            queue[to + 1u] = IS_OWN | (2u * pair + 1u);
+        }
+        return;
+    }
     let page = pair >> PAIR_BITS;
     if (atomicExchange(&is_listed[page], 1u) == 0u) {
         let w = atomicAdd(&state.num_wanted, 1u);
@@ -169,9 +162,8 @@ fn descend(@builtin(global_invocation_id) id: vec3u) {
         let to = atomicAdd(&state.tail, 2u);
         if (to + 1u < arrayLength(&queue)) {
             let first = 2u * (((place - 1u) << PAIR_BITS) + (pair & ((1u << PAIR_BITS) - 1u)));
-            let code = at & (127u << AT_BITS);
-            queue[to] = first | code;
-            queue[to + 1u] = (first + 1u) | code;
+            queue[to] = first;
+            queue[to + 1u] = first + 1u;
             return;
         }
     }
@@ -206,7 +198,7 @@ struct Blob {
 
 @vertex
 fn blob(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Blob {
-    let n = nodes[drawn[i] & ((1u << AT_BITS) - 1u)];
+    let n = node_at(drawn[i]);
     let rel = n.center - haze.eye;
     let size = size_of(n);
     let var3 = size * size * WIDER;
@@ -250,7 +242,7 @@ fn blob(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Blob 
     let px = mix(lo, hi, vec2f(f32(v & 1u), f32(v >> 1u)));
     let s2 = dot(size, size) / 3.0;
     let d2 = dot(rel, rel) + s2;
-    let flux = n.light / d2 * part * haze.scale * rest_share(drawn[i], d2);
+    let flux = n.light / d2 * part * haze.scale;
     let pixel = haze.cell_px / scale;
     out.light = rgb_of(n.color) * (flux * NORM / (sqrt(det) * pixel * pixel));
     out.middle = middle;
