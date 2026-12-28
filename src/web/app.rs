@@ -17,8 +17,9 @@ use wasm_bindgen::prelude::*;
 const MEMORY_HELP: &str = "Memory of the graphics card that is set aside for stars and for the haze of the Milky Way. Parts that a view does not need stay until there is no room for others. If the haze needs more than fits, it gets a bit blurrier";
 /// The panel starts closed on screens narrower than this, in points.
 const NARROW: f32 = 760.0;
-/// How long a view has to stay the same before the address of the page follows.
-const SETTLE_S: f64 = 0.5;
+/// The shortest time between two changes of the page's address while the view moves. Browsers ignore changes
+/// or report errors if there are too many, such as 200 in 30 s.
+const ADDRESS_PACE_S: f64 = 0.5;
 const WARN: Color32 = Color32::from_rgb(255, 196, 102);
 const BAD: Color32 = Color32::from_rgb(255, 145, 125);
 const DIM: Color32 = Color32::from_rgb(155, 175, 200);
@@ -88,10 +89,10 @@ struct App {
 
 /// The view in the page's address, so that a link, a bookmark or a reload leads back to it.
 struct Link {
-    /// What the address says.
+    /// What the address says. Without a view in the address, this is the one that the page has started with.
     written: String,
-    /// The current view, and since when.
-    current: (String, f64),
+    /// When the map has last changed the address.
+    written_at: f64,
     /// The user has changed the address.
     changed: Rc<Cell<bool>>,
 }
@@ -105,10 +106,15 @@ fn read_fragment() -> String {
     hash.trim_start_matches('#').to_owned()
 }
 
-/// Change the address without adding to the browser's history.
-fn write_fragment(fragment: &str) {
-    if let Some(history) = web_sys::window().and_then(|w| w.history().ok()) {
-        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&format!("#{fragment}")));
+impl Link {
+    /// Change the address without adding a step for the browser's back button. Chrome would list each address
+    /// from `history.replaceState` in its history. After `location.replace`, it only lists the last one.
+    fn write(&mut self, fragment: String, now: f64) {
+        if let Some(location) = location() {
+            let _ = location.replace(&format!("#{fragment}"));
+        }
+        self.written = fragment;
+        self.written_at = now;
     }
 }
 
@@ -159,7 +165,7 @@ impl App {
             toast: None,
             pasted: String::new(),
             viewport: egui::Vec2::ZERO,
-            link: Link { written: String::new(), current: (String::new(), 0.0), changed },
+            link: Link { written: String::new(), written_at: f64::NEG_INFINITY, changed },
             keys: Keys::listen(ctx),
             stats: search.contains("stats"),
         })
@@ -202,31 +208,25 @@ impl App {
         }
     }
 
+    /// Let the address follow the view, also while it moves. The last view always gets there, because a change
+    /// that comes too early asks for another frame.
     fn update_address(&mut self, ctx: &egui::Context, now: f64) {
         let fragment = self.fragment();
-        if self.link.current.0 != fragment {
-            // Without a view in the address, the page starts with the default one.
-            let is_first = self.link.current.0.is_empty() && self.link.written.is_empty();
-            if is_first {
-                self.link.written = fragment.clone();
-            }
-            self.link.current = (fragment, now);
-        }
-        if self.link.current.0 != self.link.written {
-            let rest = SETTLE_S - (now - self.link.current.1);
+        if self.link.written.is_empty() {
+            self.link.written = fragment;
+        } else if self.link.written != fragment {
+            let rest = self.link.written_at + ADDRESS_PACE_S - now;
             if rest > 0.0 {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(rest + 0.01));
             } else {
-                self.link.written = self.link.current.0.clone();
-                write_fragment(&self.link.written);
+                self.link.write(fragment, now);
             }
         }
     }
 
     fn copy_view(&mut self, ctx: &egui::Context, now: f64) {
         let fragment = self.fragment();
-        write_fragment(&fragment);
-        self.link.written = fragment;
+        self.link.write(fragment, now);
         ctx.copy_text(location().and_then(|l| l.href().ok()).unwrap_or_default());
         self.toast("Copied a link to this view!", now);
     }
