@@ -2083,6 +2083,11 @@ pub struct Gaia3DSettings {
     /// Draw stars as large as on a screen with pixels of this many points, or `0.0` for as sharp as this
     /// screen can. Only their dots: glow and spikes stay sharp. See [`crate::night_sky::STAR_BLURS`].
     pub night_star_blur: f32,
+    /// Shutter fraction for camera motion blur (`0.0` = off, `0.5` = 180° shutter, `1.0` = 360° full frame).
+    /// Draws moving stars as flux-conserving Gaussian line segments from the previous frame to this one.
+    pub night_motion_blur: f32,
+    /// Optional frame rate cap (`0.0` = unlimited) for previewing motion blur at lower framerates (e.g. 30, 24, 15 fps).
+    pub fps_limit: f32,
     /// Show the color of a star all over its glow. Otherwise the dim parts are gray, like all dim light.
     pub night_star_colors: bool,
     /// How the finished image of the night sky gets its shades on the screen.
@@ -2144,6 +2149,8 @@ impl Default for Gaia3DSettings {
             night_glow_strength: 1.0,
             night_glow_start: crate::night_sky::GLOW_STARTS.1,
             night_star_blur: 0.0,
+            night_motion_blur: 0.0,
+            fps_limit: 0.0,
             night_star_colors: true,
             night_tone: crate::night_sky::Tone::USUAL,
             night_lights_menus: true,
@@ -2497,6 +2504,10 @@ pub struct Gaia3DState {
     cutoff_count: Option<(CutoffSignature, usize)>,
 
     pub last_stats: Gaia3DFrameStats,
+    /// Camera view from the previous rendered frame, for analytic line motion blur.
+    pub prev_view: Option<View3D>,
+    /// Smoothed measured frames per second (updated by the app loop).
+    pub measured_fps: f32,
 
     star_sprite: Option<egui::TextureHandle>,
     /// Fast star drawing, when the window's OpenGL context supports it.
@@ -2570,6 +2581,8 @@ impl Gaia3DState {
             frustums: BoxMap::default(),
             cutoff_count: None,
             last_stats: Gaia3DFrameStats::default(),
+            prev_view: None,
+            measured_fps: 0.0,
             star_sprite: None,
             gpu_stars: None,
             star_vram: None,
@@ -3803,6 +3816,7 @@ pub fn render_gaia_3d_viewport(
     let mut best_hover: Option<StarHit> = if realistic {
         render_night_sky(ctx, &cp, &view, state, hover_pos, &mut stats)
     } else {
+        state.prev_view = None;
         painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(5, 7, 13));
         None
     };

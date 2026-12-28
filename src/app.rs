@@ -117,6 +117,10 @@ pub struct StarMapApp {
     last_viewport_size: egui::Vec2,
     toast_msg: Option<(String, f64)>,
     dragging_split: bool,
+    /// Frame pacing timestamp for the optional 3D FPS limit.
+    last_frame_instant: Option<std::time::Instant>,
+    /// Smoothed FPS readout for the 3D panel.
+    fps_ema: f32,
 }
 
 impl StarMapApp {
@@ -226,6 +230,8 @@ impl StarMapApp {
             last_viewport_size: egui::vec2(1440.0, 900.0),
             toast_msg: None,
             dragging_split: false,
+            last_frame_instant: None,
+            fps_ema: 0.0,
         };
         // A 3D view that was copied leaves out some settings, and means the usual ones.
         if !initial_view.as_deref().is_some_and(is_3d_view_config) {
@@ -2245,6 +2251,20 @@ impl eframe::App for StarMapApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_idx += 1;
         let now = ctx.input(|i| i.time);
+        let frame_now = std::time::Instant::now();
+        if let Some(prev) = self.last_frame_instant {
+            let dt = frame_now.duration_since(prev).as_secs_f64();
+            if dt > 1e-4 && dt < 1.0 {
+                let inst_fps = (1.0 / dt) as f32;
+                self.fps_ema = if self.fps_ema == 0.0 {
+                    inst_fps
+                } else {
+                    self.fps_ema * 0.85 + inst_fps * 0.15
+                };
+                self.gaia3d.measured_fps = self.fps_ema;
+            }
+        }
+        self.last_frame_instant = Some(frame_now);
 
         // Sync live HDR tone-mapping parameters & poll background HiPS & Roman tile uploads
         self.hips.set_hdr_settings(self.settings.hdr);
@@ -2720,6 +2740,17 @@ impl eframe::App for StarMapApp {
             || self.roman.queued_count > 0
         {
             ctx.request_repaint();
+        }
+
+        // Optional FPS cap for previewing motion blur at low framerates (e.g. 5–30 fps).
+        // Sleeping here lets OS pointer/keyboard events accumulate over the full frame interval
+        // before eframe reads input for the next frame.
+        if self.view_mode == ViewMode::Gaia3D && self.gaia3d.settings.fps_limit > 0.0 {
+            let target = std::time::Duration::from_secs_f64(1.0 / self.gaia3d.settings.fps_limit as f64);
+            let elapsed = frame_now.elapsed();
+            if elapsed < target {
+                std::thread::sleep((target - elapsed).min(std::time::Duration::from_millis(250)));
+            }
         }
     }
 }

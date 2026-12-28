@@ -1800,4 +1800,54 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_motion_streak_conserves_flux() {
+        const SQRT_2PI: f32 = 2.50662827463;
+        const INV_SQRT2: f32 = 0.707106781187;
+        let erfc_pos = |x: f32| -> f32 {
+            let t = 1.0 / (1.0 + 0.3275911 * x);
+            let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+            poly * (-x * x).exp()
+        };
+        let erf_diff = |a: f32, b: f32| -> f32 {
+            if a >= 0.0 {
+                erfc_pos(a) - erfc_pos(b)
+            } else if b <= 0.0 {
+                erfc_pos(-b) - erfc_pos(-a)
+            } else {
+                2.0 - erfc_pos(-a) - erfc_pos(b)
+            }
+        };
+        let sigma = (DOT_SIGMA_PX * DOT_SIGMA_PX + 1.0 / 12.0).sqrt();
+        let inv_s = 1.0 / sigma;
+        let k = INV_SQRT2 * inv_s;
+        for len in [0.0_f32, 0.25, 1.5, 8.0, 25.0] {
+            for angle_deg in [0.0_f32, 17.0, 45.0, 73.0] {
+                let rad = angle_deg.to_radians();
+                let (dx, dy) = (rad.cos(), rad.sin());
+                let (ax, ay) = (32.37_f32, 32.81_f32);
+                let mut sum = 0.0_f64;
+                for y in 0..80 {
+                    for x in 0..80 {
+                        let px = x as f32 + 0.5 - ax;
+                        let py = y as f32 + 0.5 - ay;
+                        let u = px * dx + py * dy;
+                        let w = -px * dy + py * dx;
+                        let gauss_w = (-0.5 * (w * inv_s) * (w * inv_s)).exp() * (inv_s / SQRT_2PI);
+                        let along = if len < 1e-3 {
+                            (-0.5 * (u * inv_s) * (u * inv_s)).exp() * (inv_s / SQRT_2PI)
+                        } else {
+                            erf_diff(-u * k, (len - u) * k).max(0.0) / (2.0 * len)
+                        };
+                        sum += (gauss_w * along) as f64;
+                    }
+                }
+                assert!(
+                    (sum - 1.0).abs() < 2e-3,
+                    "streak flux {sum:.6} != 1 for len={len}, angle={angle_deg}"
+                );
+            }
+        }
+    }
 }

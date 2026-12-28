@@ -25,6 +25,12 @@ struct Frame {
     num_spikes: u32, has_eye: u32, dot_reach: u32, star_colors: u32,
     // Cosine and sine of the angle, light at the center, share of the star's light
     spikes: array<vec4f, 4>,
+    // Previous camera for analytic line-segment motion blur (`motion_shutter == 0` disables).
+    prev_right: vec3f, prev_focal_px: f32,
+    prev_up: vec3f, motion_shutter: f32,
+    prev_forward: vec3f, sigma_eff: f32,
+    eye_delta: vec3f, _pad_motion: f32,
+    prev_center_px: vec2f, _pad_motion2: vec2f,
 }
 const MODE_SPRITES = 0u;
 const MODE_NIGHT = 1u;

@@ -384,16 +384,68 @@ pub fn view_cards(
             .on_hover_text(
                 "Stars as large as on a coarser screen, with pixels of this many points. They look the same on every screen then. Rays and spikes stay as sharp as this screen can show them. 0.0 = the sharpest stars",
             );
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut gaia3d.settings.night_star_colors, "Colored Glow").on_hover_text(
-                    "Show the color of a bright star all over its glow. Otherwise the dim parts are gray, as dim light is for the eye",
-                );
-            });
+            ui.add(
+                egui::Slider::new(&mut gaia3d.settings.night_motion_blur, 0.0..=1.0)
+                    .text("Motion Blur")
+                    .custom_formatter(|v, _| {
+                        if v <= 0.001 {
+                            "Off".to_string()
+                        } else {
+                            format!("{:.0}° ({v:.2})", v * 360.0)
+                        }
+                    }),
+            )
+            .on_hover_text(
+                "Analytic line-segment motion blur: draws each moving star as a flux-conserving Gaussian streak from the previous frame. 180° (0.50) is cinema shutter; 360° (1.00) connects consecutive frames seamlessly",
+            );
             let small_label = |text: &str| {
                 egui::RichText::new(text)
                     .size(10.0)
                     .color(egui::Color32::from_rgb(155, 175, 200))
             };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(small_label("Shutter:"));
+                for (val, label) in [(0.0, "Off"), (0.5, "180°"), (1.0, "360°")] {
+                    let active = (gaia3d.settings.night_motion_blur - val).abs() < 0.01;
+                    if ui.selectable_label(active, egui::RichText::new(label).size(10.0)).clicked() {
+                        gaia3d.settings.night_motion_blur = val;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(small_label("FPS limit:"));
+                for (limit, label) in [
+                    (0.0, "Off"),
+                    (60.0, "60"),
+                    (30.0, "30"),
+                    (24.0, "24"),
+                    (15.0, "15"),
+                    (10.0, "10"),
+                    (5.0, "5"),
+                ] {
+                    let active = (gaia3d.settings.fps_limit - limit).abs() < 0.1;
+                    if ui
+                        .selectable_label(active, egui::RichText::new(label).size(10.0))
+                        .on_hover_text("Cap the framerate to preview how motion blur looks at lower FPS")
+                        .clicked()
+                    {
+                        gaia3d.settings.fps_limit = limit;
+                    }
+                }
+                if gaia3d.measured_fps > 0.5 {
+                    ui.label(
+                        egui::RichText::new(format!("{:.1} fps", gaia3d.measured_fps))
+                            .monospace()
+                            .size(9.5)
+                            .color(egui::Color32::from_rgb(125, 210, 175)),
+                    );
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut gaia3d.settings.night_star_colors, "Colored Glow").on_hover_text(
+                    "Show the color of a bright star all over its glow. Otherwise the dim parts are gray, as dim light is for the eye",
+                );
+            });
             ui.horizontal_wrapped(|ui| {
                 ui.label(small_label("Glow shape:"));
                 for glow in StarGlow::ALL {
@@ -884,7 +936,7 @@ pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec
     let c = &gaia3d.camera;
     let s = &gaia3d.settings;
     format!(
-        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} fade={} glow={} glare={:.2} gstart={:.2} blur={:.2} gcolor={} tone={} menus={} res={:.2} haze={:.1} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
+        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} fade={} glow={} glare={:.2} gstart={:.2} blur={:.2} mblur={:.2} gcolor={} tone={} menus={} res={:.2} haze={:.1} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
         c.target.x,
         c.target.y,
         c.target.z,
@@ -903,6 +955,7 @@ pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec
         s.night_glow_strength,
         s.night_glow_start,
         s.night_star_blur,
+        s.night_motion_blur,
         s.night_star_colors as u8,
         format_tone(&s.night_tone),
         s.night_lights_menus as u8,
@@ -940,6 +993,7 @@ pub fn is_3d_view_config(cfg: &str) -> bool {
 /// Go to a view from [`format_view`]. Returns whether there was one, and whether it says to pause downloads.
 pub fn apply_view(gaia3d: &mut Gaia3DState, cfg: &str) -> (bool, Option<bool>) {
     gaia3d.animation = None;
+    gaia3d.prev_view = None;
     let (mut applied_any, mut offline) = (false, None);
     for token in cfg.split_whitespace() {
         if let Some((k, v)) = token.split_once('=') {
@@ -970,6 +1024,7 @@ pub fn apply_view(gaia3d: &mut Gaia3DState, cfg: &str) -> (bool, Option<bool>) {
                 "glare" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_glow_strength = val; },
                 "gstart" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_glow_start = val.clamp(GLOW_STARTS.0, GLOW_STARTS.1); },
                 "blur" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_star_blur = val.clamp(STAR_BLURS.0, STAR_BLURS.1); },
+                "mblur" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.night_motion_blur = val.clamp(0.0, 1.0); },
                 "fade" => gaia3d.settings.night_fade = b,
                 "gcolor" => gaia3d.settings.night_star_colors = b,
                 "tone" => if let Some(tone) = parse_tone(v) { gaia3d.settings.night_tone = tone; },

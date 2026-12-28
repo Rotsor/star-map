@@ -293,8 +293,17 @@ pub fn steer(ui: &egui::Ui, gaia3d: &mut Gaia3DState, response: &egui::Response)
         camera.clamp();
         let (_, right, up, forward) = camera.basis();
         let per_point = (camera.distance * 0.0018).max(0.01);
-        let step = (camera.distance * SPEED).max(MIN_SPEED)
-            * ctx.input(|i| i.stable_dt).clamp(0.001, 0.05) as f64;
+        let max_dt = if gaia3d.settings.fps_limit > 0.0 {
+            (2.0 / gaia3d.settings.fps_limit).clamp(0.05, 0.35)
+        } else {
+            0.05
+        };
+        let dt = if gaia3d.settings.fps_limit > 0.0 {
+            ctx.input(|i| i.unstable_dt).clamp(0.001, max_dt) as f64
+        } else {
+            ctx.input(|i| i.stable_dt).clamp(0.001, max_dt) as f64
+        };
+        let step = (camera.distance * SPEED).max(MIN_SPEED) * dt;
         camera.target = camera
             .target
             .add(right.scale(fly[0] * step - pan.x as f64 * per_point))
@@ -302,7 +311,12 @@ pub fn steer(ui: &egui::Ui, gaia3d: &mut Gaia3DState, response: &egui::Response)
             .add(forward.scale(fly[2] * step));
     }
     if is_flying {
-        ctx.request_repaint();
+        let fps_limit = gaia3d.settings.fps_limit;
+        if WEB && fps_limit > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(1.0 / fps_limit as f64));
+        } else {
+            ctx.request_repaint();
+        }
     }
 
     match &gaia3d.controls.fingers[..] {

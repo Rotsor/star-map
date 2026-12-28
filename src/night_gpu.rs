@@ -31,6 +31,10 @@ const LIGHT_FORMAT: u32 = glow::RGBA16F;
 /// Labels and menus, with colors as on the screen. Alpha is how much of the sky they cover.
 const INTERFACE_FORMAT: u32 = glow::RGBA8;
 
+/// A bright-star halo or spike with a screen-space motion vector (`p1 - p0`), so the fragment shader
+/// samples it along the shutter streak using a single instanced quad per glow.
+pub type MotionGlowQuad = [f32; 12];
+
 /// Where the image of the night sky is on screen, for both ways of drawing it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NightImage {
@@ -153,6 +157,221 @@ void main() {
 }
 "#;
 
+const STREAK_VERTEX_SHADER: &str = r#"
+uniform float u_faintest_mag;
+uniform float u_fade_steepness;
+uniform float u_flux_one_mag;
+uniform float u_exposure_ev;
+uniform float u_invisible;
+uniform int u_dot_reach;
+uniform float u_halo_peak;
+uniform float u_halo_scale_px;
+uniform float u_max_halo_px;
+uniform float u_eye_max;
+uniform float u_hidden_radius2;
+uniform float u_spike_scale_px;
+uniform float u_max_spike_px;
+uniform int u_num_spikes;
+uniform vec2 u_spikes[4];
+uniform bool u_star_colors;
+
+uniform vec3 u_prev_eye_hi;
+uniform vec3 u_prev_eye_lo;
+uniform vec3 u_prev_right;
+uniform vec3 u_prev_up;
+uniform vec3 u_prev_forward;
+uniform float u_prev_focal_px;
+uniform vec2 u_prev_center_px;
+uniform float u_shutter;
+uniform float u_sigma_eff;
+
+flat out vec4 v_light;
+flat out vec2 v_a;
+flat out vec2 v_dir;
+flat out float v_len;
+
+const float SQRT_2PI = 2.50662827463;
+
+float halo_radius(float flux) {
+    float above = flux * u_halo_peak * u_eye_max / u_invisible;
+    float radius2 = u_halo_scale_px * u_halo_scale_px * (pow(above, 2.0 / 3.0) - 1.0);
+    return min(sqrt(max(radius2 - u_hidden_radius2, 0.0)), u_max_halo_px);
+}
+
+float glow_share(float flux) {
+    float scale = u_halo_scale_px / u_px_per_point;
+    float r = halo_radius(flux) / u_halo_scale_px;
+    float t = 1.0 / sqrt(1.0 + r * r);
+    float share = u_halo_peak * 6.28318530718 * scale * scale * (1.0 - 1.5 * t + 0.5 * t * t * t);
+    for (int i = 0; i < u_num_spikes; i++) {
+        float radius = u_spike_scale_px * max(sqrt(flux * u_spikes[i].x / u_invisible) - 1.0, 0.0);
+        radius = min(radius, u_max_spike_px);
+        float part = radius / (radius + u_spike_scale_px);
+        share += u_spikes[i].y * part * part;
+    }
+    return share;
+}
+
+float color_vision(float lum) {
+    return lum < FULL_COLOR_LUM ? pow(lum / FULL_COLOR_LUM, 0.65) * 0.75 + 0.25 : 1.0;
+}
+
+// Clip a 2D segment a->b to the axis-aligned box [lo, hi], returning parameter range [t0, t1].
+bool clip_segment(vec2 a, vec2 b, vec2 lo, vec2 hi, out float t0, out float t1) {
+    vec2 d = b - a;
+    t0 = 0.0;
+    t1 = 1.0;
+    for (int axis = 0; axis < 2; axis++) {
+        float da = axis == 0 ? d.x : d.y;
+        float aa = axis == 0 ? a.x : a.y;
+        float mn = axis == 0 ? lo.x : lo.y;
+        float mx = axis == 0 ? hi.x : hi.y;
+        if (abs(da) < 1e-6) {
+            if (aa < mn || aa > mx) return false;
+        } else {
+            float inv = 1.0 / da;
+            float s0 = (mn - aa) * inv;
+            float s1 = (mx - aa) * inv;
+            if (s0 > s1) { float tmp = s0; s0 = s1; s1 = tmp; }
+            t0 = max(t0, s0);
+            t1 = min(t1, s1);
+            if (t0 > t1) return false;
+        }
+    }
+    return true;
+}
+
+void main() {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_light = vec4(0.0);
+    v_a = vec2(0.0);
+    v_dir = vec2(1.0, 0.0);
+    v_len = 0.0;
+
+    vec3 pos = a_pos_mag.xyz;
+    float dist = length(pos);
+    vec3 from_pivot = pos - u_focus.xyz;
+    if (dist < u_dist_range.x || dist > u_dist_range.y
+        || a_plx_rel_err * 100.0 > u_max_plx_rel_err_pct
+        || dot(from_pivot, from_pivot) > u_focus.w) return;
+
+    vec3 j = a_jitter * u_jitter_scale;
+    vec3 rel1 = (pos - u_eye_hi) - u_eye_lo + j;
+    vec3 rel0 = (pos - u_prev_eye_hi) - u_prev_eye_lo + j;
+    vec3 c1 = vec3(dot(rel1, u_right), -dot(rel1, u_up), dot(rel1, u_forward));
+    vec3 c0_full = vec3(dot(rel0, u_prev_right), -dot(rel0, u_prev_up), dot(rel0, u_prev_forward));
+    vec3 c0 = mix(c1, c0_full, u_shutter);
+    if (c1.z <= 0.05 && c0.z <= 0.05) return;
+
+    float keep = 1.0;
+    if (c0.z <= 0.05) {
+        float t = (0.05 - c0.z) / max(c1.z - c0.z, 1e-6);
+        c0 = mix(c0, c1, t);
+        keep = 1.0 - t;
+    } else if (c1.z <= 0.05) {
+        float t = (0.05 - c1.z) / max(c0.z - c1.z, 1e-6);
+        c1 = mix(c1, c0, t);
+        keep = 1.0 - t;
+    }
+
+    vec3 rel_mid = mix(rel1, rel0, 0.5 * u_shutter);
+    float app_mag = a_pos_mag.w + 5.0 * 0.30102999566 * log2(max(length(rel_mid), 0.05)) - 5.0;
+    if (app_mag >= u_faintest_mag) return;
+
+    float t_fade = clamp((u_faintest_mag - app_mag) * u_fade_steepness, 0.0, 1.0);
+    float fade = t_fade * t_fade * (3.0 - 2.0 * t_fade);
+    float flux = fade * exp2(-0.4 * 3.32192809489 * (app_mag - u_flux_one_mag) + u_exposure_ev);
+    float light = flux * keep * u_px_per_point * u_px_per_point * (1.0 - glow_share(flux));
+    if (light <= 0.0) return;
+
+    vec2 center0 = mix(u_center_px, u_prev_center_px, u_shutter);
+    float focal0 = mix(u_focal_px, u_prev_focal_px, u_shutter);
+    vec2 p0 = center0 + c0.xy * (focal0 / c0.z);
+    vec2 p1 = u_center_px + c1.xy * (u_focal_px / c1.z);
+
+    vec2 delta = p1 - p0;
+    float len = length(delta);
+    vec2 dir = len > 1e-4 ? delta / len : vec2(1.0, 0.0);
+
+    float sigma = u_sigma_eff;
+    float eff_len = max(len, SQRT_2PI * sigma);
+    float peak = light / (SQRT_2PI * sigma * eff_len);
+    float pad = 2.0 * sigma + 1.0;
+    if (peak > u_invisible) {
+        pad = max(pad, sigma * sqrt(2.0 * log(peak / u_invisible)) + 1.0);
+    }
+    pad = min(pad, float(u_dot_reach) + 2.0);
+
+    float ct0 = 0.0;
+    float ct1 = 1.0;
+    if (len > 1e-4) {
+        if (!clip_segment(p0, p1, vec2(-pad), u_viewport_px + vec2(pad), ct0, ct1)) return;
+    } else {
+        if (any(lessThan(p0, vec2(-pad))) || any(greaterThan(p0, u_viewport_px + vec2(pad)))) return;
+    }
+    vec2 q0 = mix(p0, p1, ct0);
+    vec2 q1 = mix(p0, p1, ct1);
+
+    vec3 rgb = linear_from_srgb(a_rgb_streamed.rgb);
+    rgb /= max(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
+    v_light = light * vec4(rgb, u_star_colors ? color_vision(flux * DOT_PEAK) : 0.0);
+    v_a = p0;
+    v_dir = dir;
+    v_len = len;
+
+    vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)) * 2.0 - 1.0;
+    vec2 perp = vec2(-dir.y, dir.x);
+    vec2 px = mix(q0, q1, corner.x * 0.5 + 0.5) + dir * (corner.x * pad) + perp * (corner.y * pad);
+    gl_Position = vec4(2.0 * px / u_viewport_px - 1.0, 0.0, 1.0);
+}
+"#;
+
+const STREAK_FRAGMENT_SHADER: &str = r#"
+uniform float u_sigma_eff;
+flat in vec4 v_light;
+flat in vec2 v_a;
+flat in vec2 v_dir;
+flat in float v_len;
+out vec4 f_color;
+
+const float SQRT_2PI = 2.50662827463;
+const float INV_SQRT2 = 0.707106781187;
+
+// Abramowitz & Stegun 7.1.26 approximation for erfc(x), x >= 0 (max error 1.5e-7).
+float erfc_pos(float x) {
+    float t = 1.0 / (1.0 + 0.3275911 * x);
+    float poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return poly * exp(-x * x);
+}
+
+// Cancellation-free erf(b) - erf(a) for a <= b.
+float erf_diff(float a, float b) {
+    if (a >= 0.0) {
+        return erfc_pos(a) - erfc_pos(b);
+    } else if (b <= 0.0) {
+        return erfc_pos(-b) - erfc_pos(-a);
+    } else {
+        return 2.0 - erfc_pos(-a) - erfc_pos(b);
+    }
+}
+
+void main() {
+    vec2 d = gl_FragCoord.xy - v_a;
+    float u = dot(d, v_dir);
+    float w = dot(d, vec2(-v_dir.y, v_dir.x));
+    float inv_s = 1.0 / u_sigma_eff;
+    float gauss_w = exp(-0.5 * (w * inv_s) * (w * inv_s)) * (inv_s / SQRT_2PI);
+    float along;
+    if (v_len < 1e-3) {
+        along = exp(-0.5 * (u * inv_s) * (u * inv_s)) * (inv_s / SQRT_2PI);
+    } else {
+        float k = INV_SQRT2 * inv_s;
+        along = max(erf_diff(-u * k, (v_len - u) * k), 0.0) / (2.0 * v_len);
+    }
+    f_color = v_light * (gauss_w * along);
+}
+"#;
+
 const GLOW_VERTEX_SHADER: &str = r#"
 layout(location = 0) in vec4 a_center_direction;
 layout(location = 1) in vec2 a_radius_edge;
@@ -234,6 +453,109 @@ void main() {
         value = (falloff * falloff - v_edge) * exp(-0.5 * off * off / (SPIKE_SIGMA * SPIKE_SIGMA));
     }
     f_color = v_light * max(value, 0.0);
+}
+"#;
+
+const MOTION_GLOW_VERTEX_SHADER: &str = r#"
+layout(location = 0) in vec4 a_center_direction;
+layout(location = 1) in vec2 a_radius_edge;
+layout(location = 2) in vec4 a_light;
+layout(location = 3) in vec2 a_motion;
+uniform vec2 u_size_px;
+flat out vec2 v_center;
+flat out vec2 v_direction;
+flat out float v_radius;
+flat out float v_edge;
+flat out vec4 v_light;
+flat out vec2 v_motion;
+void main() {
+    v_center = a_center_direction.xy;
+    v_direction = a_center_direction.zw;
+    v_radius = a_radius_edge.x;
+    v_edge = a_radius_edge.y;
+    v_light = a_light;
+    v_motion = a_motion;
+    vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)) * 2.0 - 1.0;
+    vec2 mid = v_center + 0.5 * v_motion;
+    vec2 half_move = 0.5 * abs(v_motion);
+    vec2 offset = corner * (vec2(v_radius + 1.0) + half_move);
+    if (v_direction != vec2(0.0)) {
+        float along = corner.x * (v_radius + SPIKE_HALF_WIDTH + 1.0);
+        float off = corner.y * (SPIKE_HALF_WIDTH + 1.0);
+        offset = along * vec2(v_direction.x, -v_direction.y) + off * v_direction.yx + corner * half_move;
+    }
+    gl_Position = vec4(2.0 * (mid + offset) / u_size_px - 1.0, 0.0, 1.0);
+}
+"#;
+
+const MOTION_GLOW_FRAGMENT_SHADER: &str = r#"
+uniform float u_halo_scale_px;
+uniform float u_spike_scale_px;
+uniform float u_px_per_point;
+uniform bool u_has_eye;
+uniform highp sampler2D u_eye;
+flat in vec2 v_center;
+flat in vec2 v_direction;
+flat in float v_radius;
+flat in float v_edge;
+flat in vec4 v_light;
+flat in vec2 v_motion;
+out vec4 f_color;
+float eye_pattern(vec2 offset) {
+    float r = length(offset);
+    if (r < 1e-3) return 1.0;
+    float row = min(log(1.0 + r / EYE_ROW_SCALE) * EYE_ROW_STEP, float(EYE_RADII - 1));
+    float column = (atan(offset.y, offset.x) / 6.28318530718 + 1.0) * float(EYE_ANGLES);
+    ivec2 at = ivec2(floor(column), floor(row));
+    ivec4 columns_rows = ivec4(at.x % EYE_ANGLES, (at.x + 1) % EYE_ANGLES, at.y, min(at.y + 1, EYE_RADII - 1));
+    float across = fract(column);
+    float above = mix(texelFetch(u_eye, columns_rows.xz, 0).r, texelFetch(u_eye, columns_rows.yz, 0).r, across);
+    float below = mix(texelFetch(u_eye, columns_rows.xw, 0).r, texelFetch(u_eye, columns_rows.yw, 0).r, across);
+    return mix(above, below, fract(row));
+}
+float glow_at(vec2 middle) {
+    vec2 d = gl_FragCoord.xy - middle;
+    if (v_direction == vec2(0.0)) {
+        float t = 1.0 / (1.0 + dot(d, d) / (u_halo_scale_px * u_halo_scale_px));
+        float value = max(t * sqrt(t) - v_edge, 0.0);
+        if (u_has_eye) value *= eye_pattern(d / u_px_per_point);
+        return value;
+    }
+    vec2 px = floor(gl_FragCoord.xy);
+    vec2 extent = v_radius * abs(v_direction) + SPIKE_HALF_WIDTH;
+    float x0 = middle.x - extent.x;
+    float x1 = middle.x + extent.x;
+    if (abs(v_direction.y) > 1e-3) {
+        float mid = middle.x - d.y * v_direction.x / v_direction.y;
+        float half_width = SPIKE_HALF_WIDTH / abs(v_direction.y);
+        x0 = max(x0, mid - half_width);
+        x1 = min(x1, mid + half_width);
+    }
+    if (px.x < floor(x0) || px.x > floor(x1) || px.y < floor(middle.y - extent.y)
+        || px.y > floor(middle.y + extent.y)) return 0.0;
+    float along = abs(d.x * v_direction.x - d.y * v_direction.y);
+    float off = d.x * v_direction.y + d.y * v_direction.x;
+    float falloff = 1.0 / (1.0 + along / u_spike_scale_px);
+    return max((falloff * falloff - v_edge) * exp(-0.5 * off * off / (SPIKE_SIGMA * SPIKE_SIGMA)), 0.0);
+}
+void main() {
+    float move_len = length(v_motion);
+    if (move_len < 0.5) {
+        float value = glow_at(v_center + 0.5 * v_motion);
+        if (value <= 0.0) discard;
+        f_color = v_light * value;
+        return;
+    }
+    float step_px = v_direction == vec2(0.0) ? max(3.0, u_halo_scale_px * 0.6) : 3.0;
+    int steps = clamp(int(ceil(move_len / step_px)), 2, 12);
+    float sum = 0.0;
+    for (int k = 0; k < steps; k++) {
+        float t = (float(k) + 0.5) / float(steps);
+        sum += glow_at(v_center + v_motion * t);
+    }
+    float value = sum / float(steps);
+    if (value <= 0.0) discard;
+    f_color = v_light * value;
 }
 "#;
 
@@ -638,13 +960,16 @@ impl LightImage {
 /// OpenGL objects of this mode. They belong to one context and need [`Self::release`].
 pub struct NightGpu {
     dot_program: glow::Program,
+    streak_program: glow::Program,
     glow_program: glow::Program,
+    motion_glow_program: glow::Program,
     show_program: glow::Program,
     /// [`Dot::table`](crate::night_sky::Dot::table) and the size of the dot it is for.
     dot: Option<(f32, glow::Texture)>,
     /// [`EyePattern::table`] and the seed it is for.
     eye: Option<(u32, glow::Texture)>,
     glow_vao: glow::VertexArray,
+    motion_glow_vao: glow::VertexArray,
     glow_vbo: glow::Buffer,
     /// For drawing without any vertex data.
     empty_vao: glow::VertexArray,
@@ -734,10 +1059,20 @@ impl NightGpu {
             &[&dot_consts, STAR_GLSL, DOT_VERTEX_SHADER].concat(),
             DOT_FRAGMENT_SHADER,
         )?;
+        let streak_program = link_program(
+            gl,
+            &[&dot_consts, STAR_GLSL, STREAK_VERTEX_SHADER].concat(),
+            STREAK_FRAGMENT_SHADER,
+        )?;
         let glow_program = link_program(
             gl,
             &[&spike_consts, GLOW_VERTEX_SHADER].concat(),
             &[&spike_consts, &eye_consts, GLOW_FRAGMENT_SHADER].concat(),
+        )?;
+        let motion_glow_program = link_program(
+            gl,
+            &[&spike_consts, MOTION_GLOW_VERTEX_SHADER].concat(),
+            &[&spike_consts, &eye_consts, MOTION_GLOW_FRAGMENT_SHADER].concat(),
         )?;
         let show_program =
             link_program(gl, SHOW_VERTEX_SHADER, &[&tone_consts, TONE_GLSL, SHOW_FRAGMENT_SHADER].concat())?;
@@ -768,15 +1103,28 @@ impl NightGpu {
                 gl.vertex_attrib_divisor(attribute, 1);
             }
             gl.bind_vertex_array(None);
+            let motion_glow_vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
+            gl.bind_vertex_array(Some(motion_glow_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(glow_vbo));
+            let mstride = std::mem::size_of::<MotionGlowQuad>() as i32;
+            for (attribute, floats, offset) in [(0, 4, 0), (1, 2, 16), (2, 4, 24), (3, 2, 40)] {
+                gl.vertex_attrib_pointer_f32(attribute, floats, glow::FLOAT, false, mstride, offset);
+                gl.enable_vertex_attrib_array(attribute);
+                gl.vertex_attrib_divisor(attribute, 1);
+            }
+            gl.bind_vertex_array(None);
             let empty_vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
             check_errors(gl, "setting up the night sky")?;
             Ok(Self {
                 dot_program,
+                streak_program,
                 glow_program,
+                motion_glow_program,
                 show_program,
                 dot: None,
                 eye: None,
                 glow_vao,
+                motion_glow_vao,
                 glow_vbo,
                 empty_vao,
                 light: None,
@@ -792,7 +1140,14 @@ impl NightGpu {
         self.release_image(gl);
         // SAFETY: the objects were created on this context and are gone with `self`.
         unsafe {
-            for program in [self.dot_program, self.glow_program, self.show_program, self.spill_program] {
+            for program in [
+                self.dot_program,
+                self.streak_program,
+                self.glow_program,
+                self.motion_glow_program,
+                self.show_program,
+                self.spill_program,
+            ] {
                 gl.delete_program(program);
             }
             for texture in [self.dot.map(|d| d.1), self.eye.map(|e| e.1)].into_iter().flatten() {
@@ -800,6 +1155,7 @@ impl NightGpu {
             }
             gl.delete_buffer(self.glow_vbo);
             gl.delete_vertex_array(self.glow_vao);
+            gl.delete_vertex_array(self.motion_glow_vao);
             gl.delete_vertex_array(self.empty_vao);
         }
     }
@@ -901,6 +1257,71 @@ impl NightGpu {
         Ok(program)
     }
 
+    /// Make the program for motion-blurred star streaks current. The caller sets the uniforms of [`STAR_GLSL`].
+    pub fn start_streaks(
+        &mut self,
+        gl: &glow::Context,
+        optics: &Optics,
+        settings: &crate::gaia3d::Gaia3DSettings,
+        prev_view: &crate::gaia3d::View3D,
+        image: &NightImage,
+    ) -> Result<glow::Program> {
+        let program = self.streak_program;
+        let dot = &optics.dot;
+        let sigma_eff = (dot.sigma_px * dot.sigma_px + 1.0 / 12.0).sqrt();
+        let single = |v: crate::wcs::Vec3| [v.x as f32, v.y as f32, v.z as f32];
+        let prev_eye_hi = single(prev_view.eye);
+        let prev_eye_lo = [
+            (prev_view.eye.x - prev_eye_hi[0] as f64) as f32,
+            (prev_view.eye.y - prev_eye_hi[1] as f64) as f32,
+            (prev_view.eye.z - prev_eye_hi[2] as f64) as f32,
+        ];
+        let prev_center = (prev_view.center - image.origin) * image.px_per_point;
+        // SAFETY: plain OpenGL calls on the current context.
+        unsafe {
+            gl.use_program(Some(program));
+            let int = |name: &str, value: i32| {
+                gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), value);
+            };
+            let vec3 = |name: &str, [x, y, z]: [f32; 3]| {
+                gl.uniform_3_f32(gl.get_uniform_location(program, name).as_ref(), x, y, z);
+            };
+            uniform(gl, program, "u_faintest_mag", settings.faintest_night_mag());
+            uniform(gl, program, "u_fade_steepness", settings.night_fade_steepness());
+            uniform(gl, program, "u_flux_one_mag", crate::night_sky::FLUX_ONE_MAG);
+            uniform(gl, program, "u_exposure_ev", settings.exposure_ev);
+            uniform(gl, program, "u_invisible", optics.invisible);
+            int("u_dot_reach", dot.max_reach as i32);
+            int("u_star_colors", optics.star_colors as i32);
+            uniform(gl, program, "u_halo_peak", optics.halo_peak);
+            uniform(gl, program, "u_halo_scale_px", optics.halo_scale_px);
+            uniform(gl, program, "u_max_halo_px", MAX_HALO_POINTS * optics.px_per_point);
+            uniform(gl, program, "u_eye_max", optics.eye_max);
+            uniform(gl, program, "u_hidden_radius2", optics.hidden_radius2);
+            uniform(gl, program, "u_spike_scale_px", optics.spike_scale_px);
+            uniform(gl, program, "u_max_spike_px", MAX_SPIKE_POINTS * optics.px_per_point);
+            int("u_num_spikes", optics.spike_lines.len() as i32);
+            let spikes: Vec<f32> = optics.spike_lines.iter().flat_map(|l| [l.peak, l.share]).collect();
+            if !spikes.is_empty() {
+                gl.uniform_2_f32_slice(gl.get_uniform_location(program, "u_spikes").as_ref(), &spikes);
+            }
+            vec3("u_prev_eye_hi", prev_eye_hi);
+            vec3("u_prev_eye_lo", prev_eye_lo);
+            vec3("u_prev_right", single(prev_view.right));
+            vec3("u_prev_up", single(prev_view.up));
+            vec3("u_prev_forward", single(prev_view.forward));
+            uniform(gl, program, "u_prev_focal_px", prev_view.focal_px as f32 * image.px_per_point);
+            gl.uniform_2_f32(
+                gl.get_uniform_location(program, "u_prev_center_px").as_ref(),
+                prev_center.x,
+                prev_center.y,
+            );
+            uniform(gl, program, "u_shutter", settings.night_motion_blur.clamp(0.0, 1.0));
+            uniform(gl, program, "u_sigma_eff", sigma_eff);
+        }
+        Ok(program)
+    }
+
     /// Bind the texture with this pattern, uploading it first if it is another one than before.
     fn bind_eye(&mut self, gl: &glow::Context, eye: &EyePattern) -> Result<()> {
         // SAFETY: plain OpenGL calls on the current context.
@@ -947,6 +1368,45 @@ impl NightGpu {
             let has_eye = gl.get_uniform_location(program, "u_has_eye");
             gl.uniform_1_i32(has_eye.as_ref(), optics.eye.is_some() as i32);
             gl.bind_vertex_array(Some(self.glow_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.glow_vbo));
+            let data: &[u8] = bytemuck::cast_slice(glows);
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, data, glow::STREAM_DRAW);
+            gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, glows.len() as i32);
+            gl.bind_vertex_array(None);
+        }
+        Ok(())
+    }
+
+    /// Add motion-blurred halos and spikes to the image (one quad per glow, sampled in the fragment shader).
+    pub fn add_motion_glows(
+        &mut self,
+        gl: &glow::Context,
+        optics: &Optics,
+        glows: &[MotionGlowQuad],
+    ) -> Result<()> {
+        if glows.is_empty() {
+            return Ok(());
+        }
+        if let Some(eye) = &optics.eye {
+            self.bind_eye(gl, eye)?;
+        }
+        let Some(light) = &self.light else {
+            return Ok(());
+        };
+        let program = self.motion_glow_program;
+        let [width, height] = light.size;
+        // SAFETY: plain OpenGL calls on the current context. The buffer holds all instances drawn.
+        unsafe {
+            gl.viewport(0, 0, width as i32, height as i32);
+            gl.use_program(Some(program));
+            let size = gl.get_uniform_location(program, "u_size_px");
+            gl.uniform_2_f32(size.as_ref(), width as f32, height as f32);
+            uniform(gl, program, "u_halo_scale_px", optics.halo_scale_px);
+            uniform(gl, program, "u_spike_scale_px", optics.spike_scale_px);
+            uniform(gl, program, "u_px_per_point", optics.px_per_point);
+            let has_eye = gl.get_uniform_location(program, "u_has_eye");
+            gl.uniform_1_i32(has_eye.as_ref(), optics.eye.is_some() as i32);
+            gl.bind_vertex_array(Some(self.motion_glow_vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.glow_vbo));
             let data: &[u8] = bytemuck::cast_slice(glows);
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, data, glow::STREAM_DRAW);

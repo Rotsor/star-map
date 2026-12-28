@@ -11,9 +11,9 @@
 //!
 //! If anything fails, [`StarVram::failure`] says why and the caller goes back to the CPU path.
 
-use crate::gaia3d::{Star3D, SPRITE_PAD};
+use crate::gaia3d::{Star3D, View3D, SPRITE_PAD};
 use crate::haze::desktop::HazeImage;
-use crate::night_gpu::{NightGpu, NightImage, Screen};
+use crate::night_gpu::{MotionGlowQuad, NightGpu, NightImage, Screen};
 use crate::night_sky::{GlowQuad, Optics, Tone};
 use crate::star_bricks::StarBrick;
 use crate::star_gpu::FRAGMENT_SHADER;
@@ -193,6 +193,8 @@ struct Resident {
 struct Memory {
     sprite_program: Option<glow::Program>,
     night: Option<NightGpu>,
+    /// Instanced VAO for drawing stars as oriented motion-blur quads without duplicating star buffers.
+    streak_vao: Option<glow::VertexArray>,
     /// Largest point the driver can draw, in pixels.
     max_point_px: f32,
     /// Whether [`POINT_SPRITE`] has to be enabled.
@@ -214,8 +216,12 @@ pub struct NightFrame {
     pub optics: Optics,
     /// Halos and spikes, including those of stars outside the view.
     pub glows: Vec<GlowQuad>,
+    /// Motion-blurred halos and spikes (used instead of `glows` when `prev_view` is active).
+    pub motion_glows: Vec<MotionGlowQuad>,
     /// The light behind the dots.
     pub haze: Option<Arc<HazeImage>>,
+    /// Previous frame's camera view for analytic line-segment motion blur, if active and moving.
+    pub prev_view: Option<View3D>,
 }
 
 /// Handle to the stars in video memory. OpenGL is only touched while egui paints.
@@ -331,6 +337,9 @@ impl Memory {
                 if let Some(offsets) = page.offsets {
                     gl.delete_buffer(offsets);
                 }
+            }
+            if let Some(vao) = self.streak_vao.take() {
+                gl.delete_vertex_array(vao);
             }
         }
         if let Some(night) = self.night.take() {
@@ -564,6 +573,62 @@ impl Memory {
         }
     }
 
+    /// Draw the leading `count` stars of each brick as instanced 4-vertex quads (analytic motion-blur streaks).
+    fn draw_streaks(
+        &mut self,
+        gl: &glow::Context,
+        scene: &StarScene,
+        count: impl Fn(&VisibleBrick) -> usize,
+    ) -> Result<()> {
+        // SAFETY: plain OpenGL calls on the current context. Only uploaded star spans are bound.
+        unsafe {
+            let vao = match self.streak_vao {
+                Some(vao) => vao,
+                None => {
+                    let vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
+                    self.streak_vao = Some(vao);
+                    vao
+                }
+            };
+            gl.bind_vertex_array(Some(vao));
+            for attr in 0..3 {
+                gl.enable_vertex_attrib_array(attr);
+                gl.vertex_attrib_divisor(attr, 1);
+            }
+            gl.vertex_attrib_divisor(OFFSET_ATTRIBUTE, 1);
+            let stride = STAR_BYTES as i32;
+            for visible in &scene.bricks {
+                let len = count(visible);
+                let Some(at) = self.resident.get(&visible.brick.id).filter(|_| len > 0) else {
+                    continue;
+                };
+                let page = &self.pages[at.page];
+                let base = (at.start * STAR_BYTES) as i32;
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(page.vbo));
+                gl.vertex_attrib_pointer_f32(0, 4, glow::FLOAT, false, stride, base);
+                gl.vertex_attrib_pointer_f32(1, 1, glow::FLOAT, false, stride, base + 16);
+                gl.vertex_attrib_pointer_f32(2, 4, glow::UNSIGNED_BYTE, true, stride, base + 20);
+                if let Some(offsets) = page.offsets {
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(offsets));
+                    gl.vertex_attrib_pointer_f32(
+                        OFFSET_ATTRIBUTE,
+                        3,
+                        glow::FLOAT,
+                        false,
+                        0,
+                        (at.start * OFFSET_BYTES) as i32,
+                    );
+                    gl.enable_vertex_attrib_array(OFFSET_ATTRIBUTE);
+                } else {
+                    gl.disable_vertex_attrib_array(OFFSET_ATTRIBUTE);
+                }
+                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, len.min(at.len) as i32);
+            }
+            gl.bind_vertex_array(None);
+        }
+        Ok(())
+    }
+
     fn draw_sprites(
         &mut self,
         gl: &glow::Context,
@@ -684,27 +749,39 @@ impl Memory {
         }
     }
 
-    /// Draw dots and glows into the float image of `night`.
+    /// Draw dots (or motion-blur streaks) and glows into the float image of `night`.
     fn add_up_light(
-        &self,
+        &mut self,
         gl: &glow::Context,
         night: &mut NightGpu,
         scene: &StarScene,
-        NightFrame { image, optics, glows, haze }: &NightFrame,
+        NightFrame { image, optics, glows, motion_glows, haze, prev_view }: &NightFrame,
         screen: Screen,
     ) -> Result<()> {
         night.start_image(gl, image.size)?;
-        let program = night.start_dots(gl, optics, &scene.settings)?;
         let center = (scene.view.center - image.origin) * image.px_per_point;
-        set_star_uniforms(gl, program, scene, &PointTarget {
-            size_px: image.size.map(|v| v as f32),
-            center_px: [center.x, center.y],
-            px_per_point: image.px_per_point,
-            // Stars whose dot reaches into the image.
-            margin_px: (optics.dot.max_reach + 1) as f32,
-        });
-        self.draw_points(gl, scene, |visible| visible.len);
-        night.add_glows(gl, optics, glows)?;
+        if let Some(prev) = prev_view.filter(|&p| p != scene.view && scene.settings.night_motion_blur > 0.0) {
+            let program = night.start_streaks(gl, optics, &scene.settings, &prev, image)?;
+            set_star_uniforms(gl, program, scene, &PointTarget {
+                size_px: image.size.map(|v| v as f32),
+                center_px: [center.x, center.y],
+                px_per_point: image.px_per_point,
+                margin_px: 0.0,
+            });
+            self.draw_streaks(gl, scene, |visible| visible.len)?;
+            night.add_motion_glows(gl, optics, motion_glows)?;
+        } else {
+            let program = night.start_dots(gl, optics, &scene.settings)?;
+            set_star_uniforms(gl, program, scene, &PointTarget {
+                size_px: image.size.map(|v| v as f32),
+                center_px: [center.x, center.y],
+                px_per_point: image.px_per_point,
+                // Stars whose dot reaches into the image.
+                margin_px: (optics.dot.max_reach + 1) as f32,
+            });
+            self.draw_points(gl, scene, |visible| visible.len);
+            night.add_glows(gl, optics, glows)?;
+        }
         night.set_haze(gl, haze.as_deref())?;
         if image.around.is_none() {
             night.spill_over(gl, &scene.settings.night_tone, image, screen)?;

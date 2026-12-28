@@ -86,6 +86,8 @@ struct App {
     keys: Keys,
     /// Whether to tell scripts on the page how the map is doing, with `?stats` in the address.
     stats: bool,
+    last_frame_time: Option<f64>,
+    fps_ema: f32,
 }
 
 /// The view in the page's address, so that a link, a bookmark or a reload leads back to it.
@@ -169,6 +171,8 @@ impl App {
             link: Link { written: String::new(), written_at: f64::NEG_INFINITY, changed },
             keys: Keys::listen(ctx),
             stats: search.contains("stats"),
+            last_frame_time: None,
+            fps_ema: 0.0,
         })
     }
 
@@ -431,11 +435,29 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let now = ctx.input(|i| i.time);
+        if let Some(prev) = self.last_frame_time {
+            let dt = now - prev;
+            if dt > 1e-4 && dt < 1.0 {
+                let inst_fps = (1.0 / dt) as f32;
+                self.fps_ema = if self.fps_ema == 0.0 {
+                    inst_fps
+                } else {
+                    self.fps_ema * 0.85 + inst_fps * 0.15
+                };
+                self.gaia3d.measured_fps = self.fps_ema;
+            }
+        }
+        self.last_frame_time = Some(now);
         self.follow_address();
         if let Some(flight) = self.gaia3d.animation.take() {
             if flight.apply(&mut self.gaia3d.camera, now) {
                 self.gaia3d.animation = Some(flight);
-                ctx.request_repaint();
+                let fps_limit = self.gaia3d.settings.fps_limit;
+                if fps_limit > 0.0 {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(1.0 / fps_limit as f64));
+                } else {
+                    ctx.request_repaint();
+                }
             }
         }
         let mut copy_view = false;

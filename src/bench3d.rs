@@ -89,6 +89,15 @@ fn stages() -> Vec<Stage> {
         },
         Stage { looks: |s| s.night_star_blur = 1.0, ..night("+6 EV, 1 pt blur", 6.0, None) },
         Stage { looks: |s| s.night_star_blur = STAR_BLURS.1, ..night("+6 EV, 4 pt blur", 6.0, None) },
+        Stage { looks: |s| s.night_motion_blur = 0.5, ..night("+6 EV, mblur 180", 6.0, None) },
+        Stage { looks: |s| s.night_motion_blur = 1.0, ..night("+6 EV, mblur 360", 6.0, None) },
+        Stage {
+            yaw_step: 0.006,
+            looks: |s| s.night_motion_blur = 1.0,
+            ..night("+6 EV, slow mblur", 6.0, None)
+        },
+        Stage { looks: |s| s.night_motion_blur = 0.5, ..night("mag 13, mblur 180", 6.0, Some(13.0)) },
+        Stage { looks: |s| s.night_motion_blur = 1.0, ..night("mag 13, mblur 360", 6.0, Some(13.0)) },
         Stage { looks: |s| s.night_tone.contrast = CONTRASTS.0, ..night("+6 EV, low contrast", 6.0, None) },
         Stage { looks: |s| s.night_tone = Tone::SOFT, ..night("+6 EV, soft tone", 6.0, None) },
         // The only stage for the jitter experiment, which matters little by now.
@@ -109,6 +118,7 @@ impl Stage {
         let s = &mut state.settings;
         (s.night_glow_start, s.night_glow_strength) = (usual.night_glow_start, usual.night_glow_strength);
         (s.night_star_blur, s.night_tone) = (usual.night_star_blur, usual.night_tone);
+        s.night_motion_blur = usual.night_motion_blur;
         s.transverse_jitter_experiment = usual.transverse_jitter_experiment;
         (self.looks)(s);
         state.settings.realistic_photometry = self.exposure_ev.is_some();
@@ -204,6 +214,7 @@ impl Tour {
     fn start_stage(&mut self) {
         let st = &self.stages[self.frame / FRAMES_PER_STAGE];
         let state = &mut self.state;
+        state.prev_view = None;
         st.aim(state);
         if st.preload {
             let yaw = state.camera.yaw;

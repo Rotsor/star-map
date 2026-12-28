@@ -60,6 +60,17 @@ pub struct Frame {
     pub dot_reach: u32,
     pub star_colors: u32,
     pub spikes: [[f32; 4]; 4],
+    // Previous camera for analytic line-segment motion blur (`motion_shutter == 0` disables).
+    pub prev_right: [f32; 3],
+    pub prev_focal_px: f32,
+    pub prev_up: [f32; 3],
+    pub motion_shutter: f32,
+    pub prev_forward: [f32; 3],
+    pub sigma_eff: f32,
+    pub eye_delta: [f32; 3],
+    pub _pad_motion: f32,
+    pub prev_center_px: [f32; 2],
+    pub _pad_motion2: [f32; 2],
 }
 
 /// `Brick` in `stars.wgsl`.

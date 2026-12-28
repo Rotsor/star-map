@@ -424,6 +424,9 @@ pub fn render_night_sky(
     let scale = ppp / screen_ppp;
     let image = NightImage { origin_px: origin_px.into(), size, scale, around, tone: s.night_tone };
 
+    let shutter = s.night_motion_blur.clamp(0.0, 1.0);
+    let fps_limit = s.fps_limit;
+    let prev_view = state.prev_view.filter(|&p| p != *view && shutter > 0.0);
     let optics = Optics::new(s, ppp);
     let faintest_mag = s.faintest_night_mag();
     let near = view.rect.expand((optics.dot.max_reach + 1) as f32 / ppp);
@@ -431,16 +434,45 @@ pub fn render_night_sky(
     let far = view.rect.expand(optics.max_glow_points());
     let glow_mag = optics.glow_mag(s).min(faintest_mag);
     let (near_frustum, far_frustum) = (view.frustum_of(near), view.frustum_of(far));
+    let prev_frustums = prev_view.map(|pv| (pv.frustum_of(near), pv.frustum_of(far)));
     let bricks = state.choose_bricks(view.eye, |brick, aabb| {
-        let limit = if near_frustum.touches(aabb) {
+        let in_near = near_frustum.touches(aabb)
+            || prev_frustums.as_ref().is_some_and(|(pn, _)| pn.touches(aabb));
+        let in_far = far_frustum.touches(aabb)
+            || prev_frustums.as_ref().is_some_and(|(_, pf)| pf.touches(aabb));
+        let limit = if in_near {
             faintest_mag
-        } else if far_frustum.touches(aabb) {
+        } else if in_far {
             glow_mag
         } else {
             return 0;
         };
-        count_visible(view, brick, aabb, limit, 0.0)
+        let n_curr = count_visible(view, brick, aabb, limit, 0.0);
+        let n_prev = prev_view.map_or(0, |pv| count_visible(&pv, brick, aabb, limit, 0.0));
+        n_curr.max(n_prev)
     });
+    let f32s = |v: Vec3| [v.x as f32, v.y as f32, v.z as f32];
+    let (prev_right, prev_up, prev_forward, prev_focal_px, prev_center_px, eye_delta, motion_shutter) =
+        if let Some(prev) = prev_view {
+            let delta = [
+                (view.eye.x - prev.eye.x) as f32,
+                (view.eye.y - prev.eye.y) as f32,
+                (view.eye.z - prev.eye.z) as f32,
+            ];
+            let pc: [f32; 2] = ((prev.center - origin) * ppp).into();
+            (
+                f32s(prev.right),
+                f32s(prev.up),
+                f32s(prev.forward),
+                (prev.focal_px * ppp as f64) as f32,
+                pc,
+                delta,
+                shutter,
+            )
+        } else {
+            ([0.0; 3], [0.0; 3], [0.0; 3], 0.0, [0.0; 2], [0.0; 3], 0.0)
+        };
+    let sigma_eff = (optics.dot.sigma_px * optics.dot.sigma_px + 1.0 / 12.0).sqrt();
     let mut frame = Frame {
         faintest_mag,
         fade_steepness: s.night_fade_steepness(),
@@ -459,6 +491,14 @@ pub fn render_night_sky(
         has_eye: optics.eye.is_some() as u32,
         dot_reach: optics.dot.max_reach as u32,
         star_colors: optics.star_colors as u32,
+        prev_right,
+        prev_focal_px,
+        prev_up,
+        motion_shutter,
+        prev_forward,
+        sigma_eff,
+        eye_delta,
+        prev_center_px,
         ..state.frame(MODE_NIGHT)
     };
     for (to, line) in frame.spikes.iter_mut().zip(&optics.spike_lines) {
@@ -469,5 +509,14 @@ pub fn render_night_sky(
     state.draw(frame, view, bricks, origin, size, ppp, [near, far], hover_pos, night);
     painter.add(state.gpu.layer(view.rect, Layer::NightSky));
     stats.stars_drawn += state.frames.drawn;
+    state.prev_view = Some(*view);
+    if prev_view.is_some() {
+        // Request one settle frame so streaks return to crisp dots as soon as the camera stops.
+        if fps_limit > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(1.0 / fps_limit as f64));
+        } else {
+            ctx.request_repaint();
+        }
+    }
     state.hit(hover_pos)
 }

@@ -53,15 +53,50 @@ fn look_at(i: u32, brick: Brick, star: vec4u) {
         mark(0u, i);
         return;
     }
-    if (s.depth <= 0.05) { return; }
-    let px = on_screen(s.rel);
     if (frame.mode == MODE_SPRITES) {
+        if (s.depth <= 0.05) { return; }
+        let px = on_screen(s.rel);
         let look = sprite_look(s);
         if (look.alpha <= 0.0 || !within(px, frame.bounds)) { return; }
         mark(select(0u, 1u, look.lum >= frame.bright_lum), i);
         aim(i, px, max(look.radius + 5.0, 8.0), look.lum * 2.0);
         return;
     }
+    if (frame.motion_shutter > 0.0) {
+        let rel0 = s.rel + frame.eye_delta;
+        let d0 = dot(rel0, frame.prev_forward);
+        if (s.depth <= 0.05 && d0 <= 0.05) { return; }
+        let rel_mid = mix(s.rel, rel0, 0.5 * frame.motion_shutter);
+        let abs_mag = f32(star.w & 0xffffu) / 1000.0 - 20.0;
+        let app_mag = abs_mag + 5.0 * 0.30102999566 * log2(max(length(rel_mid), 0.05)) - 5.0;
+        if (app_mag >= frame.faintest_mag) { return; }
+        let in1 = s.depth > 0.05;
+        let px1 = select(vec2f(1e9), on_screen(s.rel), in1);
+        let c1 = vec3f(dot(s.rel, frame.right), -dot(s.rel, frame.up), s.depth);
+        let c0_full = vec3f(dot(rel0, frame.prev_right), -dot(rel0, frame.prev_up), d0);
+        let c0 = mix(c1, c0_full, frame.motion_shutter);
+        let in0 = c0.z > 0.05;
+        let center0 = mix(frame.center_px, frame.prev_center_px, frame.motion_shutter);
+        let focal0 = mix(frame.focal_px, frame.prev_focal_px, frame.motion_shutter);
+        let px0 = select(vec2f(1e9), center0 + c0.xy * (focal0 / max(c0.z, 0.05)), in0);
+        if (app_mag < frame.glow_mag && ((in1 && within(px1, frame.glow_bounds)) || (in0 && within(px0, frame.glow_bounds)))) {
+            mark(1u, i);
+        }
+        // Include if either endpoint is inside the view, or if the segment crosses the near plane / spans the view.
+        let lo = min(px0, px1);
+        let hi = max(px0, px1);
+        let crosses = in0 && in1 && all(hi >= frame.bounds.xy) && all(lo <= frame.bounds.zw);
+        if ((in1 && within(px1, frame.bounds)) || (in0 && within(px0, frame.bounds)) || crosses || (in0 != in1)) {
+            mark(0u, i);
+            if (in1) {
+                let reach = clamp(glow_radius(exposed_flux(app_mag)) / frame.px_per_point, 7.0, 16.0);
+                aim(i, px1, reach, max(10.0 - app_mag, 0.0) * 2.0);
+            }
+        }
+        return;
+    }
+    if (s.depth <= 0.05) { return; }
+    let px = on_screen(s.rel);
     if (s.app_mag >= frame.faintest_mag) { return; }
     if (s.app_mag < frame.glow_mag && within(px, frame.glow_bounds)) {
         mark(1u, i);

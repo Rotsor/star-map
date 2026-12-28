@@ -12,7 +12,7 @@ use crate::gaia3d::{
     View3D, NEARBY_EXTRA_MAG, SPRITE_PAD,
 };
 use crate::haze::desktop::HazeImage;
-use crate::night_gpu::NightImage;
+use crate::night_gpu::{MotionGlowQuad, NightImage};
 use crate::night_sky::{self, exposed_flux, unit_luminance_color, GlowQuad, Optics, PointLight};
 use crate::star_bricks::{Aabb, StarBrick};
 use crate::star_gpu::{sprite_color, star_sprite, StarSprite};
@@ -85,16 +85,19 @@ pub fn min_distance(view: &View3D, ((x0, x1), (y0, y1), (z0, z1)): Aabb) -> f64 
 }
 
 /// Loaded bricks that can show a star brighter than apparent magnitude `mag_limit` within `area` on
-/// screen, each with the number of leading (intrinsically brightest) stars to look at.
-fn visible_bricks(
+/// screen (in either `view` or `prev_view`, when motion blur is active), each with the number of leading
+/// (intrinsically brightest) stars to look at.
+fn visible_bricks_motion(
     state: &mut Gaia3DState,
     view: &View3D,
+    prev_view: Option<&View3D>,
     area: egui::Rect,
     mag_limit: f32,
 ) -> Vec<(Arc<StarBrick>, usize)> {
     let settings = &state.settings;
     let pivot = state.camera.target;
     let shown = view.frustum_of(area);
+    let prev_shown = prev_view.map(|pv| pv.frustum_of(area));
     let jitter = Jitter::from_settings(settings);
     if let Some(Jitter { seed, .. }) = jitter {
         // Takes a moment for millions of stars, but only once for each seed.
@@ -104,13 +107,33 @@ fn visible_bricks(
         });
     }
     state.bricks.visible_bricks(state.cache_backend, |b| {
-        // The cutoffs go by the real positions of the stars.
-        if !b.may_pass_cutoff(settings, pivot) || !shown.touches(drawn_aabb(b, jitter)) {
-            0
-        } else {
-            count_visible(view, b, jitter, mag_limit)
+        if !b.may_pass_cutoff(settings, pivot) {
+            return 0;
         }
+        let aabb = drawn_aabb(b, jitter);
+        let in_curr = shown.touches(aabb);
+        let in_prev = prev_shown.as_ref().is_some_and(|ps| ps.touches(aabb));
+        if !in_curr && !in_prev {
+            return 0;
+        }
+        let n_curr = if in_curr { count_visible(view, b, jitter, mag_limit) } else { 0 };
+        let n_prev = match prev_view {
+            Some(pv) if in_prev => count_visible(pv, b, jitter, mag_limit),
+            _ => 0,
+        };
+        n_curr.max(n_prev)
     })
+}
+
+/// Loaded bricks that can show a star brighter than apparent magnitude `mag_limit` within `area` on
+/// screen, each with the number of leading (intrinsically brightest) stars to look at.
+fn visible_bricks(
+    state: &mut Gaia3DState,
+    view: &View3D,
+    area: egui::Rect,
+    mag_limit: f32,
+) -> Vec<(Arc<StarBrick>, usize)> {
+    visible_bricks_motion(state, view, None, area, mag_limit)
 }
 
 /// Box around the stars of a brick where they are drawn.
@@ -669,15 +692,16 @@ pub fn render_night_sky(
 ) -> Option<StarHit> {
     let image = NightImage::new(ctx, view.rect, &state.settings);
     let ppp = image.px_per_point;
-    let s = &state.settings;
-    let optics = Optics::new(s, ppp);
+    let shutter = state.settings.night_motion_blur.clamp(0.0, 1.0);
+    let prev_view = state.prev_view.filter(|&p| p != *view && shutter > 0.0);
+    let optics = Optics::new(&state.settings, ppp);
     let faintest_mag = state.settings.faintest_night_mag();
     let near = view.rect.expand((optics.dot.max_reach + 1) as f32 / ppp);
-    let near_bricks = visible_bricks(state, view, near, faintest_mag);
+    let near_bricks = visible_bricks_motion(state, view, prev_view.as_ref(), near, faintest_mag);
     // Stars further out only matter if their glow reaches into the view.
     let far = view.rect.expand(optics.max_glow_points());
     let glow_mag = optics.glow_mag(&state.settings).min(faintest_mag);
-    let far_bricks = visible_bricks(state, view, far, glow_mag);
+    let far_bricks = visible_bricks_motion(state, view, prev_view.as_ref(), far, glow_mag);
 
     let hit = hover_pos.and_then(|pointer| {
         const MAX_REACH: f32 = 16.0;
@@ -694,10 +718,17 @@ pub fn render_night_sky(
     match vram_or_release(painter, view, state) {
         Some(vram) => {
             state.night_texture = None;
-            let add_glows = |out: &mut Vec<GlowQuad>, light: PointLight, _| {
-                out.extend(optics.glow_quads(&light));
+            let (glows, motion_glows) = if let Some(prev) = prev_view {
+                (
+                    Vec::new(),
+                    collect_motion_glows(state, view, &prev, shutter, &image, far, &far_bricks, glow_mag, &optics),
+                )
+            } else {
+                let add_glows = |out: &mut Vec<GlowQuad>, light: PointLight, _| {
+                    out.extend(optics.glow_quads(&light));
+                };
+                (collect_lights(state, view, &image, far, &far_bricks, glow_mag, add_glows), Vec::new())
             };
-            let glows = collect_lights(state, view, &image, far, &far_bricks, glow_mag, add_glows);
             let scene = Arc::new(StarScene::new(state, view, near, &near_bricks));
             stats.stars_drawn += state.star_counter.update(ctx, &scene);
             if image.around.is_some() {
@@ -705,7 +736,11 @@ pub fn render_night_sky(
                 let top = egui::LayerId::new(egui::Order::Debug, egui::Id::new("spilled light"));
                 ctx.layer_painter(top).add(vram.light_up_shape(ctx, image, state.settings.night_tone));
             }
-            painter.add(vram.night_shape(ctx, scene, NightFrame { image, optics, glows, haze }));
+            painter.add(vram.night_shape(
+                ctx,
+                scene,
+                NightFrame { image, optics, glows, motion_glows, haze, prev_view },
+            ));
         }
         None => {
             let add = |out: &mut Vec<PointLight>, light, _| out.push(light);
@@ -724,7 +759,85 @@ pub fn render_night_sky(
             show_night_sky_from_cpu(ctx, painter, state, &image, &optics, behind.as_deref(), &lights);
         }
     }
+    state.prev_view = Some(*view);
+    if prev_view.is_some() {
+        // Request one settle frame so streaks return to crisp dots as soon as the camera stops.
+        ctx.request_repaint();
+    }
     hit
+}
+
+/// Build one motion-glow quad per bright star's halo/spike with its screen-space displacement `p1 - p0`.
+#[allow(clippy::too_many_arguments)]
+fn collect_motion_glows(
+    state: &Gaia3DState,
+    view: &View3D,
+    prev: &View3D,
+    shutter: f32,
+    image: &NightImage,
+    bounds: egui::Rect,
+    bricks: &[(Arc<StarBrick>, usize)],
+    mag_limit: f32,
+    optics: &Optics,
+) -> Vec<MotionGlowQuad> {
+    let settings = &state.settings;
+    let pivot = state.camera.target;
+    let jitter = Jitter::from_settings(settings);
+    let done: Vec<Vec<MotionGlowQuad>> = batches(&state.stars.stars, bricks)
+        .par_iter()
+        .map(|stars| {
+            let mut out = Vec::new();
+            for star in *stars {
+                if !settings.star_passes_cutoff(star, pivot) {
+                    continue;
+                }
+                let offset = jitter.map_or((0.0, 0.0, 0.0), |j| j.offset(star));
+                let (x, y, z) = (star.x + offset.0, star.y + offset.1, star.z + offset.2);
+                let Some((sx1, sy1, _)) = view.project_f32(x, y, z) else {
+                    continue;
+                };
+                let app_mag = view.app_mag(star.abs_mag, x, y, z);
+                if app_mag >= mag_limit {
+                    continue;
+                }
+                let p1 = egui::pos2(
+                    (sx1 - image.origin.x) * image.px_per_point,
+                    (sy1 - image.origin.y) * image.px_per_point,
+                );
+                let p0 = match prev.project_f32(x, y, z) {
+                    Some((sx0, sy0, _)) => {
+                        let full0 = egui::pos2(
+                            (sx0 - image.origin.x) * image.px_per_point,
+                            (sy0 - image.origin.y) * image.px_per_point,
+                        );
+                        egui::pos2(
+                            p1.x + (full0.x - p1.x) * shutter,
+                            p1.y + (full0.y - p1.y) * shutter,
+                        )
+                    }
+                    None => p1,
+                };
+                let in_bounds = bounds.contains(egui::pos2(sx1, sy1))
+                    || bounds.contains(egui::pos2(
+                        p0.x / image.px_per_point + image.origin.x,
+                        p0.y / image.px_per_point + image.origin.y,
+                    ));
+                if !in_bounds {
+                    continue;
+                }
+                let flux = exposed_flux(app_mag, settings);
+                let rgb = unit_luminance_color(star.color_rgb);
+                let mx = p1.x - p0.x;
+                let my = p1.y - p0.y;
+                let base = PointLight { x: p0.x, y: p0.y, flux, rgb };
+                for q in optics.glow_quads(&base) {
+                    out.push([q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], mx, my]);
+                }
+            }
+            out
+        })
+        .collect();
+    done.into_iter().flatten().collect()
 }
 
 /// For checks: load the haze of a view until nothing is missing. Returns it, and whether that is all.
