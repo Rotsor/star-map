@@ -4,6 +4,7 @@
 
 # Downloaded telescope imagery, HiPS/DZI/pyramid caches, Gaia 3D binary caches & diagnostic PNGs
 /data
+/data.bak
 
 # OS & editor clutter
 .DS_Store
