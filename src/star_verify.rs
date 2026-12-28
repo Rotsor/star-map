@@ -129,7 +129,7 @@ fn cases() -> Vec<Case> {
         }),
         case("night, usual look", sun, 0.02, |s| {
             night(s, 3.0, None, Eye);
-            (s.night_star_colors, s.night_tone) = (true, Tone::NATURAL);
+            (s.night_star_colors, s.night_tone) = (true, Tone::USUAL);
         }),
         case("night, vivid look", sun, 0.02, |s| {
             night(s, 5.0, None, Eye);

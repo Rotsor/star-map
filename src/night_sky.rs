@@ -173,12 +173,14 @@ impl Tone {
         spill_growth: 0.55,
         dither: false,
     };
+    /// What the map starts with: [`Self::SOFT`], but the brightest stars grow, so that constellations stand out.
+    pub const USUAL: Self = Self { spill: 1.0, ..Self::SOFT };
     /// Clear constellations: bright stars are crisp white discs, and faint ones stay in the background.
     pub const CRISP: Self =
         Self { contrast: 1.35, hard_whites: 0.5, gray_dark: 0.5, dither: true, ..Self::SOFT };
 
-    /// What the map starts with: the colors of real stars, and a smooth way to white, so that the haze of the
-    /// Milky Way keeps its shape. The brightest stars grow, so that constellations stand out.
+    /// A little more contrast than [`Self::SOFT`], with an earlier but smooth way to white, and more color in dim
+    /// light.
     pub const NATURAL: Self = Self {
         contrast: 1.1,
         hard_whites: 0.3,

@@ -775,8 +775,8 @@ fn tone_card(ui: &mut egui::Ui, tone: &mut Tone, exposure_ev: f32) {
                 for (preset, label, tip) in [
                     (Tone::VIVID, "Vivid", "Strong colors and more contrast"),
                     (Tone::CRISP, "Crisp", "Clear constellations: bright stars are crisp, and faint ones stay in the background"),
+                    (Tone::NATURAL, "Natural", "A little more contrast than Soft, white sooner, and more color in dim light"),
                     (Tone::SOFT, "Soft", "As the eye does it: bright light is compressed smoothly, and dim light has little color"),
-                    (Tone::NATURAL, "Natural", "The colors of real stars, and a smooth way to white, so that bright clouds of the Milky Way keep their shape"),
                 ] {
                     // Spilling is a choice of its own.
                     let preset = Tone { spill: tone.spill, spill_growth: tone.spill_growth, ..preset };
@@ -807,7 +807,7 @@ fn spill_card(ui: &mut egui::Ui, tone: &mut Tone, lights_menus: &mut bool) {
                 "Light that is too bright for its pixel goes to the pixels around it. So the brightest stars become larger instead of all being equally white. Everything that the screen can show stays sharp",
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let usual = (Tone::NATURAL.spill, Tone::NATURAL.spill_growth);
+                let usual = (Tone::USUAL.spill, Tone::USUAL.spill_growth);
                 let mut chosen = (tone.spill, tone.spill_growth);
                 // From right to left.
                 for (preset, label, tip) in [
