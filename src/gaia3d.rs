@@ -2031,6 +2031,10 @@ pub const NO_DOTS: f32 = 1.5;
 /// See [`Gaia3DSettings::night_haze_quality`].
 pub const MAX_HAZE_QUALITY: f32 = 5.0;
 
+/// Labels cover the stars behind them completely. A bright star has thousands of times the light of a white
+/// pixel, so even the small part of it that comes through something translucent would spill over the label.
+const LABEL_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(8, 12, 22);
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gaia3DSettings {
     /// Optional heliocentric Sun distance slice (`false` = no distance limit).
@@ -5240,12 +5244,7 @@ fn draw_3d_landmarks(
         }
 
         let hovered = hover_pos.map_or(false, |hp| pill_rect.expand(4.0).contains(hp));
-        let bg_alpha = if hovered || is_m7 || is_sun { 205 } else { 150 };
-        painter.rect_filled(
-            pill_rect,
-            4.0,
-            egui::Color32::from_rgba_unmultiplied(9, 13, 22, bg_alpha),
-        );
+        painter.rect_filled(pill_rect, 4.0, LABEL_BACKGROUND);
         if is_sun || is_m7 || is_selected || hovered {
             painter.rect_stroke(
                 pill_rect,
@@ -5423,11 +5422,7 @@ fn draw_3d_hud(
             egui::pos2(x, y),
             galley.size() + egui::vec2(12.0, 6.0),
         );
-        painter.rect_filled(
-            box_rect,
-            5.0,
-            egui::Color32::from_rgba_unmultiplied(8, 12, 22, 185),
-        );
+        painter.rect_filled(box_rect, 5.0, LABEL_BACKGROUND);
         painter.rect_stroke(
             box_rect,
             5.0,
@@ -5456,11 +5451,7 @@ fn draw_3d_hud(
         rect.bottom() - g_hint.size().y - 10.0,
     );
     let h_rect = egui::Rect::from_min_size(h_pos - egui::vec2(6.0, 3.0), g_hint.size() + egui::vec2(12.0, 6.0));
-    painter.rect_filled(
-        h_rect,
-        4.0,
-        egui::Color32::from_rgba_unmultiplied(7, 10, 18, 155),
-    );
+    painter.rect_filled(h_rect, 4.0, LABEL_BACKGROUND);
     painter.galley(h_pos, g_hint, egui::Color32::from_rgb(165, 182, 208));
 }
 
