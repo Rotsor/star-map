@@ -70,7 +70,9 @@ roman-star-map --dr4-source D:/dr4-cache/r2/gaia-dr4 --perfect-view "<text of Co
 roman-star-map --dr4-source D:/dr4-cache/r2/gaia-dr4 --perfect-views prototypes/dr4-store/perfect-frames.json D:/dr4-cache/perfect-views --against D:/dr4-cache/perfect-frames
 ```
 
-It takes 5 seconds for two views with 45 million stars each, and 1.5 minutes for seven with up to 400 million. The first time, the button offers to download all stars ([all_stars.rs](../../src/all_stars.rs)). These are the files that are needed to draw, 18.5 GB, without the 14.7 GB of IDs and parallax errors. The download can be paused, goes on after a restart, and checks every chunk. The command line uses these stars too if `--dr4-source` is no folder. The set with dust is enough: without dust, it gives the same stars, at places that differ by the rounding of their positions.
+It takes 5 seconds for two views with 45 million stars each, and 1.5 minutes for seven with up to 400 million. The first time, the button offers to download all stars ([all_stars.rs](../../src/all_stars.rs)). These are the files that are needed to draw, 18.5 GB, without the 14.7 GB of IDs and parallax errors. The download can be paused, goes on after a restart, and checks every chunk. The command line uses these stars too if `--dr4-source` is no folder. The map reads its stars from there too, and only downloads their IDs and parallax errors. For views without dust, it still downloads all it shows, because it uses the other set for them.
+
+For perfect views, the set with dust is enough: without dust, it gives the same stars, at places that differ by the rounding of their positions.
 
 Each view becomes two files:
 

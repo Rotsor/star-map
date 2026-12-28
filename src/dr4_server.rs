@@ -8,7 +8,7 @@
 
 use crate::dr4_chunks::{OLD_SETS, ROOT_FILE, SETS};
 use crate::dr4_packed::{
-    own_index_path, read_chunk_index, Contents, Manifest, Packed, Part, ReadBlocks, OCTREE_FILE,
+    own_index_path, read_chunk_index, Contents, Folder, Manifest, Packed, Part, ReadBlocks, OCTREE_FILE,
 };
 use crate::dr4_source::Dr4Map;
 use crate::dr4_store::{Dr4Cube, Dr4Index};
@@ -22,7 +22,7 @@ use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// They mostly wait for the server. Views need hundreds of requests.
@@ -149,8 +149,12 @@ struct Cache {
     dir: PathBuf,
     /// Which blocks are there, for each [`Part`].
     have: [Vec<AtomicBool>; 2],
-    /// How many that are, both parts together.
-    count: AtomicUsize,
+    /// How many that are.
+    count: [AtomicUsize; 2],
+    /// The render files with all stars that were downloaded for perfect views. Nothing in them is downloaded again.
+    all_stars: RwLock<Option<Folder>>,
+    /// Whether there are such files.
+    has_all_stars: AtomicBool,
     /// Total size of the blocks of all versions.
     bytes: Mutex<u64>,
     limit: u64,
@@ -165,7 +169,9 @@ impl Cache {
                 root: root.to_path_buf(),
                 dir,
                 have: [none(), none()],
-                count: AtomicUsize::new(0),
+                count: Default::default(),
+                all_stars: RwLock::new(None),
+                has_all_stars: AtomicBool::new(false),
                 bytes: Mutex::new(0),
                 limit,
             };
@@ -211,14 +217,48 @@ impl Cache {
             .collect()
     }
 
+    /// Read render blocks from the files for perfect views, if they are there and of this version.
+    fn use_all_stars(&self, map_files: &Path, contents: &Contents) {
+        let Some(dir) = crate::all_stars::complete_version(map_files, contents.checksum) else { return };
+        // Without them, everything comes from the server as usual.
+        let Ok(files) = Folder::of_known(&dir, contents, &[Part::Render]) else { return };
+        *self.all_stars.write().unwrap() = Some(files);
+        self.has_all_stars.store(true, Ordering::SeqCst);
+    }
+
+    /// Give up these files if one of the blocks in them is damaged.
+    fn check_all_stars(&self, contents: &Contents, blocks: Range<usize>) {
+        let is_good = |files: &Folder| {
+            blocks.clone().all(|b| {
+                let data = files.read(contents, Part::Render, b..b + 1);
+                data.and_then(|data| contents.check_block(b, Part::Render, &data)).is_ok()
+            })
+        };
+        let mut files = self.all_stars.write().unwrap();
+        if files.as_ref().is_some_and(|f| !is_good(f)) {
+            self.has_all_stars.store(false, Ordering::SeqCst);
+            *files = None;
+        }
+    }
+
+    /// Blocks with both parts.
+    fn num_complete(&self) -> usize {
+        let [render, detail] = [0, 1].map(|part| self.count[part].load(Ordering::Relaxed));
+        if self.has_all_stars.load(Ordering::Relaxed) { detail } else { (render + detail) / 2 }
+    }
+
     fn has(&self, part: Part, block: usize) -> bool {
+        (part == Part::Render && self.has_all_stars.load(Ordering::Relaxed)) || self.has_own(part, block)
+    }
+
+    fn has_own(&self, part: Part, block: usize) -> bool {
         self.have[part as usize][block].load(Ordering::Relaxed)
     }
 
     fn set(&self, part: Part, block: usize, is_there: bool) {
         match (self.have[part as usize][block].swap(is_there, Ordering::Relaxed), is_there) {
-            (false, true) => self.count.fetch_add(1, Ordering::Relaxed),
-            (true, false) => self.count.fetch_sub(1, Ordering::Relaxed),
+            (false, true) => self.count[part as usize].fetch_add(1, Ordering::Relaxed),
+            (true, false) => self.count[part as usize].fetch_sub(1, Ordering::Relaxed),
             _ => 0,
         };
     }
@@ -272,6 +312,11 @@ impl ReadBlocks for Arc<Cache> {
     fn read(&self, contents: &Contents, part: Part, blocks: Range<usize>) -> Result<Vec<u8>> {
         /// Noting the time of each use would write to the disk all the time.
         const NOTE_USE_AFTER: Duration = Duration::from_secs(3600);
+        if part == Part::Render {
+            if let Some(files) = &*self.all_stars.read().unwrap() {
+                return files.read(contents, part, blocks);
+            }
+        }
         let mut out = Vec::new();
         for i in blocks {
             let path = self.path(part, i);
@@ -509,6 +554,12 @@ impl Downloads {
         cubes.iter().map(|cube| missing(cube).any(|b| active.contains(&b))).collect()
     }
 
+    /// Look again for the files with all stars, which may have arrived. `map_files` is as for [`open_server`].
+    pub fn use_all_stars(&self, map_files: &Path) {
+        self.shared.cache.use_all_stars(map_files, &self.shared.contents);
+        self.shared.note_change();
+    }
+
     /// Whether blocks arrived, failed, or are being downloaded since the last call.
     pub fn take_changed(&self) -> bool {
         self.shared.changed.swap(false, Ordering::SeqCst)
@@ -533,6 +584,7 @@ impl Downloads {
     /// Delete the downloaded blocks of a cube, because they cannot be read, and get them again later.
     pub fn forget(&self, cube: Dr4Cube) {
         let blocks = self.shared.contents.blocks_of(cube);
+        self.shared.cache.check_all_stars(&self.shared.contents, blocks.clone());
         self.shared.cache.forget(blocks.clone());
         let mut queue = self.shared.queue();
         queue.unreadable += 1;
@@ -544,7 +596,7 @@ impl Downloads {
 
     /// Number of blocks on disk.
     pub fn num_downloaded(&self) -> usize {
-        self.shared.cache.count.load(Ordering::Relaxed) / Part::BOTH.len()
+        self.shared.cache.num_complete()
     }
 
     /// For checks: download what a cube needs, on this thread.
@@ -665,6 +717,7 @@ fn open_with_limit(
     };
     let contents = Arc::new(contents);
     let cache = Arc::new(Cache::open(&root, &contents, limit)?);
+    cache.use_all_stars(cache_dir, &contents);
     let shared = Arc::new(Shared {
         server,
         contents: contents.clone(),
@@ -1155,5 +1208,40 @@ mod tests {
         assert_eq!(queue.wanted[..4], [7..8, 100..101, 8..9, 9..10]);
         let order: Vec<Run> = std::iter::from_fn(|| queue.next().ok()).collect();
         assert!(order[..4] == [7..8, 100..101, 9..10, 52..53] && order.last() != Some(&(8..9)));
+    }
+
+    #[test]
+    fn test_stars_for_perfect_views_are_not_downloaded_again() {
+        let s = set_up_as("all_stars", true);
+        let server = TestServer::start(&s.files(), Behavior::default());
+        let bytes = |part: Part| s.folder.contents.files[part as usize].iter().map(|(_, bytes)| bytes).sum::<u64>();
+        let (packed, _, downloads) = s.open(&server).unwrap();
+        // Everything that perfect views need arrives while the map is open.
+        let all = s.dir.join("cache/all-stars").join(SETS[0]);
+        for (name, _) in s.folder.contents.files[Part::Render as usize].iter() {
+            std::fs::create_dir_all(all.join(name).parent().unwrap()).unwrap();
+            std::fs::copy(s.files().join(name), all.join(name)).unwrap();
+        }
+        downloads.use_all_stars(&s.dir.join("cache"));
+        assert!(!downloads.has(s.cubes[0]), "it is not complete without a manifest");
+        std::fs::copy(s.files().join("manifest.json"), all.join("manifest.json")).unwrap();
+        downloads.use_all_stars(&s.dir.join("cache"));
+        let before = server.bytes_sent();
+        s.download_all(&downloads);
+        assert_eq!(server.bytes_sent() - before, bytes(Part::Detail), "only what is not there");
+        s.compare(&packed);
+        assert_eq!(downloads.num_downloaded(), packed.contents.blocks.len());
+
+        // They are found when the map is opened too, and a damaged one is replaced by the server's.
+        drop((packed, downloads));
+        let (name, size) = s.folder.contents.files[Part::Render as usize].iter().next().unwrap();
+        std::fs::write(all.join(name), vec![7; size as usize]).unwrap();
+        let (packed, _, downloads) = s.open(&server).unwrap();
+        assert!(s.cubes.iter().all(|&c| downloads.has(c)));
+        let damaged = s.cubes.iter().copied().find(|&c| packed.load(c, Dr4Distances::All).is_err()).unwrap();
+        downloads.forget(damaged);
+        assert!(!downloads.has(damaged));
+        s.download_all(&downloads);
+        s.compare(&packed);
     }
 }

@@ -48,7 +48,8 @@ fn write_view(ctx: &egui::Context, state: &mut Gaia3DState, rect: egui::Rect, vi
             && state.dr4.wants_no_dust() == state.dr4.is_without_dust()
             && state.disk_loads_pending == 0
             && state.active_unloaded_count() == 0
-            && state.loading_keys.is_empty();
+            // The bright stars of DR3 come from ESA, which can take minutes, and are not shown.
+            && state.loading_keys.iter().all(|key| key == "allsky");
         calm = if is_done { calm + 1 } else { 0 };
         std::thread::sleep(Duration::from_millis(2));
     }

@@ -2,7 +2,7 @@
 //!
 //! Only the files that are needed to draw are downloaded, not those with IDs and parallax errors. What is there
 //! stays when a download stops, and the next one goes on from there. `manifest.json` comes last, so a folder that
-//! has it is complete.
+//! has it is complete. The map then reads its stars from there as well, see [`crate::dr4_server`].
 
 use crate::dr4_chunks::{ROOT_FILE, SETS};
 use crate::dr4_packed::{read_chunk_index, Contents, Manifest, Part};
@@ -34,13 +34,27 @@ const CHECKED_BYTES: u64 = 8_000_000;
 
 /// Where all stars are, or will be.
 pub fn folder(data_root: &Path) -> PathBuf {
-    let own = data_root.join("gaia3d");
+    folder_of(&data_root.join("gaia3d"))
+}
+
+/// The same for the folder with files of the 3D map.
+fn folder_of(own: &Path) -> PathBuf {
     let chosen = std::fs::read_to_string(own.join(SETTING_FILE)).unwrap_or_default();
     if chosen.trim().is_empty() { own.join(DEFAULT_FOLDER) } else { chosen.trim().into() }
 }
 
 fn is_complete(folder: &Path) -> bool {
     SETS.iter().any(|set| folder.join(set).join("manifest.json").is_file())
+}
+
+/// The folder with every star of this version, if there is a complete one. It can lack IDs and parallax errors.
+pub fn complete_version(map_files: &Path, checksum: u64) -> Option<PathBuf> {
+    let folder = folder_of(map_files);
+    let has = |dir: &PathBuf| {
+        let manifest = std::fs::read(dir.join("manifest.json")).ok().and_then(|m| Manifest::read(&m).ok());
+        manifest.is_some_and(|m| m.checksum == checksum)
+    };
+    SETS.iter().map(|set| folder.join(set)).find(has)
 }
 
 /// Where a perfect view can read every star: the folder that the map reads, or else the downloaded one. `None` if

@@ -2520,6 +2520,7 @@ impl eframe::App for StarMapApp {
         self.draw_network_diagnostics_window(ctx, now);
         if let Some(text) = self.gaia3d.all_stars.show(ctx, &self.data_root, &self.gaia3d.dr4.source, self.offline_mode) {
             self.toast_msg = Some((text, now + 20.0));
+            self.gaia3d.use_all_stars();
         }
 
         if self.sidebar_open {

@@ -2690,6 +2690,13 @@ impl Gaia3DState {
         });
     }
 
+    /// Read stars from the download for perfect views, which is complete now.
+    pub fn use_all_stars(&self) {
+        if let Some(downloads) = self.dr4.downloads() {
+            downloads.use_all_stars(&self.cache_dir);
+        }
+    }
+
     /// For benchmarks and checks: wait until the index of the DR4 stars is read.
     pub fn wait_for_dr4(&mut self) {
         while self.dr4.opening.is_some() {

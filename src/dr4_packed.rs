@@ -324,8 +324,14 @@ impl Folder {
         } else {
             (Contents::read(&manifest, &index)?, None)
         };
+        let files = Self::of_known(dir, &contents, parts)?;
+        Ok((files, contents, chunks))
+    }
+
+    /// The files of these parts in a folder that has this version.
+    pub fn of_known(dir: &Path, contents: &Contents, parts: &[Part]) -> Result<Self> {
         let open_file = |(name, wanted): (&str, u64)| -> Result<File> {
-            let path = path(name);
+            let path = dir.join(name);
             let file = File::open(&path).with_context(|| format!("cannot read {}", path.display()))?;
             let size = file.metadata()?.len();
             ensure!(size == wanted, "{} has {size} bytes instead of {wanted}", path.display());
@@ -335,7 +341,7 @@ impl Folder {
             let files = contents.files[part as usize].iter().filter(|_| parts.contains(&part));
             files.map(open_file).collect()
         };
-        Ok((Self { files: [open(Part::Render)?, open(Part::Detail)?] }, contents, chunks))
+        Ok(Self { files: [open(Part::Render)?, open(Part::Detail)?] })
     }
 }
 
