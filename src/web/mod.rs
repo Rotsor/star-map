@@ -22,6 +22,8 @@ pub mod gpu;
 pub mod hipparcos;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod interface;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod cursor;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod keys;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]

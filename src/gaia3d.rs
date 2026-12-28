@@ -2094,6 +2094,8 @@ pub struct Gaia3DSettings {
     /// Let light that spills over do so on labels and menus too, as if it did that in the eye. What they
     /// cover does not spill.
     pub night_lights_menus: bool,
+    /// Opt-in (web): replace the pointer with a CSS cursor of known shape so stars behind it do not spill light.
+    pub night_cursor_occludes: bool,
     /// Night-Sky image pixels per screen pixel in each direction. Below 1 is faster but blurred.
     pub night_resolution: f32,
     /// Let stars fade out within half a magnitude of the limit on both sides, instead of ending there.
@@ -2153,6 +2155,7 @@ impl Default for Gaia3DSettings {
             night_star_colors: true,
             night_tone: crate::night_sky::Tone::USUAL,
             night_lights_menus: true,
+            night_cursor_occludes: false,
             night_resolution: 1.0,
             night_fade: false,
             night_haze_quality: 2.0,

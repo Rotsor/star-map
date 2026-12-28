@@ -54,12 +54,43 @@ fn menus_at(at: vec2i) -> vec4f {
     );
 }
 
-// Without the light behind labels and menus.
+// How much of a star-image pixel is covered by the custom CSS cursor (0 when off).
+// `CURSOR_*` constants come from `cursor.rs` and match the SVG polygon + round stroke.
+fn cursor_at(at: vec2i) -> f32 {
+    if (show.cursor_dpr <= 0.0) { return 0.0; }
+    let screen_px = (vec2f(at) + 0.5) / show.scale + show.origin_px;
+    let p = (screen_px - show.cursor_px) / show.cursor_dpr;
+    let aa = 1.0 / (show.scale * show.cursor_dpr);
+    let pad = CURSOR_STROKE_HALF + aa;
+    if (p.x < -pad || p.x > CURSOR_MAX.x + pad || p.y < -pad || p.y > CURSOR_MAX.y + pad) {
+        return 0.0;
+    }
+    var verts = CURSOR_VERTS;
+    var d = dot(p - verts[0], p - verts[0]);
+    var s = 1.0;
+    var j = CURSOR_COUNT - 1u;
+    for (var i = 0u; i < CURSOR_COUNT; i++) {
+        let a = verts[j];
+        let b = verts[i];
+        let e = a - b;
+        let w = p - b;
+        let q = w - e * clamp(dot(w, e) / dot(e, e), 0.0, 1.0);
+        d = min(d, dot(q, q));
+        let c = vec3<bool>((p.y >= b.y), (p.y < a.y), (e.x * w.y > e.y * w.x));
+        if (all(c) || all(!c)) { s = -s; }
+        j = i;
+    }
+    let sd = s * sqrt(d) - CURSOR_STROKE_HALF;
+    return clamp(0.5 - sd / aa, 0.0, 1.0);
+}
+
+// Without the light behind labels, menus and the custom cursor.
 @fragment
 fn too_bright(in: Spill) -> @location(0) vec4f {
     let at = vec2i(floor(in.position.xy)) - show.around;
     if (!is_sky(at)) { return vec4f(0.0); }
-    let c = light_of(at).rgb * (1.0 - menus_at(at).a) / show.white_light;
+    let visible = (1.0 - menus_at(at).a) * (1.0 - cursor_at(at));
+    let c = light_of(at).rgb * visible / show.white_light;
     let part = 1.0 - 1.0 / max(dot(c, LUMINANCE), 1.0);
     return vec4f(min(c * (part * in.factor), vec3f(MAX_SPILL)), 0.0);
 }
@@ -71,6 +102,7 @@ fn room(in: Spill) -> @location(0) vec4f {
     if (is_sky(at)) { sky = light_of(at); }
     let over = menus_at(at);
     if (any(over != vec4f(0.0))) { sky = light_like(below_menus(apply(sky), over)); }
+    sky *= (1.0 - cursor_at(at));
     return vec4f(room_beside(sky), 0.0, 0.0, 0.0);
 }
 

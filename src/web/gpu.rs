@@ -4,6 +4,7 @@
 //! `cull.wgsl` makes the list of stars to draw from them. That list stays as it is until the camera, the
 //! settings or the loaded stars change, so egui can repaint its panels without any work for the stars.
 
+use super::cursor;
 use super::decode::GPU_STAR;
 use crate::haze::gpu::{HazeGpu, HazeView, MOST_BYTES};
 use crate::haze::stars::{make_buffer, stars_shader, Frame, GpuBrick, Image, Old, StarStore, CHUNK};
@@ -229,7 +230,8 @@ struct Show {
     has_spill: u32,
     around: [i32; 2],
     over_menus: u32,
-    unused: [u32; 3],
+    cursor_dpr: f32,
+    cursor_px: [f32; 2],
 }
 
 /// Where the image of the night sky is on screen.
@@ -245,6 +247,8 @@ pub struct NightImage {
     /// left of, above, right of and below the image.
     pub around: Option<[u32; 4]>,
     pub tone: Tone,
+    /// Custom CSS cursor hotspot in physical screen pixels and physical-per-CSS pixel ratio, when enabled.
+    pub cursor: Option<([f32; 2], f32)>,
 }
 
 /// A haze texture rendered on the same `wgpu::Device` outside [`StarGpu`] (used by desktop [`crate::haze::desktop::Haze`]).
@@ -428,8 +432,10 @@ impl StarGpu {
         let vec4 = |name: &str, [a, b, c, d]: [f32; 4]| {
             format!("const {name} = vec4f({a:?}, {b:?}, {c:?}, {d:?});\n")
         };
-        let spill_constants =
-            spill_constants + &vec4("SPILL_SMOOTH", SPILL_SMOOTH) + &vec4("SPILL_FINEST", SPILL_FINEST);
+        let spill_constants = spill_constants
+            + &vec4("SPILL_SMOOTH", SPILL_SMOOTH)
+            + &vec4("SPILL_FINEST", SPILL_FINEST)
+            + &cursor::wgsl_constants();
         let spill_shader = shader([&spill_constants, tone, include_str!("spill.wgsl")].concat());
 
         let layout = |entries: &[wgpu::BindGroupLayoutEntry]| {
@@ -1005,7 +1011,8 @@ impl StarGpu {
             has_spill: (image.tone.spill > 0.0) as u32,
             around: image.around.map_or([0; 2], |[left, top, ..]| [left as i32, top as i32]),
             over_menus: image.around.is_some() as u32,
-            unused: [0; 3],
+            cursor_dpr: image.cursor.map_or(0.0, |(_, dpr)| dpr),
+            cursor_px: image.cursor.map_or([0.0; 2], |(px, _)| px),
         });
         self.over_menus = night.is_some_and(|(image, _)| image.around.is_some());
         if let Some((image, optics)) = night {

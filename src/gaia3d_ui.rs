@@ -548,7 +548,12 @@ pub fn view_cards(
         let exposure_ev = gaia3d.settings.exposure_ev;
         let settings = &mut gaia3d.settings;
         tone_card(ui, &mut settings.night_tone, exposure_ev);
-        spill_card(ui, &mut settings.night_tone, &mut settings.night_lights_menus);
+        spill_card(
+            ui,
+            &mut settings.night_tone,
+            &mut settings.night_lights_menus,
+            &mut settings.night_cursor_occludes,
+        );
     }
 
     // 3b. Missing Data Visualization Card
@@ -861,7 +866,7 @@ fn tone_card(ui: &mut egui::Ui, tone: &mut Tone, exposure_ev: f32) {
 }
 
 /// The card for light that is too bright for its pixel. This works with every tone.
-fn spill_card(ui: &mut egui::Ui, tone: &mut Tone, lights_menus: &mut bool) {
+fn spill_card(ui: &mut egui::Ui, tone: &mut Tone, lights_menus: &mut bool, _cursor_occludes: &mut bool) {
     let color = egui::Color32::from_rgb(255, 214, 150);
     layer_card(ui, tone.spill > 0.0, color, |ui| {
         ui.horizontal(|ui| {
@@ -888,6 +893,10 @@ fn spill_card(ui: &mut egui::Ui, tone: &mut Tone, lights_menus: &mut bool) {
             slider(ui, &mut tone.spill_growth, SPILL_GROWTHS.0..=SPILL_GROWTHS.1, "Growth", "How much larger stars get with more light. At 1, nearly all of their light is shown, and the brightest ones are huge. At 0.5, a star with 16 times the light has 4 times the area");
             ui.checkbox(lights_menus, "Over Menus and Labels").on_hover_text(
                 "Let the light spill over labels and menus too, as if it did that in your eyes. Stars behind them do not spill any",
+            );
+            #[cfg(target_arch = "wasm32")]
+            ui.checkbox(_cursor_occludes, "Cursor Blocks Light").on_hover_text(
+                "Use a custom pointer whose shape is known, so stars behind it do not spill light",
             );
         });
     });

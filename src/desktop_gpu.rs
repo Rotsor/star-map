@@ -396,6 +396,7 @@ impl DesktopStarGpu {
             scale: ppp / screen_ppp,
             around: image.around.map(|a| a.map(|n| n as u32)),
             tone: settings.night_tone,
+            cursor: None,
         };
 
         let px = |p: egui::Pos2| -> [f32; 2] { ((p - image.origin) * ppp).into() };

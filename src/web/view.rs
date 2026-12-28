@@ -422,7 +422,20 @@ pub fn render_night_sky(
         pixels_around(ctx.screen_rect().size(), origin, size, ppp, max_side as usize).map(|n| n as u32)
     });
     let scale = ppp / screen_ppp;
-    let image = NightImage { origin_px: origin_px.into(), size, scale, around, tone: s.night_tone };
+    let cursor = (s.night_cursor_occludes
+        && s.night_tone.spill > 0.0
+        && !state.controls.is_touch
+        && ctx.output(|o| o.cursor_icon) == egui::CursorIcon::Default)
+        .then(|| {
+            let pos = ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))?;
+            let dpr = web_sys::window()
+                .map(|w| w.device_pixel_ratio() as f32)
+                .filter(|&d| d > 0.0 && d.is_finite())
+                .unwrap_or(screen_ppp);
+            Some(([pos.x * screen_ppp, pos.y * screen_ppp], dpr))
+        })
+        .flatten();
+    let image = NightImage { origin_px: origin_px.into(), size, scale, around, tone: s.night_tone, cursor };
 
     let shutter = s.night_motion_blur.clamp(0.0, 1.0);
     let fps_limit = s.fps_limit;

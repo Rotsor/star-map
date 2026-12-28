@@ -25,6 +25,10 @@ struct Show {
     around: vec2i,
     // Whether light spills over labels and menus.
     over_menus: u32,
+    // Physical screen pixels per CSS pixel while the custom CSS cursor blocks light, or 0 when off.
+    cursor_dpr: f32,
+    // Hotspot of the custom CSS cursor in physical screen pixels.
+    cursor_px: vec2f,
 }
 @group(0) @binding(0) var<uniform> show: Show;
 @group(0) @binding(1) var light: texture_2d<f32>;

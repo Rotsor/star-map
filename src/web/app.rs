@@ -1,5 +1,6 @@
 //! The window of the page: the map, and the same panel and status bar as in the desktop app.
 
+use super::cursor;
 use super::gpu::{self, StarGpu};
 use super::keys::Keys;
 use super::state::Gaia3DState;
@@ -88,6 +89,7 @@ struct App {
     stats: bool,
     last_frame_time: Option<f64>,
     fps_ema: f32,
+    custom_cursor: bool,
 }
 
 /// The view in the page's address, so that a link, a bookmark or a reload leads back to it.
@@ -173,6 +175,7 @@ impl App {
             stats: search.contains("stats"),
             last_frame_time: None,
             fps_ema: 0.0,
+            custom_cursor: false,
         })
     }
 
@@ -497,6 +500,15 @@ impl eframe::App for App {
             self.copy_view(ctx, now);
         }
         self.gaia3d.gpu.light_up(ctx);
+        let want_cursor = self.gaia3d.settings.realistic_photometry
+            && self.gaia3d.settings.night_tone.spill > 0.0
+            && self.gaia3d.settings.night_cursor_occludes
+            && !self.gaia3d.controls.is_touch
+            && ctx.output(|o| o.cursor_icon) == egui::CursorIcon::Default;
+        if want_cursor != self.custom_cursor {
+            cursor::set_custom_cursor(want_cursor);
+            self.custom_cursor = want_cursor;
+        }
         self.update_address(ctx, now);
         if self.stats {
             self.publish_stats(now);
