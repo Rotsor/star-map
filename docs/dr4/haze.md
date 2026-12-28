@@ -177,9 +177,9 @@ The sum of the light stays within 1.1% in all of them. The view of the Pleiades 
 
 ### When a view needs more than fits
 
-At most 1 GB of blobs is in video memory. At quality 5 without dust and in a large window, some views need a third more than that, and more nodes than a frame can look at. Which ones were left out changed from frame to frame, so blobs flickered, and pages were loaded and replaced without an end.
+At most 1 GB of blobs used to be in video memory. At quality 5 without dust and in a large window, some views needed a third more than that, and more nodes than a frame can look at. Which ones were left out changed from frame to frame, so blobs flickered, and pages were loaded and replaced without an end.
 
-Now the tolerance is raised until everything needs less than 97% of the room: pages, nodes to look at, and blobs to draw. It only goes down again when all is loaded and less than 75% are needed, in steps that add less than what is left, so it does not go back and forth (`next_coarser` in [decode.rs](../../src/web/decode.rs)). The panel shows the video memory in use, and which quality fits if it is less than the chosen one. In the view where this was found, 2,560 pixels wide, that is 4.0 instead of 5. It is complete after 8 seconds, instead of never.
+Now the tolerance is raised until everything needs less than 97% of the room: [pieces](#only-the-needed-pieces) (512 MB, which are as many as 1.3 GB of pages had), nodes to look at, and blobs to draw. It only goes down again when all is loaded and less than 75% are needed, in steps that add less than what is left, so it does not go back and forth (`next_coarser` in [decode.rs](../../src/web/decode.rs)). The panel shows the video memory in use, and which quality fits if it is less than the chosen one. In the view where this was found, 2,560 pixels wide, that is 4.0 instead of 5. It is complete after 8 seconds, instead of never.
 
 ### Stripes
 
@@ -200,7 +200,7 @@ Without stripes, columns still differ by about 1.0% and 0.6%, because the haze i
 A flight of ten seconds from that place at quality 5 loads 200 MB and used to have some frames with 25 to 35 ms of work on the processor. At most 16 ms leave time for 60 frames per second. Now the worst ones have 16 to 21 ms, and 95% have less than 16 ms:
 
 - **At most about 6 MB of stars and haze** are moved to the graphics card per frame, instead of 24.
-- **Finding a place for a page** took a look at all 32,768 of them, for every page. Now 1,024 are chosen at once.
+- **Finding a place for something new** took a look at all 32,768 of them, for every page. Now a hand goes around like that of a clock, and takes the next place that was not used since it came by.
 - **Stars that the view does not need are replaced** once there are 8 million, instead of making the buffer larger. Copying it to one of twice the size stopped everything for up to 0.3 s.
 
 ### Without dust
@@ -241,10 +241,31 @@ It has **2.5 GB** in 594 files, for 500 million nodes, 5 bytes each:
 | Levels 7 to 9 below | 427,817 | 2,193 MB |
 
 - **Halves are stored relative to the whole:** which share of the light one has, how far apart they are, and how the size and color divide. That is 9 bytes for two nodes before compression. Nodes above the chunks are stored in full, with the box and the brightest star.
-- **A page has 1,024 nodes**, about 5 KB, and takes 32 KB in video memory. Pages with 8,192 nodes were tried first: views used only 6 to 14% of each, so the haze needed more than twice the video memory.
-- **Only what a view needs is loaded.** While the graphics card goes down the trees, it lists the pages that it uses or misses. Those with the most light in blobs that are too large come first. While a page is missing, the blob above it is drawn, which is blurrier but not darker.
+- **A page has 1,024 nodes**, about 5 KB. Pages with 8,192 nodes were tried first: views used only 6 to 14% of each.
+- **Only what a view needs is loaded.** While the graphics card goes down the trees, it lists what it misses. Pages with the most light in blobs that are too large come first. While something is missing, the blob above it is drawn, which is blurrier but not darker.
 - **One request loads several pages** if they are close together in the file, with gaps of up to 16 KB. Otherwise the opening view would need more than 1,800 requests at quality 2.
 - **The browser keeps up to about 300 MB of haze** and 1 GB of stars, apart from each other, so neither pushes out the other. They are in a database (IndexedDB). The browser's cache for requests took 2.5 ms to write each page in Firefox, so the haze took about ten seconds on a first visit. Now Firefox shows stars after 1.6 s and the haze after 4.2 s, from a server on the same computer.
+
+### Only the needed pieces
+
+A view looks at only about 12% of the blobs in the pages that it loads. So video memory does not have whole pages, but pieces of them: the next three levels below one blob, which are up to seven pairs of halves and take 448 bytes.
+
+- **Each piece has a place of its own**, and the only blob that leads to it points there. So there is no table to look up, and a frame takes as long as before. The few pages above chunks stay whole (32 MB).
+- **The graphics card marks the places that a frame uses.** When there is no free place, a new piece gets one that was not used for a while ([pieces.rs](../../src/web/pieces.rs)).
+- **There is more room only when a view needs it.** Before, it depended on the quality alone.
+- **Downloads are the same as before.** The compressed pages stay in normal memory, up to about 80 MB, because the next frames often need more pieces of them.
+
+Measured at 1440 × 900 with `Faintest Star` at 8. The first number is what is set aside, and the one in brackets what the view needs of it:
+
+| View | Whole pages | Pieces |
+|---|---:|---:|
+| From Earth, quality 2 | 268 MB | 82 MB (70) |
+| From Earth, quality 4 | 537 MB | 226 MB (175) |
+| Among many stars without dust, quality 2 | 268 MB | 124 MB (108) |
+| Among many stars without dust, quality 4 | 537 MB | 359 MB (302) |
+| The same, quality 5 at 2560 × 1440 | 1.1 GB, fits quality 4.0 | 0.6 GB, fits quality 4.2 |
+
+The picture is the same: all 14 [perfect frames](perfect-frames.md) have the same scores. The opening view is complete as soon as before. Among many stars at quality 4, the last pieces take one to two seconds longer, 11 instead of 9.5 s, and flying takes the processor up to 10 instead of 8 ms for 95% of the frames.
 
 ### For a CDN
 
@@ -255,7 +276,7 @@ The plan is Cloudflare with its storage R2. It [does not keep files](https://dev
 - **`haze-<id>/index.bin`** (0.5 MB) has the sizes of all pages.
 - **`haze.json`** says in which file each page is. It is the only file that is replaced, so caches have to ask for it each time. Cloudflare does not keep JSON files by default.
 
-[web.md](../web.md#cloudflare-r2) has the settings. This was not tested with Cloudflare yet.
+[web.md](../web.md#cloudflare-r2) has the settings.
 
 **Smaller pages would not help much.** A view looks at about 12% of the pairs in the pages it loads. With half as many pairs per page, the opening view needs 33 instead of 39 MB for the haze, but 46% more requests, and takes as long. Smaller gaps between pages in a request save 5 MB for 45% more requests.
 
@@ -277,7 +298,7 @@ The three renderers have to agree, as today: `src/web/*.wgsl`, `src/night_gpu.rs
 | Risk | What we know | What to do |
 |---|---|---|
 | **Too slow on weak graphics cards** | 0.7 ms per frame at quality 2 on a fast one. No weak one was tested. | Test on a laptop and a phone. Quality 1 draws half as many blobs. |
-| **Too little video memory** | 268 MB at quality 2, 1.1 GB at quality 5. What happens when there is not enough was not tested. | Start with quality 1 on phones. |
+| **Too little video memory** | About 80 to 120 MB at quality 2, at most 0.6 GB. What happens when the graphics card has less was not tested. | Start with quality 1 on phones. |
 | **Slow connections** | 49 MB for the opening view at quality 2, 44 MB more than without haze. It gets sharper while it loads. Only measured on the same computer. | Start with quality 1, for 34 MB. |
 | **Going down the trees takes long on the desktop app's CPU** | 750,000 nodes per frame at quality 2. Not measured. | Start from the nodes of the last frame, which hardly change. |
 | **Shorter exposures** | Below +2 EV, the camera gets closer to chunks before they turn into stars, so blobs look larger. Not tested. | Test at 0 EV and -3 EV. |

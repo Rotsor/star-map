@@ -261,12 +261,22 @@ pub fn load_pages(pages: &[(usize, u32)], mut data: &[u8]) -> Result<Vec<u8>> {
 pub enum HazeJob {
     /// The sizes of this many pages.
     Index(usize),
-    /// Pages with their compressed bytes and the first page of the layer below them, then the first page of
-    /// the layer below chunks.
-    Pages(Vec<(u32, u32, u32)>, u32),
+    /// Pages, then the first page of the layer below chunks.
+    Pages(Vec<HazePage>, u32),
 }
 
-/// The sizes, or pages for the graphics card.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HazePage {
+    pub page: u32,
+    /// Compressed.
+    pub bytes: u32,
+    /// The first page of the layer below it.
+    pub next: u32,
+    /// The first pairs of the pieces that are needed, or nothing for the whole page.
+    pub pieces: Option<Vec<u32>>,
+}
+
+/// The sizes, or pages and pieces for the graphics card, one after the other.
 pub fn load_haze(job: &HazeJob, mut data: &[u8]) -> Result<Vec<u8>> {
     match job {
         &HazeJob::Index(pages) => {
@@ -276,12 +286,18 @@ pub fn load_haze(job: &HazeJob, mut data: &[u8]) -> Result<Vec<u8>> {
             Ok((0..pages).flat_map(|i| [0, 1, 2, 3].map(|b| columns[b * pages + i])).collect())
         }
         HazeJob::Pages(pages, below_chunks) => {
-            let mut out = vec![0; pages.len() * haze_tree::PAGE_BYTES];
-            for (&(page, bytes, next), out) in pages.iter().zip(out.chunks_exact_mut(haze_tree::PAGE_BYTES)) {
-                let (this, rest) = data.split_at_checked(bytes as usize).context("a download is cut off")?;
+            let mut out = Vec::new();
+            for HazePage { page, bytes, next, pieces } in pages {
+                let (this, rest) = data.split_at_checked(*bytes as usize).context("a download is cut off")?;
                 data = rest;
                 let this = crate::dr4_chunks::decompress(this, haze_tree::MAX_PAGE_DATA)?;
-                haze_tree::read_page(&this, page, next, *below_chunks, out)?;
+                let start = out.len();
+                let bytes = pieces.as_ref().map_or(haze_tree::PAGE_BYTES, |p| p.len() * haze_tree::PIECE_BYTES);
+                out.resize(start + bytes, 0);
+                match pieces {
+                    Some(pieces) => haze_tree::read_pieces(&this, *page, *next, pieces, &mut out[start..])?,
+                    None => haze_tree::read_page(&this, *page, *next, *below_chunks, &mut out[start..])?,
+                }
             }
             Ok(out)
         }

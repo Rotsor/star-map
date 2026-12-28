@@ -57,6 +57,8 @@ pub struct Output {
     /// JSON.
     pub header: String,
     pub stars: Vec<u8>,
+    /// Pages of the haze as they were downloaded.
+    pub pages: Option<js_sys::Uint8Array>,
 }
 
 pub enum Failure {
@@ -166,9 +168,25 @@ impl Loader {
         version: &str,
         offline: bool,
     ) -> Result<u32> {
+        self.start_with(kind, job, files, version, offline, None)
+    }
+
+    /// The same, but instead of the parts in `files`, there are those bytes already.
+    pub fn start_with(
+        &mut self,
+        kind: &str,
+        job: &impl Serialize,
+        files: [Option<&[Part]>; 2],
+        version: &str,
+        offline: bool,
+        held: Option<&js_sys::Uint8Array>,
+    ) -> Result<u32> {
         let job = serde_json::to_string(job)?;
         let message = serde_json::to_string(&Message { id: 0, kind, job: &job, files, version, offline })?;
         let message = js_sys::JSON::parse(&message).map_err(|e| anyhow!("{}", error_text(&e)))?;
+        if let Some(held) = held {
+            set(&message, "held", held);
+        }
         self.post(&message)
     }
 
@@ -190,7 +208,8 @@ impl Loader {
             None => {
                 let stars = get(&message, "stars").dyn_into::<js_sys::Uint8Array>();
                 let stars = stars.map_or(Vec::new(), |s| s.to_vec());
-                Ok(Output { header: get(&message, "header").as_string().unwrap_or_default(), stars })
+                let pages = get(&message, "pages").dyn_into::<js_sys::Uint8Array>().ok();
+                Ok(Output { header: get(&message, "header").as_string().unwrap_or_default(), stars, pages })
             }
             Some(e) if e.is_empty() => Err(Failure::Canceled),
             Some(_) if get(&message, "missing").is_truthy() => Err(Failure::Paused),

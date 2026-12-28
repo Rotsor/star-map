@@ -1,6 +1,6 @@
 # Chunk files: Gaia DR4 in small, compact pieces
 
-**Status (2026-12-27):** built from all of DR4 and checked. Both versions of the app read them. The public page and the desktop app get them from starmapexplorer.com, with a second set for views [without dust](#without-dust).
+**Status (2026-12-27):** built from all of DR4 and checked. Both versions of the app read them. The public page and the desktop app get them from [Cloudflare R2](../web.md#cloudflare-r2), with a second set for views [without dust](#without-dust).
 
 These files replace the [packed files](offline-population.md). A view needs 1.7 to 23 times less data from them, and the web version needs no files of its own any more. The idea is from [compact-chunks.md](compact-chunks.md). [What is different](#what-is-different-from-the-proposal) is listed below.
 

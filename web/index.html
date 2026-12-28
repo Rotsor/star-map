@@ -56,8 +56,11 @@
   // The first files are needed in any case, so start with them while the program is still loading. Those about
   // Gaia can be replaced on the server, so ask each time whether they are still the same.
   //
-  // Where they are. This can be the address of another server, if it allows this page to read parts of files.
-  const STARS = new URL("gaia-dr4/", location.href).href;
+  // Where they are. The public page gets them from Cloudflare R2. Anywhere else, as in tests on one's own computer,
+  // they are next to the page.
+  const STARS = location.hostname === "starmapexplorer.com"
+    ? "https://stars.starmapexplorer.com/gaia-dr4/"
+    : new URL("gaia-dr4/", location.href).href;
   // Those for views with dust, and the same stars in an order that suits views without it.
   const folders = { dust: `${STARS}dust/`, nodust: `${STARS}nodust/` };
   const oldFolders = { dust: STARS, nodust: `${STARS}without-dust/` };

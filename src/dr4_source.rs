@@ -18,7 +18,7 @@ use std::sync::Arc;
 /// In the app's own folder, with what was typed in the panel.
 const SETTING_FILE: &str = "dr4_source.txt";
 /// Where the chunk files are, unless the user says otherwise. The web version reads the same ones.
-const DEFAULT_SERVER: &str = "https://starmapexplorer.com/gaia-dr4";
+const DEFAULT_SERVER: &str = "https://stars.starmapexplorer.com/gaia-dr4";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dr4Source {

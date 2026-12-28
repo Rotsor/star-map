@@ -124,7 +124,7 @@ async function isStillThere(manifest, version) {
   }
 }
 
-async function run({ id, kind, job, files, version, offline }) {
+async function run({ id, kind, job, files, version, offline, held }) {
   const abort = new AbortController();
   running.set(id, abort);
   const report = { id, downloaded: 0 };
@@ -135,16 +135,19 @@ async function run({ id, kind, job, files, version, offline }) {
     const load = again =>
       Promise.all(files.map(parts =>
         parts && read(parts, version, abort.signal, offline, again, report, kind)));
-    const data = await load(false);
+    const data = held ? [held] : await load(false);
     try {
       result = work(job, ...data);
     } catch (e) {
       // What was kept may be damaged.
-      if (offline || report.downloaded >= total(files)) throw e;
-      result = work(job, ...await load(true));
+      if (held || offline || report.downloaded >= total(files)) throw e;
+      data.splice(0, 2, ...await load(true));
+      result = work(job, ...data);
     }
     const [header, stars] = result;
-    postMessage({ ...report, header, stars }, stars ? [stars.buffer] : []);
+    // The page keeps them, because it often needs more pieces of them soon.
+    const pages = kind === "haze" && !held ? data[0] : undefined;
+    postMessage({ ...report, header, stars, pages }, [stars, pages].filter(Boolean).map(a => a.buffer));
   } catch (e) {
     postMessage({ ...report, error: abort.signal.aborted ? "" : String(e?.message ?? e), missing: !!e?.missing });
   } finally {

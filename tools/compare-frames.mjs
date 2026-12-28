@@ -53,7 +53,7 @@ async function readLight(ev, seconds) {
   while (calm < 10 && performance.now() < until) {
     poke(); await wait(60);
     const s = stats(), left = s.haze_unloaded ?? [1, 0];
-    calm = s.open && !s.queue && !s.missing && !s.jobs && s.haze_pages > 0 && left[0] + left[1] === 0 ? calm + 1 : 0;
+    calm = s.open && !s.queue && !s.missing && !s.jobs && s.haze_pieces > 0 && left[0] + left[1] === 0 ? calm + 1 : 0;
   }
   const s = stats(), half = new Float32Array(65536).map((_, h) => { const e = h >> 10 & 31, m = h & 1023; return (h >> 15 ? -1 : 1) * (e ? 2 ** (e - 15) * (1 + m / 1024) : 2 ** -24 * m); });
   const image = async (ask, answer) => {

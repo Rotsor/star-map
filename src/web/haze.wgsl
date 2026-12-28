@@ -2,9 +2,9 @@
 // blobs. `src/haze_tree.rs` has the format, and `docs/dr4/haze.md` explains it.
 //
 // `prepare` and `descend` take turns, once per level of the trees. They find the blobs for this view, and
-// which pages of the trees it needs. `blob` draws the blobs into several images of decreasing size, which lie
-// next to each other in one texture. Each blob goes where it is one or two pixels wide. `add_levels` adds the
-// images up.
+// which pieces of the trees it needs. `src/web/pieces.rs` says what a piece is. `blob` draws the blobs into
+// several images of decreasing size, which lie next to each other in one texture. Each blob goes where it is
+// one or two pixels wide. `add_levels` adds the images up.
 //
 // The light of stars that are dots must not be in blobs too. So chunks with dots have other blobs, which
 // `chunk_haze.wgsl` makes of all their other stars. `rest` only draws the few stars that no blob has.
@@ -21,7 +21,7 @@ struct Haze {
     forward: vec3f, scale: f32,
     center_px: vec2f, half_view: vec2f,
     atlas_px: vec2f, cell_px: f32, focal_points: f32,
-    // Where the part of `tables` starts that is about chunks.
+    // Pages above chunks. Behind them, `tables` is about chunks, and `nodes` has pieces.
     num_levels: u32, first_chunk: u32, target_px: vec2f,
     // Corner and size of each image in the texture, with its margin. `atlas_px` is the size of one copy.
     levels: array<vec4f, 8>,
@@ -39,7 +39,12 @@ struct Node {
 const HAS_CHILDREN = 0x80000000u;
 const ABOVE_CHUNKS = 0x40000000u;
 const IS_CHUNK = 0x20000000u;
+// Its pair is counted through `nodes` and not through the files, because it is there.
+const DIRECT = 0x10000000u;
+const PAIR_MASK = 0x0fffffffu;
 const PAIR_BITS = 9u;
+const PIECE_PAIRS = 7u;
+const NONE = 0xffffffffu;
 // Lists of nodes have the place of each in `nodes`, or in `own_nodes` if this bit is set.
 const IS_OWN = 0x80000000u;
 // Blobs of each chunk in `own_nodes`.
@@ -48,8 +53,9 @@ const OWN_NODES = 512u;
 struct State {
     tail: atomic<u32>, start: u32, end: u32, drawn: atomic<u32>,
     num_wanted: atomic<u32>, unused_0: u32, unused_1: u32, unused_2: u32,
-    // Pages that this view needs, loaded or not, and how much they matter.
-    wanted: array<vec2f>,
+    // The first pair of each piece or page that this view needs and that is not loaded, the node that leads to it, and
+    // how much it matters.
+    wanted: array<vec4u>,
 }
 
 @group(0) @binding(0) var<uniform> haze: Haze;
@@ -68,7 +74,7 @@ fn size_of(n: Node) -> vec3f {
 
 // ---------------------------------------------------------------------- Choosing
 
-// For each page, its place in `nodes`, counted from 1, or 0 if it is not loaded. Behind that, for each chunk with
+// For each page above chunks, whether it is loaded. It has the same number in `nodes`. Behind that, for each chunk with
 // dots its place in `own_nodes`, counted from 1, and 0 for all others.
 @group(0) @binding(2) var<storage, read> tables: array<u32>;
 // Nodes to look at, level after level.
@@ -78,8 +84,8 @@ fn size_of(n: Node) -> vec3f {
 @group(0) @binding(5) var<storage, read_write> chosen: array<u32>;
 // Arguments for `descend`, then for drawing.
 @group(0) @binding(6) var<storage, read_write> next_step: array<u32, 8>;
-// Pages that are in the list of `state`.
-@group(0) @binding(10) var<storage, read_write> is_listed: array<atomic<u32>>;
+// Which pages above chunks are in the list of `state`. Behind that, a bit for each place of a piece that is in use.
+@group(0) @binding(10) var<storage, read_write> marks: array<atomic<u32>>;
 
 @compute @workgroup_size(1)
 fn prepare() {
@@ -102,6 +108,11 @@ fn is_outside(rel: vec3f, reach: f32) -> bool {
 fn choose(at: u32) {
     let i = atomicAdd(&state.drawn, 1u);
     if (i < arrayLength(&chosen)) { chosen[i] = at; }
+}
+
+fn want(piece: vec4u) {
+    let i = atomicAdd(&state.num_wanted, 1u);
+    if (i < arrayLength(&state.wanted)) { state.wanted[i] = piece; }
 }
 
 @compute @workgroup_size(64)
@@ -143,7 +154,7 @@ fn descend(@builtin(global_invocation_id) id: vec3u) {
         choose(at);
         return;
     }
-    let pair = n.children & (IS_CHUNK - 1u);
+    let pair = n.children & PAIR_MASK;
     if ((at & IS_OWN) != 0u) {
         let to = atomicAdd(&state.tail, 2u);
         if (to + 1u < arrayLength(&queue)) {
@@ -152,20 +163,24 @@ fn descend(@builtin(global_invocation_id) id: vec3u) {
         }
         return;
     }
+    // Pages above chunks are where the file has them.
     let page = pair >> PAIR_BITS;
-    if (atomicExchange(&is_listed[page], 1u) == 0u) {
-        let w = atomicAdd(&state.num_wanted, 1u);
-        if (w < arrayLength(&state.wanted)) { state.wanted[w] = vec2f(f32(page), blur); }
-    }
-    let place = tables[page];
-    if (place != 0u) {
+    if (select((n.children & DIRECT) != 0u, is_above && tables[page] != 0u, is_above)) {
+        if (!is_above) {
+            let place = (pair - (haze.first_chunk << PAIR_BITS)) / PIECE_PAIRS;
+            atomicOr(&marks[haze.first_chunk + place / 32u], 1u << (place % 32u));
+        }
         let to = atomicAdd(&state.tail, 2u);
         if (to + 1u < arrayLength(&queue)) {
-            let first = 2u * (((place - 1u) << PAIR_BITS) + (pair & ((1u << PAIR_BITS) - 1u)));
-            queue[to] = first;
-            queue[to + 1u] = first + 1u;
+            queue[to] = 2u * pair;
+            queue[to + 1u] = 2u * pair + 1u;
             return;
         }
+    } else if (!is_above) {
+        // Nothing else leads there.
+        want(vec4u(pair, at, bitcast<u32>(blur), 0u));
+    } else if (atomicExchange(&marks[page], 1u) == 0u) {
+        want(vec4u(page << PAIR_BITS, NONE, bitcast<u32>(blur), 0u));
     }
     choose(at);
 }
