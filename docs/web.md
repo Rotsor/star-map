@@ -20,7 +20,7 @@ cargo xtask web
 The server needs:
 
 - the contents of `target/web`,
-- the [files of DR4](dr4/chunks.md) in the folder `gaia-dr4` next to `index.html`, with support for HTTP ranges. `dr4-store chunks` makes all of them in this arrangement: in `dust` the stars and their [haze](dr4/haze.md), and in `nodust` the same for views without dust. The page works without the haze and without `nodust`. They can also be on [another server](#cloudflare-r2),
+- the [files of DR4](dr4/chunks.md) in the folder `gaia-dr4` next to `index.html`, with support for HTTP ranges. `dr4-store chunks` makes all of them in this arrangement: in `dust` the stars and their [haze](dr4/haze.md), and in `nodust` the same for views without dust. The page works without the haze and without `nodust`. On starmapexplorer.com only, the page gets them from [Cloudflare R2](#cloudflare-r2) instead,
 - HTTPS. Browsers offer WebGPU and their cache only to encrypted pages, and to `localhost`.
 
 It needs no other settings: the program is already compressed, and folder names change with their contents. Copy `index.html` last, so that nobody gets a page whose files are not there yet:
@@ -30,13 +30,13 @@ rsync -rt --exclude index.html target/web/ <server>:/var/www/starmap/
 rsync -t target/web/index.html <server>:/var/www/starmap/
 ```
 
-On starmapexplorer.com, `/var/www/starmap/gaia-dr4` is a link to `/mnt/HC_Volume_108019634/gaia-dr4`, which has links to both sets of files on the same volume. The haze files lie next to the stars there, and `gaia-dr4` has links to `haze.json` and the folder `haze-<id>` too. For other haze files, first add their folder and a link to it, then replace `haze.json`. `haze.bin` in both folders is from an older version and not used. The page before the haze is kept in `/root/starmap-before-haze`, and `index.html` from before the exact blobs in `/root/index-before-blob-fix.html`. A copy of the page for tests is in `/var/www/starmap/test-haze`. The page before the chunk files and its link are kept in `/root/starmap-before-chunks`. Old `program-*` folders can go once nobody has the old page open.
+The star files on the server itself are only read by older versions of the page and of the desktop app. `/var/www/starmap/gaia-dr4` is a link to `/mnt/HC_Volume_108019634/gaia-dr4`, which has links to both sets of files on the same volume. The haze files lie next to the stars there, and `gaia-dr4` has links to `haze.json` and the folder `haze-<id>` too. For other haze files, first add their folder and a link to it, then replace `haze.json`. `haze.bin` in both folders is from an older version and not used. The page before the haze is kept in `/root/starmap-before-haze`, and `index.html` from before the exact blobs in `/root/index-before-blob-fix.html`. A copy of the page for tests is in `/var/www/starmap/test-haze`. The page before the chunk files and its link are kept in `/root/starmap-before-chunks`. Old `program-*` folders can go once nobody has the old page open.
 
 These are older files with other names (`dr4-chunks-2`), which the page can read as well. [chunks.md](dr4/chunks.md#the-files) has the difference. The server has no room for the new ones next to them. **The page cannot read the even older packed files.** New star files need no new page, because the page looks at `manifest.json` each time.
 
 ### Cloudflare R2
 
-The plan is to move the star files to R2, Cloudflare's storage, at `https://stars.starmapexplorer.com/gaia-dr4/`. The files are there, and a test page reads them in Chrome. **The live page and the desktop app still use the server.** `dr4-store chunks` makes a folder that can be uploaded as it is, here as `gaia-dr4`. First everything but the two kinds of small files that name the others, then these:
+Since 2026-12-28, the live page and the desktop app read the stars from R2, Cloudflare's storage, at `https://stars.starmapexplorer.com/gaia-dr4/`. The page with the old address is kept in `/root/starmap-before-r2`. `dr4-store chunks` makes a folder that can be uploaded as it is, here as `gaia-dr4`. First everything but the two kinds of small files that name the others, then these:
 
 ```powershell
 rclone copy <folder> r2:star-map/gaia-dr4 --exclude "*.json" --transfers 4 --s3-chunk-size 32M --header-upload "Cache-Control: public, max-age=31536000, immutable" --progress
@@ -48,13 +48,25 @@ rclone copy <folder> r2:star-map/gaia-dr4 --include "*.json" --header-upload "Ca
 3. **Permission for the page** to read from another address (Settings → CORS Policy):
 
    ```json
-   [{"AllowedOrigins": ["https://starmapexplorer.com"], "AllowedMethods": ["GET", "HEAD"], "AllowedHeaders": ["Range"], "MaxAgeSeconds": 86400}]
+   [{"AllowedOrigins": ["*"], "AllowedMethods": ["GET", "HEAD"], "AllowedHeaders": ["Range"], "MaxAgeSeconds": 86400}]
    ```
 
-   R2 only sends this permission to requests with an `Origin`. The desktop app sends none, and Cloudflare could keep such an answer and give it to the page, which would then be refused. A rule that always sets the header `Access-Control-Allow-Origin` (Rules → Transform Rules → Modify Response Header) would prevent that. In a short test, this did not happen: a request with `Origin` got the permission after one without.
+   Any page may read them, because they are public anyway. Cloudflare keeps a separate copy for each `Origin`, with the permission it had when it was stored. So after a change of this policy, purge its cache (Caching → Configuration), or pages that were refused before can still be refused.
 
-   Files that Cloudflare stored before this policy have no permission, so purge its cache after a change of it (Caching → Configuration).
-4. **The address in the code:** `STARS` in [index.html](../web/index.html) for the page, and `DEFAULT_SERVER` in [dr4_source.rs](../src/dr4_source.rs) for the desktop app.
+4. **The address in the code:** `STARS` in [index.html](../web/index.html) for the page, which uses R2 only on starmapexplorer.com, and `DEFAULT_SERVER` in [dr4_source.rs](../src/dr4_source.rs) for the desktop app.
+
+**Loading times** stayed about the same where Cloudflare has copies near the visitor. Medians of three runs each on 2026-12-28, in Chrome at 1440 × 900 with an empty browser cache:
+
+| View | First stars, R2 / server | Complete, R2 / server |
+|---|---:|---:|
+| First view | 1.9 / 2.1 s | 5.4 / 5.7 s |
+| Pleiades at +6.5 EV | 2.1 / 2.1 s | 5.9 / 6.1 s |
+| New place at +5 EV | 1.8 / 2.2 s | 4.9 / 5.7 s |
+| New place at +5 EV without dust | 2.1 / 2.2 s | 7.6 / 7.9 s |
+
+Cloudflare had copies of almost all of these pieces near the visitor already. One of 64 KB that it has takes 15 ms, one that it first has to get from R2 168 ms, and one from the server 42 ms. With no copies at all, the first stars came about as fast as from the server, but complete views took 0.7 to 1.0 s longer (6.2 to 7.7 s instead of 5.4 to 6.6 s, means of two runs each).
+
+The desktop app filled an empty cache about equally fast from both: 1.0 to 4.3 s for each of the three views of `--bench-populate`.
 
 ## How it works
 

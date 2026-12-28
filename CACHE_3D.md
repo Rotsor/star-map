@@ -99,7 +99,7 @@ Two things can make a query fail:
 
 `CacheBackend3D::Dr4` (`DR4` in the panel, `cache=dr4` in `--view`) is the default since 2026-12-27. It shares no data with DR3.
 
-**Where the stars come from** is one setting: a folder, or the address of a web server (`http://` or `https://`). It is the field `From` in the panel, which is saved in `data/gaia3d/dr4_source.txt`, or `--dr4-source <folder or URL>` for one run. Without a setting, it is `https://starmapexplorer.com/gaia-dr4` (`DEFAULT_SERVER` in [src/dr4_source.rs](src/dr4_source.rs)), which has the chunk files that the web version uses. Versions of the app before the chunk files read packed files from `https://204-168-132-196.sslip.io/gaia-dr4`. A path that ends in `.db` is read as the SQLite store that the packed files were first made from.
+**Where the stars come from** is one setting: a folder, or the address of a web server (`http://` or `https://`). It is the field `From` in the panel, which is saved in `data/gaia3d/dr4_source.txt`, or `--dr4-source <folder or URL>` for one run. Without a setting, it is `https://stars.starmapexplorer.com/gaia-dr4` (`DEFAULT_SERVER` in [src/dr4_source.rs](src/dr4_source.rs)), which has the chunk files that the web version uses. Versions of the app before the chunk files read packed files from `https://204-168-132-196.sslip.io/gaia-dr4`. A path that ends in `.db` is read as the SQLite store that the packed files were first made from.
 
 There are two formats, and the app sees from `manifest.json` which one it has:
 
