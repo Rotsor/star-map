@@ -10,7 +10,7 @@
 
 use crate::eye_pattern::{self, EyePattern};
 use crate::night_sky::{
-    spill_weights, GlowQuad, Optics, Tone, CONTRAST_PIVOT, DOT_PEAK, FULL_COLOR_LUM, MAX_HALO_POINTS,
+    spill_weights, GlowQuad, Optics, Tone, CONTRAST_PIVOT, DOT_PEAK, FADE_POWER, FULL_COLOR_LUM, MAX_HALO_POINTS,
     MAX_SPIKE_POINTS, MAX_SPILL, MIN_ROOM, SKY, SPIKE_HALF_WIDTH_PX, SPIKE_SIGMA_PX, SPILL_LEVELS, SUBPIXELS,
 };
 use crate::star_gpu::link_program;
@@ -242,6 +242,9 @@ uniform float u_contrast_pivot;
 uniform float u_hard_whites;
 uniform float u_colored_whites;
 uniform float u_gray_dark;
+// The rows of Tone::color_matrix()
+uniform vec3 u_color_red;
+uniform vec3 u_color_blue;
 
 const vec3 LUMINANCE = vec3(0.2126, 0.7152, 0.0722);
 // Tone::expose()
@@ -253,11 +256,15 @@ vec3 expose(ivec2 at) {
     float lum = dot(light, LUMINANCE);
     vec3 c = u_sky;
     if (lum > 0.0) {
-        float color = lum < u_full_color_lum ? pow(lum / u_full_color_lum, 0.65) * 0.75 + 0.25 : 1.0;
-        color = max(color, min(sum.a / lum, 1.0));
-        color = 1.0 + (color - 1.0) * u_gray_dark;
+        float seen = lum < u_full_color_lum ? pow(lum / u_full_color_lum, 0.65) * 0.75 + 0.25 : 1.0;
+        seen = max(seen, min(sum.a / lum, 1.0));
+        seen = 1.0 + (seen - 1.0) * u_gray_dark;
         float gain = u_contrast == 1.0 ? 1.0 : pow(lum / u_contrast_pivot, u_contrast - 1.0);
-        c += max(lum + (light - lum) * color, vec3(0.0)) * gain;
+        vec3 from_gray = vec3(light.r - lum, min(light.b - lum, 0.0), max(light.b - lum, 0.0));
+        float red = dot(u_color_red, from_gray);
+        float blue = dot(u_color_blue, from_gray);
+        float green = -(LUMINANCE.r * red + LUMINANCE.b * blue) / LUMINANCE.g;
+        c += max(lum + vec3(red, green, blue) * seen, vec3(0.0)) * gain;
     }
     return c;
 }
@@ -265,16 +272,43 @@ float largest(vec3 c) {
     return max(max(c.r, c.g), c.b);
 }
 // Tone::compress()
-vec3 compress(vec3 light) {
+float compress(float light) {
     return min(light * (1.0 + light * u_hard_whites * u_hard_whites) / (1.0 + light), 1.0);
 }
-// Tone::show()
-vec3 tone_show(vec3 c) {
-    vec3 white = compress(c);
-    if (u_colored_whites <= 0.0) return white;
-    float whole = dot(c, LUMINANCE);
-    float gain = compress(vec3(whole)).r / max(whole, 1e-9);
-    return mix(white, min(c * gain, 1.0), u_colored_whites);
+// Tone::compress_color()
+vec3 compress_color(vec3 c) {
+    float lum = dot(c, LUMINANCE);
+    return c * (compress(lum) / max(lum, 1e-9));
+}
+// fade_color()
+vec3 fade_color(vec3 c, float share) {
+    vec3 lms = pow(max(vec3(
+        dot(c, vec3(0.41222146, 0.53633255, 0.051445995)),
+        dot(c, vec3(0.2119035, 0.6806995, 0.10739696)),
+        dot(c, vec3(0.08830246, 0.28171885, 0.6299787))
+    ), vec3(0.0)), vec3(1.0 / 3.0));
+    float gray = dot(lms, vec3(0.21045426, 0.7936178, -0.004072047));
+    vec3 faded = gray + (lms - gray) * share;
+    vec3 cubes = faded * faded * faded;
+    return max(vec3(
+        dot(cubes, vec3(4.0767417, -3.3077116, 0.23096994)),
+        dot(cubes, vec3(-1.268438, 2.6097574, -0.34131938)),
+        dot(cubes, vec3(-0.0041960863, -0.7034186, 1.7076147))
+    ), vec3(0.0));
+}
+// Tone::fit()
+vec3 fit(vec3 c) {
+    float peak = largest(c);
+    float dimmed = pow(1.0 + pow(peak, FADE_POWER), -u_colored_whites / FADE_POWER);
+    c *= dimmed;
+    float lum = dot(c, LUMINANCE);
+    float excess = (peak * dimmed - lum) / max(1.0 - lum, 1e-6);
+    if (excess < 0.1) return min(c, 1.0);
+    vec3 faded = fade_color(c, pow(1.0 + pow(excess, FADE_POWER), -1.0 / FADE_POWER));
+    lum = min(lum, 1.0);
+    faded *= lum / max(dot(faded, LUMINANCE), 1e-9);
+    float part = min((1.0 - lum) / max(largest(faded) - lum, 1e-6), 1.0);
+    return clamp(lum + (faded - lum) * part, 0.0, 1.0);
 }
 "#;
 
@@ -305,24 +339,24 @@ vec3 light_at(highp sampler2D image, ivec2 at) {
     return inside ? texelFetch(image, at, 0).rgb : vec3(0.0);
 }
 // Tone::fill()
-void fill(vec3 light, vec3 room, out vec3 filled, out vec3 left) {
+void fill(vec3 light, float room, out vec3 filled, out float left) {
     vec3 share = light / max(room, MIN_ROOM);
-    float most = largest(share);
-    filled = mix(min(share, 1.0), share / max(most, 1.0), u_colored_whites);
-    left = 1.0 - mix(min(share, 1.0), vec3(min(most, 1.0)), u_colored_whites);
+    float whole = dot(share, LUMINANCE);
+    filled = share / max(whole, 1.0);
+    left = 1.0 - min(whole, 1.0);
 }
 void main() {
     ivec2 at = ivec2(gl_FragCoord.xy);
     vec3 sum = vec3(0.0);
-    vec3 share, left;
+    vec3 share;
+    float left;
     if (u_step == TOO_BRIGHT) {
         vec3 c = expose(at);
-        vec3 same = c * (1.0 - 1.0 / max(largest(c), 1.0));
-        sum = min(mix(max(c - 1.0, 0.0), same, u_colored_whites) * u_factor, MAX_SPILL);
+        // Tone::too_bright()
+        sum = min(c * (1.0 - 1.0 / max(dot(c, LUMINANCE), 1.0)) * u_factor, MAX_SPILL);
     } else if (u_step == ROOM) {
         // Tone::room()
-        vec3 c = tone_show(expose(at));
-        sum = mix(1.0 - c, vec3(1.0 - largest(c)), u_colored_whites);
+        sum = vec3(1.0 - compress(dot(expose(at), LUMINANCE)));
     } else if (u_step == BLUR) {
         sum = near(u_level, at) * SPILL_WEIGHTS[0];
         for (int i = 1; i < 4; i++) {
@@ -332,25 +366,25 @@ void main() {
         for (int i = 0; i < 4; i++) {
             ivec2 from = 2 * at + ivec2(i & 1, i >> 1);
             vec3 light = light_at(u_level, from);
-            vec3 room = near(u_room, from);
+            float room = near(u_room, from).r;
             fill(light, room, share, left);
             vec3 more = min(max(light - share * room, 0.0) * u_factor, MAX_SPILL);
-            sum += 0.25 * (u_step == COARSER ? more : left * room);
+            sum += 0.25 * (u_step == COARSER ? more : vec3(left * room));
         }
     } else {
-        vec3 room = near(u_room, at);
+        float room = near(u_room, at).r;
         fill(near(u_level, at), room, share, left);
         if (u_has_coarser) {
             vec2 p = (vec2(at) + 0.5) * 0.5 - 0.5;
             ivec2 corner = ivec2(floor(p));
             vec2 f = fract(p);
             vec3 more = vec3(0.0);
-            vec3 of = vec3(0.0);
+            float of = 0.0;
             for (int i = 0; i < 4; i++) {
                 ivec2 next = ivec2(i & 1, i >> 1);
                 vec2 part = mix(1.0 - f, f, vec2(next));
                 more += part.x * part.y * near(u_coarser, corner + next);
-                of += part.x * part.y * near(u_coarser_room, corner + next);
+                of += part.x * part.y * near(u_coarser_room, corner + next).r;
             }
             share += left * more / max(of, MIN_ROOM);
         }
@@ -372,10 +406,10 @@ uniform highp sampler2D u_spill;
 out vec4 f_color;
 
 vec3 tone_map(ivec2 at) {
-    vec3 c = tone_show(expose(at));
-    if (!u_has_spill) return c;
+    vec3 c = compress_color(expose(at));
+    if (!u_has_spill) return fit(c);
     ivec2 last = textureSize(u_spill, 0) - 1;
-    return min(c + texelFetch(u_spill, clamp(at, ivec2(0), last), 0).rgb, 1.0);
+    return fit(c + texelFetch(u_spill, clamp(at, ivec2(0), last), 0).rgb);
 }
 vec3 srgb_from_linear(vec3 c) {
     return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, vec3(lessThan(c, vec3(0.0031308))));
@@ -518,6 +552,7 @@ unsafe fn upload_table<T: bytemuck::Pod>(gl: &glow::Context, rows: &[T], width: 
 
 impl NightGpu {
     pub fn new(gl: &glow::Context) -> Result<Self> {
+        let tone_consts = format!("const float FADE_POWER = {FADE_POWER:?};\n");
         let dot_consts =
             format!("const int SUBPIXELS = {SUBPIXELS};\nconst float FULL_COLOR_LUM = {FULL_COLOR_LUM:?};\nconst float DOT_PEAK = {DOT_PEAK:?};\n");
         let spike_consts = format!(
@@ -541,7 +576,7 @@ impl NightGpu {
             &[&spike_consts, &eye_consts, GLOW_FRAGMENT_SHADER].concat(),
         )?;
         let show_program =
-            link_program(gl, SHOW_VERTEX_SHADER, &[TONE_GLSL, SHOW_FRAGMENT_SHADER].concat())?;
+            link_program(gl, SHOW_VERTEX_SHADER, &[&tone_consts, TONE_GLSL, SHOW_FRAGMENT_SHADER].concat())?;
         let [w0, w1, w2, w3] = spill_weights();
         let spill_consts = format!(
             "const float MAX_SPILL = {MAX_SPILL:?};\nconst float MIN_ROOM = {MIN_ROOM:?};\nconst float SPILL_WEIGHTS[4] = float[4]({w0:?}, {w1:?}, {w2:?}, {w3:?});\n"
@@ -549,7 +584,7 @@ impl NightGpu {
         let spill_program = link_program(
             gl,
             SHOW_VERTEX_SHADER,
-            &[&spill_consts, TONE_GLSL, SPILL_FRAGMENT_SHADER].concat(),
+            &[&tone_consts, &spill_consts, TONE_GLSL, SPILL_FRAGMENT_SHADER].concat(),
         )?;
         // SAFETY: plain OpenGL calls on the current context. The attributes match `GlowQuad`.
         unsafe {
@@ -752,6 +787,9 @@ impl NightGpu {
             uniform(gl, program, "u_hard_whites", tone.hard_whites);
             uniform(gl, program, "u_colored_whites", tone.colored_whites);
             uniform(gl, program, "u_gray_dark", tone.gray_dark);
+            for (name, [a, b, c]) in ["u_color_red", "u_color_blue"].into_iter().zip(tone.color_matrix()) {
+                gl.uniform_3_f32(gl.get_uniform_location(program, name).as_ref(), a, b, c);
+            }
         }
     }
 

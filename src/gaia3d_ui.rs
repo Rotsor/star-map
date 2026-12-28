@@ -8,7 +8,7 @@ use crate::gaia3d::{
     Landmark3DKind, MissingDataVizMode, MAX_HAZE_QUALITY, NIGHT_MAG_LIMITS, NO_DOTS,
 };
 use crate::night_sky::{
-    StarGlow, Tone, CONTRASTS, DOT_PEAK, FLUX_ONE_MAG, GLOW_STARTS, MAX_GLOW_STRENGTH, MAX_SKY_GLOW, SPILL_GROWTHS, STAR_BLURS,
+    StarGlow, Tone, CONTRASTS, DOT_PEAK, FLUX_ONE_MAG, GLOW_STARTS, MAX_COLOR, MAX_GLOW_STRENGTH, MAX_SKY_GLOW, SPILL_GROWTHS, STAR_BLURS,
 };
 
 /// Where the stars are that need no download.
@@ -496,6 +496,7 @@ pub fn view_cards(
     if gaia3d.settings.realistic_photometry {
         let exposure_ev = gaia3d.settings.exposure_ev;
         tone_card(ui, &mut gaia3d.settings.night_tone, exposure_ev);
+        spill_card(ui, &mut gaia3d.settings.night_tone);
     }
 
     // 3b. Missing Data Visualization Card
@@ -733,12 +734,18 @@ pub fn dust_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
 /// [`Tone`] in the text of a view: all its settings in their order.
 fn format_tone(t: &Tone) -> String {
     let parts = [t.contrast, t.hard_whites, t.colored_whites, t.gray_dark, t.sky_glow, t.spill, t.spill_growth];
-    parts.map(|v| format!("{v:.2}")).join(":") + if t.dither { ":1" } else { ":0" }
+    let parts = parts.map(|v| format!("{v:.2}")).join(":");
+    format!("{parts}:{}:{:.2}", t.dither as u8, t.color)
 }
 
 fn parse_tone(text: &str) -> Option<Tone> {
-    let parts: Vec<f32> = text.split(':').map(|v| v.parse().ok()).collect::<Option<_>>()?;
-    let &[contrast, hard_whites, colored_whites, gray_dark, sky_glow, spill, spill_growth, dither] = parts.as_slice()
+    let mut parts: Vec<f32> = text.split(':').map(|v| v.parse().ok()).collect::<Option<_>>()?;
+    if parts.len() == 8 {
+        // From before there was a choice.
+        parts.push(MAX_COLOR);
+    }
+    let &[contrast, hard_whites, colored_whites, gray_dark, sky_glow, spill, spill_growth, dither, color] =
+        parts.as_slice()
     else {
         return None;
     };
@@ -751,6 +758,7 @@ fn parse_tone(text: &str) -> Option<Tone> {
         spill: spill.clamp(0.0, 1.0),
         spill_growth: spill_growth.clamp(SPILL_GROWTHS.0, SPILL_GROWTHS.1),
         dither: dither != 0.0,
+        color: color.clamp(0.0, MAX_COLOR),
     })
 }
 
@@ -764,30 +772,63 @@ fn tone_card(ui: &mut egui::Ui, tone: &mut Tone, exposure_ev: f32) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // From right to left.
                 for (preset, label, tip) in [
-                    (Tone::VIVID, "Vivid", "Bright stars grow into discs with a colored rim, so constellations stand out"),
+                    (Tone::VIVID, "Vivid", "Strong colors and more contrast"),
                     (Tone::CRISP, "Crisp", "Clear constellations: bright stars are crisp, and faint ones stay in the background"),
                     (Tone::SOFT, "Soft", "As the eye does it: bright light is compressed smoothly, and dim light has little color"),
+                    (Tone::NATURAL, "Natural", "The colors of real stars, and a smooth way to white, so that bright clouds of the Milky Way keep their shape"),
                 ] {
+                    // Spilling is a choice of its own.
+                    let preset = Tone { spill: tone.spill, spill_growth: tone.spill_growth, ..preset };
                     let text = egui::RichText::new(label).size(10.0);
                     ui.selectable_value(tone, preset, text).on_hover_text(tip);
                 }
             });
         });
         tone_curve(ui, tone, exposure_ev, color);
-        let mut slider = |value: &mut f32, range: std::ops::RangeInclusive<f32>, label: &str, tip: &str| {
-            ui.add(egui::Slider::new(value, range).text(label).fixed_decimals(2)).on_hover_text(tip);
-        };
-        slider(&mut tone.contrast, CONTRASTS.0..=CONTRASTS.1, "Contrast", "Above 1, bright stars stand out more from faint ones. Below 1, faint ones come forward. With high contrast, sharp stars can flicker a little as they move. Star Blur helps against that");
-        slider(&mut tone.hard_whites, 0.0..=1.0, "Hard Whites", "How soon bright light is fully white. At 0, there is always a brighter shade left. At 1, everything as bright as the screen is white, so bright stars become discs with a clear edge");
-        slider(&mut tone.colored_whites, 0.0..=1.0, "Colored Whites", "Let the brightest stars keep their color in the middle, instead of turning white");
-        slider(&mut tone.gray_dark, 0.0..=1.0, "Gray Dark", "How much color dim light loses. At 1, as much as in the eye, which sees no color in the dark. At 0, faint stars are as colorful as bright ones");
-        slider(&mut tone.sky_glow, 0.0..=MAX_SKY_GLOW, "Sky Glow", "Brightness of the sky between the stars. At 0, it is black");
-        slider(&mut tone.spill, 0.0..=1.0, "Spill Over", "Light that is too bright for its pixel goes to the pixels around it. So the brightest stars become larger instead of all being equally white. Everything that the screen can show stays sharp");
-        slider(&mut tone.spill_growth, SPILL_GROWTHS.0..=SPILL_GROWTHS.1, "Spill Growth", "How much larger stars get with more light. At 1, nearly all of their light is shown, and the brightest ones are huge. At 0.5, a star with 16 times the light has 4 times the area");
+        slider(ui, &mut tone.contrast, CONTRASTS.0..=CONTRASTS.1, "Contrast", "Above 1, bright stars stand out more from faint ones. Below 1, faint ones come forward. With high contrast, sharp stars can flicker a little as they move. Star Blur helps against that");
+        slider(ui, &mut tone.hard_whites, 0.0..=1.0, "Hard Whites", "How soon bright light is fully white. At 0, there is always a brighter shade left. At 1, everything as bright as the screen is white, so bright stars become discs with a clear edge");
+        slider(ui, &mut tone.sky_glow, 0.0..=MAX_SKY_GLOW, "Sky Glow", "Brightness of the sky between the stars. At 0, it is black");
+        slider(ui, &mut tone.color, 0.0..=MAX_COLOR, "Color", "How colorful stars are. At 1, as real stars are to the eye, if they are bright enough. At 2, blue and orange stars are much easier to tell apart. At 0, everything is gray");
+        slider(ui, &mut tone.gray_dark, 0.0..=1.0, "Gray Dark", "How much color dim light loses. At 1, as much as in the eye, which sees no color in the dark. At 0, faint stars are as colorful as bright ones");
+        slider(ui, &mut tone.colored_whites, 0.0..=1.0, "Colored Whites", "No screen can show a strong color at full brightness. At 0, bright light keeps its brightness and fades to white. At 1, it keeps its color and gets less bright");
         ui.checkbox(&mut tone.dither, "Smooth Shades").on_hover_text(
             "Hide the rings in dark glows, which come from the few dark shades that a screen has, with a very fine pattern",
         );
     });
+}
+
+/// The card for light that is too bright for its pixel. This works with every tone.
+fn spill_card(ui: &mut egui::Ui, tone: &mut Tone) {
+    let color = egui::Color32::from_rgb(255, 214, 150);
+    layer_card(ui, tone.spill > 0.0, color, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("SPILL").strong().size(11.0).color(color)).on_hover_text(
+                "Light that is too bright for its pixel goes to the pixels around it. So the brightest stars become larger instead of all being equally white. Everything that the screen can show stays sharp",
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let usual = (Tone::NATURAL.spill, Tone::NATURAL.spill_growth);
+                let mut chosen = (tone.spill, tone.spill_growth);
+                // From right to left.
+                for (preset, label, tip) in [
+                    ((1.0, 0.7), "Large", "The brightest stars become large discs"),
+                    (usual, "Medium", "The brightest stars are clearly larger than others, so that constellations stand out"),
+                    ((0.0, tone.spill_growth), "Off", "Every star is as small as the screen allows"),
+                ] {
+                    let text = egui::RichText::new(label).size(10.0);
+                    ui.selectable_value(&mut chosen, preset, text).on_hover_text(tip);
+                }
+                (tone.spill, tone.spill_growth) = chosen;
+            });
+        });
+        slider(ui, &mut tone.spill, 0.0..=1.0, "Amount", "How much of the light that is too bright goes to the pixels around it. At 0, it is lost");
+        ui.add_enabled_ui(tone.spill > 0.0, |ui| {
+            slider(ui, &mut tone.spill_growth, SPILL_GROWTHS.0..=SPILL_GROWTHS.1, "Growth", "How much larger stars get with more light. At 1, nearly all of their light is shown, and the brightest ones are huge. At 0.5, a star with 16 times the light has 4 times the area");
+        });
+    });
+}
+
+fn slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, label: &str, tip: &str) {
+    ui.add(egui::Slider::new(value, range).text(label).fixed_decimals(2)).on_hover_text(tip);
 }
 
 /// Draw how bright the screen is for how much light, compared to [`Tone::SOFT`].
@@ -1300,11 +1341,13 @@ mod tests {
 
     #[test]
     fn test_tone_survives_being_copied_with_a_view() {
-        let other = Tone { contrast: 1.25, colored_whites: 0.4, sky_glow: 3.5, spill: 0.35, ..Tone::CRISP };
-        for tone in [Tone::SOFT, Tone::CRISP, Tone::VIVID, other] {
+        let other = Tone { contrast: 1.25, colored_whites: 0.4, sky_glow: 3.5, spill: 0.35, color: 1.45, ..Tone::CRISP };
+        for tone in [Tone::NATURAL, Tone::SOFT, Tone::CRISP, Tone::VIVID, other] {
             assert_eq!(parse_tone(&format_tone(&tone)), Some(tone));
         }
         assert_eq!(parse_tone("9:-1:2:0:0:0:1:1").map(|t| (t.contrast, t.hard_whites)), Some((CONTRASTS.1, 0.0)));
         assert_eq!(parse_tone("1:0:0"), None);
+        // Views from before stars had a choice of colors keep the strong ones.
+        assert_eq!(parse_tone("1.20:0.50:0.00:0.50:1.00:0.70:0.50:1"), Some(Tone::VIVID));
     }
 }

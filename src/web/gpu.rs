@@ -10,7 +10,7 @@ use super::timers::Timers;
 use crate::eye_pattern::{self, EyePattern};
 use crate::gaia3d::star_sprite_image;
 use crate::night_sky::{
-    spill_weights, Dot, Optics, Tone, CONTRAST_PIVOT, DOT_PEAK, FULL_COLOR_LUM, MAX_SPILL, MIN_ROOM, SKY,
+    spill_weights, Dot, Optics, Tone, CONTRAST_PIVOT, DOT_PEAK, FADE_POWER, FULL_COLOR_LUM, MAX_SPILL, MIN_ROOM, SKY,
     SPIKE_HALF_WIDTH_PX, SPIKE_SIGMA_PX, SPILL_LEVELS, SUBPIXELS,
 };
 use bytemuck::{Pod, Zeroable};
@@ -327,6 +327,7 @@ struct Show {
     gray_dark: f32,
     haze_cell_px: f32,
     haze_exposure: f32,
+    color_matrix: [[f32; 4]; 2],
     spill_factors: [f32; 8],
 }
 
@@ -487,7 +488,8 @@ impl StarGpu {
         );
         let cull_shader = shader([shared, include_str!("cull.wgsl")].concat());
         let draw_shader = shader([&constants, shared, include_str!("draw.wgsl")].concat());
-        let tone = include_str!("tone.wgsl");
+        let tone = [&format!("const FADE_POWER = {FADE_POWER:?};\n"), include_str!("tone.wgsl")].concat();
+        let tone = tone.as_str();
         let show_shader = shader([tone, include_str!("show.wgsl")].concat());
         let [w0, w1, w2, w3] = spill_weights();
         let spill_constants = format!(
@@ -1005,6 +1007,7 @@ impl StarGpu {
             gray_dark: image.tone.gray_dark,
             haze_cell_px: cell_px,
             haze_exposure: HazeGpu::exposure(&frame),
+            color_matrix: image.tone.color_matrix().map(|[a, b, c]| [a, b, c, 0.0]),
             spill_factors,
         });
         if let Some((image, optics)) = night {

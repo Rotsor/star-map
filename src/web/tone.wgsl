@@ -13,6 +13,8 @@ struct Show {
     colored_whites: f32, gray_dark: f32,
     // Size of a pixel of the haze in pixels of the image, or 0 if there is none.
     haze_cell_px: f32, haze_exposure: f32,
+    // The rows of `Tone::color_matrix`
+    color_matrix: array<vec4f, 2>,
     // `Tone::spill_factors`
     spill_factors: array<vec4f, 2>,
 }
@@ -61,35 +63,69 @@ fn haze_at(px: vec2f) -> vec3f {
 }
 
 // `Tone::compress`
-fn compress(light: vec3f) -> vec3f {
-    return min(light * (1.0 + light * show.hard_whites * show.hard_whites) / (1.0 + light), vec3f(1.0));
+fn compress(light: f32) -> f32 {
+    return min(light * (1.0 + light * show.hard_whites * show.hard_whites) / (1.0 + light), 1.0);
 }
 
-// `Tone::expose`, with the haze, which only the web version has.
-fn expose(at: vec2i) -> vec3f {
+// `Tone::expose`
+fn expose(sum: vec3f, colored: f32) -> vec3f {
+    let lum = dot(sum, LUMINANCE);
+    if (lum <= 0.0) { return show.sky; }
+    var seen = 1.0;
+    if (lum < show.full_color_lum) { seen = pow(lum / show.full_color_lum, 0.65) * 0.75 + 0.25; }
+    seen = max(seen, min(colored / lum, 1.0));
+    seen = 1.0 + (seen - 1.0) * show.gray_dark;
+    var gain = 1.0;
+    if (show.contrast != 1.0) { gain = pow(lum / show.contrast_pivot, show.contrast - 1.0); }
+    let from_gray = vec3f(sum.r - lum, min(sum.b - lum, 0.0), max(sum.b - lum, 0.0));
+    let red = dot(show.color_matrix[0].xyz, from_gray);
+    let blue = dot(show.color_matrix[1].xyz, from_gray);
+    let green = -(LUMINANCE.r * red + LUMINANCE.b * blue) / LUMINANCE.g;
+    return show.sky + max(lum + vec3f(red, green, blue) * seen, vec3f(0.0)) * gain;
+}
+
+// All light at a pixel, with the haze, which only the web version has.
+fn exposed_at(at: vec2i) -> vec3f {
     let last = vec2i(textureDimensions(light)) - 1;
     // Half floats can overflow to infinity.
     let all = min(textureLoad(light, clamp(at, vec2i(0), last), 0), vec4f(1e6));
-    let sum = all.rgb + haze_at(vec2f(at) + 0.5);
-    let lum = dot(sum, LUMINANCE);
-    var c = show.sky;
-    if (lum > 0.0) {
-        var color = 1.0;
-        if (lum < show.full_color_lum) { color = pow(lum / show.full_color_lum, 0.65) * 0.75 + 0.25; }
-        color = max(color, min(all.a / lum, 1.0));
-        color = 1.0 + (color - 1.0) * show.gray_dark;
-        var gain = 1.0;
-        if (show.contrast != 1.0) { gain = pow(lum / show.contrast_pivot, show.contrast - 1.0); }
-        c += max(lum + (sum - lum) * color, vec3f(0.0)) * gain;
-    }
-    return c;
+    return expose(all.rgb + haze_at(vec2f(at) + 0.5), all.a);
 }
 
-// `Tone::show`
-fn tone_show(c: vec3f) -> vec3f {
-    let white = compress(c);
-    if (show.colored_whites <= 0.0) { return white; }
-    let whole = dot(c, LUMINANCE);
-    let gain = compress(vec3f(whole)).r / max(whole, 1e-9);
-    return mix(white, min(c * gain, vec3f(1.0)), show.colored_whites);
+// `Tone::compress_color`
+fn compress_color(c: vec3f) -> vec3f {
+    let lum = dot(c, LUMINANCE);
+    return c * (compress(lum) / max(lum, 1e-9));
+}
+
+// `fade_color` in `src/night_sky.rs`
+fn fade_color(c: vec3f, share: f32) -> vec3f {
+    let lms = pow(max(vec3f(
+        dot(c, vec3f(0.41222146, 0.53633255, 0.051445995)),
+        dot(c, vec3f(0.2119035, 0.6806995, 0.10739696)),
+        dot(c, vec3f(0.08830246, 0.28171885, 0.6299787)),
+    ), vec3f(0.0)), vec3f(1.0 / 3.0));
+    let gray = dot(lms, vec3f(0.21045426, 0.7936178, -0.004072047));
+    let faded = gray + (lms - gray) * share;
+    let cubes = faded * faded * faded;
+    return max(vec3f(
+        dot(cubes, vec3f(4.0767417, -3.3077116, 0.23096994)),
+        dot(cubes, vec3f(-1.268438, 2.6097574, -0.34131938)),
+        dot(cubes, vec3f(-0.0041960863, -0.7034186, 1.7076147)),
+    ), vec3f(0.0));
+}
+
+// `Tone::fit`
+fn fit(c: vec3f) -> vec3f {
+    let peak = largest(c);
+    let dimmed = pow(1.0 + pow(peak, FADE_POWER), -show.colored_whites / FADE_POWER);
+    let rgb = c * dimmed;
+    let whole = dot(rgb, LUMINANCE);
+    let excess = (peak * dimmed - whole) / max(1.0 - whole, 1e-6);
+    if (excess < 0.1) { return min(rgb, vec3f(1.0)); }
+    var faded = fade_color(rgb, pow(1.0 + pow(excess, FADE_POWER), -1.0 / FADE_POWER));
+    let lum = min(whole, 1.0);
+    faded *= lum / max(dot(faded, LUMINANCE), 1e-9);
+    let part = min((1.0 - lum) / max(largest(faded) - lum, 1e-6), 1.0);
+    return clamp(lum + (faded - lum) * part, vec3f(0.0), vec3f(1.0));
 }

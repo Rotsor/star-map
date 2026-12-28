@@ -3,7 +3,7 @@
 
 fn tone_map(at: vec2i) -> vec3f {
     let last = vec2i(textureDimensions(other)) - 1;
-    return min(tone_show(expose(at)) + textureLoad(other, clamp(at, vec2i(0), last), 0).rgb, vec3f(1.0));
+    return fit(compress_color(exposed_at(at)) + textureLoad(other, clamp(at, vec2i(0), last), 0).rgb);
 }
 
 // `dither_step` in `src/night_sky.rs`

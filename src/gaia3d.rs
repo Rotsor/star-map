@@ -2136,7 +2136,7 @@ impl Default for Gaia3DSettings {
             night_glow_start: crate::night_sky::GLOW_STARTS.1,
             night_star_blur: 0.0,
             night_star_colors: true,
-            night_tone: crate::night_sky::Tone::VIVID,
+            night_tone: crate::night_sky::Tone::NATURAL,
             night_resolution: 1.0,
             night_haze_quality: 2.0,
             brightness: 1.05,
