@@ -479,14 +479,7 @@ impl Haze {
             Graphics::Ready(gpu) => {
                 gpu.device.poll(wgpu::Maintain::Poll);
                 let failure = gpu.failure.lock().unwrap().take();
-                if let Some(e) = failure {
-                    eprintln!("The haze has failed: {e}");
-                    self.slots = Default::default();
-                    self.last = None;
-                    self.graphics = Graphics::Failed(e);
-                    return false;
-                }
-                true
+                !failure.is_some_and(|e| self.give_up(&e))
             }
             Graphics::Failed(_) => false,
             Graphics::Unused => {
@@ -512,6 +505,18 @@ impl Haze {
                 matches!(self.graphics, Graphics::Ready(_))
             }
         }
+    }
+
+    /// Stop drawing the haze because of an error on the graphics card. Returns whether it had been using it.
+    pub fn give_up(&mut self, error: &str) -> bool {
+        if !matches!(self.graphics, Graphics::Ready(_)) {
+            return false;
+        }
+        eprintln!("The haze is off after an error on the graphics card: {error}");
+        self.slots = Default::default();
+        self.last = None;
+        self.graphics = Graphics::Failed(error.to_string());
+        true
     }
 
     fn fail(&mut self, e: &anyhow::Error) {

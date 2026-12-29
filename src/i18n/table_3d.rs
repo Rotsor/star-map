@@ -7,8 +7,7 @@ pub const ENTRIES: &[Entry] = &[
     // General & language selector
     ("Language", ["语言", "Idioma", "Langue", "Idioma", "Язык", "Мова", "Тил"]),
     ("Star Map Explorer", ["星图探索者", "Explorador de Mapa Estelar", "Explorateur de Carte Stellaire", "Explorador de Mapa Estelar", "Исследователь звёздной карты", "Дослідник зоряної карти", "Жылдыз картасы изилдөөчүсү"]),
-    ("★ STAR MAP EXPLORER", ["★ 星图探索者", "★ MAPA ESTELAR", "★ CARTE STELLAIRE", "★ MAPA ESTELAR", "★ ЗВЁЗДНАЯ КАРТА", "★ ЗОРЯНА КАРТА", "★ ЖЫЛДЫЗ КАРТАСЫ"]),
-    ("✦ STAR MAP EXPLORER", ["✦ 星图探索者", "✦ MAPA ESTELAR", "✦ CARTE STELLAIRE", "✦ MAPA ESTELAR", "✦ ЗВЁЗДНАЯ КАРТА", "✦ ЗОРЯНА КАРТА", "✦ ЖЫЛДЫЗ КАРТАСЫ"]),
+    ("★ STAR MAP EXPLORER", ["★ 星图探索者", "★ MAPA ESTELAR", "★ CARTE STELLAIRE", "★ MAPA ESTELAR", "★ ЗВЁЗДНАЯ КАРТА", "★ ЗОРЯНА КАРТА", "★ ЖЫЛДЫЗДАР"]),
     ("Overview [0]", ["总览 [0]", "Vista general [0]", "Vue globale [0]", "Visão geral [0]", "Обзор [0]", "Огляд [0]", "Жалпы көрүнүш [0]"]),
     ("The source code of this map, and its desktop version, on GitHub", [
         "本地图及其桌面版的源代码（GitHub）",
@@ -172,7 +171,7 @@ pub const ENTRIES: &[Entry] = &[
     ("Hover", ["悬停", "Al señalar", "Survol", "Ao passar", "При наведении", "При наведенні", "Курсордо"]),
     ("All Visible", ["全部可见", "Todas visibles", "Toutes visibles", "Todas visíveis", "Все видимые", "Усі видимі", "Баары"]),
     ("Scale:", ["尺度:", "Escala:", "Échelle :", "Escala:", "Масштаб:", "Масштаб:", "Масштаб:"]),
-    ("Max parallax error (%)", ["最大视差误差 (%)", "Error máx. de paralaje (%)", "Erreur max de parallaxe (%)", "Erro máx. de paralaxe (%)", "Макс. ошибка параллакса (%)", "Макс. похибка паралаксу (%)", "Макс. параллакс катасы (%)"]),
+    ("Max parallax error (%)", ["最大视差误差 (%)", "Error máx. de paralaje (%)", "Erreur max de parallaxe (%)", "Erro máx. de paralaxe (%)", "Ошибка параллакса (%)", "Похибка паралаксу (%)", "Параллакс катасы (%)"]),
     ("Filter out stars with noisy Gaia parallaxes (e.g. set to 2% to keep only razor-sharp distances!)", [
         "过滤视差噪声较大的 Gaia 恒星（例如设为 2% 仅保留高精度距离）",
         "Filtra estrellas con paralajes ruidosos de Gaia (p. ej., 2% para conservar solo distancias muy precisas)",
@@ -205,7 +204,7 @@ pub const ENTRIES: &[Entry] = &[
 
     // 3D Display & Photometry Card
     ("3D DISPLAY & PHOTOMETRY [N]", ["3D 显示与测光 [N]", "VISUALIZACIÓN 3D Y FOTOMETRÍA [N]", "AFFICHAGE 3D ET PHOTOMÉTRIE [N]", "EXIBIÇÃO 3D E FOTOMETRIA [N]", "3D-ОТОБРАЖЕНИЕ И ФОТОМЕТРИЯ [N]", "3D-ВІДОБРАЖЕННЯ ТА ФОТОМЕТРІЯ [N]", "3D КӨРСӨТҮҮ ЖАНА ФОТОМЕТРИЯ [N]"]),
-    ("Data Viz (Lift Dim)", ["数据视图（提亮暗星）", "Datos (realzar tenues)", "Données (rehausser faibles)", "Dados (realçar fracas)", "Данные (поднять тусклые)", "Дані (підсилити тьмяні)", "Маалымат (күңүрттөрдү ачуу)"]),
+    ("Data Viz (Lift Dim)", ["数据视图（提亮暗星）", "Datos (realzar tenues)", "Données (rehausser faibles)", "Dados (realçar fracas)", "Данные", "Дані", "Маалымат"]),
     ("Compresses stellar dynamic range & keeps a dim-star visibility floor so faint cluster members stay visible from far away", [
         "压缩恒星动态范围并保持暗星可见下限，使遥远的暗弱星团成员依然清晰可见",
         "Comprime el rango dinámico estelar y mantiene un umbral mínimo para que las estrellas tenues sigan visibles de lejos",
@@ -215,7 +214,7 @@ pub const ENTRIES: &[Entry] = &[
         "Стискає динамічний діапазон зір і підтримує поріг видимості, щоб тьмяні зорі скупчень залишалися помітними здалеку",
         "Жылдыздардын жарыктык диапазонун кысып, күңүрт жылдыздар алыстан да көрүнүп турушу үчүн төмөнкү чекти сактайт",
     ]),
-    ("Realistic Night-Sky", ["真实夜空", "Cielo nocturno realista", "Ciel nocturne réaliste", "Céu noturno realista", "Реалистичное ночное небо", "Реалістичне нічне небо", "Реалдуу түнкү асман"]),
+    ("Realistic Night-Sky", ["真实夜空", "Cielo nocturno realista", "Ciel nocturne réaliste", "Céu noturno realista", "Ночное небо", "Нічне небо", "Түнкү асман"]),
     ("True exponential photon flux (10^-0.4m) with a real limiting-magnitude cutoff and no dim-star boost — stars fainter than m_lim genuinely vanish!", [
         "真实指数光子通量（10^-0.4m）与极限星等截断，无暗星提亮——暗于极限星等的恒星自然隐没",
         "Flujo real exponencial de fotones (10^-0.4m) con magnitud límite real y sin realce artificial: las estrellas más débiles que m_lim desaparecen",
@@ -235,7 +234,8 @@ pub const ENTRIES: &[Entry] = &[
         "Лінійна фотографічна експозиція (потік 2^EV): +1 EV = у 2 рази більше фотонів = на 0,75 зор. вел. глибше. 0,0 EV ≈ неозброєне око в темному небі",
         "Чыныгы сызыктуу фотоэкспозиция (2^EV агым): +1 EV = 2 эсе көп фотон = +0,75 mag тереңирээк. 0,0 EV ≈ караңгы асмандагы куралсыз көз",
     ]),
-    ("Bright-Star Glow", ["亮星光晕", "Resplandor de estrellas", "Halo des étoiles", "Brilho de estrelas", "Сияние ярких звёзд", "Сяйво яскравих зір", "Жарык жылдыз жаркыроосу"]),
+    ("{0}. Please reload the page", ["{0}。请重新加载", "{0}. Recarga la página", "{0}. Veuillez recharger la page", "{0}. Recarregue a página", "{0}. Перезагрузите страницу", "{0}. Перезавантажте сторінку", "{0}. Баракты кайра жүктөңүз"]),
+    ("Bright-Star Glow", ["亮星光晕", "Resplandor de estrellas", "Halo des étoiles", "Brilho de estrelas", "Сияние ярких звёзд", "Сяйво яскравих зір", "Жылдыз жаркыроосу"]),
     ("Light around very bright stars. Every star has the same glow in proportion to its brightness, but only bright ones have enough for it to show. The light is taken from the star itself, so its total stays right. 0.0 = bare dots", [
         "极亮恒星周围的散射光。每颗星的光晕比例相同，但只有亮星足以显现。光晕能量取自恒星本身，总亮度守恒。0.0 = 纯粹星点",
         "Luz alrededor de estrellas muy brillantes. Cada estrella tiene el mismo halo en proporción a su brillo, pero solo se nota en las más brillantes. La luz se toma de la propia estrella para conservar su flujo total. 0.0 = puntos puros",
@@ -252,7 +252,7 @@ pub const ENTRIES: &[Entry] = &[
         "Distance à laquelle le halo commence à décroître. À 1,25 le halo est vif près de l'étoile, grossissant les plus brillantes ; à 3,0 les étoiles restent de petits points nets dans une brume légère",
         "Distância da estrela onde o halo começa a esmaecer. Em 1,25 o halo é intenso junto à estrela, fazendo as brilhantes parecerem maiores; em 3,0 são pontos nítidos em uma névoa suave",
         "На каком расстоянии от звезды начинает спадать сияние. При 1,25 оно ярко прямо у звезды, делая яркие звёзды крупнее; при 3,0 звёзды — резкие точки в лёгкой дымке",
-        "На якій відстані від зорі починає спадати сяйво. При 1,25 воно яскраве прямо біля зорі, роблячи яскраві зорі більшими; при 3,0 зорі — чіткі крапки в легкій серпанку",
+        "На якій відстані від зорі починає спадати сяйво. При 1,25 воно яскраве прямо біля зорі, роблячи яскраві зорі більшими; при 3,0 зорі — чіткі крапки в легкому серпанку",
         "Жылдыздан канча алыстыкта жаркыроо басаңдай баштаары. 1,25те жарык жылдыздар чоңураак көрүнөт; 3,0тө алар жумшак туман ичиндеги так чекиттердей болот",
     ]),
     ("Star Blur (pt)", ["星点柔化 (pt)", "Suavizado estelar (pt)", "Flou stellaire (pt)", "Suavização estelar (pt)", "Размытие звёзд (pt)", "Розмиття зір (pt)", "Жылдыз бүдөмүктүгү (pt)"]),
@@ -394,7 +394,7 @@ pub const ENTRIES: &[Entry] = &[
         "在单星暗至不可见处截断：0 EV 为 6.5 等，每 +1 EV 深 0.75 等",
         "Se detiene donde las estrellas individuales ya no se distinguen: magnitud 6.5 en 0 EV, +0.75 por EV",
         "S'arrête où les étoiles isolées deviennent trop faibles : magnitude 6,5 à 0 EV, +0,75 par EV",
-        "Para onde estrelas individuais ficam fracas demais: magnitude 6,5 em 0 EV, +0,75 por EV",
+        "Interrompe onde estrelas individuais ficam fracas demais: magnitude 6,5 em 0 EV, +0,75 por EV",
         "Останавливается там, где отдельные звёзды уже неразличимы: 6,5 mag при 0 EV, +0,75 mag на каждый EV",
         "Зупиняється там, де окремі зорі вже нерозрізні: 6,5 mag при 0 EV, +0,75 mag на кожен EV",
         "Жеке жылдыздар көрүнбөй калган чекте токтойт: 0 EVде 6,5 mag, ар бир EV сайын +0,75",
@@ -427,7 +427,7 @@ pub const ENTRIES: &[Entry] = &[
         "Ajusta linearmente a opacidade dos pontos (modo Dados; mude para Céu noturno realista para exposição EV)",
         "Линейно масштабирует яркость точек (в режиме данных; для честной экспозиции EV перейдите в «Реалистичное ночное небо»)",
         "Лінійно масштабує яскравість точок (у режимі даних; для чесної експозиції EV перейдіть у «Реалістичне нічне небо»)",
-        "Чекиттердин тунуктугун сызыктуу өзгөртөт (Маалымат режими; чыныгы EV экспозициясы үчүн Түнкү асманга өтүңүз)",
+        "Чекиттердин жарыктыгын сызыктуу өзгөртөт (Маалымат режими; чыныгы EV экспозициясы үчүн Түнкү асманга өтүңүз)",
     ]),
     ("Star Size", ["星点大小", "Tamaño estelar", "Taille des étoiles", "Tamanho das estrelas", "Размер звёзд", "Розмір зір", "Жылдыз өлчөмү"]),
     ("Scales scatter-plot star dot radius in screen pixels", [
@@ -667,7 +667,7 @@ pub const ENTRIES: &[Entry] = &[
     ]),
 
     // Missing Data Visualization Card
-    ("MISSING DATA VISUALIZATION", ["未加载数据可视化", "VISUALIZACIÓN DE DATOS FALTANTES", "DONNÉES MANQUANTES", "DADOS AUSENTES", "ВИЗУАЛИЗАЦИЯ НЕЗАГРУЖЕННЫХ ДАННЫХ", "ВІЗУАЛІЗАЦІЯ НЕЗАВАНТАЖЕНИХ ДАНИХ", "ЖҮКТӨЛӨ ЭЛЕК МААЛЫМАТ"]),
+    ("MISSING DATA VISUALIZATION", ["未加载数据可视化", "DATOS FALTANTES", "DONNÉES MANQUANTES", "DADOS AUSENTES", "НЕЗАГРУЖЕННЫЕ ДАННЫЕ", "НЕЗАВАНТАЖЕНІ ДАНІ", "ЖҮКТӨЛӨ ЭЛЕК МААЛЫМАТ"]),
     ("{0} ({1} dl)", ["{0}（下载中 {1}）", "{0} ({1} desc.)", "{0} ({1} téléch.)", "{0} ({1} baix.)", "{0} ({1} загр.)", "{0} ({1} завант.)", "{0} ({1} жүкт.)"]),
     ("{0} blocks", ["{0} 块", "{0} bloques", "{0} blocs", "{0} blocos", "{0} блоков", "{0} блоків", "{0} блок"]),
     ("Cubes", ["立方体", "Cubos", "Cubes", "Cubos", "Кубы", "Куби", "Кубдар"]),
@@ -729,7 +729,7 @@ pub const ENTRIES: &[Entry] = &[
         "Позначає ділянки, де з камери були б видимі зорі, але їх немає на карті: вони надто тьмяні або далекі від Сонця, щоб Gaia виміряв їхню відстань. На відміну від «?», тут нічого завантажувати.",
         "Камерадан көрүнмөк, бирок Күндөн өтө алыс же күңүрт болгондуктан Gaia аралыгын өлчөй албаган жерлерди белгилейт. «?» белгисинен айырмаланып, бул жерде жүктөй турган маалымат жок.",
     ]),
-    ("Overlay Opacity", ["叠加不透明度", "Opacidad de capa", "Opacité du calque", "Opacidade da camada", "Прозрачность слоя", "Прозорість шару", "Катмар тунуктугу"]),
+    ("Overlay Opacity", ["叠加不透明度", "Opacidad de capa", "Opacité du calque", "Opacidade da camada", "Непрозрачность слоя", "Непрозорість шару", "Катмар тыгыздыгы"]),
     ("Scales visibility of amber (unloaded/offline) and cyan (streaming) missing-data indicators", [
         "调节琥珀色（未加载/离线）和青色（下载中）未加载数据标记的可见度",
         "Ajusta la visibilidad de los indicadores ámbar (sin cargar/sin conexión) y cian (descargando)",

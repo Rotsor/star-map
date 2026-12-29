@@ -226,6 +226,36 @@ pub fn tf5(
         .replace("{4}", &a4.to_string())
 }
 
+/// A number for people to read, with the separators that are usual in the chosen language.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn number(value: f64, decimals: usize) -> String {
+    number_in(lang(), value, decimals)
+}
+
+fn number_in(l: Lang, value: f64, decimals: usize) -> String {
+    let (thousands, point) = match l {
+        Lang::En | Lang::Zh => (",", "."),
+        Lang::Es | Lang::Pt => (".", ","),
+        // A space where no line can end.
+        Lang::Fr | Lang::Ru | Lang::Uk | Lang::Ky => ("\u{a0}", ","),
+    };
+    let text = format!("{value:.decimals$}");
+    let (whole, rest) = text.split_once('.').unwrap_or((&text, ""));
+    let mut out = String::new();
+    for (i, digit) in whole.chars().enumerate() {
+        let left = whole.len() - i;
+        if i > 0 && left % 3 == 0 && !out.ends_with('-') {
+            out.push_str(thousands);
+        }
+        out.push(digit);
+    }
+    if !rest.is_empty() {
+        out.push_str(point);
+        out.push_str(rest);
+    }
+    out
+}
+
 /// Subsetted SIL OFL Noto Sans SC font covering all Chinese glyphs used in the UI.
 const CJK_FONT_BYTES: &[u8] = include_bytes!("../../assets/fonts/cjk_subset.ttf");
 
@@ -242,7 +272,8 @@ pub fn install_fonts(ctx: &egui::Context) {
         .families
         .entry(egui::FontFamily::Proportional)
         .or_default()
-        .push("noto_sc_subset".to_owned());
+        // Hack has arrows and other signs that egui's usual font lacks.
+        .extend(["noto_sc_subset".to_owned(), "Hack".to_owned()]);
     fonts
         .families
         .entry(egui::FontFamily::Monospace)
@@ -340,8 +371,26 @@ pub fn save_web(l: Lang) {
         if let Ok(Some(storage)) = window.local_storage() {
             let _ = storage.set_item(WEB_LANG_KEY, l.code());
         }
+        forget_lang_in_address(&window);
     }
     sync_web_document(l);
+}
+
+/// `?lang=` counts more than the saved choice, so it must not bring the old language back when the page is loaded again.
+#[cfg(target_arch = "wasm32")]
+fn forget_lang_in_address(window: &web_sys::Window) {
+    let location = window.location();
+    let (Ok(path), Ok(search), Ok(hash)) = (location.pathname(), location.search(), location.hash()) else { return };
+    let all = || search.trim_start_matches('?').split('&').filter(|o| !o.is_empty());
+    let others: Vec<&str> = all().filter(|o| !o.starts_with("lang=")).collect();
+    if others.len() == all().count() {
+        return;
+    }
+    let search = if others.is_empty() { String::new() } else { format!("?{}", others.join("&")) };
+    if let Ok(history) = window.history() {
+        let url = format!("{path}{search}{hash}");
+        let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url));
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -428,6 +477,17 @@ mod tests {
         assert_eq!(t_in(Lang::Uk, "Overview [0]"), "Огляд [0]");
         assert_eq!(t_in(Lang::Ky, "Overview [0]"), "Жалпы көрүнүш [0]");
         assert_eq!(t_in(Lang::Zh, "Overview [0]"), "总览 [0]");
+    }
+
+    #[test]
+    fn test_numbers_look_as_usual_in_each_language() {
+        assert_eq!(number_in(Lang::En, 1340.4, 0), "1,340");
+        assert_eq!(number_in(Lang::Es, 27000.0, 0), "27.000");
+        assert_eq!(number_in(Lang::Ru, 1234567.0, 0), "1\u{a0}234\u{a0}567");
+        assert_eq!(number_in(Lang::Ky, 9.25, 1), "9,2");
+        assert_eq!(number_in(Lang::En, 430.0, 0), "430");
+        assert_eq!(number_in(Lang::En, -123456.0, 0), "-123,456");
+        assert_eq!(number_in(Lang::En, 0.0, 0), "0");
     }
 
     #[test]

@@ -7,7 +7,8 @@
 //     [--height 2160] [--fps 60] [--blur 2.0] [--mblur 0.5] [--nlim scene-auto] [--crf 14] [--browsers 3]
 //     [--from 0] [--to 180]
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { browse, serve } from "./browser.mjs";
 import { LENGTH } from "./scenes.mjs";
@@ -35,7 +36,9 @@ const fromSec = +arg("--from", "0");
 const toSec = +arg("--to", String(LENGTH));
 
 const here = import.meta.dirname;
-const partsDir = join(dirname(out), `parts-${height}p${fps}-b${blur}-m${mblur}-${nlimMode}`);
+// Finished parts are used again, but not those of other settings or another build of the page.
+const build = createHash("sha256").update(readFileSync(join(web, "index.html"))).update(readFileSync(join(here, "page-4k.js"))).update(readFileSync(join(here, "scenes.mjs"))).digest("hex").slice(0, 8);
+const partsDir = join(dirname(out), `parts-${height}p${fps}-b${blur}-m${mblur}-${nlimMode}-crf${crf}-${build}`);
 mkdirSync(partsDir, { recursive: true });
 mkdirSync(dirname(out), { recursive: true });
 

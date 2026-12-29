@@ -1695,6 +1695,12 @@ impl ViewFrustum {
 }
 
 impl View3D {
+    /// The view that stars move from in this frame, for motion blur. `None` if nothing moved, or if only the map
+    /// itself did, because the window or a panel changed its size.
+    pub fn moved_from(&self, previous: Option<View3D>) -> Option<View3D> {
+        previous.filter(|p| p != self && p.rect == self.rect)
+    }
+
     /// Project a Galactic Cartesian 3D point (parsecs) into screen coordinates and camera depth (pc).
     #[inline]
     pub fn project(&self, p: Vec3) -> Option<(egui::Pos2, f64)> {
@@ -2181,6 +2187,12 @@ impl Default for Gaia3DSettings {
 }
 
 impl Gaia3DSettings {
+    /// The frame rate limit at the moment, or 0. Data Viz mode has no motion blur to preview, and does not show the
+    /// setting, so it would be slow for no visible reason there.
+    pub fn fps_cap(&self) -> f32 {
+        if self.realistic_photometry { self.fps_limit } else { 0.0 }
+    }
+
     /// Whether the light of the night sky has to wait for labels and menus.
     pub fn spills_over_menus(&self) -> bool {
         self.night_lights_menus && self.night_tone.spill > 0.0
@@ -2623,7 +2635,7 @@ impl Gaia3DState {
     pub fn enable_gpu_stars(&mut self, cc: &eframe::CreationContext<'_>) {
         match DesktopStarGpu::new(cc) {
             Some(gpu) => self.star_gpu = Some(gpu),
-            None => eprintln!("Drawing stars without the fast GPU path: no wgpu render state"),
+            None => eprintln!("Drawing stars without the fast GPU path: there is no graphics card for it"),
         }
     }
 
@@ -2633,15 +2645,26 @@ impl Gaia3DState {
             return Some(crate::i18n::t("turned off").to_string());
         }
         let Some(gpu) = &self.star_gpu else {
-            return Some(crate::i18n::t("wgpu is not available").to_string());
+            let is_wanted = !crate::cpu_stars_requested();
+            return Some(crate::i18n::t(if is_wanted { "wgpu is not available" } else { "turned off" }).to_string());
         };
         gpu.failure()
+    }
+
+    /// After an error on the graphics card, which stars and haze share, go on without the haze first. It is the smaller
+    /// loss, and frees much video memory if there was too little. Stars only move to the CPU if that does not help.
+    pub fn recover_gpu(&mut self) {
+        let Some(gpu) = &mut self.star_gpu else { return };
+        let Some(error) = gpu.failure() else { return };
+        if self.haze.as_mut().is_some_and(|haze| haze.give_up(&error)) {
+            gpu.retry();
+        }
     }
 
     /// Choose where stars are projected. Choosing the GPU again retries after a failure.
     pub fn set_project_stars_on_gpu(&mut self, on_gpu: bool) {
         self.settings.project_stars_on_gpu = on_gpu;
-        if let Some(gpu) = self.star_gpu.as_mut().filter(|_| on_gpu) {
+        if let Some(gpu) = self.star_gpu.as_mut().filter(|gpu| on_gpu && gpu.failure().is_some()) {
             gpu.retry();
         }
     }

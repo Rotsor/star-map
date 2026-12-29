@@ -1,7 +1,7 @@
 //! Interactive `#tour` mode: plays the 3-minute Milky Way film camera script live in the browser
 //! with a chapter navigation pane, timeline scrubber, pause-to-explore, and 3D overlays.
 
-use crate::gaia3d::{Camera3D, Gaia3DSettings, MissingDataVizMode};
+use crate::gaia3d::{Camera3D, ErrorBarMode, Gaia3DSettings, Gaia3DState, MissingDataVizMode};
 use crate::night_sky::StarGlow;
 use crate::wcs::Vec3;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, Vec2};
@@ -314,7 +314,7 @@ pub fn parse_tour_fragment(fragment: &str) -> Option<f64> {
     if val.is_empty() {
         return Some(0.0);
     }
-    if let Ok(sec) = val.parse::<f64>() {
+    if let Some(sec) = val.parse::<f64>().ok().filter(|sec| sec.is_finite()) {
         return Some(sec.clamp(0.0, LENGTH));
     }
     let low = val.to_ascii_lowercase();
@@ -329,16 +329,50 @@ pub fn parse_tour_fragment(fragment: &str) -> Option<f64> {
     }
 }
 
-struct SavedLook {
-    realistic_photometry: bool,
-    night_fade: bool,
-    night_glow: StarGlow,
-    night_glow_strength: f32,
-    missing_viz_mode: MissingDataVizMode,
-    show_data_end: bool,
-    show_landmarks: bool,
-    show_hud: bool,
+/// What the user had before the tour.
+struct Saved {
+    settings: Gaia3DSettings,
+    without_dust: bool,
     sidebar_open: bool,
+}
+
+/// Show stars as the film does. Limits that hide stars, or lines and labels for exploring, would spoil it.
+fn film_look(s: &mut Gaia3DSettings) {
+    s.realistic_photometry = true;
+    s.night_mag_limit = None;
+    s.night_fade = false;
+    s.night_glow = StarGlow::Round;
+    s.night_glow_strength = 0.6;
+    s.missing_viz_mode = MissingDataVizMode::Off;
+    s.error_bar_mode = ErrorBarMode::Off;
+    s.use_dist_cutoff = false;
+    s.use_focus_cutoff = false;
+    // No limit.
+    s.max_plx_rel_err_pct = 20.0;
+    s.transverse_jitter_experiment = false;
+    s.show_data_end = false;
+    s.show_landmarks = false;
+    s.show_constellations = false;
+    s.show_galactic_grid = false;
+    s.show_cutoff_rings = false;
+    s.show_m7_guide = false;
+    s.show_hud = false;
+}
+
+/// Give back what [`film_look`] has changed. Whatever else the user has changed during the tour stays, and so does the
+/// exposure, because the camera stays where the tour has left it.
+fn undo_film_look(s: &mut Gaia3DSettings, before: &Gaia3DSettings) {
+    let mut looks = before.clone();
+    film_look(&mut looks);
+    macro_rules! give_back {
+        ($($field:ident),*) => { $(if s.$field == looks.$field { s.$field = before.$field; })* };
+    }
+    give_back!(
+        realistic_photometry, night_mag_limit, night_fade, night_glow, night_glow_strength, missing_viz_mode,
+        error_bar_mode, use_dist_cutoff, use_focus_cutoff, max_plx_rel_err_pct, transverse_jitter_experiment,
+        show_data_end, show_landmarks, show_constellations, show_galactic_grid, show_cutoff_rings, show_m7_guide,
+        show_hud
+    );
 }
 
 pub struct TourPlayer {
@@ -350,7 +384,7 @@ pub struct TourPlayer {
     pub user_paused: bool,
     last_now: Option<f64>,
     last_chapter: Option<usize>,
-    saved: Option<SavedLook>,
+    saved: Option<Saved>,
 }
 
 impl Default for TourPlayer {
@@ -370,55 +404,54 @@ impl Default for TourPlayer {
 }
 
 impl TourPlayer {
-    pub fn start(&mut self, t: f64, settings: &mut Gaia3DSettings, sidebar_open: &mut bool) {
+    /// `is_narrow` is for screens where the list of chapters would cover most of the map.
+    pub fn start(&mut self, t: f64, state: &mut Gaia3DState, sidebar_open: &mut bool, is_narrow: bool) {
         if !self.active {
-            self.saved = Some(SavedLook {
-                realistic_photometry: settings.realistic_photometry,
-                night_fade: settings.night_fade,
-                night_glow: settings.night_glow,
-                night_glow_strength: settings.night_glow_strength,
-                missing_viz_mode: settings.missing_viz_mode,
-                show_data_end: settings.show_data_end,
-                show_landmarks: settings.show_landmarks,
-                show_hud: settings.show_hud,
+            self.saved = Some(Saved {
+                settings: state.settings.clone(),
+                without_dust: state.dr4.wants_no_dust(),
                 sidebar_open: *sidebar_open,
             });
-            settings.realistic_photometry = true;
-            settings.night_fade = false;
-            settings.night_glow = StarGlow::Round;
-            settings.night_glow_strength = 0.6;
-            settings.missing_viz_mode = MissingDataVizMode::Off;
-            settings.show_data_end = false;
-            settings.show_landmarks = false;
-            settings.show_hud = false;
+            film_look(&mut state.settings);
             *sidebar_open = false;
         }
         self.active = true;
-        self.playing = true;
-        self.user_paused = false;
-        self.pane_open = true;
-        self.t = t.clamp(0.0, LENGTH);
-        self.last_now = None;
-        self.last_chapter = None;
+        self.pane_open = !is_narrow;
+        self.seek(t, true);
     }
 
-    pub fn stop(&mut self, settings: &mut Gaia3DSettings, sidebar_open: &mut bool) {
+    pub fn stop(&mut self, state: &mut Gaia3DState, sidebar_open: &mut bool) {
         self.active = false;
         self.playing = false;
         self.user_paused = false;
         self.last_now = None;
         self.last_chapter = None;
-        if let Some(s) = self.saved.take() {
-            settings.realistic_photometry = s.realistic_photometry;
-            settings.night_fade = s.night_fade;
-            settings.night_glow = s.night_glow;
-            settings.night_glow_strength = s.night_glow_strength;
-            settings.missing_viz_mode = s.missing_viz_mode;
-            settings.show_data_end = s.show_data_end;
-            settings.show_landmarks = s.show_landmarks;
-            settings.show_hud = s.show_hud;
-            *sidebar_open = s.sidebar_open;
+        if let Some(saved) = self.saved.take() {
+            undo_film_look(&mut state.settings, &saved.settings);
+            state.set_without_dust(saved.without_dust);
+            *sidebar_open = saved.sidebar_open;
         }
+    }
+
+    /// The user has taken over the camera.
+    pub fn explore(&mut self) {
+        self.playing = false;
+        self.user_paused = true;
+        self.last_now = None;
+    }
+
+    /// Stop or go on, or play it again from the end. Returns whether the camera has to jump.
+    pub fn toggle(&mut self) -> bool {
+        if self.t >= LENGTH - 0.1 {
+            self.seek(0.0, true);
+            return true;
+        }
+        self.playing = !self.playing;
+        self.user_paused = false;
+        self.last_now = None;
+        // The user can have moved the camera, and then it jumps back.
+        self.last_chapter = None;
+        false
     }
 
     pub fn seek(&mut self, t: f64, play: bool) {
@@ -433,7 +466,8 @@ impl TourPlayer {
     pub fn step(&mut self, now: f64, stars_ready: bool) -> (TourShot, bool) {
         if self.playing && stars_ready {
             if let Some(prev) = self.last_now {
-                let dt = (now - prev).clamp(0.0, 0.1);
+                // Enough for the lowest frame rate that the user can choose. After longer pauses, it goes on where it was.
+                let dt = (now - prev).clamp(0.0, 0.5);
                 self.t += dt;
                 if self.t >= LENGTH {
                     self.t = LENGTH;
@@ -474,19 +508,6 @@ pub struct TourUiActions {
 fn format_mmss(sec: f64) -> String {
     let s = sec.round().max(0.0) as u32;
     format!("{}:{:02}", s / 60, s % 60)
-}
-
-fn format_thousands(n: f64) -> String {
-    let s = (n.round() as u64).to_string();
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(b as char);
-    }
-    out
 }
 
 /// Right-side chapter navigation & playback pane.
@@ -544,14 +565,7 @@ pub fn chapter_pane(
                     t("▶ Play")
                 };
                 if ui.button(RichText::new(play_label).strong()).clicked() {
-                    if tour.t >= LENGTH - 0.1 {
-                        tour.seek(0.0, true);
-                        actions.sought = true;
-                    } else {
-                        tour.playing = !tour.playing;
-                        tour.user_paused = false;
-                        tour.last_now = None;
-                    }
+                    actions.sought |= tour.toggle();
                 }
                 if ui.button("⏭").on_hover_text(t("Next chapter")).clicked() {
                     let next = (cur_ch + 1).min(CHAPTERS.len() - 1);
@@ -751,10 +765,12 @@ const ORION_EDGES: &[(usize, usize)] = &[
     (0, 2), (2, 1), (0, 5), (1, 3), (3, 4), (4, 5), (3, 7), (5, 6), (7, 6),
 ];
 
-/// Draw Orion 3D lines, place callout markers, distance counter, fade-to-black, and captions on the map.
+/// Draw Orion 3D lines, place callout markers, distance counter, fade-to-black, and captions on the map. Captions stay
+/// above `bottom`, where the stick of touch screens begins.
 pub fn draw_overlays(
     painter: &egui::Painter,
     rect: Rect,
+    bottom: f32,
     camera: &Camera3D,
     tour: &TourPlayer,
     shot: &TourShot,
@@ -810,17 +826,17 @@ pub fn draw_overlays(
                 painter.line_segment([pa, pb], stroke);
             }
         }
-        use crate::i18n::{t as tr, tf1};
+        use crate::i18n::{number, t as tr, tf1};
         let names_a = during(18.0, 31.0, t, 1.0);
         for &(idx, down) in &[(0usize, false), (1, false), (4, false), (7, true)] {
             let (name, arr) = ORION_STARS[idx];
             let p = Vec3::new(arr[0], arr[1], arr[2]);
             let ly = (p.norm() * LY / 10.0).round() * 10.0;
-            mark(p, tr(name), names_a, Some(tf1("about {0} light-years", format_thousands(ly))), down);
+            mark(p, tr(name), names_a, Some(tf1("about {0} light-years", number(ly, 0))), down);
         }
     }
 
-    use crate::i18n::{t as tr, tf1};
+    use crate::i18n::{number, t as tr, tf1};
     // 2. Landmark callouts
     mark(pleiades(), tr("Pleiades"), during(44.0, 52.0, t, 1.0), None, false);
     mark(center(), tr("Center of the Milky Way"), during(72.0, 83.0, t, 1.0), Some(tr("27,000 light-years from us").into()), false);
@@ -858,28 +874,31 @@ pub fn draw_overlays(
             continue;
         }
         let pad_x = (rect.width() * 0.05).clamp(20.0, 72.0);
-        let base_y = rect.bottom() - (32.0 * scale).max(22.0);
-        let line_h = 28.0 * scale;
-        let top_y = base_y
-            - (c.lines.len() as f32) * line_h
-            - if c.title.is_some() { 52.0 * scale } else { 0.0 }
-            - 28.0 * scale;
-        let bg_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + pad_x - 14.0, top_y - 12.0),
-            Pos2::new((rect.left() + pad_x + 680.0 * scale).min(rect.right() - 16.0), rect.bottom() - 12.0),
-        );
-        painter.rect_filled(bg_rect, 8.0, Color32::from_rgba_unmultiplied(6, 9, 16, (145.0 * a) as u8));
-
-        let mut y = top_y;
-        shadow_text(Pos2::new(rect.left() + pad_x, y), Align2::LEFT_TOP, tr(c.small), 15.0 * scale, with_alpha(gold, a));
-        y += 22.0 * scale;
-        if let Some(title) = c.title {
-            shadow_text(Pos2::new(rect.left() + pad_x, y), Align2::LEFT_TOP, tr(title), 42.0 * scale, with_alpha(Color32::WHITE, a));
-            y += 50.0 * scale;
-        }
-        for line in c.lines {
-            shadow_text(Pos2::new(rect.left() + pad_x, y), Align2::LEFT_TOP, tr(line), 21.0 * scale, with_alpha(body, a));
-            y += line_h;
+        let left = rect.left() + pad_x;
+        // Translations can be much longer, and phones much narrower.
+        let width = (760.0 * scale).min(rect.right() - 30.0 - left).max(80.0);
+        let mut parts = vec![(tr(c.small), 15.0, gold, 7.0)];
+        parts.extend(c.title.map(|title| (tr(title), 42.0, Color32::WHITE, 6.0)));
+        parts.extend(c.lines.iter().map(|line| (tr(line), 21.0, body, 4.0)));
+        let parts: Vec<_> = parts
+            .into_iter()
+            .map(|(text, size, color, gap)| {
+                let font = FontId::proportional(size * scale);
+                (painter.layout(text.to_owned(), font, Color32::PLACEHOLDER, width), with_alpha(color, a), gap * scale)
+            })
+            .collect();
+        let size = parts.iter().fold(Vec2::ZERO, |size, (text, _, gap)| {
+            Vec2::new(size.x.max(text.size().x), size.y + text.size().y + gap)
+        });
+        let mut at = Pos2::new(left, bottom - (32.0 * scale).max(22.0) - size.y);
+        let behind = Rect::from_min_size(at, size).expand2(Vec2::new(14.0, 12.0));
+        painter.rect_filled(behind, 8.0, Color32::from_rgba_unmultiplied(6, 9, 16, (145.0 * a) as u8));
+        for (text, color, gap) in parts {
+            let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, (color.a() as f32 * 0.85) as u8);
+            painter.galley(at + Vec2::new(1.2, 1.4), text.clone(), shadow);
+            let height = text.size().y;
+            painter.galley(at, text, color);
+            at.y += height + gap;
         }
     }
 
@@ -889,10 +908,8 @@ pub fn draw_overlays(
         let far = view.eye.norm() * LY;
         let num = if far < 0.1 {
             "0".to_string()
-        } else if far < 10.0 {
-            format!("{far:.1}")
         } else {
-            format_thousands(far)
+            number(far, if far < 10.0 { 1 } else { 0 })
         };
         let rx = rect.right() - (28.0 * scale).max(16.0);
         let ty = rect.top() + (22.0 * scale).max(14.0);
@@ -937,12 +954,40 @@ mod tests {
     }
 
     #[test]
+    fn test_the_film_look_is_undone_but_not_what_the_user_did() {
+        let mut before = Gaia3DSettings { use_focus_cutoff: true, night_mag_limit: Some(9.0), ..Default::default() };
+        before.night_glow = StarGlow::Webb;
+        let mut now = before.clone();
+        film_look(&mut now);
+        assert!(!now.use_focus_cutoff && now.night_mag_limit.is_none());
+        now.night_glow = StarGlow::Hubble;
+        undo_film_look(&mut now, &before);
+        assert!(now.use_focus_cutoff && now.show_cutoff_rings == before.show_cutoff_rings);
+        assert_eq!((now.night_mag_limit, now.night_glow), (Some(9.0), StarGlow::Hubble));
+    }
+
+    #[test]
+    fn test_the_user_can_explore_after_the_end() {
+        let mut tour = TourPlayer { active: true, ..Default::default() };
+        tour.seek(LENGTH - 0.2, true);
+        for i in 0..5 {
+            tour.step(i as f64 * 0.2, true);
+        }
+        assert!(!tour.playing && !tour.user_paused);
+        tour.explore();
+        assert!(tour.user_paused);
+        assert!(tour.toggle() && tour.playing && !tour.user_paused);
+    }
+
+    #[test]
     fn tour_fragment_parsing() {
         assert_eq!(parse_tour_fragment("tour"), Some(0.0));
         assert_eq!(parse_tour_fragment("#tour"), Some(0.0));
         assert_eq!(parse_tour_fragment("tour=m7"), Some(69.0));
         assert_eq!(parse_tour_fragment("tour=omega"), Some(109.0));
         assert_eq!(parse_tour_fragment("tour=80"), Some(80.0));
+        assert_eq!(parse_tour_fragment("tour=nan"), None);
+        assert_eq!(parse_tour_fragment("tour=inf"), None);
         assert_eq!(parse_tour_fragment("tx=10&ty=20"), None);
     }
 }

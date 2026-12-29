@@ -93,7 +93,7 @@ Two things can make a query fail:
 
 - **File:** the magic bytes `G3D3`, a 32-bit star count, then 41 bytes per star: ID, position, distance, parallax error, absolute and apparent magnitude, color, layer. Positions are Galactic Cartesian parsecs with the Sun at 0.
 - **RAM:** a box becomes a `StarBrick` with stars sorted by absolute magnitude, so drawing can stop at the first star too faint to be seen. Above 12 million stars, the boxes not seen for longest are dropped. Boxes in view are never dropped, so the densest views need more: a view of the whole sky down to `G` 14.7 has 20 million stars in RAM.
-- **Video memory:** 24 bytes per star, uploaded once ([src/star_vram.rs](src/star_vram.rs)).
+- **Video memory:** 20 bytes per star, uploaded once ([src/desktop_gpu.rs](src/desktop_gpu.rs), [src/haze/stars.rs](src/haze/stars.rs)). They are packed like in the web version.
 
 ## Gaia DR4
 

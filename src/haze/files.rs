@@ -157,22 +157,26 @@ impl HazeFiles {
             })
             .collect();
         let next = AtomicUsize::new(0);
-        let work = || -> Result<Vec<(usize, Vec<u8>)>> {
+        // What has arrived, and the error that ended it.
+        let work = || -> (Vec<(usize, Vec<u8>)>, Option<anyhow::Error>) {
             let mut found = Vec::new();
             while let Some(run) = runs.get(next.fetch_add(1, Ordering::Relaxed)) {
                 let (first, last) = (&parts[run[0]], &parts[*run.last().unwrap()]);
                 let range = first.range.start..last.range.end;
-                let data = self.read_range(&format!("{}.bin", first.file), range.clone(), first.file_bytes)?;
+                let data = match self.read_range(&format!("{}.bin", first.file), range.clone(), first.file_bytes) {
+                    Ok(data) => data,
+                    Err(e) => return (found, Some(e)),
+                };
                 found.extend(run.iter().map(|&i| {
                     let at = &parts[i].range;
                     (i, data[(at.start - range.start) as usize..(at.end - range.start) as usize].to_vec())
                 }));
             }
-            Ok(found)
+            (found, None)
         };
         // Disks are fast enough one after the other.
         let threads = if matches!(self.place, Place::Folder(_)) { 1 } else { REQUESTS.min(runs.len()) };
-        let found: Vec<Result<Vec<_>>> = if threads < 2 {
+        let done: Vec<_> = if threads < 2 {
             vec![work()]
         } else {
             std::thread::scope(|scope| {
@@ -181,12 +185,12 @@ impl HazeFiles {
             })
         };
         // What has arrived is kept, also if something else has failed.
-        let (found, failed): (Vec<_>, Vec<_>) = found.into_iter().partition(Result::is_ok);
-        let found: Vec<(usize, Vec<u8>)> = found.into_iter().flatten().flatten().collect();
+        let (found, failed): (Vec<_>, Vec<_>) = done.into_iter().unzip();
+        let found: Vec<(usize, Vec<u8>)> = found.into_iter().flatten().collect();
         if let Some(cache) = &self.cache {
             cache.add(found.iter().map(|(i, data)| (parts[*i].page, &data[..])));
         }
-        if let Some(Err(e)) = failed.into_iter().next() {
+        if let Some(e) = failed.into_iter().flatten().next() {
             return Err(e);
         }
         for (i, data) in found {

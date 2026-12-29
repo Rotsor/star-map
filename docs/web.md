@@ -106,6 +106,16 @@ Chrome on an RTX 4070 Ti SUPER, flying at 1920 × 1080 without vsync:
 
 Pictures were compared with the desktop app's drawing on the processor, in eight views. In the night sky, at most 0.004% of pixels differ by more than 8 of 255 steps. In Data Viz it is up to 0.25%.
 
+## The tour
+
+`▶ Film Tour` at the bottom, or `#tour` in the address, plays a flight of three minutes through the map. `#tour=60` starts it after 60 seconds, and `#tour=orion` at a chapter. Any movement of the camera pauses it. The settings from before come back at the end, except those that were changed meanwhile. The code is [tour.rs](../src/web/tour.rs).
+
+The same flight as a video in 4K comes from `node tools/film/film-4k.mjs`, which needs Chrome, FFmpeg, `target/web` and the star files. It opens the page with `?film`, where a script decides about each frame. [scenes.mjs](../tools/film/scenes.mjs) has the flight a second time, and a test compares a few moments, so **change both**. [bench.py](../tools/compression-bench/bench.py) measures how much of the stars YouTube's compression leaves.
+
+## Languages
+
+The page takes the first of these that it knows: `?lang=ru` in the address, the last choice, the languages of the browser. The texts are in [src/i18n](../src/i18n), with English as the key. The font has only the Chinese characters that the texts use. A test finds missing ones.
+
 ## Test it
 
 Add `?stats` to the address. The page then writes its state as JSON to `window.starMapStats`: stars drawn and loaded, missing chunks, frames and errors.

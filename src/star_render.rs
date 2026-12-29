@@ -465,6 +465,9 @@ pub fn render_star_sprites(
     hover_pos: Option<egui::Pos2>,
     stats: &mut Gaia3DFrameStats,
 ) -> Option<StarHit> {
+    state.recover_gpu();
+    // The camera can go anywhere until the night sky is shown again.
+    state.prev_view = None;
     let bounds = view.rect.expand(SPRITE_PAD);
     let bricks = visible_bricks(state, view, bounds, state.settings.viz_mag_limit + 0.6);
 
@@ -687,13 +690,14 @@ pub fn render_night_sky(
     hover_pos: Option<egui::Pos2>,
     stats: &mut Gaia3DFrameStats,
 ) -> Option<StarHit> {
+    state.recover_gpu();
     let image = NightImage::new(ctx, view.rect, &state.settings);
     let ppp = image.px_per_point;
-    let moved = state.prev_view.is_some_and(|p| p != *view);
+    let moved_from = view.moved_from(state.prev_view);
     let shutter = state
         .motion_blur_throttle
-        .effective_shutter(state.settings.night_motion_blur, state.settings.fps_limit);
-    let prev_view = state.prev_view.filter(|&p| p != *view && shutter > 0.0);
+        .effective_shutter(state.settings.night_motion_blur, state.settings.fps_cap());
+    let prev_view = moved_from.filter(|_| shutter > 0.0);
     let optics = Optics::new(&state.settings, ppp);
     let faintest_mag = state.settings.faintest_night_mag();
     let near = view.rect.expand((optics.dot.max_reach + 1) as f32 / ppp);
@@ -774,9 +778,10 @@ pub fn render_night_sky(
         show_night_sky_from_cpu(ctx, painter, state, &image, &optics, behind.as_deref(), &lights);
     }
     state.prev_view = Some(*view);
-    state.motion_blur_throttle.note_motion(moved);
-    if prev_view.is_some() {
-        // Request one settle frame so streaks return to crisp dots as soon as the camera stops.
+    state.motion_blur_throttle.note_motion(moved_from.is_some());
+    if moved_from.is_some() && state.settings.night_motion_blur > 0.0 {
+        // One more frame, so that streaks become sharp dots as soon as the camera stops. Also without streaks, or
+        // the throttle would take the pause until the next motion for a slow frame.
         ctx.request_repaint();
     }
     hit

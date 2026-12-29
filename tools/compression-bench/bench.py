@@ -8,7 +8,7 @@ Star-map YouTube compression experiment pipeline.
 3. Computes objective star-focused compression metrics (star-masked PSNR, star survival by
    brightness tier, flux error, temporal flicker index, background ringing/ghosting, chroma
    error, and surviving distinct star count).
-4. Saves a zoomed visual comparison contact sheet PNG and a JSON + Markdown report.
+4. Saves a zoomed visual comparison contact sheet PNG and a JSON report.
 """
 
 import argparse
@@ -387,7 +387,7 @@ def transcode_youtube(ffmpeg: str, src: Path, out: Path, preset: str, fps: int, 
         "-passlogfile", passlog,
     ]
     # Pass 1 (fast stats pass)
-    run_cmd(base + ["-pass", "1", "-speed", "4", "-an", "-f", "null", "NUL"], quiet=True)
+    run_cmd(base + ["-pass", "1", "-speed", "4", "-an", "-f", "null", os.devnull], quiet=True)
     # Pass 2 (quality encode)
     run_cmd(base + ["-pass", "2", "-speed", p["speed"], str(out)], quiet=True)
     for f in Path(passlog).parent.glob(Path(passlog).name + "*"):
@@ -475,6 +475,9 @@ def main():
     work = Path(args.work_dir)
     if not work.is_absolute():
         work = repo / work
+    if (args.from_sec, args.to_sec) != (78.0, 81.0):
+        # Files are used again, so each part of the film needs its own.
+        work = work / f"{args.from_sec:g}-{args.to_sec:g}"
     src_dir = work / "sources"
     enc_dir = work / "encoded"
     src_dir.mkdir(parents=True, exist_ok=True)

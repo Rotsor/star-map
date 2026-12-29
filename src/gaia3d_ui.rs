@@ -258,7 +258,7 @@ pub fn view_cards(
                 .size(10.5)
                 .color(egui::Color32::from_rgb(135, 225, 255)),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(t("Bars:")).size(10.5));
             for mode in [
                 ErrorBarMode::Off,
@@ -330,7 +330,7 @@ pub fn view_cards(
                 .size(11.0)
                 .color(egui::Color32::from_rgb(175, 210, 245)),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
                 &mut gaia3d.settings.realistic_photometry,
                 false,
@@ -733,13 +733,17 @@ fn projection_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
             );
         }
     });
+    if gaia3d.star_gpu.as_ref().is_some_and(|gpu| gpu.is_full()) {
+        let text = t("This view has more stars than fit on the graphics card. Zoom in, or show fewer");
+        ui.label(egui::RichText::new(text).size(10.0).color(egui::Color32::from_rgb(255, 145, 125)));
+    }
 }
 
 /// Which stars of Gaia DR4 to show.
 pub fn distances_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     let small = |text: &str| egui::RichText::new(text).size(9.5);
     let mut chosen = gaia3d.dr4.distances;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(small(t("Distances:")));
         for (d, help) in Dr4Distances::CHOICES.into_iter().zip([
             "Only stars whose parallax is known to better than 20%, the same rule as for DR3",
@@ -1287,22 +1291,16 @@ pub fn status_bar(
     }
     let p = gaia3d.camera.target;
     let p_dist = p.norm();
-    ui.label(
-        egui::RichText::new(tf5(
-            "Pivot Gal ({0}, {1}, {2}) pc  |  r={3}  |  Cam {4}",
-            format!("{:+.0}", p.x),
-            format!("{:+.0}", p.y),
-            format!("{:+.0}", p.z),
-            gaia3d.settings.format_dist(p_dist),
-            gaia3d
-                .settings
-                .format_dist(gaia3d.camera.distance),
-        ))
-        .monospace()
-        .size(11.0)
-        .color(egui::Color32::from_rgb(190, 225, 255)),
+    let pivot_lbl = tf5(
+        "Pivot Gal ({0}, {1}, {2}) pc  |  r={3}  |  Cam {4}",
+        format!("{:+.0}", p.x),
+        format!("{:+.0}", p.y),
+        format!("{:+.0}", p.z),
+        gaia3d.settings.format_dist(p_dist),
+        gaia3d
+            .settings
+            .format_dist(gaia3d.camera.distance),
     );
-    ui.separator();
     let slice_lbl = if gaia3d.settings.use_dist_cutoff {
         tf3(
             "Slice {0}–{1}  •  {2} stars",
@@ -1317,12 +1315,6 @@ pub fn status_bar(
     } else {
         tf1("No distance limit  •  {0} stars", gaia3d.last_stats.stars_drawn)
     };
-    ui.label(
-        egui::RichText::new(slice_lbl)
-            .monospace()
-            .size(11.0)
-            .color(egui::Color32::from_rgb(255, 212, 118)),
-    );
     let active_batches = gaia3d.active_tiered_jobs_count();
     let active_leaves = gaia3d.in_flight_leaf_cells();
     let missing_vis = gaia3d.active_unloaded_count();
@@ -1379,8 +1371,21 @@ pub fn status_bar(
                     egui::Color32::from_rgb(125, 205, 160),
                 )
             };
-            ui.label(egui::RichText::new(txt).monospace().size(10.5).color(col));
+            ui.add(egui::Label::new(egui::RichText::new(txt).monospace().size(10.5).color(col)).truncate());
         }
+        // Whatever room is left. Narrow windows and long translations have too little for all of it.
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let info = |text: String, color| {
+                egui::Label::new(egui::RichText::new(text).monospace().size(11.0).color(color)).truncate()
+            };
+            if ui.available_width() > 60.0 {
+                ui.add(info(pivot_lbl, egui::Color32::from_rgb(190, 225, 255)));
+            }
+            if ui.available_width() > 60.0 {
+                ui.separator();
+                ui.add(info(slice_lbl, egui::Color32::from_rgb(255, 212, 118)));
+            }
+        });
     });
     clicks
 }

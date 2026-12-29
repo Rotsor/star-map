@@ -191,6 +191,12 @@ impl Controls {
         (vec2(fly.x, -fly.y) / fly.length().max(1.0), (-climb.y).clamp(-1.0, 1.0))
     }
 
+    /// The upper edge of the stick and the lever, if they are on the screen.
+    #[cfg(target_arch = "wasm32")]
+    pub fn sticks_top(&self, map: Rect) -> Option<f32> {
+        self.is_touch.then(|| places(map).0.top())
+    }
+
     /// Draw the stick and the lever on touch screens.
     pub fn draw_sticks(&self, painter: &egui::Painter, map: Rect) {
         if !self.is_touch {
@@ -293,15 +299,12 @@ pub fn steer(ui: &egui::Ui, gaia3d: &mut Gaia3DState, response: &egui::Response)
         camera.clamp();
         let (_, right, up, forward) = camera.basis();
         let per_point = (camera.distance * 0.0018).max(0.01);
-        let max_dt = if gaia3d.settings.fps_limit > 0.0 {
-            (2.0 / gaia3d.settings.fps_limit).clamp(0.05, 0.35)
+        let fps_cap = gaia3d.settings.fps_cap();
+        let dt = if fps_cap > 0.0 {
+            // Frames that are far apart on purpose still fly at the usual speed.
+            ctx.input(|i| i.unstable_dt).clamp(0.001, (2.0 / fps_cap).clamp(0.05, 0.35)) as f64
         } else {
-            0.05
-        };
-        let dt = if gaia3d.settings.fps_limit > 0.0 {
-            ctx.input(|i| i.unstable_dt).clamp(0.001, max_dt) as f64
-        } else {
-            ctx.input(|i| i.stable_dt).clamp(0.001, max_dt) as f64
+            ctx.input(|i| i.stable_dt).clamp(0.001, 0.05) as f64
         };
         let step = (camera.distance * SPEED).max(MIN_SPEED) * dt;
         camera.target = camera
@@ -311,9 +314,9 @@ pub fn steer(ui: &egui::Ui, gaia3d: &mut Gaia3DState, response: &egui::Response)
             .add(forward.scale(fly[2] * step));
     }
     if is_flying {
-        let fps_limit = gaia3d.settings.fps_limit;
-        if WEB && fps_limit > 0.0 {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(1.0 / fps_limit as f64));
+        let fps_cap = gaia3d.settings.fps_cap();
+        if WEB && fps_cap > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(1.0 / fps_cap as f64));
         } else {
             ctx.request_repaint();
         }

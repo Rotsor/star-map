@@ -1,6 +1,6 @@
 # Tone mapping and spill
 
-How the light of the night sky becomes colors of the screen, and the rules that every version of it has to keep. The code is `Tone` in [night_sky.rs](../src/night_sky.rs), with copies for the graphics card in [night_gpu.rs](../src/night_gpu.rs) (OpenGL) and [tone.wgsl](../src/web/tone.wgsl), [spill.wgsl](../src/web/spill.wgsl) and [show.wgsl](../src/web/show.wgsl) (web).
+How the light of the night sky becomes colors of the screen, and the rules that every version of it has to keep. The code is `Tone` in [night_sky.rs](../src/night_sky.rs), with a copy for the graphics card in [tone.wgsl](../src/web/tone.wgsl), [spill.wgsl](../src/web/spill.wgsl) and [show.wgsl](../src/web/show.wgsl), for the web version and the desktop app.
 
 ## The steps
 
@@ -70,7 +70,7 @@ In `night_sky.rs`:
 | `test_spill_makes_no_light` | The sum does not grow |
 | `test_large_discs_are_round` | The large pixels do not show |
 
-`--verify-gpu-stars` compares the OpenGL version with the one on the processor. Nothing compares the web version automatically, so look at it after a change.
+`--verify-gpu-stars` compares the drawing on the graphics card with the one on the processor. It runs in the desktop app, whose shaders the web version shares. Nothing compares the picture in a browser automatically, so look at it after a change.
 
 ## What went wrong before (until 2026-12-28)
 

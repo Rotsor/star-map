@@ -21,6 +21,7 @@ use crate::web::gpu::{
     MODE_NIGHT, MODE_SPRITES,
 };
 use bytemuck::Zeroable;
+use eframe::egui_wgpu::RenderState;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -72,19 +73,27 @@ fn needs_close_split(brick: &StarBrick, eye: Vec3) -> bool {
 /// Shared `wgpu` star renderer for the desktop app.
 pub struct DesktopStarGpu {
     gpu: StarGpu,
+    render_state: RenderState,
+    ctx: egui::Context,
     adapter_name: String,
     resident: HashMap<u64, Resident>,
     uploads_pending: bool,
+    /// Bricks in view for which there was no room, so that they are not packed again for each frame.
+    no_room: HashSet<u64>,
     frame_num: u64,
     last_counts: [usize; 2],
     failure: Arc<Mutex<Option<String>>>,
 }
 
 impl DesktopStarGpu {
-    /// Set up the shared `wgpu` star pipeline on `eframe`'s `RenderState`.
+    /// Set up the shared `wgpu` star pipeline on `eframe`'s `RenderState`. `None` if there is no graphics card that
+    /// would be faster than the processor.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> {
-        let render_state = cc.wgpu_render_state.as_ref()?;
+        let render_state = cc.wgpu_render_state.clone()?;
         let info = render_state.adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu {
+            return None;
+        }
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
         let failure: Arc<Mutex<Option<String>>> = Arc::default();
         let on_err = failure.clone();
@@ -93,12 +102,15 @@ impl DesktopStarGpu {
             eprintln!("wgpu error in star renderer: {msg}");
             on_err.lock().unwrap().get_or_insert(msg);
         }));
-        let gpu = StarGpu::new(render_state, cc.egui_ctx.clone(), u32::MAX, &palette());
+        let gpu = StarGpu::new(&render_state, cc.egui_ctx.clone(), u32::MAX, &palette());
         Some(Self {
             gpu,
+            render_state,
+            ctx: cc.egui_ctx.clone(),
             adapter_name,
             resident: HashMap::new(),
             uploads_pending: false,
+            no_room: HashSet::new(),
             frame_num: 0,
             last_counts: [0; 2],
             failure,
@@ -136,9 +148,20 @@ impl DesktopStarGpu {
         self.failure.lock().unwrap().clone()
     }
 
+    /// Start again after a failure. Nothing from before is used any more, because a buffer or texture that could not
+    /// be made stays broken.
     pub fn retry(&mut self) {
+        self.gpu = StarGpu::new(&self.render_state, self.ctx.clone(), u32::MAX, &palette());
+        self.resident.clear();
+        self.no_room.clear();
+        self.uploads_pending = false;
+        // Dropping the old one can report something too.
         *self.failure.lock().unwrap() = None;
-        self.gpu.draw_again();
+    }
+
+    /// Whether some stars in view are missing because they do not fit into video memory.
+    pub fn is_full(&self) -> bool {
+        !self.no_room.is_empty()
     }
 
     pub fn uploads_pending(&self) -> bool {
@@ -151,11 +174,9 @@ impl DesktopStarGpu {
 
     /// Free uploaded star bricks (for example when switching to CPU projection).
     pub fn release_all(&mut self) {
-        for (_, r) in self.resident.drain() {
-            for p in r.parts {
-                self.gpu.release(p.start, p.header.stars);
-            }
-        }
+        self.resident.clear();
+        self.no_room.clear();
+        self.gpu.free_stars();
         self.uploads_pending = false;
         self.gpu.clear_over_menus();
     }
@@ -170,6 +191,7 @@ impl DesktopStarGpu {
     }
 
     fn reclaim_dropped(&mut self) {
+        let before = self.resident.len();
         let gpu = &mut self.gpu;
         self.resident.retain(|_, r| {
             let alive = r.brick.strong_count() > 0;
@@ -180,6 +202,9 @@ impl DesktopStarGpu {
             }
             alive
         });
+        if self.resident.len() < before {
+            self.no_room.clear();
+        }
     }
 
     /// Ensure visible bricks are uploaded and return their GPU descriptors.
@@ -196,6 +221,15 @@ impl DesktopStarGpu {
             self.reclaim_dropped();
         }
 
+        if !self.no_room.is_empty() {
+            // Worth another try once the view has changed so much that others can go or are no longer needed.
+            let visible: HashSet<u64> = bricks.iter().map(|(b, _)| b.id).collect();
+            self.no_room.retain(|id| visible.contains(id));
+            if self.resident.keys().any(|id| !visible.contains(id)) {
+                self.no_room.clear();
+            }
+        }
+
         // Fast scan: check if any visible brick still needs uploading or needs close-up precision split.
         self.uploads_pending = false;
         let any_missing = bricks.iter().any(|&(b, len)| {
@@ -203,7 +237,7 @@ impl DesktopStarGpu {
                 return false;
             }
             match self.resident.get(&b.id) {
-                None => true,
+                None => !self.no_room.contains(&b.id),
                 Some(r) => !r.is_split && needs_close_split(b, eye),
             }
         });
@@ -213,25 +247,27 @@ impl DesktopStarGpu {
             let mut missing: Vec<(&Arc<StarBrick>, bool)> = Vec::new();
             let mut seen = HashSet::new();
             for &(brick, len) in bricks {
-                if len == 0 || brick.stars.is_empty() || !seen.insert(brick.id) {
+                if len == 0
+                    || brick.stars.is_empty()
+                    || self.no_room.contains(&brick.id)
+                    || !seen.insert(brick.id)
+                {
                     continue;
                 }
                 let want_split = needs_close_split(brick, eye);
-                if let Some(r) = self.resident.get(&brick.id) {
-                    if !want_split || r.is_split {
-                        continue;
-                    }
-                    // Upgrade this single close brick to a split high-precision upload.
-                    if let Some(old) = self.resident.remove(&brick.id) {
-                        for p in old.parts {
-                            self.gpu.release(p.start, p.header.stars);
-                        }
-                    }
+                if self.resident.get(&brick.id).is_some_and(|r| !want_split || r.is_split) {
+                    continue;
                 }
                 if uploaded_stars > 0 && uploaded_stars + brick.stars.len() > UPLOAD_STARS_PER_FRAME
                 {
                     self.uploads_pending = true;
                     break;
+                }
+                // Upgrade this single close brick to a split high-precision upload.
+                if let Some(old) = self.resident.remove(&brick.id) {
+                    for p in old.parts {
+                        self.gpu.release(p.start, p.header.stars);
+                    }
                 }
                 uploaded_stars += brick.stars.len();
                 missing.push((brick, want_split));
@@ -283,6 +319,7 @@ impl DesktopStarGpu {
                         for p in uploaded_parts {
                             self.gpu.release(p.start, p.header.stars);
                         }
+                        self.no_room.insert(brick.id);
                     }
                 }
                 if self.uploads_pending {

@@ -97,7 +97,7 @@ window.bench.renderSequence = async ({ width, height, from, to, fps, blur = 0, m
   const nFrames = Math.round((to - from) * fps);
   let late = 0, sumDrawn = 0;
 
-  // Warm up dust haze first (same as tools/film/page.js).
+  // Warm up dust haze first (same as tools/film/page-4k.js).
   const c0 = m7Camera(from);
   await window.bench.shoot(viewText({ ...c0, ev: c0.ev + brighter + evOffset, nlim, blur, mblur: 0, glare, extra }), null, () => {});
 

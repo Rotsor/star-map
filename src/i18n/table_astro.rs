@@ -130,7 +130,7 @@ pub const ENTRIES: &[Entry] = &[
     ("Sirius", ["天狼星", "Sirio", "Sirius", "Sirius", "Сириус", "Сіріус", "Сириус"]),
     ("Brightest star in Earth's night sky (~2.64 pc / 8.6 ly).", [
         "地球夜空中最亮的恒星（约 2.64 秒差距 / 8.6 光年）。",
-        "La estrella más brillante del cielo nocturno terrestre (~2.64 pc / 8.6 al).",
+        "La estrella más brillante del cielo nocturno terrestre (~2,64 pc / 8,6 al).",
         "L'étoile la plus brillante du ciel nocturne terrestre (~2,64 pc / 8,6 al).",
         "A estrela mais brilhante do céu noturno da Terra (~2,64 pc / 8,6 al).",
         "Самая яркая звезда ночного неба Земли (~2,64 пк / 8,6 св. года).",
@@ -142,7 +142,7 @@ pub const ENTRIES: &[Entry] = &[
     ("α Centauri", ["南门二", "α Centauri", "α du Centaure", "α Centauri", "α Центавра", "α Центавра", "α Центавра"]),
     ("Closest star system to the Solar System (~1.34 pc / 4.37 ly).", [
         "距离太阳系最近的恒星系统（约 1.34 秒差距 / 4.37 光年）。",
-        "El sistema estelar más cercano al Sistema Solar (~1.34 pc / 4.37 al).",
+        "El sistema estelar más cercano al Sistema Solar (~1,34 pc / 4,37 al).",
         "Le système stellaire le plus proche du Système solaire (~1,34 pc / 4,37 al).",
         "O sistema estelar mais próximo do Sistema Solar (~1,34 pc / 4,37 al).",
         "Ближайшая к Солнечной системе звёздная система (~1,34 пк / 4,37 св. года).",
@@ -154,7 +154,7 @@ pub const ENTRIES: &[Entry] = &[
     ("Vega", ["织女星", "Vega", "Véga", "Vega", "Вега", "Вега", "Вега"]),
     ("Bright A0V standard star (~7.68 pc / 25.0 ly) in Lyra.", [
         "天琴座中明亮的 A0V 测光标准星（约 7.68 秒差距 / 25.0 光年）。",
-        "Brillante estrella estándar A0V (~7.68 pc / 25.0 al) en Lira.",
+        "Brillante estrella estándar A0V (~7,68 pc / 25,0 al) en Lira.",
         "Brillante étoile étalon A0V (~7,68 pc / 25,0 al) dans la Lyre.",
         "Brilhante estrela padrão A0V (~7,68 pc / 25,0 al) em Lira.",
         "Яркая эталонная звезда класса A0V (~7,68 пк / 25,0 св. лет) в Лире.",
@@ -166,7 +166,7 @@ pub const ENTRIES: &[Entry] = &[
     ("Arcturus", ["大角星", "Arturo", "Arcturus", "Arcturus", "Арктур", "Арктур", "Арктур"]),
     ("Brightest orange giant in the northern celestial hemisphere (~11.3 pc / 36.7 ly).", [
         "北天球最亮的橙巨星（约 11.3 秒差距 / 36.7 光年）。",
-        "La gigante naranja más brillante del hemisferio celeste norte (~11.3 pc / 36.7 al).",
+        "La gigante naranja más brillante del hemisferio celeste norte (~11,3 pc / 36,7 al).",
         "La géante orange la plus brillante de l'hémisphère nord (~11,3 pc / 36,7 al).",
         "A gigante laranja mais brilhante do hemisfério celeste norte (~11,3 pc / 36,7 al).",
         "Самый яркий оранжевый гигант северного полушария неба (~11,3 пк / 36,7 св. года).",
@@ -330,7 +330,7 @@ pub const ENTRIES: &[Entry] = &[
     ("Barnard's Star", ["巴纳德星", "Estrella de Barnard", "Étoile de Barnard", "Estrela de Barnard", "Звезда Барнарда", "Зоря Барнарда", "Барнард жылдызы"]),
     ("Second-closest star system to Earth (~1.83 pc / 5.96 ly) — fastest proper-motion star in the sky.", [
         "距离地球第二近的恒星系统（约 1.83 秒差距 / 5.96 光年）——全天自行速度最快的恒星。",
-        "Segundo sistema estelar más cercano a la Tierra (~1.83 pc / 5.96 al), con el mayor movimiento propio del cielo.",
+        "Segundo sistema estelar más cercano a la Tierra (~1,83 pc / 5,96 al), con el mayor movimiento propio del cielo.",
         "Deuxième système stellaire le plus proche de la Terre (~1,83 pc / 5,96 al), au mouvement propre le plus rapide du ciel.",
         "Segundo sistema estelar mais próximo da Terra (~1,83 pc / 5,96 al) — estrela de maior movimento próprio no céu.",
         "Вторая по близости к Земле звёздная система (~1,83 пк / 5,96 св. года) — звезда с самым быстрым собственным движением.",
@@ -342,7 +342,7 @@ pub const ENTRIES: &[Entry] = &[
     ("Procyon", ["南河三", "Proción", "Procyon", "Procyon", "Процион", "Проціон", "Процион"]),
     ("Nearby bright F5 star + white dwarf binary (~3.51 pc / 11.4 ly).", [
         "近邻明亮 F5 型星与白矮星组成的双星系统（约 3.51 秒差距 / 11.4 光年）。",
-        "Estrella brillante F5 cercana con compañera enana blanca (~3.51 pc / 11.4 al).",
+        "Estrella brillante F5 cercana con compañera enana blanca (~3,51 pc / 11,4 al).",
         "Étoile F5 brillante proche et compagne naine blanche (~3,51 pc / 11,4 al).",
         "Estrela F5 brilhante próxima em sistema binário com anã branca (~3,51 pc / 11,4 al).",
         "Близкая яркая звезда класса F5 с белым карликом в паре (~3,51 пк / 11,4 св. года).",
@@ -354,7 +354,7 @@ pub const ENTRIES: &[Entry] = &[
     ("Altair", ["牛郎星", "Altair", "Altaïr", "Altair", "Альтаир", "Альтаїр", "Альтаир"]),
     ("Rapidly spinning bright vertex of the Summer Triangle (~5.13 pc / 16.7 ly).", [
         "夏季大三角的明亮顶点之一，高速自转恒星（约 5.13 秒差距 / 16.7 光年）。",
-        "Vértice brillante de rápida rotación del Triángulo de Verano (~5.13 pc / 16.7 al).",
+        "Vértice brillante de rápida rotación del Triángulo de Verano (~5,13 pc / 16,7 al).",
         "Sommet brillant à rotation rapide du Triangle d'été (~5,13 pc / 16,7 al).",
         "Vértice brilhante de rotação rápida do Triângulo de Verão (~5,13 pc / 16,7 al).",
         "Быстро вращающаяся яркая вершина Летнего треугольника (~5,13 пк / 16,7 св. года).",
@@ -366,7 +366,7 @@ pub const ENTRIES: &[Entry] = &[
     ("Aldebaran", ["毕宿五", "Aldebarán", "Aldébaran", "Aldebarã", "Альдебаран", "Альдебаран", "Альдебаран"]),
     ("Orange giant (~20.4 pc / 66.5 ly) sitting halfway in front of the Hyades cluster.", [
         "位于毕星团前方半途中的橙巨星（约 20.4 秒差距 / 66.5 光年）。",
-        "Gigante naranja (~20.4 pc / 66.5 al) situada a mitad de camino delante de las Híades.",
+        "Gigante naranja (~20,4 pc / 66,5 al) situada a mitad de camino delante de las Híades.",
         "Géante orange (~20,4 pc / 66,5 al) située à mi-chemin devant les Hyades.",
         "Gigante laranja (~20,4 pc / 66,5 al) a meio caminho à frente das Híades.",
         "Оранжевый гигант (~20,4 пк / 66,5 св. года) на полпути перед скоплением Гиады.",

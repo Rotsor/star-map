@@ -36,7 +36,7 @@ node tools/compare-frames.mjs target/release/roman-star-map.exe D:/dr4-cache/r2/
 
 It uses `--haze-light` of the app, which opens no window and goes to all views one after the other. So this also tests what is loaded and replaced on the way. The catalog of Hipparcos has to be in the data folder, where the app puts it when it starts (`--data` for another one).
 
-OpenGL adds the haze to the dots after that. `--verify-gpu-stars dr4` compares its pictures with those of the CPU, four of them with haze.
+The haze is added to the dots after that. `--verify-gpu-stars dr4` compares its pictures with those of the CPU, four of them with haze.
 
 ## How it compares
 
