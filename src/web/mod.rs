@@ -28,6 +28,9 @@ mod cursor;
 mod keys;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub mod timers;
+#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod tour;
 
 #[cfg(target_arch = "wasm32")]
 mod app;

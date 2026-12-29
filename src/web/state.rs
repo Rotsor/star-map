@@ -230,7 +230,7 @@ pub struct Gaia3DState {
     pub(super) hipparcos_brick: Option<Brick>,
     pub(super) chunks: BTreeMap<Dr4Cube, Brick>,
     /// Whether the chunks that are drawn are those of the files for views without dust.
-    shows_dust_free: bool,
+    pub(super) shows_dust_free: bool,
     switch: Option<Switch>,
     /// Loaded stars of the chunks that the view needs.
     stars_in_view: usize,

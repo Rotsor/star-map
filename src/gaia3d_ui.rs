@@ -1046,6 +1046,7 @@ pub fn apply_view(gaia3d: &mut Gaia3DState, cfg: &str) -> (bool, Option<bool>) {
                 "dmax" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.max_dist_pc = val; },
                 "focus" => gaia3d.settings.use_focus_cutoff = b,
                 "fr" => if let Ok(val) = v.parse::<f32>() { gaia3d.settings.focus_radius_pc = val; },
+                "lines" => gaia3d.settings.show_constellations = b,
                 "miss" => {
                     if let Some(mode) = MissingDataVizMode::from_config_key(v) {
                         gaia3d.settings.missing_viz_mode = mode;

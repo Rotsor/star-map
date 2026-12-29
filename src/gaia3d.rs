@@ -2118,6 +2118,8 @@ pub struct Gaia3DSettings {
     pub show_galactic_grid: bool,
     pub show_cutoff_rings: bool,
     pub show_m7_guide: bool,
+    /// The text in the top left corner. Only films go without it.
+    pub show_hud: bool,
     /// Download the stars that are visible from the camera, and keep them on disk.
     pub stream_visible_cells: bool,
     /// Visual style for marking places whose stars are not loaded yet.
@@ -2170,6 +2172,7 @@ impl Default for Gaia3DSettings {
             show_galactic_grid: true,
             show_cutoff_rings: true,
             show_m7_guide: true,
+            show_hud: true,
             stream_visible_cells: true,
             missing_viz_mode: MissingDataVizMode::VisiblePartsQuestionMarks,
             missing_viz_opacity: 1.0,
@@ -3920,7 +3923,9 @@ pub fn render_gaia_3d_viewport(
     }
 
     // 6. Subtle top-left HUD badge (Active cutoff summary + 3D controls hint)
-    draw_3d_hud(&cp, rect, state, &stats);
+    if state.settings.show_hud {
+        draw_3d_hud(&cp, rect, state, &stats);
+    }
 
     stats
 }

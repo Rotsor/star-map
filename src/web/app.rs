@@ -5,6 +5,7 @@ use super::gpu::{self, StarGpu};
 use super::keys::Keys;
 use super::state::Gaia3DState;
 use super::timers::{Timers, STEPS};
+use super::tour::{self, TourPlayer};
 use crate::gaia3d::{Camera3D, Camera3DAnimation};
 use crate::gaia3d_ui::{self, layer_card, row_from_right};
 use crate::haze::stars::palette;
@@ -87,6 +88,14 @@ struct App {
     keys: Keys,
     /// Whether to tell scripts on the page how the map is doing, with `?stats` in the address.
     stats: bool,
+    /// Show only the map, and let a script move the camera, with `?film` in the address.
+    film: bool,
+    /// How many views the script has set.
+    film_views: u32,
+    /// Optional previous-frame camera for deterministic motion blur in `?film` mode.
+    film_prev_camera: Option<Camera3D>,
+    /// Interactive `#tour` film player with chapter navigation.
+    tour: TourPlayer,
     last_frame_time: Option<f64>,
     fps_ema: f32,
     custom_cursor: bool,
@@ -139,6 +148,9 @@ impl App {
         let gpu = StarGpu::new(render_state, ctx.clone(), u32::MAX, &palette());
         let mut gaia3d = Gaia3DState::new(ctx.clone(), gpu);
         gaia3d.start_on_earth();
+        let search = location().and_then(|l| l.search().ok()).unwrap_or_default();
+        let film = search.contains("film");
+        gaia3d.settings.show_hud = !film;
 
         let changed = Rc::new(Cell::new(true));
         let (flag, repaint) = (changed.clone(), ctx.clone());
@@ -152,7 +164,6 @@ impl App {
         }
         // It lives as long as the page.
         listener.forget();
-        let search = location().and_then(|l| l.search().ok()).unwrap_or_default();
         // egui does not know the size of the window before the first frame.
         let width = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|w| w.as_f64());
         let touch = web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten());
@@ -172,7 +183,11 @@ impl App {
             viewport: egui::Vec2::ZERO,
             link: Link { written: String::new(), written_at: f64::NEG_INFINITY, changed },
             keys: Keys::listen(ctx),
-            stats: search.contains("stats"),
+            stats: film || search.contains("stats"),
+            film,
+            film_views: 0,
+            film_prev_camera: None,
+            tour: TourPlayer::default(),
             last_frame_time: None,
             fps_ema: 0.0,
             custom_cursor: false,
@@ -206,11 +221,62 @@ impl App {
         applied
     }
 
+    /// Go to the view that a script has put into `window.starMapView`, with optional `window.starMapPrevView`
+    /// for deterministic motion blur across frames.
+    fn follow_script(&mut self) {
+        let Some(window) = web_sys::window() else { return };
+        let name = JsValue::from_str("starMapView");
+        let Some(view) = js_sys::Reflect::get(&window, &name).ok().and_then(|v| v.as_string()) else { return };
+        let _ = js_sys::Reflect::set(&window, &name, &JsValue::NULL);
+        let prev_name = JsValue::from_str("starMapPrevView");
+        let prev_text = js_sys::Reflect::get(&window, &prev_name).ok().and_then(|v| v.as_string());
+        let _ = js_sys::Reflect::set(&window, &prev_name, &JsValue::NULL);
+        self.gaia3d.settings.show_constellations = view.contains("lines=1");
+        self.apply(&view);
+        let base_cam = self.gaia3d.camera.clone();
+        self.film_prev_camera = prev_text.and_then(|txt| {
+            let mut cam = base_cam;
+            let mut any = false;
+            for token in txt.rsplit('#').next().unwrap_or_default().replace('&', " ").split_whitespace() {
+                if let Some((k, v)) = token.split_once('=') {
+                    match k {
+                        "tx" => if let Ok(x) = v.parse() { cam.target.x = x; any = true; },
+                        "ty" => if let Ok(x) = v.parse() { cam.target.y = x; any = true; },
+                        "tz" => if let Ok(x) = v.parse() { cam.target.z = x; any = true; },
+                        "dist" => if let Ok(x) = v.parse() { cam.distance = x; any = true; },
+                        "yaw" => if let Ok(x) = v.parse() { cam.yaw = x; any = true; },
+                        "pitch" => if let Ok(x) = v.parse() { cam.pitch = x; any = true; },
+                        "fov" => if let Ok(x) = v.parse::<f64>() { cam.fov_deg = x.clamp(15.0, 110.0); any = true; },
+                        _ => {}
+                    }
+                }
+            }
+            any.then_some(cam)
+        });
+        self.film_views += 1;
+    }
+
+    fn apply_tour_shot(&mut self, shot: &tour::TourShot, clear_prev: bool) {
+        shot.apply_to_camera(&mut self.gaia3d.camera);
+        self.gaia3d.settings.exposure_ev = shot.ev as f32;
+        self.gaia3d.set_without_dust(shot.nodust >= 0.5);
+        self.gaia3d.animation = None;
+        if clear_prev {
+            self.gaia3d.prev_view = None;
+        }
+    }
+
     fn follow_address(&mut self) {
         if self.link.changed.take() {
             let fragment = read_fragment();
             if fragment != self.link.written {
-                self.apply(&fragment);
+                if let Some(t) = tour::parse_tour_fragment(&fragment) {
+                    self.tour.start(t, &mut self.gaia3d.settings, &mut self.sidebar_open);
+                    let shot = tour::shot_at(t);
+                    self.apply_tour_shot(&shot, true);
+                } else if self.apply(&fragment) && self.tour.active {
+                    self.tour.stop(&mut self.gaia3d.settings, &mut self.sidebar_open);
+                }
                 self.link.written = fragment;
             }
         }
@@ -219,7 +285,11 @@ impl App {
     /// Let the address follow the view, also while it moves. The last view always gets there, because a change
     /// that comes too early asks for another frame.
     fn update_address(&mut self, ctx: &egui::Context, now: f64) {
-        let fragment = self.fragment();
+        let fragment = if self.tour.active && !self.tour.user_paused {
+            self.tour.current_hash()
+        } else {
+            self.fragment()
+        };
         if self.link.written.is_empty() {
             self.link.written = fragment;
         } else if self.link.written != fragment {
@@ -408,6 +478,7 @@ impl App {
             "time": now,
             "open": g.dr4.open.is_some(),
             "without_dust": g.dr4.is_without_dust(),
+            "shows_dust_free": g.shows_dust_free,
             "dust_free_files": g.dr4.open.as_ref().is_some_and(|open| open.dust_free),
             "drawn": g.last_stats.stars_drawn,
             "in_cutoff": g.last_stats.stars_in_cutoff,
@@ -419,6 +490,7 @@ impl App {
             "missing": g.active_unloaded_count(),
             "downloaded": g.downloaded,
             "frames": g.gpu.frames,
+            "film_views": self.film_views,
             "star_bytes": g.gpu.star_bytes(),
             "viewport": [self.viewport.x, self.viewport.y],
             "hovered": g.last_stats.hovered_star.map(|s| s.identity_and_copy_text().0),
@@ -438,6 +510,19 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let now = ctx.input(|i| i.time);
+        if self.film {
+            self.follow_script();
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                self.viewport = ui.available_size();
+                let rect = ui.available_rect_before_wrap();
+                self.gaia3d.prev_view = self.film_prev_camera.as_ref().map(|c| c.build_view(rect));
+                gaia3d_ui::map(ui, &mut self.gaia3d, now);
+            });
+            self.gaia3d.gpu.light_up(ctx);
+            self.publish_stats(now);
+            ctx.request_repaint();
+            return;
+        }
         if let Some(prev) = self.last_frame_time {
             let dt = now - prev;
             if dt > 1e-4 && dt < 1.0 {
@@ -465,6 +550,16 @@ impl eframe::App for App {
         }
         let mut copy_view = false;
         if !ctx.wants_keyboard_input() {
+            if self.tour.active && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+                if self.tour.t >= tour::LENGTH - 0.1 {
+                    self.tour.seek(0.0, true);
+                    let shot = tour::shot_at(0.0);
+                    self.apply_tour_shot(&shot, true);
+                } else {
+                    self.tour.playing = !self.tour.playing;
+                    self.tour.user_paused = false;
+                }
+            }
             copy_view =
                 gaia3d_ui::hotkeys(ctx, &mut self.gaia3d, &mut self.sidebar_open, &mut self.toast, now);
         }
@@ -473,6 +568,25 @@ impl eframe::App for App {
             ui.horizontal_centered(|ui| {
                 if ui.small_button(if self.sidebar_open { "◀ Panel" } else { "▶ Panel" }).clicked() {
                     self.sidebar_open = !self.sidebar_open;
+                }
+                if !self.tour.active {
+                    if ui
+                        .small_button(RichText::new("▶ Film Tour").color(Color32::from_rgb(255, 212, 112)))
+                        .on_hover_text("Play the 3-minute Milky Way film tour with chapters")
+                        .clicked()
+                    {
+                        self.tour.start(0.0, &mut self.gaia3d.settings, &mut self.sidebar_open);
+                        let shot = tour::shot_at(0.0);
+                        self.apply_tour_shot(&shot, true);
+                    }
+                } else if !self.tour.pane_open {
+                    if ui
+                        .small_button(RichText::new("★ Chapters").color(Color32::from_rgb(255, 212, 112)))
+                        .on_hover_text("Show Film Tour chapter pane")
+                        .clicked()
+                    {
+                        self.tour.pane_open = true;
+                    }
                 }
                 let offline = self.gaia3d.offline_mode;
                 let clicks =
@@ -486,9 +600,63 @@ impl eframe::App for App {
         if self.sidebar_open {
             self.sidebar(ctx, now);
         }
+        let stars_ready = self.gaia3d.dr4.open.is_some();
+        let loading_chunks = self.gaia3d.active_queue_len() + self.gaia3d.active_tiered_jobs_count();
+        let tour_ui = tour::chapter_pane(ctx, &mut self.tour, stars_ready, loading_chunks);
+        if tour_ui.exit {
+            self.tour.stop(&mut self.gaia3d.settings, &mut self.sidebar_open);
+        }
+        if tour_ui.copy_tour_link {
+            let hash = self.tour.current_hash();
+            self.link.write(hash, now);
+            ctx.copy_text(location().and_then(|l| l.href().ok()).unwrap_or_default());
+            self.toast("Copied Film Tour chapter link!", now);
+        }
+        let tour_shot = if self.tour.active {
+            if self.gaia3d.animation.is_some() && self.tour.playing {
+                self.tour.playing = false;
+                self.tour.user_paused = true;
+            }
+            let (shot, jumped) = self.tour.step(now, stars_ready);
+            if self.tour.playing || tour_ui.sought {
+                self.apply_tour_shot(&shot, jumped || tour_ui.sought);
+            }
+            if self.tour.playing {
+                ctx.request_repaint();
+            }
+            Some(shot)
+        } else {
+            None
+        };
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
             self.viewport = ui.available_size();
+            let rect = ui.available_rect_before_wrap();
+            let cam_before = (
+                self.gaia3d.camera.target,
+                self.gaia3d.camera.distance,
+                self.gaia3d.camera.yaw,
+                self.gaia3d.camera.pitch,
+                self.gaia3d.camera.fov_deg,
+            );
             gaia3d_ui::map(ui, &mut self.gaia3d, now);
+            if self.tour.active {
+                let c = &self.gaia3d.camera;
+                let moved = (c.target.x - cam_before.0.x).abs() > 1e-9
+                    || (c.target.y - cam_before.0.y).abs() > 1e-9
+                    || (c.target.z - cam_before.0.z).abs() > 1e-9
+                    || (c.distance - cam_before.1).abs() > 1e-9
+                    || (c.yaw - cam_before.2).abs() > 1e-9
+                    || (c.pitch - cam_before.3).abs() > 1e-9
+                    || (c.fov_deg - cam_before.4).abs() > 1e-9;
+                if moved && self.tour.playing {
+                    self.tour.playing = false;
+                    self.tour.user_paused = true;
+                }
+                if let Some(shot) = tour_shot {
+                    let overlay = ui.painter().with_clip_rect(rect);
+                    tour::draw_overlays(&overlay, rect, &self.gaia3d.camera, &self.tour, &shot);
+                }
+            }
         });
         if let Some((_, until)) = &self.toast {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.01)));
