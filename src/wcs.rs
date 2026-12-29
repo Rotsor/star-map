@@ -451,11 +451,11 @@ impl Projection {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::t(match self {
             Projection::Stereographic => "Stereographic (Conformal)",
             Projection::Gnomonic => "Gnomonic / TAN (Flat)",
             Projection::Orthographic => "Orthographic (3D Globe)",
-        }
+        })
     }
 }
 

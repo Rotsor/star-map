@@ -9,6 +9,7 @@ use super::tour::{self, TourPlayer};
 use crate::gaia3d::{Camera3D, Camera3DAnimation};
 use crate::gaia3d_ui::{self, layer_card, row_from_right};
 use crate::haze::stars::palette;
+use crate::i18n::{self, t, tf1, tf2};
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use egui::{Color32, RichText};
 use std::cell::Cell;
@@ -40,10 +41,11 @@ fn report_trouble(text: &str) {
 }
 
 pub fn main() {
+    i18n::init_web();
     std::panic::set_hook(Box::new(|info| {
         console_error_panic_hook::hook(info);
         // The view is in the address, so a reload leads back to it.
-        report_trouble("The star map has stopped because of an error in the program.");
+        report_trouble(t("The star map has stopped because of an error in the program."));
     }));
     // Web workers run this too, but only need the functions in `worker.rs`.
     let Some(window) = web_sys::window() else { return };
@@ -70,9 +72,9 @@ pub fn main() {
         let Some(message) = message else { return };
         match result {
             Ok(()) => message.remove(),
-            Err(e) => message.set_text_content(Some(&format!(
-                "The star map could not start WebGPU on this device. {}",
-                super::loader::error_text(&e)
+            Err(e) => message.set_text_content(Some(&tf1(
+                "The star map could not start WebGPU on this device. {0}",
+                super::loader::error_text(&e),
             ))),
         }
     });
@@ -135,6 +137,7 @@ impl Link {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
         let ctx = &cc.egui_ctx;
+        i18n::install_fonts(ctx);
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_rgb(11, 14, 23);
         visuals.window_fill = Color32::from_rgb(13, 17, 28);
@@ -306,7 +309,7 @@ impl App {
         let fragment = self.fragment();
         self.link.write(fragment, now);
         ctx.copy_text(location().and_then(|l| l.href().ok()).unwrap_or_default());
-        self.toast("Copied a link to this view!", now);
+        self.toast(t("Copied a link to this view!"), now);
     }
 
     fn sidebar(&mut self, ctx: &egui::Context, now: f64) {
@@ -322,14 +325,14 @@ impl App {
                 let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(area));
                 ui.add_space(5.0);
                 row_from_right(ui, |ui| {
-                    if ui.small_button("Overview [0]").clicked() {
+                    if ui.small_button(t("Overview [0]")).clicked() {
                         self.fly_to_overview(now);
                     }
                     let label = RichText::new("GitHub").size(11.0);
                     ui.add(egui::Hyperlink::from_label_and_url(label, GITHUB).open_in_new_tab(true))
-                        .on_hover_text("The source code of this map, and its desktop version, on GitHub");
+                        .on_hover_text(t("The source code of this map, and its desktop version, on GitHub"));
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let title = RichText::new("★ STAR MAP EXPLORER").size(16.0).strong();
+                        let title = RichText::new(t("★ STAR MAP EXPLORER")).size(16.0).strong();
                         ui.label(title.color(Color32::from_rgb(255, 212, 112)));
                     });
                 });
@@ -357,11 +360,11 @@ impl App {
             row_from_right(ui, |ui| {
                 let offline = self.gaia3d.offline_mode;
                 let (label, color) = if offline {
-                    ("▶ Resume Net", WARN)
+                    (t("▶ Resume Net"), WARN)
                 } else {
-                    ("⏸ Pause All", Color32::from_rgb(190, 210, 235))
+                    (t("⏸ Pause All"), Color32::from_rgb(190, 210, 235))
                 };
-                let help = "Pause or resume all downloads. Stars that this browser has kept still load";
+                let help = t("Pause or resume all downloads. Stars that this browser has kept still load");
                 if ui.small_button(RichText::new(label).color(color)).on_hover_text(help).clicked() {
                     self.gaia3d.set_offline_mode(!offline);
                 }
@@ -376,35 +379,43 @@ impl App {
             let g = &self.gaia3d;
             let (jobs, missing) = (g.active_tiered_jobs_count(), g.active_unloaded_count());
             let (text, color) = if g.offline_mode {
-                (format!("⏸ OFFLINE • {missing} missing ('?')"), WARN)
+                (tf1("⏸ OFFLINE • {0} missing ('?')", missing), WARN)
             } else if jobs > 0 {
-                (format!("⏳ {} cubes rem", g.active_queue_len()), Color32::from_rgb(120, 225, 255))
+                (tf1("⏳ {0} cubes rem", g.active_queue_len()), Color32::from_rgb(120, 225, 255))
             } else if missing > 0 {
-                (format!("⚠ {missing} missing ('?')"), WARN)
+                (tf1("⚠ {0} missing ('?')", missing), WARN)
             } else {
-                ("✔ Complete for this view".to_string(), Color32::from_rgb(135, 195, 165))
+                (t("✔ Complete for this view").to_string(), Color32::from_rgb(135, 195, 165))
             };
             let mono = |text: String, color| RichText::new(text).monospace().size(9.5).color(color);
             ui.label(mono(text, color));
             let millions = g.loaded_star_count() as f64 / 1e6;
             let megabytes = g.downloaded as f64 / 1e6;
-            let numbers = format!("{millions:.2} M stars loaded • {megabytes:.0} MB downloaded");
+            let numbers = tf2(
+                "{0} M stars loaded • {1} MB downloaded",
+                format!("{millions:.2}"),
+                format!("{megabytes:.0}"),
+            );
             ui.label(mono(numbers, DIM));
             let haze: u64 = g.gpu.hazes.iter().flatten().map(|h| h.bytes()).sum();
             let [stars, haze] = [g.gpu.star_bytes(), haze].map(|b| b as f64 / 1e6);
-            let mut memory = format!("GPU memory: {stars:.0} MB stars");
+            let mut memory = tf1("GPU memory: {0} MB stars", format!("{stars:.0}"));
             if let Some(shown) = g.gpu.haze().filter(|_| haze > 0.0) {
                 let used = 100.0 * shown.need().min(1.0);
-                memory += &format!(" • {haze:.0} MB haze, {used:.0}% in use");
+                memory += &tf2(" • {0} MB haze, {1}% in use", format!("{haze:.0}"), format!("{used:.0}"));
             }
-            ui.label(mono(memory, DIM)).on_hover_text(MEMORY_HELP);
+            ui.label(mono(memory, DIM)).on_hover_text(t(MEMORY_HELP));
             let quality = g.settings.night_haze_quality;
             if let Some(fits) = g.gpu.haze().filter(|_| g.shows_haze()).and_then(|h| h.quality_that_fits(quality)) {
-                let text = format!("This view needs more haze than fits on the graphics card. Shown at quality {fits:.1} instead of {quality:.1}");
+                let text = tf2(
+                    "This view needs more haze than fits on the graphics card. Shown at quality {0} instead of {1}",
+                    format!("{fits:.1}"),
+                    format!("{quality:.1}"),
+                );
                 ui.label(RichText::new(text).size(9.5).color(WARN));
             }
             if g.is_full {
-                let text = "This view has more stars than fit on the graphics card. Zoom in, or show fewer";
+                let text = t("This view has more stars than fit on the graphics card. Zoom in, or show fewer");
                 ui.label(RichText::new(text).size(9.5).color(BAD));
             }
             if let Some(problem) = g.dr4.problem() {
@@ -412,26 +423,26 @@ impl App {
             }
             ui.add_space(4.0);
             row_from_right(ui, |ui| {
-                let apply = ui.small_button("Apply").clicked();
+                let apply = ui.small_button(t("Apply")).clicked();
                 let edit = egui::TextEdit::singleline(&mut self.pasted);
-                ui.add(edit.hint_text("Paste a 3D view or link...").desired_width(f32::INFINITY));
+                ui.add(edit.hint_text(t("Paste a 3D view or link...")).desired_width(f32::INFINITY));
                 if apply {
                     let text = std::mem::take(&mut self.pasted);
                     let applied = self.apply(&text);
-                    self.toast(if applied { "Applied the pasted view!" } else { "That is no 3D view" }, now);
+                    self.toast(t(if applied { "Applied the pasted view!" } else { "That is no 3D view" }), now);
                 }
             });
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 let small = |text| RichText::new(text).size(9.5).color(DIM);
-                ui.label(small("Star data:"));
+                ui.label(small(t("Star data:")));
                 let gaia = "https://www.cosmos.esa.int/web/gaia";
                 ui.hyperlink_to(RichText::new("ESA/Gaia/DPAC").size(9.5), gaia);
-                ui.label(small("and Hipparcos,"));
+                ui.label(small(t("and Hipparcos,")));
                 let license = "https://creativecommons.org/licenses/by-nc/3.0/igo/";
                 ui.hyperlink_to(RichText::new("CC BY-NC 3.0 IGO").size(9.5), license);
-                ui.label(small(". Rearranged for this map, with some distances estimated."));
+                ui.label(small(t(". Rearranged for this map, with some distances estimated.")));
             });
         });
     }
@@ -566,13 +577,16 @@ impl eframe::App for App {
 
         egui::TopBottomPanel::bottom("status").exact_height(26.0).show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                if ui.small_button(if self.sidebar_open { "◀ Panel" } else { "▶ Panel" }).clicked() {
+                if ui.small_button(if self.sidebar_open { t("◀ Panel") } else { t("▶ Panel") }).clicked() {
                     self.sidebar_open = !self.sidebar_open;
+                }
+                if let Some(new_lang) = i18n::language_selector(ui) {
+                    i18n::save_web(new_lang);
                 }
                 if !self.tour.active {
                     if ui
-                        .small_button(RichText::new("▶ Film Tour").color(Color32::from_rgb(255, 212, 112)))
-                        .on_hover_text("Play the 3-minute Milky Way film tour with chapters")
+                        .small_button(RichText::new(t("▶ Film Tour")).color(Color32::from_rgb(255, 212, 112)))
+                        .on_hover_text(t("Play the 3-minute Milky Way film tour with chapters"))
                         .clicked()
                     {
                         self.tour.start(0.0, &mut self.gaia3d.settings, &mut self.sidebar_open);
@@ -581,8 +595,8 @@ impl eframe::App for App {
                     }
                 } else if !self.tour.pane_open {
                     if ui
-                        .small_button(RichText::new("★ Chapters").color(Color32::from_rgb(255, 212, 112)))
-                        .on_hover_text("Show Film Tour chapter pane")
+                        .small_button(RichText::new(t("★ Chapters")).color(Color32::from_rgb(255, 212, 112)))
+                        .on_hover_text(t("Show Film Tour chapter pane"))
                         .clicked()
                     {
                         self.tour.pane_open = true;
@@ -610,7 +624,7 @@ impl eframe::App for App {
             let hash = self.tour.current_hash();
             self.link.write(hash, now);
             ctx.copy_text(location().and_then(|l| l.href().ok()).unwrap_or_default());
-            self.toast("Copied Film Tour chapter link!", now);
+            self.toast(t("Copied Film Tour chapter link!"), now);
         }
         let tour_shot = if self.tour.active {
             if self.gaia3d.animation.is_some() && self.tour.playing {

@@ -23,6 +23,7 @@ mod gaia3d;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod gaia3d_ui;
 mod haze;
+mod i18n;
 // This reads the files of the haze, and `prototypes/dr4-store` writes them.
 #[cfg_attr(not(test), allow(dead_code))]
 mod haze_tree;

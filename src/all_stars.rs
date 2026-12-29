@@ -114,20 +114,31 @@ impl Download {
     }
 
     fn text(&self) -> String {
+        use crate::i18n::{t, tf1, tf4};
         let [done, total, received] =
             [&self.progress.done, &self.progress.total, &self.progress.received].map(|n| n.load(SeqCst) as f64 / 1e9);
         if total == 0.0 {
-            return "Reading the list of stars...".to_string();
+            return t("Reading the list of stars...").to_string();
         }
         let speed = received / self.start.elapsed().as_secs_f64();
-        let left = if speed > 1e-6 { format!(", {} left", duration((total - done) / speed)) } else { String::new() };
-        format!("{done:.1} of {total:.1} GB, {:.0} MB/s{left}", 1e3 * speed)
+        let left = if speed > 1e-6 { tf1(", {0} left", duration((total - done) / speed)) } else { String::new() };
+        tf4(
+            "{0} of {1} GB, {2} MB/s{3}",
+            format!("{done:.1}"),
+            format!("{total:.1}"),
+            format!("{:.0}", 1e3 * speed),
+            left,
+        )
     }
 }
 
 fn duration(seconds: f64) -> String {
     let minutes = (seconds / 60.0).ceil() as u64;
-    if minutes < 60 { format!("{minutes} min") } else { format!("{} h {} min", minutes / 60, minutes % 60) }
+    if minutes < 60 {
+        crate::i18n::tf1("{0} min", minutes)
+    } else {
+        crate::i18n::tf2("{0} h {1} min", minutes / 60, minutes % 60)
+    }
 }
 
 /// Download all stars to `folder` from the first of these addresses that has them.
@@ -352,7 +363,7 @@ impl AllStars {
                 match result {
                     Ok(()) => {
                         self.is_open = false;
-                        message = Some("All stars are here. Perfect View works now.".to_string());
+                        message = Some(crate::i18n::t("All stars are here. Perfect View works now.").to_string());
                     }
                     Err(_) if was_stopped => {}
                     Err(e) => (self.error, self.is_open) = (Some(format!("{e:#}")), true),
@@ -360,8 +371,10 @@ impl AllStars {
             }
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+        use crate::i18n::{t, tf1};
         let mut is_open = self.is_open;
-        egui::Window::new("All stars for perfect views")
+        egui::Window::new(t("All stars for perfect views"))
+            .id(egui::Id::new("all_stars_perfect_views_window"))
             .open(&mut is_open)
             .collapsible(false)
             .resizable(false)
@@ -372,37 +385,36 @@ impl AllStars {
                 if let Some(download) = &self.download {
                     ui.add(egui::ProgressBar::new(download.share() as f32).show_percentage());
                     let is_stopping = !download.allowed.load(SeqCst);
-                    ui.label(if is_stopping { "Stopping...".to_string() } else { download.text() });
-                    ui.label("The map can be used meanwhile.");
-                    if ui.add_enabled(!is_stopping, egui::Button::new("Pause")).clicked() {
+                    ui.label(if is_stopping { t("Stopping...").to_string() } else { download.text() });
+                    ui.label(t("The map can be used meanwhile."));
+                    if ui.add_enabled(!is_stopping, egui::Button::new(t("Pause"))).clicked() {
                         download.allowed.store(false, SeqCst);
                     }
                     return;
                 }
-                ui.label(format!(
-                    "A perfect view adds up the light of all 1.9 billion stars, and the map only loads those that it shows. \
-                     All of them are a download of about {ABOUT_GB} GB, which is needed once. It can be paused, and goes on \
-                     where it was, also after a restart."
+                ui.label(tf1(
+                    "A perfect view adds up the light of all 1.9 billion stars, and the map only loads those that it shows. All of them are a download of about {0} GB, which is needed once. It can be paused, and goes on where it was, also after a restart.",
+                    ABOUT_GB,
                 ));
                 ui.add_space(4.0);
-                ui.label("Folder, on a disk with enough space:");
+                ui.label(t("Folder, on a disk with enough space:"));
                 if ui.add(egui::TextEdit::singleline(&mut self.folder).desired_width(f32::INFINITY)).changed() {
                     self.there = bytes_in(Path::new(self.folder.trim().trim_matches('"')));
                 }
                 if self.there > 0 {
-                    ui.label(format!("{:.1} GB are there already.", self.there as f64 / 1e9));
+                    ui.label(tf1("{0} GB are there already.", format!("{:.1}", self.there as f64 / 1e9)));
                 }
                 if let Some(error) = &self.error {
                     ui.colored_label(egui::Color32::from_rgb(255, 145, 125), format!("⚠ {error}"));
                 }
                 ui.add_space(4.0);
-                let text = if self.there > 0 { "Continue" } else { "Download" };
+                let text = if self.there > 0 { t("Continue") } else { t("Download") };
                 let button = ui.add_enabled(!is_offline, egui::Button::new(text));
-                if button.on_disabled_hover_text("The app is offline. Resume Net in the bar below first.").clicked() {
+                if button.on_disabled_hover_text(t("The app is offline. Resume Net in the bar below first.")).clicked() {
                     self.error = self.start(data_root, map, ctx).err().map(|e| format!("{e:#}"));
                     if self.error.is_none() && self.download.is_none() {
                         self.is_open = false;
-                        message = Some("All stars are in this folder already. Perfect View works now.".to_string());
+                        message = Some(t("All stars are in this folder already. Perfect View works now.").to_string());
                     }
                 }
             });

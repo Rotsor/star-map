@@ -127,16 +127,17 @@ impl Dr4State {
     }
 
     pub fn opening_text(&self) -> Option<String> {
+        use crate::i18n::t;
         if self.needs_dust_free() && self.error.is_none() {
             let text = if self.is_paused {
-                "Downloads are paused, so the dust cannot be removed yet"
+                t("Downloads are paused, so the dust cannot be removed yet")
             } else {
-                "Opening the stars without dust..."
+                t("Opening the stars without dust...")
             };
             return Some(text.to_string());
         }
         let is_opening = self.open.is_none() && self.error.is_none();
-        is_opening.then(|| "Opening Gaia DR4...".to_string())
+        is_opening.then(|| t("Opening Gaia DR4...").to_string())
     }
 
     /// What is wrong with the server, if anything.
@@ -794,15 +795,16 @@ impl Gaia3DState {
 
     /// Why there is no haze, whatever its quality.
     pub fn no_haze_because(&self) -> Option<&'static str> {
+        use crate::i18n::t;
         let s = &self.settings;
         // Without the files for them, views without dust use the usual ones, but not their haze.
         let is_makeshift = self.dr4.without_dust && !self.shows_dust_free && self.switch.is_none();
         if is_makeshift || matches!(self.haze_files[self.shows_dust_free as usize], HazeFile::Missing) {
-            Some("The server has no haze for these stars")
+            Some(t("The server has no haze for these stars"))
         } else if s.use_dist_cutoff || s.use_focus_cutoff || s.plx_err_limit_pct().is_some() {
-            Some("Not with limits that hide stars, because it is the light of all of them")
+            Some(t("Not with limits that hide stars, because it is the light of all of them"))
         } else if self.dr4.distances == Dr4Distances::Parallax {
-            Some("Not without the stars whose distance is from their spectrum")
+            Some(t("Not without the stars whose distance is from their spectrum"))
         } else {
             None
         }

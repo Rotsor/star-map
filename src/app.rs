@@ -12,6 +12,7 @@ use crate::gaia3d_ui::{self, is_3d_view_config, layer_card, row_from_right};
 use crate::gaia3d::{CacheBackend3D, Camera3D, Camera3DAnimation, Gaia3DState};
 use crate::gaia_boxes::NUM_BOX_TIERS;
 use crate::hips::{HdrColormap, HdrToneSettings, HipsManager};
+use crate::i18n::{self, t, tf1, tf2, tf3, tf4, tf5};
 use crate::landmarks::{all_landmarks, Landmark};
 use crate::all_stars;
 use crate::perfect_view;
@@ -129,6 +130,8 @@ impl StarMapApp {
         data_root: PathBuf,
         initial_view: Option<String>,
     ) -> Self {
+        i18n::init_desktop(&data_root);
+        i18n::install_fonts(&cc.egui_ctx);
         // Force dark observatory theme regardless of Windows Light/Dark system theme
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = egui::Color32::from_rgb(11, 14, 23);
@@ -260,9 +263,9 @@ impl StarMapApp {
         self.gaia3d.set_offline_mode(offline);
         self.toast_msg = Some((
             if offline {
-                "⏸ All network downloads paused (Offline mode — disk cache only)".to_string()
+                t("⏸ All network downloads paused (Offline mode — disk cache only)").to_string()
             } else {
-                "▶ Network downloads resumed".to_string()
+                t("▶ Network downloads resumed").to_string()
             },
             now + 2.8,
         ));
@@ -393,7 +396,7 @@ impl StarMapApp {
     fn copy_viewport_to_clipboard(&mut self, ctx: &egui::Context, now: f64) {
         let cfg = self.format_viewport_config(ctx.pixels_per_point());
         ctx.copy_text(cfg);
-        self.toast_msg = Some(("Copied viewport config to clipboard!".to_string(), now + 2.5));
+        self.toast_msg = Some((t("Copied viewport config to clipboard!").to_string(), now + 2.5));
     }
 
     fn fly_to_target(&mut self, idx: usize, now: f64) {
@@ -607,17 +610,17 @@ impl StarMapApp {
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("✦ STAR MAP EXPLORER")
+                        egui::RichText::new(t("✦ STAR MAP EXPLORER"))
                             .size(16.0)
                             .strong()
                             .color(rgb(COLOR_ROMAN)),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.view_mode == ViewMode::Sky2D {
-                            if ui.small_button("Full Sky [0]").clicked() {
+                            if ui.small_button(t("Full Sky [0]")).clicked() {
                                 self.fly_to_full_sky(now);
                             }
-                        } else if ui.small_button("Overview [0]").clicked() {
+                        } else if ui.small_button(t("Overview [0]")).clicked() {
                             let def = Camera3D::default();
                             self.gaia3d.animation = Some(Camera3DAnimation::new(
                                 &self.gaia3d.camera,
@@ -636,7 +639,7 @@ impl StarMapApp {
                 ui.add_space(4.0);
                 ui.columns(2, |cols| {
                     let is_2d = self.view_mode == ViewMode::Sky2D;
-                    let t2 = egui::RichText::new("🌌 2D Sky Map")
+                    let t2 = egui::RichText::new(t("🌌 2D Sky Map"))
                         .size(11.5)
                         .strong()
                         .color(if is_2d {
@@ -646,14 +649,14 @@ impl StarMapApp {
                         });
                     if cols[0]
                         .add_sized([cols[0].available_width(), 24.0], egui::Button::new(t2).selected(is_2d))
-                        .on_hover_text("2D deep-zoom telescope sky map [V]")
+                        .on_hover_text(t("2D deep-zoom telescope sky map [V]"))
                         .clicked()
                     {
                         self.view_mode = ViewMode::Sky2D;
                     }
 
                     let is_3d = self.view_mode == ViewMode::Gaia3D;
-                    let t3 = egui::RichText::new("✦ 3D Gaia Map [V]")
+                    let t3 = egui::RichText::new(t("✦ 3D Gaia Map [V]"))
                         .size(11.5)
                         .strong()
                         .color(if is_3d {
@@ -663,7 +666,7 @@ impl StarMapApp {
                         });
                     if cols[1]
                         .add_sized([cols[1].available_width(), 24.0], egui::Button::new(t3).selected(is_3d))
-                        .on_hover_text("Interactive 3D map of the stars that Gaia measured, from its latest release DR4 [V]")
+                        .on_hover_text(t("Interactive 3D map of the stars that Gaia measured, from its latest release DR4 [V]"))
                         .clicked()
                     {
                         self.enter_3d_mode();
@@ -685,17 +688,17 @@ impl StarMapApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Base:")
+                        egui::RichText::new(t("Base:"))
                             .size(11.0)
                             .strong()
                             .color(egui::Color32::from_rgb(200, 210, 228)),
                     );
                     egui::ComboBox::from_id_salt("survey_selector")
                         .width(ui.available_width() - 4.0)
-                        .selected_text(self.surveys[self.active_survey].name)
+                        .selected_text(t(self.surveys[self.active_survey].name))
                         .show_ui(ui, |ui| {
                             for (i, s) in self.surveys.iter().enumerate() {
-                                ui.selectable_value(&mut self.active_survey, i, s.name)
+                                ui.selectable_value(&mut self.active_survey, i, t(s.name))
                                     .on_hover_text(format!("[{}] {}", s.band, s.description));
                             }
                         });
@@ -713,7 +716,7 @@ impl StarMapApp {
                 ui.add_space(3.0);
                 // Compact Opacity + Swipe + View Flags row
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Alpha").size(10.5));
+                    ui.label(egui::RichText::new(t("Alpha")).size(10.5));
                     if ui
                         .add(
                             egui::Slider::new(&mut self.settings.roman_opacity, 0.0..=1.0)
@@ -724,14 +727,14 @@ impl StarMapApp {
                         self.settings.rubin_opacity = self.settings.roman_opacity;
                         self.settings.hubble_opacity = self.settings.roman_opacity;
                     }
-                    ui.toggle_value(&mut self.settings.split_compare, "Split [S]")
-                        .on_hover_text("Swipe split-screen compare between overlays and base survey");
+                    ui.toggle_value(&mut self.settings.split_compare, t("Split [S]"))
+                        .on_hover_text(t("Swipe split-screen compare between overlays and base survey"));
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.toggle_value(&mut self.settings.show_grid, "Grid [G]");
-                    ui.toggle_value(&mut self.settings.show_constellations, "Const [K]");
-                    ui.toggle_value(&mut self.settings.show_footprints, "Frames [F]");
-                    ui.toggle_value(&mut self.settings.show_landmarks, "Labels [L]");
+                    ui.toggle_value(&mut self.settings.show_grid, t("Grid [G]"));
+                    ui.toggle_value(&mut self.settings.show_constellations, t("Const [K]"));
+                    ui.toggle_value(&mut self.settings.show_footprints, t("Frames [F]"));
+                    ui.toggle_value(&mut self.settings.show_landmarks, t("Labels [L]"));
                     ui.label(
                         egui::RichText::new(format!("{:.0}%", self.settings.roman_opacity * 100.0))
                             .monospace()
@@ -747,10 +750,10 @@ impl StarMapApp {
                 let hw_count = self.targets.len() - roman_count;
                 ui.columns(4, |cols| {
                     let tabs = [
-                        (SidebarTab::Layers, "Layers".to_string(), egui::Color32::from_rgb(200, 225, 255)),
-                        (SidebarTab::Roman, format!("Roman ({})", roman_count), rgb(COLOR_ROMAN)),
+                        (SidebarTab::Layers, t("Layers").to_string(), egui::Color32::from_rgb(200, 225, 255)),
+                        (SidebarTab::Roman, tf1("Roman ({0})", roman_count), rgb(COLOR_ROMAN)),
                         (SidebarTab::HubbleWebb, format!("HST/JWST ({})", hw_count), rgb(COLOR_JWST)),
-                        (SidebarTab::Explore, "Explore".to_string(), egui::Color32::from_rgb(200, 215, 235)),
+                        (SidebarTab::Explore, t("Explore").to_string(), egui::Color32::from_rgb(200, 215, 235)),
                     ];
                     for (col_idx, (tab, label, col)) in tabs.into_iter().enumerate() {
                         let selected = self.active_tab == tab;
@@ -795,20 +798,20 @@ impl StarMapApp {
         layer_card(ui, false, egui::Color32::from_rgb(130, 160, 200), |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("GAIA 3D CATALOGS")
+                    egui::RichText::new(t("GAIA 3D CATALOGS"))
                         .strong()
                         .size(10.5)
                         .color(egui::Color32::from_rgb(165, 185, 215)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.gaia3d.failed_messages.is_empty() && ui.small_button("↻ Retry").clicked()
+                    if !self.gaia3d.failed_messages.is_empty() && ui.small_button(t("↻ Retry")).clicked()
                     {
                         self.gaia3d.retry_failed();
                     }
                     let pause_lbl = if self.offline_mode {
-                        "▶ Resume Net"
+                        t("▶ Resume Net")
                     } else {
-                        "⏸ Pause All"
+                        t("⏸ Pause All")
                     };
                     if ui
                         .small_button(
@@ -818,7 +821,7 @@ impl StarMapApp {
                                 egui::Color32::from_rgb(190, 210, 235)
                             }),
                         )
-                        .on_hover_text("Pause or resume ALL network downloads across 2D & 3D (offline test mode — disk cache still loads)")
+                        .on_hover_text(t("Pause or resume ALL network downloads across 2D & 3D (offline test mode — disk cache still loads)"))
                         .clicked()
                     {
                         self.set_offline_mode(!self.offline_mode, now);
@@ -828,28 +831,28 @@ impl StarMapApp {
             let cur_backend = self.gaia3d.cache_backend;
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new("Source:")
+                    egui::RichText::new(t("Source:"))
                         .size(10.0)
                         .color(egui::Color32::from_rgb(155, 175, 200)),
                 );
                 let dr4_place = match self.gaia3d.dr4.source {
-                    Dr4Source::Server(_) => "star server",
-                    Dr4Source::Folder(_) | Dr4Source::Sqlite(_) => "local files",
+                    Dr4Source::Server(_) => t("star server"),
+                    Dr4Source::Folder(_) | Dr4Source::Sqlite(_) => t("local files"),
                 };
                 for (backend, label, tip) in [
                     (
                         CacheBackend3D::Dr4,
-                        format!("DR4 ({dr4_place})"),
+                        tf1("DR4 ({0})", dr4_place),
                         "Gaia's newest release, from December 2026: more stars with better distances. It is read from files prepared for this map, on a web server or in a folder",
                     ),
                     (
                         CacheBackend3D::Dr3,
-                        "DR3 (ESA archive)".to_string(),
+                        t("DR3 (ESA archive)").to_string(),
                         "Gaia's release from 2022: all stars that are bright enough from the camera and have good distances. It is downloaded piece by piece from ESA's public archive, which is slower",
                     ),
                 ] {
                     let text = egui::RichText::new(label).size(10.0);
-                    if ui.selectable_label(cur_backend == backend, text).on_hover_text(tip).clicked() {
+                    if ui.selectable_label(cur_backend == backend, text).on_hover_text(t(tip)).clicked() {
                         self.gaia3d.set_cache_backend(backend);
                     }
                 }
@@ -877,37 +880,37 @@ impl StarMapApp {
             let ram_loaded = self.gaia3d.active_ram_loaded_count();
             let disk_pending = self.gaia3d.disk_loads_pending;
             let (mode_tag, unit_lbl) = match self.gaia3d.cache_backend {
-                CacheBackend3D::Dr3 => ("Gaia DR3", "sky patches"),
-                CacheBackend3D::Dr4 => ("Gaia DR4", "cubes"),
+                CacheBackend3D::Dr3 => ("Gaia DR3", t("sky patches")),
+                CacheBackend3D::Dr4 => ("Gaia DR4", t("cubes")),
             };
             let cell_status = if self.offline_mode {
-                format!(
-                    "⏸ OFFLINE • {} missing ('?') • {} on disk ({} in RAM)",
+                tf3(
+                    "⏸ OFFLINE • {0} missing ('?') • {1} on disk ({2} in RAM)",
                     missing_vis, disk_total, ram_loaded,
                 )
             } else if active_batches > 0 {
-                format!(
-                    "⏳ fetching {} {} • {} rem • {} on disk ({} in RAM)",
+                tf5(
+                    "⏳ fetching {0} {1} • {2} rem • {3} on disk ({4} in RAM)",
                     active_leaves, unit_lbl, queue_len, disk_total, ram_loaded,
                 )
             } else if queue_len > 0 {
-                format!(
-                    "⏳ {} {} rem • {} on disk ({} in RAM)",
+                tf4(
+                    "⏳ {0} {1} rem • {2} on disk ({3} in RAM)",
                     queue_len, unit_lbl, disk_total, ram_loaded,
                 )
             } else if disk_pending > 0 {
-                format!(
-                    "⏳ reading {} from disk • {} on disk ({} in RAM)",
+                tf3(
+                    "⏳ reading {0} from disk • {1} on disk ({2} in RAM)",
                     disk_pending, disk_total, ram_loaded,
                 )
             } else if missing_vis > 0 {
-                format!(
-                    "⚠ {} missing ('?') • {} on disk ({} in RAM)",
+                tf3(
+                    "⚠ {0} missing ('?') • {1} on disk ({2} in RAM)",
                     missing_vis, disk_total, ram_loaded,
                 )
             } else {
-                format!(
-                    "{}: {} on disk ({} in RAM)",
+                tf3(
+                    "{0}: {1} on disk ({2} in RAM)",
                     mode_tag, disk_total, ram_loaded,
                 )
             };
@@ -930,7 +933,7 @@ impl StarMapApp {
                 let tiers = tiers.iter().take(NUM_BOX_TIERS as usize).enumerate();
                 let tiers: Vec<String> = tiers.map(|(t, n)| format!("T{t}:{n}")).collect();
                 ui.label(
-                    egui::RichText::new(format!("Boxes in RAM by tier: {}", tiers.join(" ")))
+                    egui::RichText::new(tf1("Boxes in RAM by tier: {0}", tiers.join(" ")))
                         .monospace()
                         .size(9.0)
                         .color(egui::Color32::from_rgb(125, 210, 225)),
@@ -946,22 +949,22 @@ impl StarMapApp {
                             .color(egui::Color32::from_rgb(130, 225, 165)),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Sign Out").clicked() {
+                        if ui.small_button(t("Sign Out")).clicked() {
                             crate::gaia3d::esa_logout(&self.gaia3d.cache_dir);
-                            self.esa_auth_status = Some(("Signed out of ESA".to_string(), false));
+                            self.esa_auth_status = Some((t("Signed out of ESA").to_string(), false));
                         }
                     });
                 } else {
                     ui.label(
-                        egui::RichText::new("ESA: Anonymous (4 async)")
+                        egui::RichText::new(t("ESA: Anonymous (4 async)"))
                             .monospace()
                             .size(9.5)
                             .color(egui::Color32::from_rgb(150, 168, 192)),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .small_button(if self.esa_login_open { "✕ Close" } else { "🔑 ESA Login" })
-                            .on_hover_text("Sign in with a free ESA Cosmos / Gaia Archive account (or set ESA_GAIA_USER & ESA_GAIA_PASS env vars)")
+                            .small_button(if self.esa_login_open { t("✕ Close") } else { t("🔑 ESA Login") })
+                            .on_hover_text(t("Sign in with a free ESA Cosmos / Gaia Archive account (or set ESA_GAIA_USER & ESA_GAIA_PASS env vars)"))
                             .clicked()
                         {
                             self.esa_login_open = !self.esa_login_open;
@@ -972,27 +975,27 @@ impl StarMapApp {
             if self.esa_login_open && crate::gaia3d::esa_signed_in_user().is_none() {
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("User:").size(9.5));
+                        ui.label(egui::RichText::new(t("User:")).size(9.5));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.esa_user_input)
-                                .hint_text("ESA Cosmos username")
+                                .hint_text(t("ESA Cosmos username"))
                                 .desired_width(ui.available_width()),
                         );
                     });
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Pass:").size(9.5));
+                        ui.label(egui::RichText::new(t("Pass:")).size(9.5));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.esa_pass_input)
                                 .password(true)
-                                .hint_text("password")
+                                .hint_text(t("password"))
                                 .desired_width(ui.available_width()),
                         );
                     });
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.esa_remember, egui::RichText::new("Remember locally").size(9.5))
+                        ui.checkbox(&mut self.esa_remember, egui::RichText::new(t("Remember locally")).size(9.5))
                             .on_hover_text("Saves to gitignored data/gaia3d/esa_credentials.json");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Sign In").clicked() {
+                            if ui.small_button(t("Sign In")).clicked() {
                                 match crate::gaia3d::esa_login_and_save(
                                     &self.gaia3d.cache_dir,
                                     &self.esa_user_input,
@@ -1003,7 +1006,7 @@ impl StarMapApp {
                                         self.esa_pass_input.clear();
                                         self.esa_login_open = false;
                                         self.esa_auth_status =
-                                            Some((format!("Signed in as {}", u), false));
+                                            Some((tf1("Signed in as {0}", u), false));
                                         self.gaia3d.retry_failed();
                                     }
                                     Err(e) => {
@@ -1035,18 +1038,18 @@ impl StarMapApp {
             }
             ui.add_space(4.0);
             row_from_right(ui, |ui| {
-                let apply = ui.small_button("Apply").clicked();
+                let apply = ui.small_button(t("Apply")).clicked();
                 ui.add(
                     egui::TextEdit::singleline(&mut self.paste_view_str)
-                        .hint_text("Paste 3D/2D view config...")
+                        .hint_text(t("Paste 3D/2D view config..."))
                         .desired_width(f32::INFINITY),
                 );
                 if apply {
                     let s = self.paste_view_str.clone();
                     if self.apply_viewport_config(&s) {
-                        self.toast_msg = Some(("Applied pasted viewport config!".to_string(), now + 2.5));
+                        self.toast_msg = Some((t("Applied pasted viewport config!").to_string(), now + 2.5));
                     } else {
-                        self.toast_msg = Some(("Could not parse viewport config".to_string(), now + 2.5));
+                        self.toast_msg = Some((t("Could not parse viewport config").to_string(), now + 2.5));
                     }
                 }
             });
@@ -1064,14 +1067,14 @@ impl StarMapApp {
         gaia3d_ui::distances_row(ui, &mut self.gaia3d);
         gaia3d_ui::dust_row(ui, &mut self.gaia3d);
         ui.horizontal(|ui| {
-            ui.label(small("From:".to_string()));
+            ui.label(small(t("From:").to_string()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let apply = ui.small_button("Open").clicked();
+                let apply = ui.small_button(t("Open")).clicked();
                 let hint = self.gaia3d.dr4.source.to_string();
                 let field = egui::TextEdit::singleline(&mut self.dr4_source_input).hint_text(hint);
-                let field = ui.add(field.desired_width(ui.available_width())).on_hover_text(
+                let field = ui.add(field.desired_width(ui.available_width())).on_hover_text(t(
                     "A folder with the chunk files or packed files of Gaia DR4, or the address of a web server that has them (https://...). Leave it empty for the default server. Saved for the next start.",
-                );
+                ));
                 let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if apply || entered {
                     match Dr4Source::choose(&self.dr4_source_input, &self.data_root) {
@@ -1083,17 +1086,20 @@ impl StarMapApp {
         });
         let dr4 = &self.gaia3d.dr4;
         let text = match (&dr4.open, &dr4.opening, dr4.problem()) {
-            (_, Some(_), _) => "Opening...".to_string(),
+            (_, Some(_), _) => t("Opening...").to_string(),
             (_, _, Some(e)) => format!("⚠ {e}"),
             (Some(open), ..) => {
                 let stars = open.index.num_stars(dr4.distances) as f64 / 1e6;
                 match open.index.version() {
                     // A store that is still being filled lacks parts of the sky.
-                    Dr4Version::Sqlite { sources, .. } => format!(
-                        "{stars:.0} million stars • {:.0}% of Gaia DR4 imported",
-                        100.0 * sources as f64 / DR4_SOURCES as f64
+                    Dr4Version::Sqlite { sources, .. } => tf2(
+                        "{0} million stars • {1}% of Gaia DR4 imported",
+                        format!("{stars:.0}"),
+                        format!("{:.0}", 100.0 * sources as f64 / DR4_SOURCES as f64),
                     ),
-                    Dr4Version::Packed { .. } | Dr4Version::Chunks { .. } => format!("{stars:.0} million stars"),
+                    Dr4Version::Packed { .. } | Dr4Version::Chunks { .. } => {
+                        tf1("{0} million stars", format!("{stars:.0}"))
+                    }
                 }
             }
             _ => String::new(),
@@ -1111,48 +1117,48 @@ impl StarMapApp {
             layer_card(ui, true, egui::Color32::from_rgb(255, 196, 108), |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("32-BIT FLOAT HDR TONE-MAPPING")
+                        egui::RichText::new(t("32-BIT FLOAT HDR TONE-MAPPING"))
                             .strong()
                             .size(11.0)
                             .color(egui::Color32::from_rgb(255, 206, 120)),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Reset").clicked() {
+                        if ui.small_button(t("Reset")).clicked() {
                             self.settings.hdr = HdrToneSettings::default();
                         }
                     });
                 });
                 ui.add(
                     egui::Slider::new(&mut self.settings.hdr.exposure_ev, -3.0..=3.5)
-                        .text("Exposure (EV)")
+                        .text(t("Exposure (EV)"))
                         .fixed_decimals(2),
                 );
                 ui.add(
                     egui::Slider::new(&mut self.settings.hdr.asinh_q, 1.0..=40.0)
-                        .text("Asinh Stretch (Q)")
+                        .text(t("Asinh Stretch (Q)"))
                         .fixed_decimals(1),
                 )
-                .on_hover_text("Higher Q lifts faint Milky Way streams while keeping bright star cores colorful (Lupton RGB)");
+                .on_hover_text(t("Higher Q lifts faint Milky Way streams while keeping bright star cores colorful (Lupton RGB)"));
                 ui.add(
                     egui::Slider::new(&mut self.settings.hdr.zoom_boost_ev, -1.5..=1.5)
-                        .text("Zoom Gain (EV/lvl)")
+                        .text(t("Zoom Gain (EV/lvl)"))
                         .fixed_decimals(2),
                 )
                 .on_hover_text("Optional per-order exposure slope on sparse high orders (Norder 4..7); 0.0 preserves exact physical sr⁻¹ units");
                 ui.add(
                     egui::Slider::new(&mut self.settings.hdr.star_bloom, 0.0..=1.0)
-                        .text("Linear PSF Soften")
+                        .text(t("Linear PSF Soften"))
                         .fixed_decimals(2),
                 )
                 .on_hover_text("Energy-conserving linear-light Gaussian PSF softening on sparse high-order stars before tonemapping");
                 ui.add(
                     egui::Slider::new(&mut self.settings.hdr.gamma, 0.5..=2.0)
-                        .text("Gamma")
+                        .text(t("Gamma"))
                         .fixed_decimals(2),
                 );
                 if matches!(hdr_mode, HdrSurveyMode::ScalarFits) {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Colormap:").size(10.5));
+                        ui.label(egui::RichText::new(t("Colormap:")).size(10.5));
                         for cmap in HdrColormap::ALL {
                             ui.selectable_value(
                                 &mut self.settings.hdr.colormap,
@@ -1175,9 +1181,9 @@ impl StarMapApp {
                 self.settings.patch_gaia_bright_stars,
                 egui::Color32::from_rgb(165, 215, 255),
                 |ui| {
-                    let lbl = format!(
-                        "Patch Gaia-saturated bright stars (Hipparcos +{})",
-                        self.gaia3d.hipparcos_patched_count
+                    let lbl = tf1(
+                        "Patch Gaia-saturated bright stars (Hipparcos +{0})",
+                        self.gaia3d.hipparcos_patched_count,
                     );
                     ui.checkbox(&mut self.settings.patch_gaia_bright_stars, lbl)
                         .on_hover_text(
@@ -1192,22 +1198,22 @@ impl StarMapApp {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.show_roman, "");
                 ui.label(
-                    egui::RichText::new("Roman Space Telescope [Space]")
+                    egui::RichText::new(t("Roman Space Telescope [Space]"))
                         .strong()
                         .size(11.5)
                         .color(rgb(COLOR_ROMAN)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Browse →").clicked() {
+                    if ui.small_button(t("Browse →")).clicked() {
                         self.active_tab = SidebarTab::Roman;
                     }
                 });
             });
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.settings.enable_gigapixel_dzi, "100% Gigapixel DZI")
+                ui.checkbox(&mut self.settings.enable_gigapixel_dzi, t("100% Gigapixel DZI"))
                     .on_hover_text("Auto-stream STScI full-resolution DZI tiles (up to 10.5 GP) on deep zoom");
                 let prev = self.settings.mask_dzi_black_border;
-                ui.checkbox(&mut self.settings.mask_dzi_black_border, "Border mask");
+                ui.checkbox(&mut self.settings.mask_dzi_black_border, t("Border mask"));
                 if prev != self.settings.mask_dzi_black_border {
                     self.roman.invalidate_dzi_gpu_cache();
                 }
@@ -1219,21 +1225,21 @@ impl StarMapApp {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.show_hubble, "");
                 ui.label(
-                    egui::RichText::new("Hubble & JWST Pictures [H]")
+                    egui::RichText::new(t("Hubble & JWST Pictures [H]"))
                         .strong()
                         .size(11.5)
                         .color(rgb(COLOR_JWST)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Browse →").clicked() {
+                    if ui.small_button(t("Browse →")).clicked() {
                         self.active_tab = SidebarTab::HubbleWebb;
                     }
                 });
             });
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.settings.apply_gaia_astrometry_fix, "Gaia DR3 alignment fix")
+                ui.checkbox(&mut self.settings.apply_gaia_astrometry_fix, t("Gaia DR3 alignment fix"))
                     .on_hover_text("Corrects ~4.5″ pre-Gaia offset on 2014 Hubble Pillars AVM headers so HST & JWST lock within ~0.2″");
-                if ui.small_button("Pillars [9]").clicked() {
+                if ui.small_button(t("Pillars [9]")).clicked() {
                     fly_target_id = Some("hst_pillars_vis");
                 }
             });
@@ -1244,7 +1250,7 @@ impl StarMapApp {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.show_rubin, "");
                 ui.label(
-                    egui::RichText::new("Vera C. Rubin First Look [U]")
+                    egui::RichText::new(t("Vera C. Rubin First Look [U]"))
                         .strong()
                         .size(11.5)
                         .color(rgb(COLOR_RUBIN)),
@@ -1279,7 +1285,7 @@ impl StarMapApp {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.show_euclid, "");
                 ui.label(
-                    egui::RichText::new("ESA Euclid ERO (Optical + NIR)")
+                    egui::RichText::new(t("ESA Euclid ERO (Optical + NIR)"))
                         .strong()
                         .size(11.5)
                         .color(rgb(COLOR_EUCLID)),
@@ -1307,20 +1313,20 @@ impl StarMapApp {
         let any_ground = self.settings.show_desi_dr10 || self.settings.show_decaps_dr2;
         layer_card(ui, any_ground, rgb(COLOR_GROUND), |ui| {
             ui.label(
-                egui::RichText::new("Deep Ground-Based Optical Overlays")
+                egui::RichText::new(t("Deep Ground-Based Optical Overlays"))
                     .strong()
                     .size(11.0)
                     .color(rgb(COLOR_GROUND)),
             );
             ui.checkbox(
                 &mut self.settings.show_desi_dr10,
-                "DESI Legacy Surveys DR10 (67% sky)",
+                t("DESI Legacy Surveys DR10 (67% sky)"),
             )
             .on_hover_text("Ultra-deep g/r/z optical survey overlaid cleanly over your base map");
             ui.horizontal(|ui| {
                 ui.checkbox(
                     &mut self.settings.show_decaps_dr2,
-                    "DECaPS DR2 (3.3B stars, S. Plane)",
+                    t("DECaPS DR2 (3.3B stars, S. Plane)"),
                 )
                 .on_hover_text("3.3 billion stars across the southern Milky Way galactic plane (0.26″/px)");
             });
@@ -1331,7 +1337,7 @@ impl StarMapApp {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.show_chandra, "");
                 ui.label(
-                    egui::RichText::new("Chandra X-Ray Observatory (RGB)")
+                    egui::RichText::new(t("Chandra X-Ray Observatory (RGB)"))
                         .strong()
                         .size(11.5)
                         .color(rgb(COLOR_CHANDRA)),
@@ -1357,7 +1363,7 @@ impl StarMapApp {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.show_hubble_epo_hips, "");
                 ui.label(
-                    egui::RichText::new("Hubble All-Sky EPO Mosaic (HiPS)")
+                    egui::RichText::new(t("Hubble All-Sky EPO Mosaic (HiPS)"))
                         .strong()
                         .size(11.0)
                         .color(rgb(COLOR_HUBBLE)),
@@ -1365,16 +1371,16 @@ impl StarMapApp {
             });
             if self.settings.show_hubble_epo_hips {
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.settings.hubble_above_roman, "On Top");
-                    if ui.small_button("All").clicked() {
+                    ui.checkbox(&mut self.settings.hubble_above_roman, t("On Top"));
+                    if ui.small_button(t("All")).clicked() {
                         self.settings.hubble_visible.fill(true);
                         self.settings.hubble_include_unlisted = true;
                     }
-                    if ui.small_button("None").clicked() {
+                    if ui.small_button(t("None")).clicked() {
                         self.settings.hubble_visible.fill(false);
                         self.settings.hubble_include_unlisted = false;
                     }
-                    ui.checkbox(&mut self.settings.hubble_include_unlisted, "Other EPO");
+                    ui.checkbox(&mut self.settings.hubble_include_unlisted, t("Other EPO"));
                 });
                 ui.horizontal_wrapped(|ui| {
                     for (idx, field) in self.hubble_fields.iter().enumerate() {
@@ -1392,13 +1398,13 @@ impl StarMapApp {
         ui.add_space(2.0);
         ui.checkbox(
             &mut self.settings.hdr.mip_crossfade,
-            "Smooth mip-level cross-fade (no step pop)",
+            t("Smooth mip-level cross-fade (no step pop)"),
         )
         .on_hover_text(
             "Smoothly fades finer HiPS tiles over coarser parents across zoom transitions instead of snapping abruptly",
         );
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Projection:").size(11.0));
+            ui.label(egui::RichText::new(t("Projection:")).size(11.0));
             egui::ComboBox::from_id_salt("proj_selector")
                 .width(ui.available_width() - 4.0)
                 .selected_text(self.camera.projection.label())
@@ -1425,7 +1431,7 @@ impl StarMapApp {
     fn draw_tab_roman(&mut self, ui: &mut egui::Ui, now: f64) {
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("ROMAN FIRST IMAGES (DEC 2026)")
+                egui::RichText::new(t("ROMAN FIRST IMAGES (DEC 2026)"))
                     .size(11.0)
                     .strong()
                     .color(rgb(COLOR_ROMAN)),
@@ -1436,7 +1442,7 @@ impl StarMapApp {
                     .iter()
                     .filter(|t| t.observatory == "Roman")
                     .any(|t| !self.roman.local_pyramids.contains_key(t.id));
-                if missing_any && ui.small_button("⬇ All High-Res").clicked() {
+                if missing_any && ui.small_button(t("⬇ All High-Res")).clicked() {
                     for t in &self.targets {
                         if t.observatory == "Roman" && !self.roman.local_pyramids.contains_key(t.id)
                         {
@@ -1499,7 +1505,7 @@ impl StarMapApp {
                         fly_req = Some(idx);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Fly To").clicked() {
+                        if ui.small_button(t("Fly To")).clicked() {
                             fly_req = Some(idx);
                         }
                     });
@@ -1554,11 +1560,11 @@ impl StarMapApp {
         // Filter pills row
         ui.horizontal_wrapped(|ui| {
             let pills = [
-                (PictureFilter::All, "All"),
-                (PictureFilter::Pillars, "Pillars (5)"),
+                (PictureFilter::All, t("All")),
+                (PictureFilter::Pillars, t("Pillars (5)")),
                 (PictureFilter::Jwst, "JWST"),
-                (PictureFilter::Hubble, "Hubble"),
-                (PictureFilter::Local, "Downloaded"),
+                (PictureFilter::Hubble, t("Hubble")),
+                (PictureFilter::Local, t("Downloaded")),
             ];
             for (f, lbl) in pills {
                 if ui.selectable_label(self.pic_filter == f, lbl).clicked() {
@@ -1568,13 +1574,13 @@ impl StarMapApp {
         });
 
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.settings.apply_gaia_astrometry_fix, "Gaia DR3 fix")
+            ui.checkbox(&mut self.settings.apply_gaia_astrometry_fix, t("Gaia DR3 fix"))
                 .on_hover_text("Toggle Gaia DR3 astrometry correction (~4.5″ on 2014 Hubble Pillars)");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let missing_pillars = pillars_indices
                     .iter()
                     .any(|&i| !self.roman.local_pyramids.contains_key(self.targets[i].id));
-                if missing_pillars && ui.small_button("⬇ All 5 Pillars").clicked() {
+                if missing_pillars && ui.small_button(t("⬇ All 5 Pillars")).clicked() {
                     for &i in &pillars_indices {
                         let t = &self.targets[i];
                         if !self.roman.local_pyramids.contains_key(t.id) {
@@ -1649,18 +1655,18 @@ impl StarMapApp {
                 row_from_right(ui, |ui| {
                     if is_pillar {
                         if ui
-                            .small_button("Only")
+                            .small_button(t("Only"))
                             .on_hover_text("Show ONLY this Pillars view & fly to it")
                             .clicked()
                         {
                             only_pillars_req = Some(idx);
                         }
-                    } else if ui.small_button("Fly").clicked() {
+                    } else if ui.small_button(t("Fly")).clicked() {
                         fly_req = Some(idx);
                     }
                     if is_top {
                         ui.label(
-                            egui::RichText::new("TOP")
+                            egui::RichText::new(t("TOP"))
                                 .size(9.5)
                                 .strong()
                                 .color(egui::Color32::from_rgb(120, 240, 175)),
@@ -1752,15 +1758,15 @@ impl StarMapApp {
             let tot = prog.total.load(Ordering::Relaxed).max(1);
             let frac = (dl as f32 / tot as f32).clamp(0.0, 1.0);
             let label = match prog.stage {
-                DownloadStage::Downloading => format!(
-                    "Downloading… {:.1}/{:.1} MB",
-                    dl as f64 / 1_048_576.0,
-                    tot as f64 / 1_048_576.0
+                DownloadStage::Downloading => tf2(
+                    "Downloading… {0}/{1} MB",
+                    format!("{:.1}", dl as f64 / 1_048_576.0),
+                    format!("{:.1}", tot as f64 / 1_048_576.0),
                 ),
-                DownloadStage::BuildingPyramid => "Building mip pyramid…".to_string(),
+                DownloadStage::BuildingPyramid => t("Building mip pyramid…").to_string(),
             };
             row_from_right(ui, |ui| {
-                if ui.small_button("✕").on_hover_text("Cancel download").clicked() {
+                if ui.small_button("✕").on_hover_text(t("Cancel download")).clicked() {
                     *cancel_dl_req = Some(target.id.to_string());
                 }
                 ui.add(egui::ProgressBar::new(frac).text(label));
@@ -1780,7 +1786,7 @@ impl StarMapApp {
                 let top_tier = &target.jpeg_tiers[top_idx];
                 if meta.tier_id != top_tier.id && top_tier.width > meta.width {
                     if ui
-                        .small_button(format!("⬆ Full {:.0}MB", top_tier.size_mb))
+                        .small_button(tf1("⬆ Full {0}MB", format!("{:.0}", top_tier.size_mb)))
                         .on_hover_text(format!(
                             "Upgrade to {} ({}×{})",
                             top_tier.label, top_tier.width, top_tier.height
@@ -1804,7 +1810,7 @@ impl StarMapApp {
                 if target.jpeg_tiers.len() > 1 {
                     let pv = &target.jpeg_tiers[0];
                     if ui
-                        .small_button(format!("⬇ Fast ({:.1}MB)", pv.size_mb))
+                        .small_button(tf1("⬇ Fast ({0}MB)", format!("{:.1}", pv.size_mb)))
                         .clicked()
                     {
                         *dl_req = Some((idx, 0));
@@ -1817,7 +1823,7 @@ impl StarMapApp {
     fn draw_tab_explore(&mut self, ui: &mut egui::Ui, now: f64) {
         // --- Go To Sky Coordinates ---
         ui.label(
-            egui::RichText::new("GO TO SKY COORDINATES (ICRS)")
+            egui::RichText::new(t("GO TO SKY COORDINATES (ICRS)"))
                 .size(11.0)
                 .strong()
                 .color(egui::Color32::from_rgb(175, 198, 225)),
@@ -1835,7 +1841,7 @@ impl StarMapApp {
                     .hint_text("-05:24 / -5.4")
                     .desired_width(90.0),
             );
-            if ui.button("Go").clicked() {
+            if ui.button(t("Go")).clicked() {
                 match (
                     parse_ra_input(&self.goto_ra_str),
                     parse_dec_input(&self.goto_dec_str),
@@ -1851,7 +1857,7 @@ impl StarMapApp {
                             1.0,
                         ));
                     }
-                    _ => self.goto_error = Some("Invalid RA/Dec format".to_string()),
+                    _ => self.goto_error = Some(t("Invalid RA/Dec format").to_string()),
                 }
             }
         });
@@ -1861,19 +1867,19 @@ impl StarMapApp {
 
         ui.add_space(4.0);
         row_from_right(ui, |ui| {
-            let apply = ui.button("Apply").clicked();
+            let apply = ui.button(t("Apply")).clicked();
             ui.add(
                 egui::TextEdit::singleline(&mut self.paste_view_str)
-                    .hint_text("Paste viewport string (ra=... fov=...)")
+                    .hint_text(t("Paste viewport string (ra=... fov=...)"))
                     .desired_width(f32::INFINITY),
             );
             if apply {
                 let s = self.paste_view_str.clone();
                 if self.apply_viewport_config(&s) {
                     self.goto_error = None;
-                    self.toast_msg = Some(("Applied viewport config".to_string(), now + 2.0));
+                    self.toast_msg = Some((t("Applied viewport config").to_string(), now + 2.0));
                 } else {
-                    self.goto_error = Some("No valid ra/dec/fov keys found".to_string());
+                    self.goto_error = Some(t("No valid ra/dec/fov keys found").to_string());
                 }
             }
         });
@@ -1885,14 +1891,14 @@ impl StarMapApp {
         // --- Landmarks Search & Jump List ---
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("LANDMARKS")
+                egui::RichText::new(t("LANDMARKS"))
                     .size(11.0)
                     .strong()
                     .color(egui::Color32::from_rgb(255, 195, 225)),
             );
             ui.add(
                 egui::TextEdit::singleline(&mut self.landmark_search)
-                    .hint_text("Filter landmarks…")
+                    .hint_text(t("Filter landmarks…"))
                     .desired_width(ui.available_width() - 4.0),
             );
         });
@@ -1926,14 +1932,15 @@ impl StarMapApp {
             let selected_name = self
                 .selected_target
                 .map(|i| self.targets[i].name)
-                .unwrap_or("Selected Field");
+                .unwrap_or_else(|| t("Selected Field"));
 
             egui::CollapsingHeader::new(
-                egui::RichText::new(format!("IN FIELD: {}", selected_name))
+                egui::RichText::new(tf1("IN FIELD: {0}", selected_name))
                     .size(10.5)
                     .strong()
                     .color(egui::Color32::from_rgb(255, 190, 225)),
             )
+            .id_salt("landmarks_in_field")
             .default_open(true)
             .show(ui, |ui| {
                 let mut any = false;
@@ -1957,7 +1964,7 @@ impl StarMapApp {
                 }
                 if !any {
                     ui.label(
-                        egui::RichText::new("Select a Roman field (1–6) to see its interior landmarks.")
+                        egui::RichText::new(t("Select a Roman field (1–6) to see its interior landmarks."))
                             .size(10.0)
                             .color(egui::Color32::from_rgb(130, 145, 170)),
                     );
@@ -1965,11 +1972,12 @@ impl StarMapApp {
             });
 
             egui::CollapsingHeader::new(
-                egui::RichText::new("ALL-SKY HIGHLIGHTS")
+                egui::RichText::new(t("ALL-SKY HIGHLIGHTS"))
                     .size(10.5)
                     .strong()
                     .color(egui::Color32::from_rgb(255, 205, 125)),
             )
+            .id_salt("landmarks_all_sky")
             .default_open(true)
             .show(ui, |ui| {
                 for (idx, lm) in self.landmarks.iter().enumerate() {
@@ -1999,9 +2007,9 @@ impl StarMapApp {
         ui.add_space(8.0);
         ui.separator();
         ui.label(
-            egui::RichText::new(
+            egui::RichText::new(t(
                 "Keys: Drag pan • Scroll zoom • Shift+Drag roll • 1–6 Roman • 7–8 Rubin • 9 Pillars • 0 Full Sky • Space/U/H toggle • S split • C copy view • Tab panel",
-            )
+            ))
             .size(10.0)
             .color(egui::Color32::from_rgb(125, 140, 165)),
         );
@@ -2019,7 +2027,8 @@ impl StarMapApp {
         let mut do_toggle_offline = false;
         let mut cancel_dl_id: Option<String> = None;
 
-        egui::Window::new("🌐 Network Diagnostics & Retry")
+        egui::Window::new(t("🌐 Network Diagnostics & Retry"))
+            .id(egui::Id::new("network_diagnostics_window"))
             .open(&mut open)
             .resizable(true)
             .default_width(470.0)
@@ -2028,9 +2037,9 @@ impl StarMapApp {
                 // Top quick-action bar
                 ui.horizontal_wrapped(|ui| {
                     let off_lbl = if self.offline_mode {
-                        "▶ Resume All Downloads (Offline)"
+                        t("▶ Resume All Downloads (Offline)")
                     } else {
-                        "⏸ Pause All Downloads (Offline Mode)"
+                        t("⏸ Pause All Downloads (Offline Mode)")
                     };
                     if ui
                         .button(egui::RichText::new(off_lbl).color(if self.offline_mode {
@@ -2044,7 +2053,7 @@ impl StarMapApp {
                         do_toggle_offline = true;
                     }
                     if ui
-                        .button("↻ Retry & Reset Connections")
+                        .button(t("↻ Retry & Reset Connections"))
                         .on_hover_text(
                             "Flush stale queues, rebuild HTTP connection pools (drops dead sockets), and retry all visible tiles immediately",
                         )
@@ -2053,18 +2062,18 @@ impl StarMapApp {
                         do_retry = true;
                     }
                     if ui
-                        .button("Clear 404 Cache")
+                        .button(t("Clear 404 Cache"))
                         .on_hover_text("Re-probe sparse Rubin/Hubble HiPS tiles that returned 404")
                         .clicked()
                     {
                         do_retry_404 = true;
                     }
                     if !self.roman.active_downloads.is_empty()
-                        && ui.button("✕ Cancel JPEG Downloads").clicked()
+                        && ui.button(t("✕ Cancel JPEG Downloads")).clicked()
                     {
                         do_cancel_all_dl = true;
                     }
-                    if ui.small_button("Clear Log").clicked() {
+                    if ui.small_button(t("Clear Log")).clicked() {
                         do_clear_log = true;
                     }
                 });
@@ -2168,7 +2177,7 @@ impl StarMapApp {
                                 .monospace()
                                 .size(10.5),
                             );
-                            if ui.small_button("✕ Cancel").clicked() {
+                            if ui.small_button(t("✕ Cancel")).clicked() {
                                 cancel_dl_id = Some(tid.clone());
                             }
                         });
@@ -2197,7 +2206,7 @@ impl StarMapApp {
                     .show(ui, |ui| {
                         if total_recent == 0 {
                             ui.label(
-                                egui::RichText::new("No network errors recorded — all transfers healthy.")
+                                egui::RichText::new(t("No network errors recorded — all transfers healthy."))
                                     .size(10.5)
                                     .color(egui::Color32::from_rgb(125, 185, 145)),
                             );
@@ -2302,19 +2311,22 @@ impl eframe::App for StarMapApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     if ui
-                        .small_button(if self.sidebar_open { "◀ Panel" } else { "▶ Panel" })
+                        .small_button(if self.sidebar_open { t("◀ Panel") } else { t("▶ Panel") })
                         .clicked()
                     {
                         self.sidebar_open = !self.sidebar_open;
                     }
+                    if let Some(new_lang) = i18n::language_selector(ui) {
+                        i18n::save_desktop(&self.data_root, new_lang);
+                    }
                     let mode_btn = if self.view_mode == ViewMode::Gaia3D {
-                        "🌌 2D Sky [V]"
+                        t("🌌 2D Sky [V]")
                     } else {
-                        "✦ 3D Gaia [V]"
+                        t("✦ 3D Gaia [V]")
                     };
                     if ui
                         .small_button(mode_btn)
-                        .on_hover_text("Toggle between 2D Sky Map and 3D Gaia Star Map [V]")
+                        .on_hover_text(t("Toggle between 2D Sky Map and 3D Gaia Star Map [V]"))
                         .clicked()
                     {
                         match self.view_mode {
@@ -2342,8 +2354,8 @@ impl eframe::App for StarMapApp {
                     }
 
                     if ui
-                        .small_button("Copy View [C]")
-                        .on_hover_text("Copy current RA, Dec, FOV, survey, and overlay settings to clipboard")
+                        .small_button(t("Copy View [C]"))
+                        .on_hover_text(t("Copy current RA, Dec, FOV, survey, and overlay settings to clipboard"))
                         .clicked()
                     {
                         trigger_copy_view = true;
@@ -2407,7 +2419,7 @@ impl eframe::App for StarMapApp {
                         layer_badges.push(format!("EPO HiPS N{}/14", h_ord));
                     }
                     if layer_badges.is_empty() {
-                        layer_badges.push(self.surveys[self.active_survey].name.to_string());
+                        layer_badges.push(t(self.surveys[self.active_survey].name).to_string());
                     }
                     let mode_text = format!(
                         "{} • {:.2}″/px",
@@ -2439,9 +2451,9 @@ impl eframe::App for StarMapApp {
                     let mut trigger_toggle_offline = false;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (off_txt, off_col) = if self.offline_mode {
-                            ("⏸ OFFLINE", egui::Color32::from_rgb(255, 198, 102))
+                            (t("⏸ OFFLINE"), egui::Color32::from_rgb(255, 198, 102))
                         } else {
-                            ("⏸ Pause Net", egui::Color32::from_rgb(165, 185, 210))
+                            (t("⏸ Pause Net"), egui::Color32::from_rgb(165, 185, 210))
                         };
                         if ui
                             .add(
@@ -2453,7 +2465,7 @@ impl eframe::App for StarMapApp {
                                 )
                                 .selected(self.offline_mode),
                             )
-                            .on_hover_text("Pause or resume ALL network downloads across 2D & 3D (offline test mode)")
+                            .on_hover_text(t("Pause or resume ALL network downloads across 2D & 3D (offline test mode — disk cache still loads)"))
                             .clicked()
                         {
                             trigger_toggle_offline = true;
@@ -2467,7 +2479,7 @@ impl eframe::App for StarMapApp {
                         if (active_w + queued_w > 0 || err_count > 0)
                             && ui
                                 .small_button("↻")
-                                .on_hover_text("Reset connections & retry stalled tiles now")
+                                .on_hover_text(t("Reset connections & retry stalled tiles now"))
                                 .clicked()
                         {
                             trigger_quick_retry = true;
@@ -2489,7 +2501,7 @@ impl eframe::App for StarMapApp {
                             )
                         } else {
                             (
-                                "🌐 Net OK".to_string(),
+                                t("🌐 Net OK").to_string(),
                                 egui::Color32::from_rgb(120, 205, 155),
                             )
                         };
@@ -2503,7 +2515,7 @@ impl eframe::App for StarMapApp {
                                 )
                                 .frame(true),
                             )
-                            .on_hover_text("Open Network Diagnostics & Retry window")
+                            .on_hover_text(t("Open Network Diagnostics & Retry window"))
                             .clicked()
                         {
                             self.network_panel_open = !self.network_panel_open;

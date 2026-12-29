@@ -622,7 +622,7 @@ pub fn render_sky_viewport(
             &sky_painter,
             egui::pos2((split_x + 12.0).min(rect.right() - 90.0), label_y),
             egui::Align2::LEFT_TOP,
-            survey.name,
+            crate::i18n::t(survey.name),
             egui::Color32::from_rgb(255, 200, 120),
         );
     }
@@ -745,7 +745,7 @@ fn draw_2d_constellations(
             if let Some(pt) = view.project_pos2(c.icrs_centroid()) {
                 if rect.shrink(20.0).contains(pt) {
                     let galley = painter.layout_no_wrap(
-                        c.name.to_uppercase(),
+                        crate::i18n::t(c.name).to_uppercase(),
                         egui::FontId::proportional(10.0),
                         label_col,
                     );

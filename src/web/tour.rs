@@ -507,6 +507,7 @@ pub fn chapter_pane(
     let active_bg = Color32::from_rgba_unmultiplied(255, 208, 105, 36);
     let active_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 212, 112, 150));
 
+    use crate::i18n::t;
     egui::SidePanel::right("tour_chapters")
         .resizable(false)
         .default_width(236.0)
@@ -515,12 +516,12 @@ pub fn chapter_pane(
         .show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("★ FILM TOUR").size(14.0).strong().color(gold));
+                ui.label(RichText::new(t("★ FILM TOUR")).size(14.0).strong().color(gold));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").on_hover_text("Exit Film Tour").clicked() {
+                    if ui.small_button("×").on_hover_text(t("Exit Film Tour")).clicked() {
                         actions.exit = true;
                     }
-                    if ui.small_button("Hide").on_hover_text("Collapse chapter pane").clicked() {
+                    if ui.small_button(t("Hide")).on_hover_text(t("Collapse chapter pane")).clicked() {
                         tour.pane_open = false;
                     }
                 });
@@ -530,17 +531,17 @@ pub fn chapter_pane(
 
             // Transport controls: Prev / Play-Pause / Next
             ui.horizontal(|ui| {
-                if ui.button("⏮").on_hover_text("Previous chapter").clicked() {
+                if ui.button("⏮").on_hover_text(t("Previous chapter")).clicked() {
                     let target = if cur_ch > 0 { CHAPTERS[cur_ch - 1].jump } else { 0.0 };
                     tour.seek(target, true);
                     actions.sought = true;
                 }
                 let play_label = if tour.playing {
-                    "⏸ Pause"
+                    t("⏸ Pause")
                 } else if tour.t >= LENGTH - 0.1 {
-                    "↺ Replay"
+                    t("↺ Replay")
                 } else {
-                    "▶ Play"
+                    t("▶ Play")
                 };
                 if ui.button(RichText::new(play_label).strong()).clicked() {
                     if tour.t >= LENGTH - 0.1 {
@@ -552,7 +553,7 @@ pub fn chapter_pane(
                         tour.last_now = None;
                     }
                 }
-                if ui.button("⏭").on_hover_text("Next chapter").clicked() {
+                if ui.button("⏭").on_hover_text(t("Next chapter")).clicked() {
                     let next = (cur_ch + 1).min(CHAPTERS.len() - 1);
                     tour.seek(CHAPTERS[next].jump, true);
                     actions.sought = true;
@@ -579,29 +580,29 @@ pub fn chapter_pane(
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let status = if !stars_ready {
-                        ("Loading stars…", Color32::from_rgb(120, 225, 255))
+                        (t("Loading stars…"), Color32::from_rgb(120, 225, 255))
                     } else if tour.user_paused {
-                        ("Exploring (paused)", gold)
+                        (t("Exploring (paused)"), gold)
                     } else if !tour.playing {
-                        ("Paused", dim)
+                        (t("Paused"), dim)
                     } else if loading_chunks > 0 {
-                        ("Streaming…", Color32::from_rgb(120, 225, 255))
+                        (t("Streaming…"), Color32::from_rgb(120, 225, 255))
                     } else {
-                        ("Playing", Color32::from_rgb(135, 195, 165))
+                        (t("Playing"), Color32::from_rgb(135, 195, 165))
                     };
                     ui.label(RichText::new(status.0).size(10.5).color(status.1));
                 });
             });
 
             ui.add_space(6.0);
-            ui.label(RichText::new("CHAPTERS").size(10.5).strong().color(dim));
+            ui.label(RichText::new(t("CHAPTERS")).size(10.5).strong().color(dim));
             ui.add_space(2.0);
 
             egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
                     for (idx, ch) in CHAPTERS.iter().enumerate() {
                         let is_active = idx == cur_ch;
-                        let text = format!("{}  {}", format_mmss(ch.from), ch.label);
+                        let text = format!("{}  {}", format_mmss(ch.from), t(ch.label));
                         let rt = RichText::new(text)
                             .size(12.5)
                             .color(if is_active { Color32::WHITE } else { Color32::from_rgb(205, 218, 235) });
@@ -619,11 +620,11 @@ pub fn chapter_pane(
 
             ui.separator();
             ui.horizontal(|ui| {
-                ui.checkbox(&mut tour.show_captions, RichText::new("Captions").size(11.5));
+                ui.checkbox(&mut tour.show_captions, RichText::new(t("Captions")).size(11.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .small_button("Copy Chapter Link")
-                        .on_hover_text("Copy a link that opens the tour at this chapter")
+                        .small_button(t("Copy Chapter Link"))
+                        .on_hover_text(t("Copy a link that opens the tour at this chapter"))
                         .clicked()
                     {
                         actions.copy_tour_link = true;
@@ -631,7 +632,7 @@ pub fn chapter_pane(
                 });
             });
             ui.label(
-                RichText::new("Tip: drag or scroll anywhere to pause and explore freely in 3D.")
+                RichText::new(t("Tip: drag or scroll anywhere to pause and explore freely in 3D."))
                     .size(10.5)
                     .color(dim),
             );
@@ -809,20 +810,22 @@ pub fn draw_overlays(
                 painter.line_segment([pa, pb], stroke);
             }
         }
+        use crate::i18n::{t as tr, tf1};
         let names_a = during(18.0, 31.0, t, 1.0);
         for &(idx, down) in &[(0usize, false), (1, false), (4, false), (7, true)] {
             let (name, arr) = ORION_STARS[idx];
             let p = Vec3::new(arr[0], arr[1], arr[2]);
             let ly = (p.norm() * LY / 10.0).round() * 10.0;
-            mark(p, name, names_a, Some(format!("about {} light-years", format_thousands(ly))), down);
+            mark(p, tr(name), names_a, Some(tf1("about {0} light-years", format_thousands(ly))), down);
         }
     }
 
+    use crate::i18n::{t as tr, tf1};
     // 2. Landmark callouts
-    mark(pleiades(), "Pleiades", during(44.0, 52.0, t, 1.0), None, false);
-    mark(center(), "Center of the Milky Way", during(72.0, 83.0, t, 1.0), Some("27,000 light-years from us".into()), false);
-    mark(center(), "Center of the Milky Way", during(165.0, 171.6, t, 1.0), None, false);
-    mark(origin(), "The Sun", during(163.0, 171.6, t, 1.0), Some("You are here".into()), false);
+    mark(pleiades(), tr("Pleiades"), during(44.0, 52.0, t, 1.0), None, false);
+    mark(center(), tr("Center of the Milky Way"), during(72.0, 83.0, t, 1.0), Some(tr("27,000 light-years from us").into()), false);
+    mark(center(), tr("Center of the Milky Way"), during(165.0, 171.6, t, 1.0), None, false);
+    mark(origin(), tr("The Sun"), during(163.0, 171.6, t, 1.0), Some(tr("You are here").into()), false);
 
     // 3. Smooth fade-to-black at scene ends (only while actively playing, so pausing never leaves a black screen)
     if tour.playing && shot.light < 0.995 {
@@ -843,9 +846,9 @@ pub fn draw_overlays(
     if title_a > 0.01 {
         let cx = rect.center().x;
         let cy = rect.center().y;
-        shadow_text(Pos2::new(cx, cy - 68.0 * scale), Align2::CENTER_CENTER, "A FLIGHT THROUGH", 24.0 * scale, with_alpha(light_blue, title_a));
-        shadow_text(Pos2::new(cx, cy), Align2::CENTER_CENTER, "THE MILKY WAY", 74.0 * scale, with_alpha(Color32::WHITE, title_a));
-        shadow_text(Pos2::new(cx, cy + 58.0 * scale), Align2::CENTER_CENTER, "Real stars in 3D, from ESA's Gaia DR4", 22.0 * scale, with_alpha(gold, title_a * 0.9));
+        shadow_text(Pos2::new(cx, cy - 68.0 * scale), Align2::CENTER_CENTER, tr("A FLIGHT THROUGH"), 24.0 * scale, with_alpha(light_blue, title_a));
+        shadow_text(Pos2::new(cx, cy), Align2::CENTER_CENTER, tr("THE MILKY WAY"), 74.0 * scale, with_alpha(Color32::WHITE, title_a));
+        shadow_text(Pos2::new(cx, cy + 58.0 * scale), Align2::CENTER_CENTER, tr("Real stars in 3D, from ESA's Gaia DR4"), 22.0 * scale, with_alpha(gold, title_a * 0.9));
     }
 
     // 5. Scene captions (bottom-left)
@@ -868,14 +871,14 @@ pub fn draw_overlays(
         painter.rect_filled(bg_rect, 8.0, Color32::from_rgba_unmultiplied(6, 9, 16, (145.0 * a) as u8));
 
         let mut y = top_y;
-        shadow_text(Pos2::new(rect.left() + pad_x, y), Align2::LEFT_TOP, c.small, 15.0 * scale, with_alpha(gold, a));
+        shadow_text(Pos2::new(rect.left() + pad_x, y), Align2::LEFT_TOP, tr(c.small), 15.0 * scale, with_alpha(gold, a));
         y += 22.0 * scale;
         if let Some(title) = c.title {
-            shadow_text(Pos2::new(rect.left() + pad_x, y), Align2::LEFT_TOP, title, 42.0 * scale, with_alpha(Color32::WHITE, a));
+            shadow_text(Pos2::new(rect.left() + pad_x, y), Align2::LEFT_TOP, tr(title), 42.0 * scale, with_alpha(Color32::WHITE, a));
             y += 50.0 * scale;
         }
         for line in c.lines {
-            shadow_text(Pos2::new(rect.left() + pad_x, y), Align2::LEFT_TOP, line, 21.0 * scale, with_alpha(body, a));
+            shadow_text(Pos2::new(rect.left() + pad_x, y), Align2::LEFT_TOP, tr(line), 21.0 * scale, with_alpha(body, a));
             y += line_h;
         }
     }
@@ -893,8 +896,8 @@ pub fn draw_overlays(
         };
         let rx = rect.right() - (28.0 * scale).max(16.0);
         let ty = rect.top() + (22.0 * scale).max(14.0);
-        shadow_text(Pos2::new(rx, ty), Align2::RIGHT_TOP, "DISTANCE FROM THE SUN", 12.5 * scale, with_alpha(gold, counter_a * 0.8));
-        shadow_text(Pos2::new(rx, ty + 18.0 * scale), Align2::RIGHT_TOP, &format!("{num} light-years"), 24.0 * scale, with_alpha(body, counter_a * 0.95));
+        shadow_text(Pos2::new(rx, ty), Align2::RIGHT_TOP, tr("DISTANCE FROM THE SUN"), 12.5 * scale, with_alpha(gold, counter_a * 0.8));
+        shadow_text(Pos2::new(rx, ty + 18.0 * scale), Align2::RIGHT_TOP, &tf1("{0} light-years", num), 24.0 * scale, with_alpha(body, counter_a * 0.95));
     }
 
     // 7. End card (hidden if the user paused to roam freely)
@@ -903,8 +906,8 @@ pub fn draw_overlays(
         let cx = rect.center().x;
         let cy = rect.center().y;
         painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(3, 5, 11, (150.0 * end_a) as u8));
-        shadow_text(Pos2::new(cx, cy - 36.0 * scale), Align2::CENTER_CENTER, "Now fly anywhere yourself", 34.0 * scale, with_alpha(light_blue, end_a));
-        shadow_text(Pos2::new(cx, cy + 16.0 * scale), Align2::CENTER_CENTER, "Pick a chapter on the right, or drag and scroll to explore in 3D.", 22.0 * scale, with_alpha(gold, end_a));
+        shadow_text(Pos2::new(cx, cy - 36.0 * scale), Align2::CENTER_CENTER, tr("Now fly anywhere yourself"), 34.0 * scale, with_alpha(light_blue, end_a));
+        shadow_text(Pos2::new(cx, cy + 16.0 * scale), Align2::CENTER_CENTER, tr("Pick a chapter on the right, or drag and scroll to explore in 3D."), 22.0 * scale, with_alpha(gold, end_a));
     }
 }
 

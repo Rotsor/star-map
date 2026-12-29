@@ -1958,11 +1958,11 @@ pub enum ErrorBarMode {
 
 impl ErrorBarMode {
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::t(match self {
             ErrorBarMode::Off => "Off",
             ErrorBarMode::HoverOnly => "Hover",
             ErrorBarMode::AllVisible => "All Visible",
-        }
+        })
     }
 
     pub fn next(self) -> Self {
@@ -1991,13 +1991,13 @@ pub enum MissingDataVizMode {
 
 impl MissingDataVizMode {
     pub fn short_label(self) -> &'static str {
-        match self {
+        crate::i18n::t(match self {
             Self::Off => "None",
             Self::TranslucentCubes => "Cubes",
             Self::WholeCubeQuestionMarks => "Whole ?",
             Self::VisiblePartsQuestionMarks => "Visible ?",
             Self::FogOfWar => "Fog",
-        }
+        })
     }
 
     pub fn config_key(self) -> &'static str {
@@ -2255,15 +2255,19 @@ impl Gaia3DSettings {
     pub fn format_dist(&self, pc: f64) -> String {
         if self.use_light_years {
             let ly = pc * PC_TO_LY;
+            let unit = crate::i18n::t("ly");
             if ly >= 100.0 {
-                format!("{:.0} ly", ly)
+                format!("{:.0} {unit}", ly)
             } else {
-                format!("{:.1} ly", ly)
+                format!("{:.1} {unit}", ly)
             }
-        } else if pc >= 100.0 {
-            format!("{:.0} pc", pc)
         } else {
-            format!("{:.1} pc", pc)
+            let unit = crate::i18n::t("pc");
+            if pc >= 100.0 {
+                format!("{:.0} {unit}", pc)
+            } else {
+                format!("{:.1} {unit}", pc)
+            }
         }
     }
 }
@@ -2444,10 +2448,17 @@ impl Dr4State {
     fn opening_text(&self) -> Option<String> {
         let millions = self.opening.as_ref()?.load(Ordering::Relaxed) / 1_000_000;
         if self.open.is_some() {
-            let what = if self.opens_dust_free { "without dust" } else { "with dust" };
-            return Some(format!("Opening the stars {what}..."));
+            let key = if self.opens_dust_free {
+                "Opening the stars without dust..."
+            } else {
+                "Opening the stars with dust..."
+            };
+            return Some(crate::i18n::t(key).to_string());
         }
-        Some(format!("Opening Gaia DR4: looked at {millions} million stars..."))
+        Some(crate::i18n::tf1(
+            "Opening Gaia DR4: looked at {0} million stars...",
+            millions,
+        ))
     }
 
     /// What is wrong with the source, if anything.
@@ -2616,10 +2627,10 @@ impl Gaia3DState {
     /// Why stars are projected on the CPU in the current mode, or `None` if the GPU does it.
     pub fn cpu_projection_reason(&self) -> Option<String> {
         if !self.settings.project_stars_on_gpu {
-            return Some("turned off".to_string());
+            return Some(crate::i18n::t("turned off").to_string());
         }
         let Some(gpu) = &self.star_gpu else {
-            return Some("wgpu is not available".to_string());
+            return Some(crate::i18n::t("wgpu is not available").to_string());
         };
         gpu.failure()
     }
@@ -4000,7 +4011,7 @@ fn draw_3d_constellations(
             if let Some((pt, _)) = view.project(c.galactic_centroid_pc()) {
                 if view.rect.shrink(18.0).contains(pt) {
                     let galley = painter.layout_no_wrap(
-                        c.name.to_uppercase(),
+                        crate::i18n::t(c.name).to_uppercase(),
                         egui::FontId::proportional(9.5),
                         label_col,
                     );
@@ -4059,7 +4070,7 @@ fn draw_galactic_grid(painter: &egui::Painter, view: &View3D, settings: &Gaia3DS
             painter.text(
                 px + egui::vec2(5.0, 0.0),
                 egui::Align2::LEFT_CENTER,
-                "→ Galactic Center (+X)",
+                crate::i18n::t("→ Galactic Center (+X)"),
                 egui::FontId::proportional(10.0),
                 egui::Color32::from_rgba_unmultiplied(255, 165, 135, 130),
             );
@@ -5276,12 +5287,12 @@ fn draw_3d_landmarks(
         }
 
         let label = if is_sun {
-            "☀ Solar System".to_string()
+            crate::i18n::t("☀ Solar System").to_string()
         } else {
             format!(
                 "{} {}  {}",
                 lm.kind.glyph(),
-                lm.short_name,
+                crate::i18n::t(lm.short_name),
                 settings.format_dist(lm.dist_pc)
             )
         };
@@ -5337,31 +5348,39 @@ fn draw_3d_hud(
     state: &Gaia3DState,
     stats: &Gaia3DFrameStats,
 ) {
+    use crate::i18n::{t, tf1, tf2, tf3, tf4, tf5};
     let mut lines = Vec::new();
     let release = if state.cache_backend == CacheBackend3D::Dr4 { "DR4" } else { "DR3" };
     let cutoff_str = if state.settings.use_focus_cutoff && state.settings.use_dist_cutoff {
-        format!(
-            "3D GAIA {release}  •  Slice {}–{}  •  Focus ≤ {}  •  {} stars",
+        tf5(
+            "3D GAIA {0}  •  Slice {1}–{2}  •  Focus ≤ {3}  •  {4} stars",
+            release,
             state.settings.format_dist(state.settings.min_dist_pc as f64),
             state.settings.format_dist(state.settings.max_dist_pc as f64),
             state.settings.format_dist(state.settings.focus_radius_pc as f64),
             stats.stars_in_cutoff,
         )
     } else if state.settings.use_focus_cutoff {
-        format!(
-            "3D GAIA {release}  •  Focus ≤ {}  •  {} stars",
+        tf3(
+            "3D GAIA {0}  •  Focus ≤ {1}  •  {2} stars",
+            release,
             state.settings.format_dist(state.settings.focus_radius_pc as f64),
             stats.stars_in_cutoff,
         )
     } else if state.settings.use_dist_cutoff {
-        format!(
-            "3D GAIA {release}  •  Slice {}–{}  •  {} stars",
+        tf4(
+            "3D GAIA {0}  •  Slice {1}–{2}  •  {3} stars",
+            release,
             state.settings.format_dist(state.settings.min_dist_pc as f64),
             state.settings.format_dist(state.settings.max_dist_pc as f64),
             stats.stars_in_cutoff,
         )
     } else {
-        format!("3D GAIA {release}  •  No distance limit  •  {} stars", stats.stars_in_cutoff)
+        tf2(
+            "3D GAIA {0}  •  No distance limit  •  {1} stars",
+            release,
+            stats.stars_in_cutoff,
+        )
     };
     lines.push((cutoff_str, egui::Color32::from_rgb(135, 220, 255)));
 
@@ -5378,20 +5397,20 @@ fn draw_3d_hud(
     let is_dr4 = state.cache_backend == CacheBackend3D::Dr4;
     if state.loading_keys.iter().any(|key| !(is_dr4 && key == "allsky")) {
         lines.push((
-            "Loading the brightest stars...".to_string(),
+            t("Loading the brightest stars...").to_string(),
             egui::Color32::from_rgb(255, 206, 115),
         ));
     }
 
     if state.settings.realistic_photometry {
         lines.push((
-            format!(
-                "LINEAR HDR NIGHT-SKY: {:+.1} EV  •  {} Glow {:.1}×  •  {} [N]",
-                state.settings.exposure_ev,
+            tf4(
+                "LINEAR HDR NIGHT-SKY: {0} EV  •  {1} Glow {2}×  •  {3} [N]",
+                format!("{:+.1}", state.settings.exposure_ev),
                 state.settings.night_glow.label(),
-                state.settings.night_glow_strength,
+                format!("{:.1}", state.settings.night_glow_strength),
                 if state.settings.has_no_dots() {
-                    "no dots".to_string()
+                    t("no dots").to_string()
                 } else {
                     format!("m_lim ≈ {:.1}", state.settings.limiting_mag())
                 },
@@ -5402,16 +5421,16 @@ fn draw_3d_hud(
 
     if stats.data_end_marks > 0 {
         lines.push((
-            "×  Gaia cannot measure the distances of faint stars here".to_string(),
+            t("×  Gaia cannot measure the distances of faint stars here").to_string(),
             egui::Color32::from_rgb(165, 178, 205),
         ));
     }
 
     if state.settings.transverse_jitter_experiment {
         lines.push((
-            format!(
-                "EXPERIMENT ON: +{:.2}× σ_r random transverse jitter (seed #{}) [J]",
-                state.settings.transverse_jitter_scale,
+            tf2(
+                "EXPERIMENT ON: +{0}× σ_r random transverse jitter (seed #{1}) [J]",
+                format!("{:.2}", state.settings.transverse_jitter_scale),
                 state.settings.transverse_jitter_seed,
             ),
             egui::Color32::from_rgb(255, 196, 98),
@@ -5431,38 +5450,36 @@ fn draw_3d_hud(
         } else {
             1.0
         };
-        let unit_lbl = if state.settings.use_light_years { "ly" } else { "pc" };
+        let unit_lbl = if state.settings.use_light_years { t("ly") } else { t("pc") };
         let err_txt = if st.plx_err_mas > 1e-6 {
             let plus = (d_far - st.dist_pc) * unit_scale;
             let minus = (st.dist_pc - d_near) * unit_scale;
-            format!(
-                " (+{:.1} / -{:.1} {}, {:.0}σ | parallax {:.2}±{:.2} mas, {:.1}%)",
-                plus,
-                minus,
-                unit_lbl,
-                sigma,
-                st.parallax_mas(),
-                st.plx_err_mas,
-                st.parallax_rel_err() * 100.0,
-            )
+            t(" (+{0} / -{1} {2}, {3}σ | parallax {4}±{5} mas, {6}%)")
+                .replace("{0}", &format!("{plus:.1}"))
+                .replace("{1}", &format!("{minus:.1}"))
+                .replace("{2}", unit_lbl)
+                .replace("{3}", &format!("{sigma:.0}"))
+                .replace("{4}", &format!("{:.2}", st.parallax_mas()))
+                .replace("{5}", &format!("{:.2}", st.plx_err_mas))
+                .replace("{6}", &format!("{:.1}", st.parallax_rel_err() * 100.0))
         } else if st.plx_err_mas == DISTANCE_FROM_SPECTRUM {
-            " (estimated from its spectrum)".to_string()
+            t(" (estimated from its spectrum)").to_string()
         } else if st.plx_err_mas == DISTANCE_GUESSED {
-            " (rough guess!)".to_string()
+            t(" (rough guess!)").to_string()
         } else {
             String::new()
         };
         // `G` is as measured, and the absolute magnitude without dust if the user wants that.
         let dust = st.g_mag - (st.abs_mag + 5.0 * st.dist_pc.max(0.01).log10() - 5.0);
         let dust = if state.dr4.is_without_dust() && dust.abs() >= 0.05 {
-            format!("  (without {dust:.1} mag of dust)")
+            tf1("  (without {0} mag of dust)", format!("{dust:.1}"))
         } else {
             String::new()
         };
         let prefix = if is_pinned { "📌" } else { "★" };
         lines.push((
             format!(
-                "{} {}  |  {}{}  |  G={:.2}  M_G={:.2}  BP-RP={:+.2}{}  [C: Copy]",
+                "{} {}  |  {}{}  |  G={:.2}  M_G={:.2}  BP-RP={:+.2}{}  {}",
                 prefix,
                 ident,
                 state.settings.format_dist(st.dist_pc as f64),
@@ -5471,6 +5488,7 @@ fn draw_3d_hud(
                 st.abs_mag,
                 st.bp_rp,
                 dust,
+                t("[C: Copy]"),
             ),
             if is_pinned {
                 egui::Color32::from_rgb(255, 224, 130)
@@ -5506,12 +5524,12 @@ fn draw_3d_hud(
         painter.layout_no_wrap(hint.to_string(), egui::FontId::proportional(10.5), color)
     };
     let mut g_hint = layout(if state.controls.is_touch {
-        "One finger: Turn  •  Two: Move and zoom  •  Tap Star: Pin"
+        t("One finger: Turn  •  Two: Move and zoom  •  Tap Star: Pin")
     } else {
-        "Drag: Turn  •  Right-Drag: Move  •  Scroll: Zoom  •  W A S D: Fly  •  Click Star: Pin  •  [?]: All controls"
+        t("Drag: Turn  •  Right-Drag: Move  •  Scroll: Zoom  •  W A S D: Fly  •  Click Star: Pin  •  [?]: All controls")
     });
     if g_hint.size().x > rect.width() - 28.0 {
-        g_hint = layout("[?]: All controls");
+        g_hint = layout(t("[?]: All controls"));
     }
     let h_pos = egui::pos2(
         rect.right() - g_hint.size().x - 14.0,

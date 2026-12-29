@@ -842,14 +842,15 @@ impl Gaia3DState {
 
     /// Why there is no haze, whatever its quality.
     pub fn no_haze_because(&self) -> Option<String> {
+        use crate::i18n::{t, tf1};
         let s = &self.settings;
-        let because = |text: &str| Some(text.to_string());
+        let because = |text: &'static str| Some(t(text).to_string());
         let Some(haze) = &self.haze else { return because("Not available here") };
         if self.cache_backend != CacheBackend3D::Dr4 {
             return because("Only the stars of Gaia DR4 have it");
         }
         if let Graphics::Failed(e) = &haze.graphics {
-            return Some(format!("Your graphics card cannot draw it: {e}"));
+            return Some(tf1("Your graphics card cannot draw it: {0}", e));
         }
         let is_other = self.dr4.open.as_ref().is_some_and(|open| {
             let Dr4Map::Chunks(index) = &open.index else { return true };

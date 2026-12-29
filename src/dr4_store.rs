@@ -64,11 +64,11 @@ pub const NUM_DISTANCE_KINDS: usize = 3;
 
 impl Dr4Distances {
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::t(match self {
             Self::Parallax => "Parallax",
             Self::Spectrum => "+ Spectrum",
             Self::All => "+ Guesses",
-        }
+        })
     }
 
     pub const CHOICES: [Self; NUM_DISTANCE_KINDS] = [Self::Parallax, Self::Spectrum, Self::All];

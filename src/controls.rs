@@ -353,10 +353,12 @@ impl Controls {
 
 /// The list of all controls, if it is open.
 pub fn list_window(ctx: &egui::Context, controls: &mut Controls) {
+    use crate::i18n::t;
     let screen = ctx.screen_rect().size();
     let mut sections = vec![("MOUSE", MOUSE), ("KEYBOARD: FLYING", FLY), ("KEYBOARD: OTHER", KEYS)];
     sections.insert(if controls.is_touch { 0 } else { 3 }, ("TOUCH SCREEN", TOUCH));
-    egui::Window::new("Controls")
+    egui::Window::new(t("Controls"))
+        .id(egui::Id::new("controls_list_window"))
         .open(&mut controls.show_list)
         .collapsible(false)
         .resizable(false)
@@ -368,16 +370,16 @@ pub fn list_window(ctx: &egui::Context, controls: &mut Controls) {
             egui::ScrollArea::vertical().max_height(screen.y - 110.0).show(ui, |ui| {
                 for (title, rows) in sections {
                     ui.add_space(6.0);
-                    let title = egui::RichText::new(title).strong().size(11.0);
+                    let title = egui::RichText::new(t(title)).strong().size(11.0);
                     ui.label(title.color(Color32::from_rgb(90, 215, 255)));
                     for (input, what) in rows {
                         ui.horizontal_top(|ui| {
-                            let input = egui::RichText::new(*input).color(Color32::from_rgb(255, 224, 130));
+                            let input = egui::RichText::new(t(*input)).color(Color32::from_rgb(255, 224, 130));
                             ui.allocate_ui(vec2(width * 0.33, 0.0), |ui| {
                                 ui.set_width(width * 0.33);
                                 ui.add(egui::Label::new(input).wrap());
                             });
-                            let what = egui::RichText::new(*what).color(Color32::from_rgb(205, 215, 230));
+                            let what = egui::RichText::new(t(*what)).color(Color32::from_rgb(205, 215, 230));
                             ui.add(egui::Label::new(what).wrap());
                         });
                     }

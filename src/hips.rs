@@ -33,12 +33,12 @@ impl HdrColormap {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::t(match self {
             HdrColormap::Inferno => "Inferno",
             HdrColormap::GoldBlue => "Gold / Blue",
             HdrColormap::Ice => "Deep Ice",
             HdrColormap::Grayscale => "Grayscale",
-        }
+        })
     }
 }
 

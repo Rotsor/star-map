@@ -7,6 +7,7 @@ use crate::gaia3d::{
     render_gaia_3d_viewport, CacheBackend3D, Camera3D, Camera3DAnimation, ErrorBarMode, Gaia3DState,
     Landmark3DKind, MissingDataVizMode, MAX_HAZE_QUALITY, NIGHT_MAG_LIMITS, NO_DOTS,
 };
+use crate::i18n::{t, tf1, tf2, tf3, tf4, tf5};
 use crate::night_sky::{
     StarGlow, Tone, CONTRASTS, DOT_PEAK, FLUX_ONE_MAG, GLOW_STARTS, MAX_COLOR, MAX_GLOW_STRENGTH, MAX_SKY_GLOW, SPILL_GROWTHS, STAR_BLURS,
 };
@@ -35,7 +36,7 @@ pub fn view_cards(
     layer_card(ui, true, CYAN, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("3D VIEW PRESETS")
+                egui::RichText::new(t("3D VIEW PRESETS"))
                     .strong()
                     .size(11.0)
                     .color(CYAN),
@@ -43,8 +44,8 @@ pub fn view_cards(
             #[cfg(not(target_arch = "wasm32"))]
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .small_button("M7 in 2D →")
-                    .on_hover_text("Switch back to 2D Sky Map centered on M7 (Ptolemy's Cluster)")
+                    .small_button(t("M7 in 2D →"))
+                    .on_hover_text(t("Switch back to 2D Sky Map centered on M7 (Ptolemy's Cluster)"))
                     .clicked()
                 {
                     jump_2d_coords = Some((268.463, -34.793, 2.4));
@@ -58,15 +59,15 @@ pub fn view_cards(
             .add_sized(
                 [ui.available_width(), 26.0],
                 egui::Button::new(
-                    egui::RichText::new("★ Just M7 Cluster  [M]")
+                    egui::RichText::new(t("★ Just M7 Cluster  [M]"))
                         .strong()
                         .size(11.5)
                         .color(CYAN),
                 ),
             )
-            .on_hover_text(
+            .on_hover_text(t(
                 "Isolates M7 (Ptolemy's Cluster, 38 pc sphere) in Data Viz mode — no constellations, minimal landmarks (only M7 & Solar System position/sightline)",
-            )
+            ))
             .clicked()
         {
             gaia3d.apply_preset_just_m7(now);
@@ -78,15 +79,15 @@ pub fn view_cards(
             .add_sized(
                 [ui.available_width(), 26.0],
                 egui::Button::new(
-                    egui::RichText::new("☀ Solar Neighborhood  (Data Viz)")
+                    egui::RichText::new(t("☀ Solar Neighborhood  (Data Viz)"))
                         .strong()
                         .size(11.5)
                         .color(egui::Color32::from_rgb(255, 214, 108)),
                 ),
             )
-            .on_hover_text(
+            .on_hover_text(t(
                 "Full 3D neighborhood around the Solar System (0–500 pc) in Data Viz mode with Galactic rings & curated landmarks",
-            )
+            ))
             .clicked()
         {
             gaia3d.apply_preset_solar_neighborhood(now);
@@ -98,15 +99,15 @@ pub fn view_cards(
             .add_sized(
                 [ui.available_width(), 26.0],
                 egui::Button::new(
-                    egui::RichText::new("👁 View from Earth  (Night-Sky)")
+                    egui::RichText::new(t("👁 View from Earth  (Night-Sky)"))
                         .strong()
                         .size(11.5)
                         .color(egui::Color32::from_rgb(155, 232, 190)),
                 ),
             )
-            .on_hover_text(
+            .on_hover_text(t(
                 "Stands inside the Solar System (0.02 pc) in Realistic Night-Sky linear HDR mode (+3 EV) — press [K] to toggle constellations",
-            )
+            ))
             .clicked()
         {
             gaia3d.apply_preset_view_from_earth(now);
@@ -117,20 +118,20 @@ pub fn view_cards(
     layer_card(ui, true, egui::Color32::from_rgb(255, 206, 110), |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("DISTANCE CUTOFF (FROM SOLAR SYSTEM)")
+                egui::RichText::new(t("DISTANCE CUTOFF (FROM SOLAR SYSTEM)"))
                     .strong()
                     .size(11.0)
                     .color(egui::Color32::from_rgb(255, 206, 110)),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let lbl = if gaia3d.settings.use_light_years {
-                    "ly"
+                    t("ly")
                 } else {
-                    "pc"
+                    t("pc")
                 };
                 if ui
                     .small_button(lbl)
-                    .on_hover_text("Toggle distance units between parsecs (pc) and light-years (ly)")
+                    .on_hover_text(t("Toggle distance units between parsecs (pc) and light-years (ly)"))
                     .clicked()
                 {
                     gaia3d.settings.use_light_years =
@@ -141,21 +142,21 @@ pub fn view_cards(
 
         ui.checkbox(
             &mut gaia3d.settings.use_dist_cutoff,
-            "Enable Sun Distance Slice",
+            t("Enable Sun Distance Slice"),
         )
-        .on_hover_text(
+        .on_hover_text(t(
             "Optional 3D tomography slice from the Solar System (off by default so stars are shown at every distance)",
-        );
+        ));
 
         if gaia3d.settings.use_dist_cutoff {
             // Max heliocentric distance (logarithmic slider)
             ui.add(
                 egui::Slider::new(&mut gaia3d.settings.max_dist_pc, 15.0..=12000.0)
                     .logarithmic(true)
-                    .text("Max (pc)")
+                    .text(t("Max (pc)"))
                     .fixed_decimals(0),
             )
-            .on_hover_text("Hide all stars farther than this distance from the Solar System");
+            .on_hover_text(t("Hide all stars farther than this distance from the Solar System"));
 
             // Min heliocentric distance
             let min_upper = (gaia3d.settings.max_dist_pc - 5.0).max(0.0);
@@ -164,14 +165,14 @@ pub fn view_cards(
             }
             ui.add(
                 egui::Slider::new(&mut gaia3d.settings.min_dist_pc, 0.0..=min_upper.max(1.0))
-                    .text("Min (pc)")
+                    .text(t("Min (pc)"))
                     .fixed_decimals(0),
             )
-            .on_hover_text("Hide foreground stars closer than this distance from the Solar System");
+            .on_hover_text(t("Hide foreground stars closer than this distance from the Solar System"));
 
             ui.label(
-                egui::RichText::new(format!(
-                    "Active slice: {}  →  {}  ({} / {} stars)",
+                egui::RichText::new(tf4(
+                    "Active slice: {0}  →  {1}  ({2} / {3} stars)",
                     gaia3d
                         .settings
                         .format_dist(gaia3d.settings.min_dist_pc as f64),
@@ -187,8 +188,8 @@ pub fn view_cards(
             );
         } else {
             ui.label(
-                egui::RichText::new(format!(
-                    "No distance limit • {} stars in RAM",
+                egui::RichText::new(tf1(
+                    "No distance limit • {0} stars in RAM",
                     gaia3d.last_stats.stars_in_cutoff,
                 ))
                 .monospace()
@@ -199,25 +200,25 @@ pub fn view_cards(
 
         ui.add_space(3.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.small_button("All (No Slice)").clicked() {
+            if ui.small_button(t("All (No Slice)")).clicked() {
                 gaia3d.settings.use_dist_cutoff = false;
                 gaia3d.settings.use_focus_cutoff = false;
             }
-            if ui.small_button("100 pc").clicked() {
+            if ui.small_button(format!("100 {}", t("pc"))).clicked() {
                 gaia3d.settings.use_dist_cutoff = true;
                 gaia3d.settings.min_dist_pc = 0.0;
                 gaia3d.settings.max_dist_pc = 100.0;
                 gaia3d.settings.use_focus_cutoff = false;
             }
-            if ui.small_button("350 pc").clicked() {
+            if ui.small_button(format!("350 {}", t("pc"))).clicked() {
                 gaia3d.settings.use_dist_cutoff = true;
                 gaia3d.settings.min_dist_pc = 0.0;
                 gaia3d.settings.max_dist_pc = 350.0;
                 gaia3d.settings.use_focus_cutoff = false;
             }
             if ui
-                .small_button("M7 Shell")
-                .on_hover_text("245–315 pc shell around M7")
+                .small_button(t("M7 Shell"))
+                .on_hover_text(t("245–315 pc shell around M7"))
                 .clicked()
             {
                 gaia3d.settings.use_dist_cutoff = true;
@@ -226,8 +227,8 @@ pub fn view_cards(
                 gaia3d.settings.use_focus_cutoff = false;
             }
             if ui
-                .small_button("M7 Core")
-                .on_hover_text("36 pc sphere around current focus")
+                .small_button(t("M7 Core"))
+                .on_hover_text(t("36 pc sphere around current focus"))
                 .clicked()
             {
                 gaia3d.focus_and_isolate_m7(now, true);
@@ -237,14 +238,14 @@ pub fn view_cards(
         ui.add_space(4.0);
         ui.checkbox(
             &mut gaia3d.settings.use_focus_cutoff,
-            "Focus sphere cutoff around camera pivot",
+            t("Focus sphere cutoff around camera pivot"),
         )
-        .on_hover_text("Keep only stars inside a 3D sphere centered on your current orbit target (e.g. M7)");
+        .on_hover_text(t("Keep only stars inside a 3D sphere centered on your current orbit target (e.g. M7)"));
         if gaia3d.settings.use_focus_cutoff {
             ui.add(
                 egui::Slider::new(&mut gaia3d.settings.focus_radius_pc, 5.0..=600.0)
                     .logarithmic(true)
-                    .text("Radius (pc)")
+                    .text(t("Radius (pc)"))
                     .fixed_decimals(0),
             );
         }
@@ -252,13 +253,13 @@ pub fn view_cards(
         ui.add_space(4.0);
         ui.separator();
         ui.label(
-            egui::RichText::new("PARALLAX UNCERTAINTY & ERROR BARS [P]")
+            egui::RichText::new(t("PARALLAX UNCERTAINTY & ERROR BARS [P]"))
                 .strong()
                 .size(10.5)
                 .color(egui::Color32::from_rgb(135, 225, 255)),
         );
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Bars:").size(10.5));
+            ui.label(egui::RichText::new(t("Bars:")).size(10.5));
             for mode in [
                 ErrorBarMode::Off,
                 ErrorBarMode::HoverOnly,
@@ -273,7 +274,7 @@ pub fn view_cards(
         });
         if gaia3d.settings.error_bar_mode != ErrorBarMode::Off {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Scale:").size(10.5));
+                ui.label(egui::RichText::new(t("Scale:")).size(10.5));
                 for &(sig, lbl) in &[(1.0_f32, "1σ"), (2.0, "2σ"), (3.0, "3σ"), (5.0, "5σ")] {
                     ui.selectable_value(
                         &mut gaia3d.settings.error_bar_sigma,
@@ -286,19 +287,19 @@ pub fn view_cards(
         ui.add(
             egui::Slider::new(&mut gaia3d.settings.max_plx_rel_err_pct, 0.5..=20.0)
                 .logarithmic(true)
-                .text("Max parallax error (%)")
+                .text(t("Max parallax error (%)"))
                 .fixed_decimals(1),
         )
-        .on_hover_text("Filter out stars with noisy Gaia parallaxes (e.g. set to 2% to keep only razor-sharp distances!)");
+        .on_hover_text(t("Filter out stars with noisy Gaia parallaxes (e.g. set to 2% to keep only razor-sharp distances!)"));
 
         ui.add_space(4.0);
         ui.checkbox(
             &mut gaia3d.settings.transverse_jitter_experiment,
-            "Transverse σ_r jitter experiment [J]",
+            t("Transverse σ_r jitter experiment [J]"),
         )
-        .on_hover_text(
+        .on_hover_text(t(
             "Adds independent random Gaussian offsets on the two axes perpendicular to the Sun–star line using each star's own 1σ radial parallax uncertainty — lets you visually test if cluster 'stretchiness' disappears!",
-        );
+        ));
         if gaia3d.settings.transverse_jitter_experiment {
             ui.horizontal(|ui| {
                 ui.add(
@@ -310,8 +311,8 @@ pub fn view_cards(
                     .fixed_decimals(2),
                 );
                 if ui
-                    .small_button("Reseed")
-                    .on_hover_text("Draw a new independent random transverse realization")
+                    .small_button(t("Reseed"))
+                    .on_hover_text(t("Draw a new independent random transverse realization"))
                     .clicked()
                 {
                     gaia3d.settings.transverse_jitter_seed =
@@ -324,7 +325,7 @@ pub fn view_cards(
     // 3. Visual & Guide Toggles Card
     layer_card(ui, true, egui::Color32::from_rgb(140, 185, 230), |ui| {
         ui.label(
-            egui::RichText::new("3D DISPLAY & PHOTOMETRY [N]")
+            egui::RichText::new(t("3D DISPLAY & PHOTOMETRY [N]"))
                 .strong()
                 .size(11.0)
                 .color(egui::Color32::from_rgb(175, 210, 245)),
@@ -333,79 +334,79 @@ pub fn view_cards(
             ui.selectable_value(
                 &mut gaia3d.settings.realistic_photometry,
                 false,
-                "Data Viz (Lift Dim)",
+                t("Data Viz (Lift Dim)"),
             )
-            .on_hover_text(
+            .on_hover_text(t(
                 "Compresses stellar dynamic range & keeps a dim-star visibility floor so faint cluster members stay visible from far away",
-            );
+            ));
             ui.selectable_value(
                 &mut gaia3d.settings.realistic_photometry,
                 true,
-                "Realistic Night-Sky",
+                t("Realistic Night-Sky"),
             )
-            .on_hover_text(
+            .on_hover_text(t(
                 "True exponential photon flux (10^-0.4m) with a real limiting-magnitude cutoff and no dim-star boost — stars fainter than m_lim genuinely vanish!",
-            );
+            ));
         });
 
         if gaia3d.settings.realistic_photometry {
             ui.add(
                 egui::Slider::new(&mut gaia3d.settings.exposure_ev, -3.0..=8.0)
-                    .text("Exposure (EV)")
+                    .text(t("Exposure (EV)"))
                     .fixed_decimals(1),
             )
-            .on_hover_text(
+            .on_hover_text(t(
                 "True linear photographic exposure (2^EV flux): +1 EV = 2× photons = +0.75 mag deeper. 0.0 EV ≈ dark-sky naked eye",
-            );
+            ));
             ui.add(
                 egui::Slider::new(&mut gaia3d.settings.night_glow_strength, 0.0..=MAX_GLOW_STRENGTH)
-                    .text("Bright-Star Glow")
+                    .text(t("Bright-Star Glow"))
                     .fixed_decimals(2),
             )
-            .on_hover_text(
+            .on_hover_text(t(
                 "Light around very bright stars. Every star has the same glow in proportion to its brightness, but only bright ones have enough for it to show. The light is taken from the star itself, so its total stays right. 0.0 = bare dots",
-            );
+            ));
             ui.add(
                 egui::Slider::new(
                     &mut gaia3d.settings.night_glow_start,
                     GLOW_STARTS.0..=GLOW_STARTS.1,
                 )
-                .text("Glow Starts At (pt)")
+                .text(t("Glow Starts At (pt)"))
                 .fixed_decimals(2),
             )
-            .on_hover_text(
+            .on_hover_text(t(
                 "How far from the star its glow begins to fade. At 1.25, the glow is bright right next to the star, so brighter stars look larger. At 3.0, stars are small sharp dots in a faint haze",
-            );
+            ));
             ui.add(
                 egui::Slider::new(&mut gaia3d.settings.night_star_blur, STAR_BLURS.0..=STAR_BLURS.1)
-                    .text("Star Blur (pt)")
+                    .text(t("Star Blur (pt)"))
                     .fixed_decimals(1),
             )
-            .on_hover_text(
+            .on_hover_text(t(
                 "Stars as large as on a coarser screen, with pixels of this many points. They look the same on every screen then. Rays and spikes stay as sharp as this screen can show them. 0.0 = the sharpest stars",
-            );
+            ));
             ui.add(
                 egui::Slider::new(&mut gaia3d.settings.night_motion_blur, 0.0..=1.0)
-                    .text("Motion Blur")
+                    .text(t("Motion Blur"))
                     .custom_formatter(|v, _| {
                         if v <= 0.001 {
-                            "Off".to_string()
+                            t("Off").to_string()
                         } else {
                             format!("{:.0}° ({v:.2})", v * 360.0)
                         }
                     }),
             )
-            .on_hover_text(
+            .on_hover_text(t(
                 "Analytic line-segment motion blur: draws each moving star as a flux-conserving Gaussian streak from the previous frame. 180° (0.50) is cinema shutter; 360° (1.00) connects consecutive frames seamlessly",
-            );
+            ));
             let small_label = |text: &str| {
                 egui::RichText::new(text)
                     .size(10.0)
                     .color(egui::Color32::from_rgb(155, 175, 200))
             };
             ui.horizontal_wrapped(|ui| {
-                ui.label(small_label("Shutter:"));
-                for (val, label) in [(0.0, "Off"), (0.5, "180°"), (1.0, "360°")] {
+                ui.label(small_label(t("Shutter:")));
+                for (val, label) in [(0.0, t("Off")), (0.5, "180°"), (1.0, "360°")] {
                     let active = (gaia3d.settings.night_motion_blur - val).abs() < 0.01;
                     if ui.selectable_label(active, egui::RichText::new(label).size(10.0)).clicked() {
                         gaia3d.settings.night_motion_blur = val;
@@ -413,9 +414,9 @@ pub fn view_cards(
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(small_label("FPS limit:"));
+                ui.label(small_label(t("FPS limit:")));
                 for (limit, label) in [
-                    (0.0, "Off"),
+                    (0.0, t("Off")),
                     (60.0, "60"),
                     (30.0, "30"),
                     (24.0, "24"),
@@ -426,7 +427,7 @@ pub fn view_cards(
                     let active = (gaia3d.settings.fps_limit - limit).abs() < 0.1;
                     if ui
                         .selectable_label(active, egui::RichText::new(label).size(10.0))
-                        .on_hover_text("Cap the framerate to preview how motion blur looks at lower FPS")
+                        .on_hover_text(t("Cap the framerate to preview how motion blur looks at lower FPS"))
                         .clicked()
                     {
                         gaia3d.settings.fps_limit = limit;
@@ -442,39 +443,39 @@ pub fn view_cards(
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut gaia3d.settings.night_star_colors, "Colored Glow").on_hover_text(
+                ui.checkbox(&mut gaia3d.settings.night_star_colors, t("Colored Glow")).on_hover_text(t(
                     "Show the color of a bright star all over its glow. Otherwise the dim parts are gray, as dim light is for the eye",
-                );
+                ));
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(small_label("Glow shape:"));
+                ui.label(small_label(t("Glow shape:")));
                 for glow in StarGlow::ALL {
-                    let tip = match glow {
+                    let tip = t(match glow {
                         StarGlow::Eye => "Uneven rays, as most people see around bright lights: from seams in the lens of the eye, eyelashes and small particles. Every star shows the same ones, because they come from the eye",
                         StarGlow::Round => "Soft round halo, as a perfectly even eye would see",
                         StarGlow::Hubble => "Four diffraction spikes, like in Hubble images",
                         StarGlow::Webb => "Six long and two short diffraction spikes, like in Webb images",
-                    };
+                    });
                     let text = egui::RichText::new(glow.label()).size(10.0);
                     ui.selectable_value(&mut gaia3d.settings.night_glow, glow, text)
                         .on_hover_text(tip);
                 }
                 if gaia3d.settings.night_glow == StarGlow::Eye {
-                    let button = ui.small_button(egui::RichText::new("Another eye").size(10.0));
-                    if button.on_hover_text("Everyone sees other rays. Draw new ones").clicked() {
+                    let button = ui.small_button(egui::RichText::new(t("Another eye")).size(10.0));
+                    if button.on_hover_text(t("Everyone sees other rays. Draw new ones")).clicked() {
                         let seed = &mut gaia3d.settings.night_eye_seed;
                         *seed = seed.wrapping_add(1);
                     }
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(small_label("Resolution:"));
-                for (scale, label) in [(1.0, "Full"), (0.75, "75%"), (0.5, "50%")] {
+                ui.label(small_label(t("Resolution:")));
+                for (scale, label) in [(1.0, t("Full")), (0.75, "75%"), (0.5, "50%")] {
                     let text = egui::RichText::new(label).size(10.0);
                     ui.selectable_value(&mut gaia3d.settings.night_resolution, scale, text)
-                        .on_hover_text(
+                        .on_hover_text(t(
                             "Night-Sky image pixels per screen pixel. Full is sharpest; lower is faster but blurs the stars",
-                        );
+                        ));
                 }
             });
             haze_row(ui, gaia3d);
@@ -482,24 +483,24 @@ pub fn view_cards(
             let auto_or_set = gaia3d.settings.limiting_mag();
             let mut limit = auto_or_set;
             let slider = egui::Slider::new(&mut limit, NO_DOTS..=NIGHT_MAG_LIMITS.1)
-                .text("Faintest Star (mag)")
+                .text(t("Faintest Star (mag)"))
                 .custom_formatter(|v, _| {
-                    if v < NIGHT_MAG_LIMITS.0 as f64 { "None".to_string() } else { format!("{v:.1}") }
+                    if v < NIGHT_MAG_LIMITS.0 as f64 { t("None").to_string() } else { format!("{v:.1}") }
                 });
-            ui.add(slider).on_hover_text(FAINTEST_HELP);
+            ui.add(slider).on_hover_text(t(FAINTEST_HELP));
             if (limit - auto_or_set).abs() > 0.06 {
                 gaia3d.settings.night_mag_limit = Some(if limit < NIGHT_MAG_LIMITS.0 { NO_DOTS } else { limit });
             }
-            let fade = egui::RichText::new("Fade at limit").size(10.0);
-            ui.checkbox(&mut gaia3d.settings.night_fade, fade).on_hover_text(FADE_HELP);
+            let fade = egui::RichText::new(t("Fade at limit")).size(10.0);
+            ui.checkbox(&mut gaia3d.settings.night_fade, fade).on_hover_text(t(FADE_HELP));
             ui.horizontal(|ui| {
-                let text = egui::RichText::new("Auto limit (follows exposure)").size(10.0);
+                let text = egui::RichText::new(t("Auto limit (follows exposure)")).size(10.0);
                 ui.selectable_value(&mut gaia3d.settings.night_mag_limit, None, text)
-                    .on_hover_text("Stop where single stars become too dim to see: magnitude 6.5 at 0 EV, 0.75 more per EV");
+                    .on_hover_text(t("Stop where single stars become too dim to see: magnitude 6.5 at 0 EV, 0.75 more per EV"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .small_button("👁 From Earth")
-                        .on_hover_text("Apply View from Earth preset (0.02 pc, +3 EV Night-Sky)")
+                        .small_button(t("👁 From Earth"))
+                        .on_hover_text(t("Apply View from Earth preset (0.02 pc, +3 EV Night-Sky)"))
                         .clicked()
                     {
                         gaia3d.apply_preset_view_from_earth(now);
@@ -509,37 +510,37 @@ pub fn view_cards(
         } else {
             ui.add(
                 egui::Slider::new(&mut gaia3d.settings.viz_mag_limit, 6.5..=13.5)
-                    .text("Mag Limit")
+                    .text(t("Mag Limit"))
                     .suffix(" mag")
                     .fixed_decimals(1),
             )
-            .on_hover_text(
+            .on_hover_text(t(
                 "Apparent magnitude cutoff from the 3D camera in Data Viz mode — controls faint-star visibility, which unloaded blocks show '?', and which 40 pc Gaia cells stream",
-            );
+            ));
             ui.add(
                 egui::Slider::new(&mut gaia3d.settings.brightness, 0.3..=2.4)
-                    .text("Opacity Boost")
+                    .text(t("Opacity Boost"))
                     .fixed_decimals(2),
             )
-            .on_hover_text("Linearly scales sprite opacity (Data Viz mode; switch to Realistic Night-Sky for true photographic Exposure EV)");
+            .on_hover_text(t("Linearly scales sprite opacity (Data Viz mode; switch to Realistic Night-Sky for true photographic Exposure EV)"));
             ui.add(
                 egui::Slider::new(&mut gaia3d.settings.star_size, 0.45..=2.2)
-                    .text("Star Size")
+                    .text(t("Star Size"))
                     .fixed_decimals(2),
             )
-            .on_hover_text("Scales scatter-plot star dot radius in screen pixels");
+            .on_hover_text(t("Scales scatter-plot star dot radius in screen pixels"));
         }
         #[cfg(not(target_arch = "wasm32"))]
         projection_row(ui, gaia3d);
         ui.horizontal_wrapped(|ui| {
-            ui.toggle_value(&mut gaia3d.settings.show_landmarks, "Landmarks [L]");
-            ui.toggle_value(&mut gaia3d.settings.show_constellations, "Constellations [K]");
-            ui.toggle_value(&mut gaia3d.settings.show_galactic_grid, "Grid [G]");
-            ui.toggle_value(&mut gaia3d.settings.show_m7_guide, "M7 Guide");
-            ui.toggle_value(&mut gaia3d.settings.show_cutoff_rings, "Cutoff Rings");
-            ui.toggle_value(&mut gaia3d.settings.always_show_sun, "Pin Sun");
-            ui.toggle_value(&mut gaia3d.settings.stream_visible_cells, "Live 3D Stream")
-                .on_hover_text("Download the stars that are visible from the camera, and keep them for next time");
+            ui.toggle_value(&mut gaia3d.settings.show_landmarks, t("Landmarks [L]"));
+            ui.toggle_value(&mut gaia3d.settings.show_constellations, t("Constellations [K]"));
+            ui.toggle_value(&mut gaia3d.settings.show_galactic_grid, t("Grid [G]"));
+            ui.toggle_value(&mut gaia3d.settings.show_m7_guide, t("M7 Guide"));
+            ui.toggle_value(&mut gaia3d.settings.show_cutoff_rings, t("Cutoff Rings"));
+            ui.toggle_value(&mut gaia3d.settings.always_show_sun, t("Pin Sun"));
+            ui.toggle_value(&mut gaia3d.settings.stream_visible_cells, t("Live 3D Stream"))
+                .on_hover_text(t("Download the stars that are visible from the camera, and keep them for next time"));
         });
     });
 
@@ -565,7 +566,7 @@ pub fn view_cards(
         |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("MISSING DATA VISUALIZATION")
+                    egui::RichText::new(t("MISSING DATA VISUALIZATION"))
                         .strong()
                         .size(11.0)
                         .color(egui::Color32::from_rgb(255, 206, 122)),
@@ -575,9 +576,9 @@ pub fn view_cards(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(if n_streaming > 0 {
-                            format!("{} ({} dl)", n_unloaded, n_streaming)
+                            tf2("{0} ({1} dl)", n_unloaded, n_streaming)
                         } else {
-                            format!("{} blocks", n_unloaded)
+                            tf1("{0} blocks", n_unloaded)
                         })
                         .monospace()
                         .size(9.5)
@@ -619,12 +620,12 @@ pub fn view_cards(
                         mode,
                         mode.short_label(),
                     )
-                    .on_hover_text(tip);
+                    .on_hover_text(t(tip));
                 }
             });
 
-            ui.checkbox(&mut gaia3d.settings.show_data_end, "× where Gaia's data ends")
-                .on_hover_text("Marks places where stars could be visible from the camera that are not in the map, because they are too faint or too far from the Sun for Gaia to measure their distance. Unlike '?', there is nothing to download.");
+            ui.checkbox(&mut gaia3d.settings.show_data_end, t("× where Gaia's data ends"))
+                .on_hover_text(t("Marks places where stars could be visible from the camera that are not in the map, because they are too faint or too far from the Sun for Gaia to measure their distance. Unlike '?', there is nothing to download."));
 
             if miss_enabled {
                 ui.add(
@@ -632,10 +633,10 @@ pub fn view_cards(
                         &mut gaia3d.settings.missing_viz_opacity,
                         0.2..=2.0,
                     )
-                    .text("Overlay Opacity")
+                    .text(t("Overlay Opacity"))
                     .fixed_decimals(2),
                 )
-                .on_hover_text("Scales visibility of amber (unloaded/offline) and cyan (streaming) missing-data indicators");
+                .on_hover_text(t("Scales visibility of amber (unloaded/offline) and cyan (streaming) missing-data indicators"));
             }
         },
     );
@@ -644,7 +645,7 @@ pub fn view_cards(
     layer_card(ui, true, GREEN, |ui| {
         ui.set_min_width(ui.available_width());
         let mut fly_idx: Option<usize> = None;
-        let title = egui::RichText::new("3D LANDMARKS (CLICK TO FLY)")
+        let title = egui::RichText::new(t("3D LANDMARKS (CLICK TO FLY)"))
             .strong()
             .size(11.0)
             .color(GREEN);
@@ -655,11 +656,11 @@ pub fn view_cards(
 
                 ui.horizontal(|ui| {
                     let dist_txt = if lm.kind == Landmark3DKind::SolarSystem {
-                        "0 pc".to_string()
+                        format!("0 {}", t("pc"))
                     } else {
                         gaia3d.settings.format_dist(lm.dist_pc)
                     };
-                    let lbl = format!("{} {} ({})", lm.kind.glyph(), lm.short_name, dist_txt);
+                    let lbl = format!("{} {} ({})", lm.kind.glyph(), t(lm.short_name), dist_txt);
                     let rt = egui::RichText::new(lbl)
                         .size(11.0)
                         .color(if is_sel {
@@ -674,7 +675,7 @@ pub fn view_cards(
                     };
                     if ui
                         .add(egui::Button::new(rt).frame(is_sel))
-                        .on_hover_text(format!("{}\n{}", lm.name, lm.note))
+                        .on_hover_text(format!("{}\n{}", t(lm.name), t(lm.note)))
                         .clicked()
                     {
                         fly_idx = Some(idx);
@@ -706,7 +707,7 @@ fn projection_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     let on_gpu = gaia3d.settings.project_stars_on_gpu;
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            egui::RichText::new("Star projection:")
+            egui::RichText::new(t("Star projection:"))
                 .size(10.0)
                 .color(egui::Color32::from_rgb(155, 175, 200)),
         );
@@ -717,7 +718,7 @@ fn projection_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
         for (gpu, label, tip) in choices {
             if ui
                 .selectable_label(on_gpu == gpu, egui::RichText::new(label).size(10.0))
-                .on_hover_text(tip)
+                .on_hover_text(t(tip))
                 .clicked()
             {
                 gaia3d.set_project_stars_on_gpu(gpu);
@@ -726,7 +727,7 @@ fn projection_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
         // Only when the CPU is used although the GPU is selected.
         if let Some(reason) = gaia3d.cpu_projection_reason().filter(|_| on_gpu) {
             ui.label(
-                egui::RichText::new(format!("using the CPU: {}", reason))
+                egui::RichText::new(tf1("using the CPU: {0}", reason))
                     .size(10.0)
                     .color(egui::Color32::from_rgb(255, 198, 108)),
             );
@@ -739,13 +740,13 @@ pub fn distances_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     let small = |text: &str| egui::RichText::new(text).size(9.5);
     let mut chosen = gaia3d.dr4.distances;
     ui.horizontal(|ui| {
-        ui.label(small("Distances:"));
+        ui.label(small(t("Distances:")));
         for (d, help) in Dr4Distances::CHOICES.into_iter().zip([
             "Only stars whose parallax is known to better than 20%, the same rule as for DR3",
             "Also stars whose distance Gaia estimated from their spectrum and brightness",
             "Also stars whose parallax is uncertain, or marked as unreliable by ESA. Their distances are rough guesses! Millions of distant stars are wrongly shown close to the Sun, as a cloud around it that does not exist.",
         ]) {
-            ui.selectable_value(&mut chosen, d, small(d.label())).on_hover_text(help);
+            ui.selectable_value(&mut chosen, d, small(d.label())).on_hover_text(t(help));
         }
     });
     gaia3d.set_dr4_distances(chosen);
@@ -758,11 +759,11 @@ fn haze_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     let why_not = gaia3d.no_haze_because();
     let quality = &mut gaia3d.settings.night_haze_quality;
     let slider = egui::Slider::new(quality, 0.0..=MAX_HAZE_QUALITY)
-        .text("Haze Quality")
+        .text(t("Haze Quality"))
         .step_by(0.5)
-        .custom_formatter(|v, _| if v == 0.0 { "Off".to_string() } else { format!("{v:.1}") });
+        .custom_formatter(|v, _| if v == 0.0 { t("Off").to_string() } else { format!("{v:.1}") });
     ui.add_enabled(why_not.is_none(), slider)
-        .on_hover_text(HAZE_HELP)
+        .on_hover_text(t(HAZE_HELP))
         .on_disabled_hover_text(why_not.unwrap_or_default());
     // The web version shows these with its other messages.
     #[cfg(not(target_arch = "wasm32"))]
@@ -775,7 +776,7 @@ fn haze_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
         }
         let quality = gaia3d.settings.night_haze_quality;
         if let Some(fits) = gaia3d.haze_stats().and_then(|s| s.fits).filter(|_| quality > 0.0) {
-            warn(ui, format!("More haze than fits on the graphics card, so it is shown at quality {fits:.1}"));
+            warn(ui, tf1("More haze than fits on the graphics card, so it is shown at quality {0}", format!("{fits:.1}")));
         }
     }
 }
@@ -790,10 +791,10 @@ const NO_DUST_DATA: &str = "Only the newer DR4 files (chunk files) know which st
 /// Whether to take away the dust in front of the stars of Gaia DR4.
 pub fn dust_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     let mut without = gaia3d.dr4.wants_no_dust();
-    let text = egui::RichText::new("Remove dust [X]").size(9.5);
+    let text = egui::RichText::new(t("Remove dust [X]")).size(9.5);
     ui.add_enabled(gaia3d.dr4.knows_dust(), egui::Checkbox::new(&mut without, text))
-        .on_hover_text(DUST_HELP)
-        .on_disabled_hover_text(NO_DUST_DATA);
+        .on_hover_text(t(DUST_HELP))
+        .on_disabled_hover_text(t(NO_DUST_DATA));
     if gaia3d.dr4.knows_dust() {
         gaia3d.set_without_dust(without);
     }
@@ -835,8 +836,8 @@ fn tone_card(ui: &mut egui::Ui, tone: &mut Tone, exposure_ev: f32) {
     let color = egui::Color32::from_rgb(200, 170, 255);
     layer_card(ui, true, color, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("TONE MAPPING").strong().size(11.0).color(color))
-                .on_hover_text("How the light of the stars becomes shades of your screen. The light itself stays the same");
+            ui.label(egui::RichText::new(t("TONE MAPPING")).strong().size(11.0).color(color))
+                .on_hover_text(t("How the light of the stars becomes shades of your screen. The light itself stays the same"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // From right to left.
                 for (preset, label, tip) in [
@@ -847,8 +848,8 @@ fn tone_card(ui: &mut egui::Ui, tone: &mut Tone, exposure_ev: f32) {
                 ] {
                     // Spilling is a choice of its own.
                     let preset = Tone { spill: tone.spill, spill_growth: tone.spill_growth, ..preset };
-                    let text = egui::RichText::new(label).size(10.0);
-                    ui.selectable_value(tone, preset, text).on_hover_text(tip);
+                    let text = egui::RichText::new(t(label)).size(10.0);
+                    ui.selectable_value(tone, preset, text).on_hover_text(t(tip));
                 }
             });
         });
@@ -859,9 +860,9 @@ fn tone_card(ui: &mut egui::Ui, tone: &mut Tone, exposure_ev: f32) {
         slider(ui, &mut tone.color, 0.0..=MAX_COLOR, "Color", "How colorful stars are. At 1, as real stars are to the eye, if they are bright enough. At 2, blue and orange stars are much easier to tell apart. At 0, everything is gray");
         slider(ui, &mut tone.gray_dark, 0.0..=1.0, "Gray Dark", "How much color dim light loses. At 1, as much as in the eye, which sees no color in the dark. At 0, faint stars are as colorful as bright ones");
         slider(ui, &mut tone.colored_whites, 0.0..=1.0, "Colored Whites", "No screen can show a strong color at full brightness. At 0, bright light keeps its brightness and fades to white. At 1, it keeps its color and gets less bright");
-        ui.checkbox(&mut tone.dither, "Smooth Shades").on_hover_text(
+        ui.checkbox(&mut tone.dither, t("Smooth Shades")).on_hover_text(t(
             "Hide the rings in dark glows, which come from the few dark shades that a screen has, with a very fine pattern",
-        );
+        ));
     });
 }
 
@@ -870,9 +871,9 @@ fn spill_card(ui: &mut egui::Ui, tone: &mut Tone, lights_menus: &mut bool, _curs
     let color = egui::Color32::from_rgb(255, 214, 150);
     layer_card(ui, tone.spill > 0.0, color, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("SPILL").strong().size(11.0).color(color)).on_hover_text(
+            ui.label(egui::RichText::new(t("SPILL")).strong().size(11.0).color(color)).on_hover_text(t(
                 "Light that is too bright for its pixel goes to the pixels around it. So the brightest stars become larger instead of all being equally white. Everything that the screen can show stays sharp",
-            );
+            ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let usual = (Tone::USUAL.spill, Tone::USUAL.spill_growth);
                 let mut chosen = (tone.spill, tone.spill_growth);
@@ -882,8 +883,8 @@ fn spill_card(ui: &mut egui::Ui, tone: &mut Tone, lights_menus: &mut bool, _curs
                     (usual, "Medium", "The brightest stars are clearly larger than others, so that constellations stand out"),
                     ((0.0, tone.spill_growth), "Off", "Every star is as small as the screen allows"),
                 ] {
-                    let text = egui::RichText::new(label).size(10.0);
-                    ui.selectable_value(&mut chosen, preset, text).on_hover_text(tip);
+                    let text = egui::RichText::new(t(label)).size(10.0);
+                    ui.selectable_value(&mut chosen, preset, text).on_hover_text(t(tip));
                 }
                 (tone.spill, tone.spill_growth) = chosen;
             });
@@ -891,19 +892,19 @@ fn spill_card(ui: &mut egui::Ui, tone: &mut Tone, lights_menus: &mut bool, _curs
         slider(ui, &mut tone.spill, 0.0..=1.0, "Amount", "How much of the light beyond full white goes to the pixels around it. At 0, it is lost. With hard whites, more light is beyond that");
         ui.add_enabled_ui(tone.spill > 0.0, |ui| {
             slider(ui, &mut tone.spill_growth, SPILL_GROWTHS.0..=SPILL_GROWTHS.1, "Growth", "How much larger stars get with more light. At 1, nearly all of their light is shown, and the brightest ones are huge. At 0.5, a star with 16 times the light has 4 times the area");
-            ui.checkbox(lights_menus, "Over Menus and Labels").on_hover_text(
+            ui.checkbox(lights_menus, t("Over Menus and Labels")).on_hover_text(t(
                 "Let the light spill over labels and menus too, as if it did that in your eyes. Stars behind them do not spill any",
-            );
+            ));
             #[cfg(target_arch = "wasm32")]
-            ui.checkbox(_cursor_occludes, "Cursor Blocks Light").on_hover_text(
+            ui.checkbox(_cursor_occludes, t("Cursor Blocks Light")).on_hover_text(t(
                 "Use a custom pointer whose shape is known, so stars behind it do not spill light",
-            );
+            ));
         });
     });
 }
 
-fn slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, label: &str, tip: &str) {
-    ui.add(egui::Slider::new(value, range).text(label).fixed_decimals(2)).on_hover_text(tip);
+fn slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, label: &'static str, tip: &'static str) {
+    ui.add(egui::Slider::new(value, range).text(t(label)).fixed_decimals(2)).on_hover_text(t(tip));
 }
 
 /// Draw how bright the screen is for how much light, compared to [`Tone::SOFT`].
@@ -912,9 +913,9 @@ fn tone_curve(ui: &mut egui::Ui, tone: &Tone, exposure_ev: f32, color: egui::Col
     const LIGHTS: std::ops::RangeInclusive<f32> = -11.0..=7.0;
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 84.0), egui::Sense::hover());
-    response.on_hover_text(
+    response.on_hover_text(t(
         "Light from left to right, doubling at each step, and shade on the screen from bottom to top. The thin line is Soft. The marks are sharp stars of these magnitudes at this exposure",
-    );
+    ));
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, egui::Color32::from_black_alpha(90));
     let plot = rect.shrink2(egui::vec2(4.0, 6.0));
@@ -1123,10 +1124,10 @@ pub fn hotkeys(
             if gaia3d.cache_backend == CacheBackend3D::Dr4 && gaia3d.dr4.knows_dust() {
                 let without = !gaia3d.dr4.wants_no_dust();
                 gaia3d.set_without_dust(without);
-                let text = if without { "Dust removed" } else { "Dust is back" };
+                let text = if without { t("Dust removed") } else { t("Dust is back") };
                 *toast_msg = Some((text.to_string(), now + 2.0));
             } else {
-                *toast_msg = Some((NO_DUST_DATA.to_string(), now + 4.0));
+                *toast_msg = Some((t(NO_DUST_DATA).to_string(), now + 4.0));
             }
         }
         if i.key_pressed(egui::Key::N) {
@@ -1168,7 +1169,7 @@ pub fn hotkeys(
     };
     let (_, copy_txt) = star.identity_and_copy_text();
     ctx.copy_text(copy_txt.clone());
-    *toast_msg = Some((format!("Copied \"{}\" to clipboard!", copy_txt), now + 2.5));
+    *toast_msg = Some((tf1("Copied \"{0}\" to clipboard!", copy_txt), now + 2.5));
     false
 }
 
@@ -1194,27 +1195,25 @@ fn perfect_view_button(
     if let Some(result) = job.as_ref().and_then(|j| j.result()) {
         let is_cancelled = job.take().is_some_and(|j| j.is_cancelled());
         *toast_msg = Some(match result {
-            Ok(path) => (format!("Saved {}", path.display()), now + 20.0),
-            Err(_) if is_cancelled => ("Stopped the perfect view".to_string(), now + 2.5),
+            Ok(path) => (tf1("Saved {0}", path.display()), now + 20.0),
+            Err(_) if is_cancelled => (t("Stopped the perfect view").to_string(), now + 2.5),
             Err(e) => (format!("{e:#}"), now + 20.0),
         });
     }
     let Some(job) = job else {
         if let Some(share) = downloaded {
-            let text = format!("All Stars {:.0}%", (100.0 * share).floor());
-            return ui.small_button(text).on_hover_text("Downloading all stars for perfect views").clicked();
+            let text = tf1("All Stars {0}%", format!("{:.0}", (100.0 * share).floor()));
+            return ui.small_button(text).on_hover_text(t("Downloading all stars for perfect views")).clicked();
         }
         return ui
-            .small_button("Perfect View")
-            .on_hover_text(
-                "Save this view with the light of every single star, however faint, as a JPEG file and as an OpenEXR file with \
-                 the light before exposure and tone. This takes seconds up to a minute. It needs a download of all stars, about 18.5 GB, which \
-                 it offers the first time. It does not limit distances to a slice or a focus.",
-            )
+            .small_button(t("Perfect View"))
+            .on_hover_text(t(
+                "Save this view with the light of every single star, however faint, as a JPEG file and as an OpenEXR file with the light before exposure and tone. This takes seconds up to a minute. It needs a download of all stars, about 18.5 GB, which it offers the first time. It does not limit distances to a slice or a focus.",
+            ))
             .clicked();
     };
-    let text = format!("Perfect View {:.0}% ✖", 100.0 * job.progress.share());
-    if ui.small_button(text).on_hover_text("Stop").clicked() {
+    let text = tf1("Perfect View {0}% ✖", format!("{:.0}", 100.0 * job.progress.share()));
+    if ui.small_button(text).on_hover_text(t("Stop")).clicked() {
         job.cancel();
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
@@ -1231,12 +1230,12 @@ pub fn status_bar(
 ) -> StatusClicks {
     let ctx = ui.ctx().clone();
     let mut clicks = StatusClicks::default();
-    if ui.small_button("? Controls").on_hover_text("List all mouse, touch and keyboard controls [?]").clicked() {
+    if ui.small_button(t("? Controls")).on_hover_text(t("List all mouse, touch and keyboard controls [?]")).clicked() {
         gaia3d.controls.show_list = !gaia3d.controls.show_list;
     }
     if ui
-        .small_button("Copy View [Shift+C]")
-        .on_hover_text("Copy current 3D camera & display config to clipboard (pressing C with no hovered/pinned star also copies 3D view)")
+        .small_button(t("Copy View [Shift+C]"))
+        .on_hover_text(t("Copy current 3D camera & display config to clipboard (pressing C with no hovered/pinned star also copies 3D view)"))
         .clicked()
     {
         clicks.copy_view = true;
@@ -1246,8 +1245,8 @@ pub fn status_bar(
         clicks.perfect_view = perfect_view_button(ui, &mut gaia3d.perfect_view, gaia3d.all_stars.share(), toast_msg, now);
     }
     if ui
-        .small_button("★ Just M7 [M]")
-        .on_hover_text("Apply Just M7 Cluster preset")
+        .small_button(t("★ Just M7 [M]"))
+        .on_hover_text(t("Apply Just M7 Cluster preset"))
         .clicked()
     {
         gaia3d.apply_preset_just_m7(now);
@@ -1273,15 +1272,15 @@ pub fn status_bar(
                 .color(egui::Color32::from_rgb(255, 224, 130)),
         );
         if ui
-            .small_button("Copy [C]")
-            .on_hover_text(format!("Copy \"{}\" to clipboard", copy_txt))
+            .small_button(t("Copy [C]"))
+            .on_hover_text(tf1("Copy \"{0}\" to clipboard", &copy_txt))
             .clicked()
         {
             ctx.copy_text(copy_txt.clone());
             *toast_msg =
-                Some((format!("Copied \"{}\" to clipboard!", copy_txt), now + 2.5));
+                Some((tf1("Copied \"{0}\" to clipboard!", copy_txt), now + 2.5));
         }
-        if ui.small_button("✖").on_hover_text("Unpin star [Esc]").clicked() {
+        if ui.small_button("✖").on_hover_text(t("Unpin star [Esc]")).clicked() {
             gaia3d.selected_star = None;
         }
         ui.separator();
@@ -1289,11 +1288,11 @@ pub fn status_bar(
     let p = gaia3d.camera.target;
     let p_dist = p.norm();
     ui.label(
-        egui::RichText::new(format!(
-            "Pivot Gal ({:+.0}, {:+.0}, {:+.0}) pc  |  r={}  |  Cam {}",
-            p.x,
-            p.y,
-            p.z,
+        egui::RichText::new(tf5(
+            "Pivot Gal ({0}, {1}, {2}) pc  |  r={3}  |  Cam {4}",
+            format!("{:+.0}", p.x),
+            format!("{:+.0}", p.y),
+            format!("{:+.0}", p.z),
             gaia3d.settings.format_dist(p_dist),
             gaia3d
                 .settings
@@ -1305,8 +1304,8 @@ pub fn status_bar(
     );
     ui.separator();
     let slice_lbl = if gaia3d.settings.use_dist_cutoff {
-        format!(
-            "Slice {}–{}  •  {} stars",
+        tf3(
+            "Slice {0}–{1}  •  {2} stars",
             gaia3d
                 .settings
                 .format_dist(gaia3d.settings.min_dist_pc as f64),
@@ -1316,7 +1315,7 @@ pub fn status_bar(
             gaia3d.last_stats.stars_drawn,
         )
     } else {
-        format!("No distance limit  •  {} stars", gaia3d.last_stats.stars_drawn)
+        tf1("No distance limit  •  {0} stars", gaia3d.last_stats.stars_drawn)
     };
     ui.label(
         egui::RichText::new(slice_lbl)
@@ -1329,9 +1328,9 @@ pub fn status_bar(
     let missing_vis = gaia3d.active_unloaded_count();
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let (btn_txt, btn_col) = if offline_mode {
-            ("⏸ OFFLINE", egui::Color32::from_rgb(255, 198, 102))
+            (t("⏸ OFFLINE"), egui::Color32::from_rgb(255, 198, 102))
         } else {
-            ("⏸ Pause Net", egui::Color32::from_rgb(165, 185, 210))
+            (t("⏸ Pause Net"), egui::Color32::from_rgb(165, 185, 210))
         };
         if ui
             .add(
@@ -1343,44 +1342,40 @@ pub fn status_bar(
                 )
                 .selected(offline_mode),
             )
-            .on_hover_text(PAUSE_HELP)
+            .on_hover_text(t(PAUSE_HELP))
             .clicked()
         {
             clicks.toggle_offline = true;
         }
 
         let disk_total = gaia3d.disk_cached_cells_count();
+        let kept = t(KEPT);
         if offline_mode || active_batches > 0 || missing_vis > 0 || disk_total > 0 {
             ui.separator();
             let (txt, col) = if offline_mode {
                 (
-                    format!(
-                        "⚠ {} missing ('?') • {} {KEPT}",
-                        missing_vis, disk_total
-                    ),
+                    tf3("⚠ {0} missing ('?') • {1} {2}", missing_vis, disk_total, kept),
                     egui::Color32::from_rgb(255, 198, 102),
                 )
             } else if active_batches > 0 {
                 (
-                    format!(
-                        "⏳ 3D: fetching {} / {} rem • {} {KEPT}",
+                    tf4(
+                        "⏳ 3D: fetching {0} / {1} rem • {2} {3}",
                         active_leaves,
                         gaia3d.active_queue_len(),
-                        disk_total
+                        disk_total,
+                        kept,
                     ),
                     egui::Color32::from_rgb(120, 225, 255),
                 )
             } else if missing_vis > 0 {
                 (
-                    format!(
-                        "⚠ {} missing ('?') • {} {KEPT}",
-                        missing_vis, disk_total
-                    ),
+                    tf3("⚠ {0} missing ('?') • {1} {2}", missing_vis, disk_total, kept),
                     egui::Color32::from_rgb(255, 198, 102),
                 )
             } else {
                 (
-                    format!("✔ {} cells {KEPT}", disk_total),
+                    tf2("✔ {0} cells {1}", disk_total, kept),
                     egui::Color32::from_rgb(125, 205, 160),
                 )
             };

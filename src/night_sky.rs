@@ -548,12 +548,12 @@ impl StarGlow {
     pub const ALL: [Self; 4] = [Self::Eye, Self::Round, Self::Hubble, Self::Webb];
 
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::t(match self {
             Self::Eye => "Eye",
             Self::Round => "Round",
             Self::Hubble => "Hubble",
             Self::Webb => "Webb",
-        }
+        })
     }
 
     pub fn config_key(self) -> &'static str {

@@ -47,7 +47,7 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
     "CssStyleDeclaration", "Document", "Element", "Event", "EventTarget", "HtmlCanvasElement", "HtmlElement", "KeyboardEvent",
     "Location",
-    "MediaQueryList", "MessageEvent", "Navigator", "Window", "Worker",
+    "MediaQueryList", "MessageEvent", "Navigator", "Storage", "Window", "Worker",
 ] }
 
 [profile.release]

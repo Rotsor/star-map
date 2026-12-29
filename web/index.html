@@ -26,10 +26,106 @@
 <div id="message">Loading the star map…</div>
 <div id="trouble" role="alert" hidden>
   <span id="trouble-text"></span>
-  <button onclick="location.reload()">Reload</button>
-  <button onclick="this.parentElement.hidden = true">Hide</button>
+  <button id="trouble-reload" onclick="location.reload()">Reload</button>
+  <button id="trouble-hide" onclick="this.parentElement.hidden = true">Hide</button>
 </div>
 <script>
+  const UI_TEXT = {
+    en: {
+      title: "Star Map Explorer",
+      loading: "Loading the star map…",
+      reload: "Reload",
+      hide: "Hide",
+      noGpu: "This star map needs WebGPU, which this browser does not offer. Current versions of Chrome, Edge, Safari and Firefox do on most devices.",
+      loadFail: "The star map could not be loaded. ",
+      lost: "The browser has lost its connection to the graphics card, perhaps because its memory is full. If a reload does not help, close other tabs or programs that use a lot of it.",
+      oom: "The memory of the graphics card is full, so parts of the map may be missing. A lower Haze Quality, Resolution or exposure needs less of it.",
+    },
+    zh: {
+      title: "星图探索者",
+      loading: "正在加载星图…",
+      reload: "重新加载",
+      hide: "隐藏",
+      noGpu: "此星图需要 WebGPU，当前浏览器不支持。最新版 Chrome、Edge、Safari 和 Firefox 在多数设备上已支持。",
+      loadFail: "星图加载失败。",
+      lost: "浏览器与显卡的连接已断开（可能显存已满）。如刷新无效，请关闭其他占用显存的标签页或程序。",
+      oom: "显卡显存已满，部分星图可能缺失。降低薄雾质量、分辨率或曝光可减少显存占用。",
+    },
+    es: {
+      title: "Explorador de Mapa Estelar",
+      loading: "Cargando el mapa estelar…",
+      reload: "Recargar",
+      hide: "Ocultar",
+      noGpu: "Este mapa estelar necesita WebGPU, que este navegador no ofrece. Las versiones actuales de Chrome, Edge, Safari y Firefox lo incluyen en la mayoría de dispositivos.",
+      loadFail: "No se pudo cargar el mapa estelar. ",
+      lost: "El navegador perdió la conexión con la tarjeta gráfica, quizá por falta de memoria. Si recargar no ayuda, cierra otras pestañas o programas.",
+      oom: "La memoria de la tarjeta gráfica está llena y pueden faltar partes del mapa. Bajar la calidad de neblina, resolución o exposición usa menos memoria.",
+    },
+    fr: {
+      title: "Explorateur de Carte Stellaire",
+      loading: "Chargement de la carte stellaire…",
+      reload: "Recharger",
+      hide: "Masquer",
+      noGpu: "Cette carte stellaire nécessite WebGPU, absent de ce navigateur. Les versions récentes de Chrome, Edge, Safari et Firefox le proposent sur la plupart des appareils.",
+      loadFail: "Impossible de charger la carte stellaire. ",
+      lost: "Le navigateur a perdu la connexion avec la carte graphique, peut-être faute de mémoire. Si recharger ne suffit pas, fermez d'autres onglets ou programmes.",
+      oom: "La mémoire graphique est pleine ; certaines zones peuvent manquer. Baissez la qualité de la brume, la résolution ou l'exposition.",
+    },
+    pt: {
+      title: "Explorador de Mapa Estelar",
+      loading: "Carregando o mapa estelar…",
+      reload: "Recarregar",
+      hide: "Ocultar",
+      noGpu: "Este mapa estelar precisa de WebGPU, que este navegador não oferece. Versões atuais de Chrome, Edge, Safari e Firefox suportam na maioria dos dispositivos.",
+      loadFail: "Não foi possível carregar o mapa estelar. ",
+      lost: "O navegador perdeu a conexão com a placa de vídeo, talvez por falta de memória. Se recarregar não ajudar, feche outras abas ou programas.",
+      oom: "A memória da placa de vídeo está cheia e partes do mapa podem faltar. Reduzir qualidade da névoa, resolução ou exposição usa menos memória.",
+    },
+    ru: {
+      title: "Исследователь звёздной карты",
+      loading: "Загрузка звёздной карты…",
+      reload: "Перезагрузить",
+      hide: "Скрыть",
+      noGpu: "Для этой карты нужен WebGPU, который не поддерживается этим браузером. Актуальные версии Chrome, Edge, Safari и Firefox поддерживают его на большинстве устройств.",
+      loadFail: "Не удалось загрузить звёздную карту. ",
+      lost: "Браузер потерял связь с видеокартой — возможно, закончилась видеопамять. Если перезагрузка не помогает, закройте другие вкладки или программы.",
+      oom: "Видеопамять переполнена, часть карты может не отображаться. Снизьте качество дымки, разрешение или экспозицию.",
+    },
+    uk: {
+      title: "Дослідник зоряної карти",
+      loading: "Завантаження зоряної карти…",
+      reload: "Перезавантажити",
+      hide: "Сховати",
+      noGpu: "Для цієї карти потрібен WebGPU, який не підтримується цим браузером. Актуальні версії Chrome, Edge, Safari та Firefox підтримують його на більшості пристроїв.",
+      loadFail: "Не вдалося завантажити зоряну карту. ",
+      lost: "Браузер втратив зв'язок із відеокартою — можливо, закінчилася відеопам'ять. Якщо перезавантаження не допомагає, закрийте інші вкладки або програми.",
+      oom: "Відеопам'ять переповнена, частина карти може не відображатися. Зменште якість серпанку, роздільність або експозицію.",
+    },
+    ky: {
+      title: "Жылдыз картасы изилдөөчүсү",
+      loading: "Жылдыз картасы жүктөлүүдө…",
+      reload: "Кайра жүктөө",
+      hide: "Жашыруу",
+      noGpu: "Бул жылдыз картасына WebGPU керек, бирок бул браузер аны колдобойт. Chrome, Edge, Safari жана Firefox'тун жаңы версиялары көпчүлүк түзмөктөрдө иштейт.",
+      loadFail: "Жылдыз картасы жүктөлгөн жок. ",
+      lost: "Браузер видеокарта менен байланышты жоготту (эси толуп калышы мүмкүн). Кайра жүктөө жардам бербесе, башка өтмөктөрдү жабыңыз.",
+      oom: "Видеокартанын эси толуп калды, картанын айрым бөлүктөрү көрүнбөй калышы мүмкүн. Туман сапатын, чечилишти же экспозицияны азайтыңыз.",
+    },
+  };
+  const pickUiLang = () => {
+    const q = new URLSearchParams(location.search).get("lang");
+    const saved = (() => { try { return localStorage.getItem("star_map_lang"); } catch { return null; } })();
+    const raw = (q || saved || navigator.language || "en").split(/[-_]/)[0].toLowerCase();
+    return UI_TEXT[raw] ? raw : (raw === "ua" ? "uk" : raw === "kg" ? "ky" : "en");
+  };
+  const uiLang = pickUiLang();
+  const uiStr = UI_TEXT[uiLang];
+  document.documentElement.lang = uiLang;
+  document.title = uiStr.title;
+  document.getElementById("message").textContent = uiStr.loading;
+  document.getElementById("trouble-reload").textContent = uiStr.reload;
+  document.getElementById("trouble-hide").textContent = uiStr.hide;
+
   // Without this, the map would just freeze. It is done here because the device of wgpu 24 loses its callback.
   if (window.GPUAdapter) {
     const showTrouble = text => {
@@ -41,13 +137,11 @@
       const device = await requestDevice.apply(this, options);
       device.lost.then(info => {
         console.error("The graphics card was lost:", info.reason, info.message);
-        showTrouble("The browser has lost its connection to the graphics card, perhaps because its memory is full. " +
-          "If a reload does not help, close other tabs or programs that use a lot of it.");
+        showTrouble((UI_TEXT[pickUiLang()] || uiStr).lost);
       });
       device.addEventListener("uncapturederror", event => {
         if (event.error instanceof GPUOutOfMemoryError) {
-          showTrouble("The memory of the graphics card is full, so parts of the map may be missing. " +
-            "A lower Haze Quality, Resolution or exposure needs less of it.");
+          showTrouble((UI_TEXT[pickUiLang()] || uiStr).oom);
         }
       });
       return device;
@@ -134,8 +228,7 @@
   import init from "./PROGRAM/star-map.js";
   const show = text => { document.getElementById("message").textContent = text; };
   if (!navigator.gpu) {
-    show("This star map needs WebGPU, which this browser does not offer. " +
-      "Current versions of Chrome, Edge, Safari and Firefox do on most devices.");
+    show(uiStr.noGpu);
   } else {
     // Compressed when it was built, so that this does not depend on the web server.
     const program = fetch("PROGRAM/star-map_bg.wasm.gz").then(response => {
@@ -146,7 +239,7 @@
     init({ module_or_path: program }).catch(e => {
       // wasm-bindgen's way to return to the browser's event loop, not an error.
       if (String(e).includes("Using exceptions for control flow")) return;
-      show("The star map could not be loaded. " + e);
+      show(uiStr.loadFail + e);
     });
   }
 </script>
