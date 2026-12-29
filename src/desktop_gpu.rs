@@ -17,7 +17,8 @@ use crate::star_render::BRIGHT_LUM;
 use crate::wcs::Vec3;
 use crate::web::decode::{pack, BrickHeader, PlacedStar};
 use crate::web::gpu::{
-    ExternalHaze, Layer, NightImage as GpuNightImage, StarGpu, MODE_NIGHT, MODE_SPRITES,
+    ExternalHaze, Layer, NightImage as GpuNightImage, PassProfile, PassTimings, StarGpu,
+    MODE_NIGHT, MODE_SPRITES,
 };
 use bytemuck::Zeroable;
 use rayon::prelude::*;
@@ -75,6 +76,7 @@ pub struct DesktopStarGpu {
     resident: HashMap<u64, Resident>,
     uploads_pending: bool,
     frame_num: u64,
+    last_counts: [usize; 2],
     failure: Arc<Mutex<Option<String>>>,
 }
 
@@ -98,6 +100,7 @@ impl DesktopStarGpu {
             resident: HashMap::new(),
             uploads_pending: false,
             frame_num: 0,
+            last_counts: [0; 2],
             failure,
         })
     }
@@ -105,6 +108,24 @@ impl DesktopStarGpu {
     pub fn device_and_queue(&self) -> (wgpu::Device, wgpu::Queue) {
         let (d, q) = self.gpu.device();
         (d.clone(), q.clone())
+    }
+
+    pub fn enable_pass_profile(&mut self) -> bool {
+        let (d, q) = self.gpu.device();
+        self.gpu.pass_profile = PassProfile::new(d, q);
+        self.gpu.pass_profile.is_some()
+    }
+
+    pub fn take_pass_timings(&mut self) -> PassTimings {
+        self.gpu.device().0.poll(wgpu::Maintain::Wait);
+        for (_, found) in self.gpu.found() {
+            self.last_counts = found.counts;
+        }
+        self.gpu.pass_profile.as_ref().map(|p| p.take_timings()).unwrap_or_default()
+    }
+
+    pub fn last_counts(&self) -> [usize; 2] {
+        self.last_counts
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -374,6 +395,7 @@ impl DesktopStarGpu {
         painter: &egui::Painter,
         view: &View3D,
         prev_view: Option<View3D>,
+        shutter: f32,
         settings: &Gaia3DSettings,
         pivot: Vec3,
         image: &NightImage,
@@ -407,7 +429,7 @@ impl DesktopStarGpu {
         let f32s = |v: Vec3| [v.x as f32, v.y as f32, v.z as f32];
         let faintest_mag = settings.faintest_night_mag();
         let glow_mag = optics.glow_mag(settings).min(faintest_mag);
-        let shutter = settings.night_motion_blur.clamp(0.0, 1.0);
+        let shutter = shutter.clamp(0.0, 1.0);
         let (prev_right, prev_up, prev_forward, prev_focal_px, prev_center_px, eye_delta, motion_shutter) =
             if let Some(prev) = prev_view.filter(|&p| p != *view && shutter > 0.0) {
                 let delta = [
@@ -481,7 +503,9 @@ impl DesktopStarGpu {
             })
         });
         self.gpu.set_external_haze(ext_haze);
-        let _ = self.gpu.found();
+        for (_, found) in self.gpu.found() {
+            self.last_counts = found.counts;
+        }
         self.frame_num += 1;
         let _ = self.gpu.draw(frame, gpu_bricks, Some((gpu_image, optics)), None, self.frame_num);
         painter.add(self.gpu.layer(view.rect, Layer::NightSky));

@@ -2263,6 +2263,7 @@ impl eframe::App for StarMapApp {
         let frame_now = std::time::Instant::now();
         if let Some(prev) = self.last_frame_instant {
             let dt = frame_now.duration_since(prev).as_secs_f64();
+            self.gaia3d.motion_blur_throttle.record_frame(dt, self.gaia3d.settings.fps_limit);
             if dt > 1e-4 && dt < 1.0 {
                 let inst_fps = (1.0 / dt) as f32;
                 self.fps_ema = if self.fps_ema == 0.0 {

@@ -437,8 +437,9 @@ pub fn render_night_sky(
         .flatten();
     let image = NightImage { origin_px: origin_px.into(), size, scale, around, tone: s.night_tone, cursor };
 
-    let shutter = s.night_motion_blur.clamp(0.0, 1.0);
     let fps_limit = s.fps_limit;
+    let moved = state.prev_view.is_some_and(|p| p != *view);
+    let shutter = state.motion_blur_throttle.effective_shutter(s.night_motion_blur, fps_limit);
     let prev_view = state.prev_view.filter(|&p| p != *view && shutter > 0.0);
     let optics = Optics::new(s, ppp);
     let faintest_mag = s.faintest_night_mag();
@@ -523,6 +524,7 @@ pub fn render_night_sky(
     painter.add(state.gpu.layer(view.rect, Layer::NightSky));
     stats.stars_drawn += state.frames.drawn;
     state.prev_view = Some(*view);
+    state.motion_blur_throttle.note_motion(moved);
     if prev_view.is_some() {
         // Request one settle frame so streaks return to crisp dots as soon as the camera stops.
         if fps_limit > 0.0 {

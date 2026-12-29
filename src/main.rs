@@ -200,6 +200,16 @@ fn main() -> Result<()> {
         return run_verify_alignment(&data_root, target_id);
     }
 
+    if args.iter().any(|a| a == "--bench-mblur") {
+        let view = args
+            .iter()
+            .position(|a| a == "--bench-mblur")
+            .and_then(|i| args.get(i + 1))
+            .filter(|a| !a.starts_with("--"))
+            .map(String::as_str);
+        return bench3d::run_mblur_bench(&data_root, view);
+    }
+
     for (flag, run) in [
         ("--bench-3d", bench3d::run_headless as fn(&std::path::Path, &str) -> _),
         ("--bench-3d-window", bench3d::run_in_window),

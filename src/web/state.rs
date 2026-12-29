@@ -218,6 +218,8 @@ pub struct Gaia3DState {
     pub last_stats: Gaia3DFrameStats,
     /// Camera view from the previous rendered frame, for analytic line motion blur.
     pub prev_view: Option<View3D>,
+    /// Adaptive frame-time guard so motion blur scales down or skips on slow GPUs / stalls.
+    pub motion_blur_throttle: crate::night_sky::MotionBlurThrottle,
     /// Smoothed measured frames per second (updated by the app loop).
     pub measured_fps: f32,
     pub(crate) star_sprite: Option<egui::TextureHandle>,
@@ -306,6 +308,7 @@ impl Gaia3DState {
             offline_mode: false,
             last_stats: Gaia3DFrameStats::default(),
             prev_view: None,
+            motion_blur_throttle: crate::night_sky::MotionBlurThrottle::default(),
             measured_fps: 0.0,
             star_sprite: None,
             gpu,

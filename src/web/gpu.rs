@@ -333,6 +333,7 @@ pub struct StarGpu {
     /// How often to draw it in each frame. More than once only to measure it.
     pub haze_repeats: usize,
     pub timers: Option<Timers>,
+    pub pass_profile: Option<PassProfile>,
 
     painter: Option<Rc<Painter>>,
     /// What the last frame was drawn from, so that the same is not drawn again.
@@ -686,6 +687,7 @@ impl StarGpu {
             external_haze_number: None,
             haze_repeats: 1,
             timers: None,
+            pass_profile: None,
             painter: None,
             last: None,
             readbacks: Arc::default(),
@@ -859,9 +861,10 @@ impl StarGpu {
             entries: &entries,
         });
         let times = self.timers.as_ref().filter(|_| !counting).map(|t| t.of(3));
+        let prof_cull = self.pass_profile.as_ref().filter(|_| !counting).map(|p| (&p.set, 0u32, 1u32));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("choose stars"),
-            timestamp_writes: times.map(|(query_set, a, b)| wgpu::ComputePassTimestampWrites {
+            timestamp_writes: times.or(prof_cull).map(|(query_set, a, b)| wgpu::ComputePassTimestampWrites {
                 query_set,
                 beginning_of_pass_write_index: Some(a),
                 end_of_pass_write_index: Some(b),
@@ -1038,31 +1041,82 @@ impl StarGpu {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.choose(&mut encoder, &mut frame, &mut bricks, !is_same);
         let painter = self.painter();
+        let mut prof_buf = None;
         if let Some(light) = self.light.as_ref().filter(|_| night.is_some() && !is_same) {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("starlight"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &light.view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                timestamp_writes: self.timers.as_ref().map(|t| t.of(4)).map(|(query_set, a, b)| {
-                    wgpu::RenderPassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: Some(a),
-                        end_of_pass_write_index: Some(b),
-                    }
-                }),
-                ..Default::default()
-            });
-            pass.set_bind_group(0, &painter.stars_group, &[]);
-            pass.set_bind_group(1, &painter.textures_group, &[]);
-            for (pipeline, arguments) in [(&self.dots, DRAW_0), (&self.glows, DRAW_1)] {
-                pass.set_pipeline(pipeline);
-                pass.draw_indirect(&self.drawing.result, arguments);
+            if let Some(prof) = &self.pass_profile {
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("starlight dots"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &light.view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
+                            query_set: &prof.set,
+                            beginning_of_pass_write_index: Some(2),
+                            end_of_pass_write_index: Some(3),
+                        }),
+                        ..Default::default()
+                    });
+                    pass.set_bind_group(0, &painter.stars_group, &[]);
+                    pass.set_bind_group(1, &painter.textures_group, &[]);
+                    pass.set_pipeline(&self.dots);
+                    pass.draw_indirect(&self.drawing.result, DRAW_0);
+                }
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("starlight glows"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &light.view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
+                            query_set: &prof.set,
+                            beginning_of_pass_write_index: Some(4),
+                            end_of_pass_write_index: Some(5),
+                        }),
+                        ..Default::default()
+                    });
+                    pass.set_bind_group(0, &painter.stars_group, &[]);
+                    pass.set_bind_group(1, &painter.textures_group, &[]);
+                    pass.set_pipeline(&self.glows);
+                    pass.draw_indirect(&self.drawing.result, DRAW_1);
+                }
+                prof_buf = prof.finish(&mut encoder);
+            } else {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("starlight"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &light.view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    timestamp_writes: self.timers.as_ref().map(|t| t.of(4)).map(|(query_set, a, b)| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(a),
+                            end_of_pass_write_index: Some(b),
+                        }
+                    }),
+                    ..Default::default()
+                });
+                pass.set_bind_group(0, &painter.stars_group, &[]);
+                pass.set_bind_group(1, &painter.textures_group, &[]);
+                for (pipeline, arguments) in [(&self.dots, DRAW_0), (&self.glows, DRAW_1)] {
+                    pass.set_pipeline(pipeline);
+                    pass.draw_indirect(&self.drawing.result, arguments);
+                }
             }
         }
         let (mut times, mut wanted) = (None, None);
@@ -1086,6 +1140,9 @@ impl StarGpu {
         self.queue.submit([encoder.finish()]);
         if let Some(timers) = &self.timers {
             timers.read(times);
+        }
+        if let Some(prof) = &self.pass_profile {
+            prof.read(prof_buf);
         }
         if let Some(gpu) = self.haze() {
             gpu.read_wanted(wanted);
@@ -1329,4 +1386,98 @@ pub fn grown_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer, bytes: u64) ->
             mapped_at_creation: false,
         })
     })
+}
+
+/// Per-pass GPU timestamp profiler for Night-Sky passes: `[cull, dots, glows]`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Default, Clone)]
+pub struct PassTimings {
+    pub frames: u32,
+    pub cull_ms: Vec<f64>,
+    pub dots_ms: Vec<f64>,
+    pub glows_ms: Vec<f64>,
+}
+
+#[derive(Default)]
+struct PassProfileShared {
+    timings: PassTimings,
+    free: Vec<wgpu::Buffer>,
+    made: usize,
+}
+
+pub struct PassProfile {
+    set: wgpu::QuerySet,
+    resolved: wgpu::Buffer,
+    device: wgpu::Device,
+    period: f32,
+    shared: Arc<Mutex<PassProfileShared>>,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl PassProfile {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| Self {
+            set: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("pass_profile"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 6,
+            }),
+            resolved: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pass_profile"),
+                size: 48,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            device: device.clone(),
+            period: queue.get_timestamp_period(),
+            shared: Arc::default(),
+        })
+    }
+
+    pub fn take_timings(&self) -> PassTimings {
+        std::mem::take(&mut self.shared.lock().unwrap().timings)
+    }
+
+    fn finish(&self, encoder: &mut wgpu::CommandEncoder) -> Option<wgpu::Buffer> {
+        let mut shared = self.shared.lock().unwrap();
+        let buf = shared.free.pop().or_else(|| {
+            if shared.made >= 6 {
+                return None;
+            }
+            shared.made += 1;
+            Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pass_profile_read"),
+                size: 48,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }))
+        })?;
+        encoder.resolve_query_set(&self.set, 0..6, &self.resolved, 0);
+        encoder.copy_buffer_to_buffer(&self.resolved, 0, &buf, 0, 48);
+        Some(buf)
+    }
+
+    fn read(&self, buf: Option<wgpu::Buffer>) {
+        let Some(buf) = buf else { return };
+        let (shared, mapped, ms) = (self.shared.clone(), buf.clone(), self.period as f64 * 1e-6);
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |outcome| {
+            let mut shared = shared.lock().unwrap();
+            if outcome.is_err() {
+                shared.made -= 1;
+                return;
+            }
+            let data = mapped.slice(..).get_mapped_range().to_vec();
+            mapped.unmap();
+            shared.free.push(mapped);
+            let t: Vec<u64> = data
+                .chunks_exact(8)
+                .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            let ti = &mut shared.timings;
+            ti.frames += 1;
+            ti.cull_ms.push(t[1].saturating_sub(t[0]) as f64 * ms);
+            ti.dots_ms.push(t[3].saturating_sub(t[2]) as f64 * ms);
+            ti.glows_ms.push(t[5].saturating_sub(t[4]) as f64 * ms);
+        });
+    }
 }

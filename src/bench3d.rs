@@ -16,6 +16,7 @@ use crate::dr4_packed::{Block, Part};
 use crate::dr4_source::Dr4Reader;
 use crate::dr4_store::Dr4Distances;
 use crate::gaia3d::{render_gaia_3d_viewport, CacheBackend3D, Gaia3DSettings, Gaia3DState};
+use crate::gaia3d_ui;
 use crate::night_sky::{CONTRASTS, GLOW_STARTS, MAX_GLOW_STRENGTH, STAR_BLURS, Tone};
 use crate::star_render::settle_haze;
 use crate::wcs::Vec3;
@@ -584,4 +585,218 @@ pub fn measure_dr4(data_root: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const DEFAULT_MBLUR_VIEW: &str = "tx=4117.271 ty=1228.799 tz=-12865.694 dist=13384.562 yaw=0.0260 pitch=1.3311 fov=60.00 viz=hdr ev=6.80 nlim=auto fade=0 glow=eye:1 glare=1.00 gstart=3.00 blur=0.00 mblur=0.50 gcolor=1 tone=1.00:0.00:0.00:1.00:1.00:1.00:0.55:0:1.00 menus=1 res=1.00 haze=2.0 mlim=11.0 slice=0 dmin=0.0 dmax=5000.0 focus=0 fr=40.0 miss=visible_q end=1 jitter=off dr4d=1 nodust=1";
+
+struct MblurStage {
+    label: &'static str,
+    mblur: f32,
+    yaw_step: f64,
+    dist_mul: f64,
+    glow: Option<crate::night_sky::StarGlow>,
+}
+
+struct MblurBench {
+    state: Gaia3DState,
+    base_view: String,
+    stages: Vec<MblurStage>,
+    stage_idx: usize,
+    frame_in_stage: usize,
+    frames_per_stage: usize,
+    last_frame: Option<Instant>,
+    all_ms: Vec<f64>,
+    preloaded: bool,
+    online: bool,
+}
+
+impl MblurBench {
+    fn reset_stage(&mut self, rect: egui::Rect, ctx: &egui::Context) {
+        let cfg = self.base_view.rsplit('#').next().unwrap_or(&self.base_view).replace('&', " ");
+        gaia3d_ui::apply_view(&mut self.state, &cfg);
+        self.state.wait_for_dr4();
+        if !self.preloaded {
+            self.preloaded = true;
+            let start = Instant::now();
+            self.state.set_offline_mode(!self.online);
+            self.state.enable_haze(ctx);
+            let mut steady = 0;
+            loop {
+                self.state.poll_background(1.0);
+                self.state.update_visible_cell_streaming(rect, 1.0);
+                let pending = if self.online {
+                    self.state.disk_loads_pending
+                        + self.state.active_tiered_jobs_count()
+                        + self.state.active_queue_len()
+                } else {
+                    self.state.disk_loads_pending
+                };
+                let missing = self.state.active_unloaded_count();
+                if pending == 0 && (!self.online || missing == 0) {
+                    steady += 1;
+                    if steady >= 5 {
+                        break;
+                    }
+                } else {
+                    steady = 0;
+                }
+                if start.elapsed().as_secs_f64() > 60.0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let _ = settle_haze(ctx, &self.state.camera.build_view(rect), &mut self.state);
+            self.state.set_offline_mode(true);
+            println!(
+                "Preloaded in {:.0} ms: {} stars in RAM, {} bricks, {} missing",
+                start.elapsed().as_secs_f64() * 1e3,
+                self.state.loaded_star_count(),
+                self.state.disk_cached_cells_count(),
+                self.state.active_unloaded_count()
+            );
+            println!(
+                "{:<22} {:>9} {:>8} | {:>7} {:>7} {:>7} | {:>7} {:>7} {:>7}",
+                "stage (ms)", "dots", "glows", "cull50", "dots50", "glow50", "all50", "all95", "allmax"
+            );
+        }
+        let st = &self.stages[self.stage_idx];
+        self.state.settings.night_motion_blur = st.mblur;
+        if let Some(glow) = st.glow {
+            self.state.settings.night_glow = glow;
+        }
+        self.state.prev_view = None;
+        self.all_ms.clear();
+        if let Some(gpu) = self.state.star_gpu.as_mut() {
+            let _ = gpu.take_pass_timings();
+        }
+    }
+}
+
+impl eframe::App for MblurBench {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.stage_idx >= self.stages.len() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let rect = ctx.screen_rect();
+        if self.stage_idx == 0 && self.frame_in_stage == 0 && !self.preloaded {
+            self.reset_stage(rect, ctx);
+        }
+        if let Some(last) = self.last_frame.replace(Instant::now()) {
+            // Skip warmup frames (frame 0 has prev_view=None; frame 1 may still upload bricks)
+            if self.frame_in_stage >= 3 {
+                self.all_ms.push(last.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        if self.frame_in_stage >= self.frames_per_stage {
+            let mut timings = self
+                .state
+                .star_gpu
+                .as_mut()
+                .map(|g| g.take_pass_timings())
+                .unwrap_or_default();
+            let [dots_n, glows_n] = self
+                .state
+                .star_gpu
+                .as_ref()
+                .map(|g| g.last_counts())
+                .unwrap_or([0, 0]);
+            // Drop first 3 warmup frames from GPU timings as well
+            let drop_n = timings.cull_ms.len().min(3);
+            timings.cull_ms.drain(..drop_n);
+            timings.dots_ms.drain(..drop_n);
+            timings.glows_ms.drain(..drop_n);
+            let label = self.stages[self.stage_idx].label;
+            println!(
+                "{:<22} {:>9} {:>8} | {:>7.2} {:>7.2} {:>7.2} | {:>7.2} {:>7.2} {:>7.2}",
+                label,
+                dots_n,
+                glows_n,
+                quantile(&mut timings.cull_ms, 0.5),
+                quantile(&mut timings.dots_ms, 0.5),
+                quantile(&mut timings.glows_ms, 0.5),
+                quantile(&mut self.all_ms, 0.5),
+                quantile(&mut self.all_ms, 0.95),
+                quantile(&mut self.all_ms, 1.0),
+            );
+            self.stage_idx += 1;
+            self.frame_in_stage = 0;
+            if self.stage_idx >= self.stages.len() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            self.reset_stage(rect, ctx);
+            self.last_frame = Some(Instant::now());
+        }
+        let st = &self.stages[self.stage_idx];
+        // Alternate +step / -step every frame so every frame renders the exact same full-galaxy view!
+        let dir = if self.frame_in_stage % 2 == 0 { 1.0 } else { -1.0 };
+        self.state.camera.yaw += st.yaw_step * dir;
+        if st.dist_mul != 1.0 {
+            self.state.camera.distance *= if dir > 0.0 { st.dist_mul } else { 1.0 / st.dist_mul };
+        }
+        let now = 1.0 + self.frame_in_stage as f64 / 60.0;
+        self.state.poll_background(now);
+        self.state.update_visible_cell_streaming(rect, now);
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        self.state.last_stats = render_gaia_3d_viewport(ctx, &painter, rect, &mut self.state, None);
+        self.state.light_up(ctx);
+        self.frame_in_stage += 1;
+        ctx.request_repaint();
+    }
+}
+
+pub fn run_mblur_bench(data_root: &Path, view: Option<&str>) -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let online = args.iter().any(|a| a == "--online");
+    let base_view = view.unwrap_or(DEFAULT_MBLUR_VIEW).to_string();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
+        vsync: false,
+        wgpu_options: crate::wgpu_options(false),
+        ..Default::default()
+    };
+    let data_root = data_root.to_path_buf();
+    eframe::run_native(
+        "Star Map motion blur benchmark",
+        options,
+        Box::new(move |cc| {
+            let mut state = Gaia3DState::new(&data_root, Some(cc.egui_ctx.clone()));
+            state.set_offline_mode(!online);
+            state.set_cache_backend(CacheBackend3D::Dr4);
+            state.ensure_default_loaded();
+            state.wait_for_dr4();
+            state.enable_gpu_stars(cc);
+            let prof_ok = state.star_gpu.as_mut().is_some_and(|g| g.enable_pass_profile());
+            println!(
+                "GPU: {} (timestamp queries: {})",
+                state.star_gpu.as_ref().map_or("none", |g| g.adapter_name()),
+                prof_ok
+            );
+            let stages = vec![
+                MblurStage { label: "mblur=0 still", mblur: 0.0, yaw_step: 0.0, dist_mul: 1.0, glow: None },
+                MblurStage { label: "mblur=0 yaw=0.05", mblur: 0.0, yaw_step: 0.05, dist_mul: 1.0, glow: None },
+                MblurStage { label: "mblur=0.5 yaw=0.005", mblur: 0.5, yaw_step: 0.005, dist_mul: 1.0, glow: None },
+                MblurStage { label: "mblur=0.5 yaw=0.02", mblur: 0.5, yaw_step: 0.02, dist_mul: 1.0, glow: None },
+                MblurStage { label: "mblur=0.5 yaw=0.05", mblur: 0.5, yaw_step: 0.05, dist_mul: 1.0, glow: None },
+                MblurStage { label: "mblur=0.5 yaw=0.15", mblur: 0.5, yaw_step: 0.15, dist_mul: 1.0, glow: None },
+                MblurStage { label: "mblur=1.0 yaw=0.05", mblur: 1.0, yaw_step: 0.05, dist_mul: 1.0, glow: None },
+                MblurStage { label: "mblur=0.5 webb 0.05", mblur: 0.5, yaw_step: 0.05, dist_mul: 1.0, glow: Some(crate::night_sky::StarGlow::Webb) },
+                MblurStage { label: "mblur=0.5 zoom 5%", mblur: 0.5, yaw_step: 0.0, dist_mul: 0.95, glow: None },
+            ];
+            Ok(Box::new(MblurBench {
+                state,
+                base_view,
+                stages,
+                stage_idx: 0,
+                frame_in_stage: 0,
+                frames_per_stage: 35,
+                last_frame: None,
+                all_ms: Vec::new(),
+                preloaded: false,
+                online,
+            }))
+        }),
+    )
+    .map_err(|e| anyhow!("eframe error: {}", e))
 }

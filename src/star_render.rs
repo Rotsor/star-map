@@ -689,7 +689,10 @@ pub fn render_night_sky(
 ) -> Option<StarHit> {
     let image = NightImage::new(ctx, view.rect, &state.settings);
     let ppp = image.px_per_point;
-    let shutter = state.settings.night_motion_blur.clamp(0.0, 1.0);
+    let moved = state.prev_view.is_some_and(|p| p != *view);
+    let shutter = state
+        .motion_blur_throttle
+        .effective_shutter(state.settings.night_motion_blur, state.settings.fps_limit);
     let prev_view = state.prev_view.filter(|&p| p != *view && shutter > 0.0);
     let optics = Optics::new(&state.settings, ppp);
     let faintest_mag = state.settings.faintest_night_mag();
@@ -741,6 +744,7 @@ pub fn render_night_sky(
                 painter,
                 view,
                 prev_view,
+                shutter,
                 &settings,
                 pivot,
                 &image,
@@ -770,6 +774,7 @@ pub fn render_night_sky(
         show_night_sky_from_cpu(ctx, painter, state, &image, &optics, behind.as_deref(), &lights);
     }
     state.prev_view = Some(*view);
+    state.motion_blur_throttle.note_motion(moved);
     if prev_view.is_some() {
         // Request one settle frame so streaks return to crisp dots as soon as the camera stops.
         ctx.request_repaint();

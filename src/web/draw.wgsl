@@ -120,13 +120,14 @@ struct Dot {
     @location(0) @interpolate(flat) light: vec4f,
     @location(1) @interpolate(flat) middle: vec2i,
     @location(2) @interpolate(flat) subpixel: vec2i,
-    // For analytic motion-blur streaks: start point `a`, unit direction `dir`, and length `len`.
-    @location(3) @interpolate(flat) streak_a: vec2f,
-    @location(4) @interpolate(flat) streak_dir_len: vec3f,
+    // For analytic motion-blur streaks: interpolated (u * k, w * inv_s) and flat (len * k).
+    @location(3) streak_uw: vec2f,
+    @location(4) @interpolate(flat) streak_len_k: f32,
 }
 
 const SQRT_2PI = 2.50662827463;
 const INV_SQRT2 = 0.707106781187;
+const SQRT_PI_2 = 1.25331413732;
 
 // Abramowitz & Stegun 7.1.26 approximation for erfc(x), x >= 0 (max error 1.5e-7).
 fn erfc_pos(x: f32) -> f32 {
@@ -144,6 +145,70 @@ fn erf_diff(a: f32, b: f32) -> f32 {
     } else {
         return 2.0 - erfc_pos(-a) - erfc_pos(b);
     }
+}
+
+// Exact closed-form average of (1 + ((u - t)^2 + w^2) / s^2)^(-3/2) for t in [0, len].
+// Cancellation-free for all u, w, len.
+fn analytic_halo(u: f32, w: f32, len: f32, s: f32) -> f32 {
+    let s2 = s * s;
+    let a2 = s2 + w * w;
+    if (len < 1e-3) {
+        let d2 = a2 + u * u;
+        return (s2 * s) / (d2 * sqrt(d2));
+    }
+    let x0 = -u;
+    let x1 = len - u;
+    let r0 = sqrt(a2 + x0 * x0);
+    let r1 = sqrt(a2 + x1 * x1);
+    if (x0 <= 0.0 && x1 >= 0.0) {
+        return (s2 * s) / (len * a2) * (x1 / r1 - x0 / r0);
+    }
+    return (s2 * s * abs(x1 + x0)) / max(r0 * r1 * (abs(x1) * r0 + abs(x0) * r1), 1e-12);
+}
+
+// Transverse cutoff radius (px) where the smeared halo drops to `frame.invisible`.
+fn halo_radius_smeared(flux: f32, len: f32) -> f32 {
+    if (len < 1e-3) { return halo_radius(flux); }
+    let s = frame.halo_scale_px;
+    let lam = 0.5 * len / s;
+    let lam2 = lam * lam;
+    let above = flux * frame.halo_peak * frame.eye_max / frame.invisible;
+    let a2 = above * above;
+    if (a2 <= 1.0 + lam2) { return 0.0; }
+    // Solve q * sqrt(q + lam^2) = above  <=>  q^3 + lam^2 * q^2 = above^2.
+    var q = min(pow(above, 2.0 / 3.0), above / max(lam, 1e-6));
+    for (var iter = 0u; iter < 2u; iter++) {
+        let q2 = q * q;
+        q -= (q2 * (q + lam2) - a2) / max(q * (3.0 * q + 2.0 * lam2), 1e-6);
+    }
+    let radius2 = s * s * max(q - 1.0, 0.0);
+    return min(sqrt(max(radius2 - frame.hidden_radius2, 0.0)), frame.max_halo_px);
+}
+
+// Cutoff radius (px) of a spike smeared by `motion`.
+fn spike_radius_smeared(spike_dir: vec2f, peak: f32, flux: f32, motion: vec2f) -> f32 {
+    let m_par = abs(motion.x * spike_dir.x - motion.y * spike_dir.y);
+    let m_perp = abs(motion.x * spike_dir.y + motion.y * spike_dir.x);
+    let d_perp = min(1.0, (SQRT_2PI * SPIKE_SIGMA) / max(m_perp, 1e-4));
+    let d_par = 1.0 / (1.0 + m_par / (2.0 * frame.spike_scale_px));
+    if (flux * peak * d_perp * d_par <= frame.invisible) { return 0.0; }
+    let radius = frame.spike_scale_px * max(sqrt(flux * peak * d_perp / frame.invisible) - 1.0, 0.0);
+    return min(radius, frame.max_spike_px);
+}
+
+// Share of a star's flux actually drawn in its smeared halo + spikes, so dot + glow always sums to flux.
+fn glow_share_smeared(flux: f32, motion: vec2f, len: f32) -> f32 {
+    let scale = frame.halo_scale_px / frame.px_per_point;
+    let r = halo_radius_smeared(flux, len) / frame.halo_scale_px;
+    let t = 1.0 / sqrt(1.0 + r * r);
+    var share = frame.halo_peak * 6.28318530718 * scale * scale * (1.0 - 1.5 * t + 0.5 * t * t * t);
+    for (var i = 0u; i < frame.num_spikes; i++) {
+        let sp = frame.spikes[i];
+        let radius = spike_radius_smeared(sp.xy, sp.z, flux, motion);
+        let part = radius / (radius + frame.spike_scale_px);
+        share += sp.w * part * part;
+    }
+    return share;
 }
 
 struct StreakSegment {
@@ -221,19 +286,32 @@ fn star_dot(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> D
         let app_mag = abs_mag + 5.0 * 0.30102999566 * log2(max(length(rel_mid), 0.05)) - 5.0;
         if (app_mag >= frame.faintest_mag) { return out; }
         let flux = exposed_flux(app_mag);
-        let light = flux * seg.keep * frame.px_per_point * frame.px_per_point * (1.0 - glow_share(flux));
-        if (light <= 0.0) { return out; }
         let delta = seg.p1 - seg.p0;
         let len = length(delta);
+        let light = flux * seg.keep * frame.px_per_point * frame.px_per_point * (1.0 - glow_share_smeared(flux, delta, len));
+        if (light <= 0.0) { return out; }
         let dir = select(vec2f(1.0, 0.0), delta / len, len > 1e-4);
         let sigma = frame.sigma_eff;
+        let inv_s = 1.0 / sigma;
+        let k = INV_SQRT2 * inv_s;
         let eff_len = max(len, SQRT_2PI * sigma);
         let peak = light / (SQRT_2PI * sigma * eff_len);
-        var pad = 2.0 * sigma + 1.0;
-        if (peak > frame.invisible) {
-            pad = max(pad, sigma * sqrt(2.0 * log(peak / frame.invisible)) + 1.0);
+        // Deterministic flux-conserving thinning for sub-invisible smeared threads:
+        // every individually visible streak (peak >= 0.25 * invisible) is drawn at p = 1.
+        let rr_thresh = 0.25 * frame.invisible;
+        var rr_boost = 1.0;
+        if (peak < rr_thresh && len > 2.0) {
+            let p = max(peak / rr_thresh, 0.0625);
+            let h = f32(pcg4d(found.star).x >> 8u) / 16777216.0;
+            if (h >= p) { return out; }
+            rr_boost = 1.0 / p;
         }
-        pad = min(pad, f32(frame.dot_reach) + 2.0);
+        // Tight transverse/end cutoff: pixel centers inside `pad` are rasterized directly.
+        var pad = 1.85 * sigma;
+        if (peak > frame.invisible) {
+            pad = max(pad, sigma * sqrt(2.0 * log(peak / frame.invisible)) + 0.15);
+        }
+        pad = min(pad, f32(frame.dot_reach) + 0.5);
         var q0 = seg.p0;
         var q1 = seg.p1;
         if (len > 1e-4) {
@@ -247,9 +325,14 @@ fn star_dot(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> D
         let c = corner(v);
         let perp = vec2f(-dir.y, dir.x);
         let px = mix(q0, q1, c.x * 0.5 + 0.5) + dir * (c.x * pad) + perp * (c.y * pad);
-        out.light = light * vec4f(unit_luminance_color(found.star), color_seen(flux));
-        out.streak_a = seg.p0;
-        out.streak_dir_len = vec3f(dir, len);
+        // Renormalize for the truncated transverse Gaussian tail so total flux is strictly conserved.
+        let renorm1 = 1.0 / max(1.0 - erfc_pos(pad * k), 0.5);
+        let renorm = select(renorm1 * renorm1, renorm1, len >= 1e-3);
+        let scale = (inv_s / SQRT_2PI) * select(inv_s / SQRT_2PI, 0.5 / len, len >= 1e-3) * renorm * rr_boost;
+        let d = px - seg.p0;
+        out.light = (light * scale) * vec4f(unit_luminance_color(found.star), color_seen(flux));
+        out.streak_uw = vec2f(dot(d, dir) * k, dot(d, perp) * inv_s);
+        out.streak_len_k = select(0.0, len * k, len >= 1e-3);
         out.position = clip(px);
         return out;
     }
@@ -278,19 +361,25 @@ fn star_dot(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> D
 @fragment
 fn dot_fragment(in: Dot) -> @location(0) vec4f {
     if (frame.motion_shutter > 0.0) {
-        let d = in.position.xy - in.streak_a;
-        let dir = in.streak_dir_len.xy;
-        let len = in.streak_dir_len.z;
-        let u = dot(d, dir);
-        let w = dot(d, vec2f(-dir.y, dir.x));
-        let inv_s = 1.0 / frame.sigma_eff;
-        let gauss_w = exp(-0.5 * (w * inv_s) * (w * inv_s)) * (inv_s / SQRT_2PI);
-        var along = 0.0;
-        if (len < 1e-3) {
-            along = exp(-0.5 * (u * inv_s) * (u * inv_s)) * (inv_s / SQRT_2PI);
+        let u_k = in.streak_uw.x;
+        let w_s = in.streak_uw.y;
+        let gauss_w = exp(-0.5 * w_s * w_s);
+        let len_k = in.streak_len_k;
+        var along = 2.0;
+        if (len_k == 0.0) {
+            along = exp(-u_k * u_k);
         } else {
-            let k = INV_SQRT2 * inv_s;
-            along = max(erf_diff(-u * k, (len - u) * k), 0.0) / (2.0 * len);
+            let b = len_k - u_k;
+            if (u_k < 3.2 || b < 3.2) {
+                let a = -u_k;
+                if (a <= -3.2) {
+                    along = select(erfc_pos(-b), 2.0 - erfc_pos(b), b >= 0.0);
+                } else if (b >= 3.2) {
+                    along = select(2.0 - erfc_pos(-a), erfc_pos(a), a >= 0.0);
+                } else {
+                    along = max(erf_diff(a, b), 0.0);
+                }
+            }
         }
         return in.light * (gauss_w * along);
     }
@@ -319,32 +408,95 @@ struct Glow {
 fn glow(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Glow {
     let found = listed(result.draw_0.y + i);
     let s = read_star(found.star, found.brick);
-    let flux = exposed_flux(s.app_mag);
     // Two triangles for the halo, then two for each line of spikes.
     let part = v / 6u;
     let around = corner(array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u)[v % 6u]);
     var out: Glow;
     out.position = vec4f(2.0, 2.0, 2.0, 1.0);
-    var center = on_screen(s.rel);
-    var motion = vec2f(0.0);
     if (frame.motion_shutter > 0.0) {
         let seg = star_streak(s.rel);
         if (!seg.valid) { return out; }
+        let rel_mid = mix(s.rel, s.rel + frame.eye_delta, 0.5 * frame.motion_shutter);
+        let abs_mag = f32(found.star.w & 0xffffu) / 1000.0 - 20.0;
+        let app_mag = abs_mag + 5.0 * 0.30102999566 * log2(max(length(rel_mid), 0.05)) - 5.0;
+        if (app_mag >= frame.faintest_mag) { return out; }
+        let flux = exposed_flux(app_mag) * seg.keep;
+        let motion = seg.p1 - seg.p0;
+        let len = length(motion);
         out.middle = seg.p0;
-        motion = seg.p1 - seg.p0;
-        center = 0.5 * (seg.p0 + seg.p1);
-    } else {
-        out.middle = center;
+        out.motion = motion;
+        var peak = frame.halo_peak;
+        var px = vec2f(0.0);
+        if (part == 0u) {
+            out.radius = halo_radius_smeared(flux, len);
+            if (out.radius <= 0.0) { return out; }
+            out.edge = analytic_halo(0.5 * len, out.radius, len, frame.halo_scale_px);
+            let pad = out.radius + 1.0;
+            var q0 = seg.p0;
+            var q1 = seg.p1;
+            if (len > 1e-4) {
+                let ct = clip_segment_range(seg.p0, seg.p1, vec2f(-pad), frame.target_px + vec2f(pad));
+                if (ct.x > ct.y) { return out; }
+                q0 = mix(seg.p0, seg.p1, ct.x);
+                q1 = mix(seg.p0, seg.p1, ct.y);
+            } else if (any(seg.p0 < vec2f(-pad)) || any(seg.p0 > frame.target_px + vec2f(pad))) {
+                return out;
+            }
+            let dir = select(vec2f(1.0, 0.0), motion / len, len > 1e-4);
+            let perp = vec2f(-dir.y, dir.x);
+            px = mix(q0, q1, around.x * 0.5 + 0.5) + dir * (around.x * pad) + perp * (around.y * pad);
+        } else {
+            let spike = frame.spikes[part - 1u];
+            out.direction = spike.xy;
+            peak = spike.z;
+            out.radius = spike_radius_smeared(spike.xy, peak, flux, motion);
+            if (out.radius <= 0.0) { return out; }
+            out.edge = pow(1.0 + out.radius / frame.spike_scale_px, -2.0);
+            let h = SPIKE_HALF_WIDTH + 1.0;
+            let reach = out.radius + h;
+            var q0 = seg.p0;
+            var q1 = seg.p1;
+            if (len > 1e-4) {
+                let ct = clip_segment_range(seg.p0, seg.p1, vec2f(-reach), frame.target_px + vec2f(reach));
+                if (ct.x > ct.y) { return out; }
+                q0 = mix(seg.p0, seg.p1, ct.x);
+                q1 = mix(seg.p0, seg.p1, ct.y);
+            } else if (any(seg.p0 < vec2f(-reach)) || any(seg.p0 > frame.target_px + vec2f(reach))) {
+                return out;
+            }
+            let s_hat = vec2f(spike.x, -spike.y);
+            let n_hat = spike.yx;
+            let qm = q1 - q0;
+            let m_par = dot(qm, s_hat);
+            let m_perp = dot(qm, n_hat);
+            let center = 0.5 * (q0 + q1);
+            if (abs(m_perp) > 2.0 * h) {
+                // Exact tight parallelogram covering the swept spike.
+                let extra = h * abs(m_par) / (0.5 * abs(m_perp) + h);
+                let a = (reach + extra) * s_hat;
+                let b = 0.5 * qm + select(h, -h, m_perp < 0.0) * n_hat;
+                px = center + around.x * a + around.y * b;
+            } else {
+                let a = (reach + 0.5 * abs(m_par)) * s_hat;
+                let b = (h + 0.5 * abs(m_perp)) * n_hat;
+                px = center + around.x * a + around.y * b;
+            }
+        }
+        out.light = vec4f(unit_luminance_color(found.star), color_seen(flux)) * flux * peak;
+        out.position = clip(px);
+        return out;
     }
-    out.motion = motion;
+    let flux = exposed_flux(s.app_mag);
+    let center = on_screen(s.rel);
+    out.middle = center;
+    out.motion = vec2f(0.0);
     var peak = frame.halo_peak;
     var offset = vec2f(0.0);
-    let half_move = 0.5 * abs(motion);
     if (part == 0u) {
         out.radius = halo_radius(flux);
         let r = out.radius / frame.halo_scale_px;
         out.edge = pow(1.0 + r * r, -1.5);
-        offset = around * (vec2f(out.radius + 1.0) + half_move);
+        offset = around * (out.radius + 1.0);
     } else {
         let spike = frame.spikes[part - 1u];
         out.direction = spike.xy;
@@ -354,7 +506,7 @@ fn glow(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Glow 
         // Long and thin. The fragment shader decides on the exact pixels.
         let along = around.x * (out.radius + SPIKE_HALF_WIDTH + 1.0);
         let off = around.y * (SPIKE_HALF_WIDTH + 1.0);
-        offset = along * vec2f(spike.x, -spike.y) + off * spike.yx + around * half_move;
+        offset = along * vec2f(spike.x, -spike.y) + off * spike.yx;
     }
     if (out.radius <= 0.0) { return out; }
     out.light = vec4f(unit_luminance_color(found.star), color_seen(flux)) * flux * peak;
@@ -404,6 +556,13 @@ fn glow_at(in: Glow, middle: vec2f) -> f32 {
     return max((falloff * falloff - in.edge) * exp(-0.5 * off * off / (SPIKE_SIGMA * SPIKE_SIGMA)), 0.0);
 }
 
+// Antiderivative of (1 + |x| / s)^(-2).
+fn spike_cdf(x: f32, s: f32) -> f32 {
+    let ax = abs(x);
+    let v = (s * ax) / (s + ax);
+    return select(-v, v, x >= 0.0);
+}
+
 @fragment
 fn glow_fragment(in: Glow) -> @location(0) vec4f {
     let move_len = length(in.motion);
@@ -412,14 +571,78 @@ fn glow_fragment(in: Glow) -> @location(0) vec4f {
         if (value <= 0.0) { discard; }
         return in.light * value;
     }
-    let step_px = select(3.0, max(3.0, frame.halo_scale_px * 0.6), all(in.direction == vec2f(0.0)));
-    let steps = clamp(u32(ceil(move_len / step_px)), 2u, 12u);
-    var sum = 0.0;
-    for (var k = 0u; k < steps; k++) {
-        let t = (f32(k) + 0.5) / f32(steps);
-        sum += glow_at(in, in.middle + in.motion * t);
+    if (all(in.direction == vec2f(0.0))) {
+        let dir = in.motion / move_len;
+        let d0 = in.position.xy - in.middle;
+        let u = dot(d0, dir);
+        let w = dot(d0, vec2f(-dir.y, dir.x));
+        let base = analytic_halo(u, w, move_len, frame.halo_scale_px) - in.edge;
+        if (base <= 0.0) { discard; }
+        var pattern = 1.0;
+        if (frame.has_eye != 0u) {
+            let d1 = d0 - in.motion;
+            let r0 = length(d0);
+            let r1 = length(d1);
+            let cos_dt = dot(d0, d1) / max(r0 * r1, 1e-6);
+            // Angular sweep across the eye rays smears them smoothly toward their unit mean.
+            let smear = clamp(1.25 * (1.0 - cos_dt), 0.0, 1.0);
+            if (smear < 0.95) {
+                let t_near = clamp(u / move_len, 0.0, 1.0);
+                let d_near = d0 - in.motion * t_near;
+                pattern = mix(eye_pattern(d_near / frame.px_per_point), 1.0, smear);
+            }
+        }
+        return in.light * (base * pattern);
     }
-    let value = sum / f32(steps);
+    // Analytic smeared diffraction spike.
+    let d0 = in.position.xy - in.middle;
+    let u0 = d0.x * in.direction.x - d0.y * in.direction.y;
+    let v0 = d0.x * in.direction.y + d0.y * in.direction.x;
+    let m_par = in.motion.x * in.direction.x - in.motion.y * in.direction.y;
+    let m_perp = in.motion.x * in.direction.y + in.motion.y * in.direction.x;
+    var t_lo = 0.0;
+    var t_hi = 1.0;
+    if (abs(m_perp) < 1e-4) {
+        if (abs(v0) > SPIKE_HALF_WIDTH) { discard; }
+    } else {
+        let inv = 1.0 / m_perp;
+        let ta = (v0 - SPIKE_HALF_WIDTH) * inv;
+        let tb = (v0 + SPIKE_HALF_WIDTH) * inv;
+        t_lo = max(t_lo, min(ta, tb));
+        t_hi = min(t_hi, max(ta, tb));
+    }
+    if (abs(m_par) < 1e-4) {
+        if (abs(u0) > in.radius) { discard; }
+    } else {
+        let inv = 1.0 / m_par;
+        let ta = (u0 - in.radius) * inv;
+        let tb = (u0 + in.radius) * inv;
+        t_lo = max(t_lo, min(ta, tb));
+        t_hi = min(t_hi, max(ta, tb));
+    }
+    if (t_lo >= t_hi) { discard; }
+    var w_perp = 0.0;
+    if (abs(m_perp) < 1e-3) {
+        let vm = v0 - 0.5 * (t_lo + t_hi) * m_perp;
+        w_perp = exp(-0.5 * vm * vm / (SPIKE_SIGMA * SPIKE_SIGMA)) * (t_hi - t_lo);
+    } else {
+        let k = INV_SQRT2 / SPIKE_SIGMA;
+        let va = v0 - t_lo * m_perp;
+        let vb = v0 - t_hi * m_perp;
+        w_perp = (SQRT_PI_2 * SPIKE_SIGMA / abs(m_perp)) * max(erf_diff(min(va, vb) * k, max(va, vb) * k), 0.0);
+    }
+    let xa = u0 - t_lo * m_par;
+    let xb = u0 - t_hi * m_par;
+    var avg_long = 0.0;
+    let s = frame.spike_scale_px;
+    if (abs(xb - xa) < 1e-3) {
+        let xm = 0.5 * (xa + xb);
+        let f = 1.0 / (1.0 + abs(xm) / s);
+        avg_long = max(f * f - in.edge, 0.0);
+    } else {
+        avg_long = max((spike_cdf(xb, s) - spike_cdf(xa, s)) / (xb - xa) - in.edge, 0.0);
+    }
+    let value = w_perp * avg_long;
     if (value <= 0.0) { discard; }
     return in.light * value;
 }

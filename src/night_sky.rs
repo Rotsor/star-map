@@ -84,6 +84,91 @@ pub const SKY: [f32; 3] = [0.00055, 0.00085, 0.00210];
 /// Luminance from which on colors are seen in full.
 pub const FULL_COLOR_LUM: f32 = 0.045;
 
+/// Adaptive frame-time guard for motion blur.
+///
+/// Motion blur has a positive-feedback loop on slower GPUs: a slow frame lets the camera move
+/// further before the next frame, which makes streaks longer, which makes the next frame even
+/// slower. Tracking consecutive moving frame times breaks that loop by proportionally capping
+/// shutter duration once frames exceed budget, fading smoothly to zero on sustained low FPS,
+/// and skipping blur immediately after a severe stall.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MotionBlurThrottle {
+    ema_dt: f32,
+    last_dt: f32,
+    was_moving: bool,
+    active: bool,
+}
+
+impl MotionBlurThrottle {
+    /// Record elapsed wall time since the previous interactive frame.
+    /// Idle gaps (when the camera was not moving on the previous frame) do not count as slow GPU frames.
+    pub fn record_frame(&mut self, dt_s: f64, fps_limit: f32) {
+        self.active = true;
+        if !self.was_moving || !dt_s.is_finite() || dt_s <= 1e-4 {
+            self.last_dt = 0.0;
+            return;
+        }
+        let dt = dt_s.min(2.0) as f32;
+        self.last_dt = dt;
+        let budget = Self::budget_s(fps_limit);
+        if self.ema_dt == 0.0 {
+            self.ema_dt = budget + (dt - budget).max(0.0) * 0.45;
+        } else {
+            // Fast attack on slow frames (react in 1–2 frames), slow release on recovery (~0.5s).
+            let alpha = if dt > self.ema_dt { 0.45 } else { 0.08 };
+            self.ema_dt += (dt - self.ema_dt) * alpha;
+        }
+    }
+
+    /// Inform the throttle whether the camera moved in the frame just rendered.
+    pub fn note_motion(&mut self, moved: bool) {
+        self.was_moving = moved;
+    }
+
+    fn budget_s(fps_limit: f32) -> f32 {
+        let base = 1.0 / 30.0;
+        if fps_limit > 0.0 { (1.0 / fps_limit).max(base) } else { base }
+    }
+
+    /// Scale factor in `[0, 1]` applied to the user's `night_motion_blur` shutter setting.
+    pub fn scale(&self, fps_limit: f32) -> f32 {
+        if !self.active {
+            return 1.0;
+        }
+        let budget = Self::budget_s(fps_limit);
+        // Single severe stall (> 3x budget and > 150 ms): skip blur for this frame to avoid a giant smear.
+        if self.last_dt > (3.0 * budget).max(0.15) {
+            return 0.0;
+        }
+        // Instant proportional cap: if the last frame took longer than budget, never let streaks
+        // grow longer than a single budget frame (breaks the slow-frame -> long-streak spiral).
+        let cap = if self.last_dt > budget * 1.2 {
+            (budget * 1.2 / self.last_dt).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        // Sustained slow frames: ramp smoothly from 1.0 at 1.25x budget down to 0.0 at 2.5x budget.
+        let lo = budget * 1.25;
+        let hi = budget * 2.5;
+        let sustained = if self.ema_dt <= lo {
+            1.0
+        } else if self.ema_dt >= hi {
+            0.0
+        } else {
+            let t = (self.ema_dt - lo) / (hi - lo);
+            1.0 - t * t * (3.0 - 2.0 * t)
+        };
+        let s = cap * sustained;
+        if s < 0.04 { 0.0 } else { s }
+    }
+
+    /// Effective shutter in `[0, 1]` after applying adaptive frame-time throttling.
+    pub fn effective_shutter(&self, requested: f32, fps_limit: f32) -> f32 {
+        let req = requested.clamp(0.0, 1.0);
+        if req <= 0.0 { 0.0 } else { req * self.scale(fps_limit) }
+    }
+}
+
 /// How the finished sum of the light becomes colors of the screen: first [`Self::spill_over`] moves light between
 /// pixels, then [`Self::apply`] is the same curve for all of them.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1844,5 +1929,180 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_analytic_smeared_halo_matches_numerical_integral() {
+        let analytic_halo = |u: f32, w: f32, len: f32, s: f32| -> f32 {
+            let s2 = s * s;
+            let a2 = s2 + w * w;
+            if len < 1e-3 {
+                let d2 = a2 + u * u;
+                return (s2 * s) / (d2 * d2.sqrt());
+            }
+            let x0 = -u;
+            let x1 = len - u;
+            let r0 = (a2 + x0 * x0).sqrt();
+            let r1 = (a2 + x1 * x1).sqrt();
+            if x0 <= 0.0 && x1 >= 0.0 {
+                (s2 * s) / (len * a2) * (x1 / r1 - x0 / r0)
+            } else {
+                (s2 * s * (x1 + x0).abs()) / (r0 * r1 * (x1.abs() * r0 + x0.abs() * r1)).max(1e-12)
+            }
+        };
+        let s = 3.0_f32;
+        for len in [0.0005_f32, 0.5, 4.0, 25.0, 120.0] {
+            for u in [-200.0_f32, -5.0, 0.0, 0.25 * len, 0.5 * len, len, len + 5.0, len + 200.0] {
+                for w in [0.0_f32, 1.5, 8.0, 40.0] {
+                    let n = 400;
+                    let num: f64 = (0..n)
+                        .map(|k| {
+                            let t = ((k as f64 + 0.5) / n as f64) * len as f64;
+                            let dx = u as f64 - t;
+                            let d2 = dx * dx + (w as f64) * (w as f64);
+                            (1.0 + d2 / (s as f64 * s as f64)).powf(-1.5)
+                        })
+                        .sum::<f64>()
+                        / n as f64;
+                    let ana = analytic_halo(u, w, len, s) as f64;
+                    let rel = (ana - num).abs() / num.max(1e-7);
+                    assert!(
+                        rel < 2e-3,
+                        "analytic_halo mismatch len={len} u={u} w={w}: ana={ana:.6e} num={num:.6e} rel={rel:.4}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_analytic_smeared_spike_matches_numerical_integral() {
+        const INV_SQRT2: f32 = 0.707106781187;
+        const SQRT_PI_2: f32 = 1.25331413732;
+        let erfc_pos = |x: f32| -> f32 {
+            let t = 1.0 / (1.0 + 0.3275911 * x);
+            let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+            poly * (-x * x).exp()
+        };
+        let erf_diff = |a: f32, b: f32| -> f32 {
+            if a >= 0.0 { erfc_pos(a) - erfc_pos(b) }
+            else if b <= 0.0 { erfc_pos(-b) - erfc_pos(-a) }
+            else { 2.0 - erfc_pos(-a) - erfc_pos(b) }
+        };
+        let spike_cdf = |x: f32, s: f32| -> f32 {
+            let ax = x.abs();
+            let v = (s * ax) / (s + ax);
+            if x >= 0.0 { v } else { -v }
+        };
+        let s = 2.5_f32;
+        let radius = 40.0_f32;
+        let edge = (1.0 + radius / s).powi(-2);
+        let eval_ana = |u0: f32, v0: f32, m_par: f32, m_perp: f32| -> f32 {
+            let (mut t_lo, mut t_hi) = (0.0_f32, 1.0_f32);
+            if m_perp.abs() < 1e-4 {
+                if v0.abs() > SPIKE_HALF_WIDTH_PX { return 0.0; }
+            } else {
+                let ta = (v0 - SPIKE_HALF_WIDTH_PX) / m_perp;
+                let tb = (v0 + SPIKE_HALF_WIDTH_PX) / m_perp;
+                t_lo = t_lo.max(ta.min(tb));
+                t_hi = t_hi.min(ta.max(tb));
+            }
+            if m_par.abs() < 1e-4 {
+                if u0.abs() > radius { return 0.0; }
+            } else {
+                let ta = (u0 - radius) / m_par;
+                let tb = (u0 + radius) / m_par;
+                t_lo = t_lo.max(ta.min(tb));
+                t_hi = t_hi.min(ta.max(tb));
+            }
+            if t_lo >= t_hi { return 0.0; }
+            let w_perp = if m_perp.abs() < 1e-3 {
+                let vm = v0 - 0.5 * (t_lo + t_hi) * m_perp;
+                (-0.5 * vm * vm / (SPIKE_SIGMA_PX * SPIKE_SIGMA_PX)).exp() * (t_hi - t_lo)
+            } else {
+                let k = INV_SQRT2 / SPIKE_SIGMA_PX;
+                let va = v0 - t_lo * m_perp;
+                let vb = v0 - t_hi * m_perp;
+                (SQRT_PI_2 * SPIKE_SIGMA_PX / m_perp.abs()) * erf_diff(va.min(vb) * k, va.max(vb) * k).max(0.0)
+            };
+            let xa = u0 - t_lo * m_par;
+            let xb = u0 - t_hi * m_par;
+            let avg_long = if (xb - xa).abs() < 1e-3 {
+                let xm = 0.5 * (xa + xb);
+                let f = 1.0 / (1.0 + xm.abs() / s);
+                (f * f - edge).max(0.0)
+            } else {
+                ((spike_cdf(xb, s) - spike_cdf(xa, s)) / (xb - xa) - edge).max(0.0)
+            };
+            w_perp * avg_long
+        };
+        // Exact match for pure perpendicular and pure parallel motion.
+        for (m_par, m_perp) in [(0.0_f32, 20.0), (20.0, 0.0)] {
+            for (u0, v0) in [(0.0_f32, 0.4), (5.0, 10.0), (12.0, 0.0)] {
+                let n = 800;
+                let num: f64 = (0..n)
+                    .map(|k| {
+                        let t = (k as f64 + 0.5) / n as f64;
+                        let u = u0 as f64 - t * m_par as f64;
+                        let v = v0 as f64 - t * m_perp as f64;
+                        if u.abs() > radius as f64 || v.abs() > SPIKE_HALF_WIDTH_PX as f64 {
+                            0.0
+                        } else {
+                            let f = 1.0 / (1.0 + u.abs() / s as f64);
+                            (f * f - edge as f64).max(0.0)
+                                * (-0.5 * v * v / (SPIKE_SIGMA_PX as f64).powi(2)).exp()
+                        }
+                    })
+                    .sum::<f64>()
+                    / n as f64;
+                let ana = eval_ana(u0, v0, m_par, m_perp) as f64;
+                assert!(
+                    (ana - num).abs() <= num.max(1e-4) * 0.02 + 1e-4,
+                    "spike mismatch m=({m_par},{m_perp}) uv=({u0},{v0}): ana={ana:.6} num={num:.6}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_motion_blur_throttle() {
+        let mut th = MotionBlurThrottle::default();
+        // Inactive throttle (e.g. ?film or benchmark) never scales shutter.
+        assert_eq!(th.effective_shutter(0.5, 0.0), 0.5);
+
+        // Idle gap (was_moving == false) never throttles.
+        th.record_frame(10.0, 0.0);
+        assert_eq!(th.scale(0.0), 1.0);
+
+        // Fast 60 FPS continuous motion stays at 1.0.
+        th.note_motion(true);
+        for _ in 0..20 {
+            th.record_frame(1.0 / 60.0, 0.0);
+        }
+        assert_eq!(th.scale(0.0), 1.0);
+
+        // Explicit 24 FPS limit running at 24 FPS stays at 1.0.
+        for _ in 0..20 {
+            th.record_frame(1.0 / 24.0, 24.0);
+        }
+        assert_eq!(th.scale(24.0), 1.0);
+
+        // Single severe stall (> 150 ms) immediately skips blur.
+        th.record_frame(0.30, 0.0);
+        assert_eq!(th.scale(0.0), 0.0);
+
+        // Sustained 10 FPS (100 ms frames) drops blur to 0 quickly.
+        let mut slow = MotionBlurThrottle::default();
+        slow.note_motion(true);
+        for _ in 0..6 {
+            slow.record_frame(0.10, 0.0);
+        }
+        assert_eq!(slow.scale(0.0), 0.0);
+
+        // Recovering back to 60 FPS ramps blur smoothly back to 1.0.
+        for _ in 0..40 {
+            slow.record_frame(1.0 / 60.0, 0.0);
+        }
+        assert_eq!(slow.scale(0.0), 1.0);
     }
 }
