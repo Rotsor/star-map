@@ -1394,6 +1394,7 @@ pub fn map(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState, now: f64) {
     let hover_pos = controls::steer(ui, gaia3d, &response);
 
     let painter = ui.painter();
+    let held_camera = gaia3d.begin_viewport_frame(&ctx, rect, now);
     gaia3d.update_visible_cell_streaming(rect, now);
     let stats3d = render_gaia_3d_viewport(
         &ctx,
@@ -1402,6 +1403,7 @@ pub fn map(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState, now: f64) {
         gaia3d,
         hover_pos,
     );
+    gaia3d.end_viewport_frame(&ctx, held_camera, now);
     gaia3d.controls.draw_sticks(painter, rect);
 
     if response.clicked() {

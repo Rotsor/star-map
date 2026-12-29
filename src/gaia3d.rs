@@ -2958,6 +2958,15 @@ impl Gaia3DState {
         !self.offline_mode && self.settings.stream_visible_cells
     }
 
+    /// Desktop enforces `fps_limit` via frame pacing in `src/app.rs`, so no viewport hold is needed.
+    #[inline]
+    pub fn begin_viewport_frame(&mut self, _ctx: &egui::Context, _rect: egui::Rect, _now: f64) -> Option<Camera3D> {
+        None
+    }
+
+    #[inline]
+    pub fn end_viewport_frame(&mut self, _ctx: &egui::Context, _held: Option<Camera3D>, _now: f64) {}
+
     pub fn set_offline_mode(&mut self, offline: bool) {
         self.offline_mode = offline;
         self.dr4.online.store(self.is_online(), Ordering::SeqCst);

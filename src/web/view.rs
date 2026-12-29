@@ -363,6 +363,12 @@ pub fn render_star_sprites(
     hover_pos: Option<egui::Pos2>,
     stats: &mut Gaia3DFrameStats,
 ) -> Option<StarHit> {
+    if state.frame_gate.holding {
+        state.add_error_bars(painter, view);
+        painter.add(state.gpu.layer(view.rect, Layer::Sprites));
+        stats.stars_drawn += state.frames.drawn;
+        return state.hit(hover_pos);
+    }
     let bounds = view.rect.expand(SPRITE_PAD);
     let shown = view.frustum_of(bounds);
     let mag_limit = state.settings.viz_mag_limit + 0.6;
@@ -407,6 +413,11 @@ pub fn render_night_sky(
     hover_pos: Option<egui::Pos2>,
     stats: &mut Gaia3DFrameStats,
 ) -> Option<StarHit> {
+    if state.frame_gate.holding {
+        painter.add(state.gpu.layer(view.rect, Layer::NightSky));
+        stats.stars_drawn += state.frames.drawn;
+        return state.hit(hover_pos);
+    }
     let s = &state.settings;
     // One image pixel per screen pixel, lined up with them, unless the user wants less.
     let screen_ppp = ctx.pixels_per_point();
@@ -525,6 +536,7 @@ pub fn render_night_sky(
     stats.stars_drawn += state.frames.drawn;
     state.prev_view = Some(*view);
     state.motion_blur_throttle.note_motion(moved);
+    state.frame_gate.needs_settle = prev_view.is_some();
     if prev_view.is_some() {
         // Request one settle frame so streaks return to crisp dots as soon as the camera stops.
         if fps_limit > 0.0 {

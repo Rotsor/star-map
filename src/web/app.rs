@@ -522,6 +522,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let now = ctx.input(|i| i.time);
         if self.film {
+            self.gaia3d.frame_gate.disabled = true;
             self.follow_script();
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                 self.viewport = ui.available_size();
@@ -534,18 +535,22 @@ impl eframe::App for App {
             ctx.request_repaint();
             return;
         }
-        if let Some(prev) = self.last_frame_time {
-            let dt = now - prev;
-            self.gaia3d.motion_blur_throttle.record_frame(dt, self.gaia3d.settings.fps_limit);
-            if dt > 1e-4 && dt < 1.0 {
-                let inst_fps = (1.0 / dt) as f32;
-                self.fps_ema = if self.fps_ema == 0.0 {
-                    inst_fps
-                } else {
-                    self.fps_ema * 0.85 + inst_fps * 0.15
-                };
-                self.gaia3d.measured_fps = self.fps_ema;
+        if self.gaia3d.settings.fps_limit <= 0.0 {
+            if let Some(prev) = self.last_frame_time {
+                let dt = now - prev;
+                self.gaia3d.motion_blur_throttle.record_frame(dt, 0.0);
+                if dt > 1e-4 && dt < 1.0 {
+                    let inst_fps = (1.0 / dt) as f32;
+                    self.fps_ema = if self.fps_ema == 0.0 {
+                        inst_fps
+                    } else {
+                        self.fps_ema * 0.85 + inst_fps * 0.15
+                    };
+                    self.gaia3d.measured_fps = self.fps_ema;
+                }
             }
+        } else {
+            self.fps_ema = self.gaia3d.measured_fps;
         }
         self.last_frame_time = Some(now);
         self.follow_address();
@@ -554,7 +559,8 @@ impl eframe::App for App {
                 self.gaia3d.animation = Some(flight);
                 let fps_limit = self.gaia3d.settings.fps_limit;
                 if fps_limit > 0.0 {
-                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(1.0 / fps_limit as f64));
+                    let wait = self.gaia3d.frame_gate_wait(now);
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
                 } else {
                     ctx.request_repaint();
                 }
@@ -637,7 +643,12 @@ impl eframe::App for App {
                 self.apply_tour_shot(&shot, jumped || tour_ui.sought);
             }
             if self.tour.playing {
-                ctx.request_repaint();
+                if self.gaia3d.settings.fps_limit > 0.0 {
+                    let wait = self.gaia3d.frame_gate_wait(now);
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+                } else {
+                    ctx.request_repaint();
+                }
             }
             Some(shot)
         } else {
@@ -669,7 +680,7 @@ impl eframe::App for App {
                 }
                 if let Some(shot) = tour_shot {
                     let overlay = ui.painter().with_clip_rect(rect);
-                    tour::draw_overlays(&overlay, rect, &self.gaia3d.camera, &self.tour, &shot);
+                    tour::draw_overlays(&overlay, rect, self.gaia3d.displayed_camera(), &self.tour, &shot);
                 }
             }
         });

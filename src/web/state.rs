@@ -202,6 +202,25 @@ struct Count {
     stars: usize,
 }
 
+/// Cadence gate for `fps_limit` on the web.
+///
+/// Browser pointer/wheel events and async GPU readbacks wake `eframe` at 60–240 Hz, so
+/// `request_repaint_after` alone cannot cap the framerate. This gate holds the displayed 3D camera
+/// and cached GPU texture between `1 / fps_limit` ticks while letting input accumulate smoothly,
+/// so both motion-blur streak lengths and `measured_fps` reflect the chosen FPS cap.
+#[derive(Default)]
+pub(super) struct FrameGate {
+    pub(super) holding: bool,
+    pub(super) disabled: bool,
+    pub(super) needs_settle: bool,
+    displayed: Option<Camera3D>,
+    last_rect: Option<egui::Rect>,
+    last_realistic: Option<bool>,
+    last_fps_limit: f32,
+    next_due: f64,
+    last_advance: Option<f64>,
+}
+
 pub struct Gaia3DState {
     pub dr4: Dr4State,
     pub cache_backend: CacheBackend3D,
@@ -222,6 +241,7 @@ pub struct Gaia3DState {
     pub motion_blur_throttle: crate::night_sky::MotionBlurThrottle,
     /// Smoothed measured frames per second (updated by the app loop).
     pub measured_fps: f32,
+    pub(super) frame_gate: FrameGate,
     pub(crate) star_sprite: Option<egui::TextureHandle>,
 
     ctx: egui::Context,
@@ -310,6 +330,7 @@ impl Gaia3DState {
             prev_view: None,
             motion_blur_throttle: crate::night_sky::MotionBlurThrottle::default(),
             measured_fps: 0.0,
+            frame_gate: FrameGate::default(),
             star_sprite: None,
             gpu,
             frames: Frames::default(),
@@ -354,6 +375,106 @@ impl Gaia3DState {
     }
 
     pub fn set_cache_backend(&mut self, _: CacheBackend3D) {}
+
+    /// Enforce `fps_limit` before drawing the 3D viewport. When holding between cadence ticks,
+    /// temporarily swaps `self.camera` with the last displayed camera and returns the live camera
+    /// so [`Self::end_viewport_frame`] can restore it after overlays finish painting.
+    pub fn begin_viewport_frame(&mut self, _ctx: &egui::Context, rect: egui::Rect, now: f64) -> Option<Camera3D> {
+        let fps_limit = self.settings.fps_limit;
+        if fps_limit <= 0.0 || self.frame_gate.disabled {
+            self.frame_gate.holding = false;
+            self.frame_gate.displayed = None;
+            self.frame_gate.next_due = 0.0;
+            self.frame_gate.last_advance = None;
+            self.frame_gate.last_fps_limit = 0.0;
+            self.frame_gate.needs_settle = false;
+            return None;
+        }
+        let period = 1.0 / fps_limit as f64;
+        // 2 ms tolerance keeps 30/60 FPS phase-locked to browser rAF ticks without slipping a frame.
+        let due = self.frame_gate.displayed.is_none()
+            || self.frame_gate.last_rect != Some(rect)
+            || self.frame_gate.last_realistic != Some(self.settings.realistic_photometry)
+            || (self.frame_gate.last_fps_limit - fps_limit).abs() > 0.1
+            || now + 0.002 >= self.frame_gate.next_due;
+        if due {
+            let limit_changed = (self.frame_gate.last_fps_limit - fps_limit).abs() > 0.1;
+            if limit_changed {
+                self.measured_fps = 0.0;
+                self.frame_gate.last_advance = None;
+            }
+            self.frame_gate.holding = false;
+            self.frame_gate.last_fps_limit = fps_limit;
+            self.frame_gate.next_due = if self.frame_gate.next_due > 0.0
+                && now >= self.frame_gate.next_due - 0.002
+                && now - self.frame_gate.next_due < period
+            {
+                self.frame_gate.next_due + period
+            } else {
+                now + period
+            };
+            if let Some(prev) = self.frame_gate.last_advance {
+                let dt = now - prev;
+                self.motion_blur_throttle.record_frame(dt, fps_limit);
+                if dt > 1e-4 && dt < 2.0 {
+                    let inst = (1.0 / dt) as f32;
+                    self.measured_fps = if self.measured_fps == 0.0 {
+                        inst
+                    } else {
+                        self.measured_fps * 0.85 + inst * 0.15
+                    };
+                }
+            }
+            self.frame_gate.last_advance = Some(now);
+            self.frame_gate.displayed = Some(self.camera.clone());
+            self.frame_gate.last_rect = Some(rect);
+            self.frame_gate.last_realistic = Some(self.settings.realistic_photometry);
+            None
+        } else {
+            self.frame_gate.holding = true;
+            let displayed = self.frame_gate.displayed.clone().unwrap();
+            Some(std::mem::replace(&mut self.camera, displayed))
+        }
+    }
+
+    /// Restore the live camera after a held frame and wake up right when the next capped frame is due.
+    pub fn end_viewport_frame(&mut self, ctx: &egui::Context, held_live_camera: Option<Camera3D>, now: f64) {
+        if let Some(live) = held_live_camera {
+            let cam_diff = (live.target.x - self.camera.target.x).abs() > 1e-12
+                || (live.target.y - self.camera.target.y).abs() > 1e-12
+                || (live.target.z - self.camera.target.z).abs() > 1e-12
+                || (live.distance - self.camera.distance).abs() > 1e-12
+                || (live.yaw - self.camera.yaw).abs() > 1e-12
+                || (live.pitch - self.camera.pitch).abs() > 1e-12
+                || (live.fov_deg - self.camera.fov_deg).abs() > 1e-12;
+            self.camera = live;
+            self.frame_gate.holding = false;
+            if cam_diff || self.frame_gate.needs_settle {
+                let wait = (self.frame_gate.next_due - now).max(0.001);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            }
+        }
+    }
+
+    /// Seconds until the next capped frame is due (or `1 / fps_limit` if not yet armed).
+    pub fn frame_gate_wait(&self, now: f64) -> f64 {
+        if self.frame_gate.next_due > now {
+            (self.frame_gate.next_due - now).max(0.001)
+        } else if self.settings.fps_limit > 0.0 {
+            1.0 / self.settings.fps_limit as f64
+        } else {
+            0.0
+        }
+    }
+
+    /// Camera currently shown on screen (equals `self.camera` unless holding between capped frames).
+    pub fn displayed_camera(&self) -> &Camera3D {
+        if self.settings.fps_limit > 0.0 {
+            self.frame_gate.displayed.as_ref().unwrap_or(&self.camera)
+        } else {
+            &self.camera
+        }
+    }
 
     pub fn set_dr4_distances(&mut self, distances: Dr4Distances) {
         if self.dr4.distances != distances {
