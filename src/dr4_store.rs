@@ -44,8 +44,7 @@ pub const DETAIL: usize = 12;
 pub const LAYOUTS: [(&str, usize); 2] = [("2560 80 file", 12), ("2560 80 file r14-dust d12", 14)];
 const MAX_STARS_PER_LEAF: u64 = if cfg!(test) { 1_000 } else { 16_000 };
 const MAX_STARS_TO_READ: u64 = 8 * MAX_STARS_PER_LEAF;
-/// Stars at least this bright are compared with the Hipparcos catalog, which fills in what Gaia lacks.
-const BRIGHT_G: f64 = 6.8;
+use science::hipparcos::BRIGHT_G;
 /// Like in the DR3 boxes, stars this close to the Sun fade out later in Data Viz mode.
 pub const NEARBY_PC: f64 = 1000.0 / 15.0;
 

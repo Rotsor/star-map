@@ -1,6 +1,7 @@
 //! Reads stars from ESA's Gaia archive database with asynchronous ADQL queries.
 
-use crate::model::{Row, COLUMNS};
+use science::star::COLUMNS;
+use science::RawStar;
 use crate::source_cdn::Cost;
 use anyhow::{anyhow, Context, Result};
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ const GIVE_UP: Duration = Duration::from_secs(100);
 /// Widens the server-side limits; the exact test is repeated locally.
 const SLACK: f64 = 1e-6;
 
-/// ADQL for "`Row::distance()` is in `[d0, d1)`", using arithmetic only.
+/// ADQL for "the distance in `Mode::GaiaOnly` is in `[d0, d1)`", using arithmetic only.
 pub fn distance_predicate((d0, d1): (f64, f64)) -> Option<String> {
     if d0 <= 0.0 && d1.is_infinite() {
         return None;
@@ -100,7 +101,7 @@ fn get_text(client: &reqwest::blocking::Client, url: &str) -> Result<String> {
 }
 
 /// Runs one query. Also returns the seconds until the result was ready on the server.
-pub fn query(client: &reqwest::blocking::Client, sql: &str) -> Result<(Vec<Row>, Cost, f64)> {
+pub fn query(client: &reqwest::blocking::Client, sql: &str) -> Result<(Vec<RawStar>, Cost, f64)> {
     let start = Instant::now();
     let maxrec = MAXREC.to_string();
     let form = [
@@ -158,7 +159,7 @@ pub fn query(client: &reqwest::blocking::Client, sql: &str) -> Result<(Vec<Row>,
     Ok((rows, cost, ready))
 }
 
-pub fn parse_csv(text: &str) -> Result<Vec<Row>> {
+pub fn parse_csv(text: &str) -> Result<Vec<RawStar>> {
     let mut lines = text.lines();
     let head = lines.next().context("empty result")?;
     anyhow::ensure!(head.split(',').eq(COLUMNS), "unexpected columns: {head}");
@@ -172,7 +173,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<Row>> {
         .map(|line| {
             let f: Vec<&str> = line.split(',').collect();
             anyhow::ensure!(f.len() == COLUMNS.len(), "bad row {line:?}");
-            Ok(Row {
+            Ok(RawStar {
                 source_id: f[0].parse()?,
                 ra: num(f[1], f64::NAN)?,
                 dec: num(f[2], f64::NAN)?,
@@ -189,8 +190,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<Row>> {
                 unmarked: f[12].is_empty(),
                 r_med_geo: f32::NAN,
                 r_med_kinegeo: f32::NAN,
-                distvel_flag: 0,
-                member_pc: f32::NAN,
+                member_of: None,
             })
         })
         .collect()

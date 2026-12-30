@@ -78,7 +78,7 @@ So a server needs about 185 GB to do everything itself. A 100 GB server is enoug
    1. the parallax, minus ESA's bias, if it is at least 5 times its error and not marked as `unreliable_astrometry` (13% of the placed stars);
    2. else `distance_gspphot` (41%);
    3. else a stand-in formula that stays positive for noisy parallaxes (46%). **This is not a scientific distance.** Replace it when a DR4 distance catalogue is published. One is [announced for a talk in January 2027](https://conferences.uoa.gr/event/126/contributions/).
-2. **Download:** `dr4-store fetch --cache gaia-columns --all yes`. Repeat it if files failed: finished ones are skipped.
+2. **Download:** `science fetch --gaia gaia-columns --all yes`, see [science](../../science/README.md). Repeat it if files failed: finished ones are skipped.
 3. **Build:** `dr4-store build --cache gaia-columns --out www --all yes`. It fails if the number of rows is not that of ESA's table, or if the packed stars differ from those that were read. Every block is decoded again and compared before it is written.
 4. **Verify:** `dr4-store verify --out www` reads the files back from disk and compares them with the checksum in `manifest.json`.
 5. **Make the octree:** `roman-star-map --index-dr4 www` writes `octree.bin` (9.4 MB). This is a command of the app. A server needs the file. For a local folder, the app makes its own when it opens the files for the first time.

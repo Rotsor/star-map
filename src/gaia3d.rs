@@ -32,6 +32,7 @@ use crate::star_render::{
     draw_realistic_error_bars, render_night_sky, render_star_sprites, StarCounter, StarHit,
 };
 use anyhow::{anyhow, Result};
+use science::hipparcos;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -1424,9 +1425,8 @@ fn parse_hipparcos_gavo_csv(csv: &str) -> Vec<Star3D> {
         if !ra.is_finite() || !dec.is_finite() || !vmag.is_finite() {
             continue;
         }
-        let plx_mas = (plx_deg * 3_600_000.0).max(0.25); // keep distant supergiants (e.g. Deneb) cleanly placed
         let e_plx_mas = (e_plx_deg * 3_600_000.0).max(0.0) as f32;
-        let dist_pc = (1000.0 / plx_mas).clamp(0.5, 4500.0);
+        let dist_pc = hipparcos::distance_pc(plx_deg * 3_600_000.0);
         let bp_rp = sptype_to_bp_rp(sptype);
         out.push(Star3D::from_icrs(
             hipno,
@@ -1464,7 +1464,7 @@ fn parse_hipparcos_esa_csv(csv: &str) -> Vec<Star3D> {
         let Some(dec) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
             continue;
         };
-        let plx_mas = cols.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.25).max(0.25);
+        let plx_mas = cols.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
         let e_plx_mas = cols.next().and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(0.0).max(0.0);
         let Some(hpmag) = cols.next().and_then(|s| s.trim().parse::<f32>().ok()) else {
             continue;
@@ -1473,7 +1473,7 @@ fn parse_hipparcos_esa_csv(csv: &str) -> Vec<Star3D> {
         if !ra.is_finite() || !dec.is_finite() || !hpmag.is_finite() {
             continue;
         }
-        let dist_pc = (1000.0 / plx_mas).clamp(0.5, 4500.0);
+        let dist_pc = hipparcos::distance_pc(plx_mas);
         let bp_rp = (bv * 1.28).clamp(-0.5, 3.6);
         out.push(Star3D::from_icrs(
             hipno,
@@ -1518,12 +1518,6 @@ impl CatalogJobKind {
     }
 }
 
-/// Stars of Hipparcos up to this magnitude are shown if Gaia lacks them. Fainter ones only replace stars that Gaia has
-/// but that are not shown, because their distance is unreliable. Gaia's list of bright stars ends soon after this.
-const HIPPARCOS_ALONE_V: f32 = 5.0;
-/// Only stars whose parallax is known to better than this do that. It is the same rule as for the stars of DR3.
-const HIPPARCOS_PARALLAX_ERROR: f64 = 0.2;
-
 /// Fetch a Gaia DR3 or Hipparcos dataset synchronously (with binary cache + TAP fallback).
 pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Result<Vec<Star3D>> {
     let cache_path = cache_dir.join(job.cache_filename());
@@ -1542,12 +1536,13 @@ pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Resul
         .build()?;
 
     if matches!(job, CatalogJobKind::HipparcosBright) {
-        let q_gavo = "SELECT hipno, ra, dec, parallax, e_parallax, vmag, sptype FROM hipparcos.main WHERE vmag < 8.0";
-        let q_esa = "SELECT hip, ra, dec, plx, e_plx, hpmag, b_v FROM public.hipparcos_newreduction WHERE hpmag < 8.0";
-        let stars = match run_tap_query(&client, GAVO_TAP_URL, q_gavo) {
+        let faintest = hipparcos::FETCH_V;
+        let q_gavo = format!("SELECT hipno, ra, dec, parallax, e_parallax, vmag, sptype FROM hipparcos.main WHERE vmag < {faintest:?}");
+        let q_esa = format!("SELECT hip, ra, dec, plx, e_plx, hpmag, b_v FROM public.hipparcos_newreduction WHERE hpmag < {faintest:?}");
+        let stars = match run_tap_query(&client, GAVO_TAP_URL, &q_gavo) {
             Ok(csv) => parse_hipparcos_gavo_csv(&csv),
             Err(_) => {
-                match run_tap_query(&client, ESA_TAP_URL, q_esa) {
+                match run_tap_query(&client, ESA_TAP_URL, &q_esa) {
                     Ok(csv) => parse_hipparcos_esa_csv(&csv),
                     // From older versions of the app, with stars down to magnitude 5.
                     Err(e) => return load_stars_cache(&cache_dir.join("hipparcos_bright.bin")).map_err(|_| e),
@@ -3830,13 +3825,13 @@ impl Gaia3DState {
         let mut patched_count = 0usize;
 
         if let Some(bright) = bright_source {
-            // Bucket bright Gaia stars (G < 6.8) into 181 Galactic-Z latitude strips for O(1) dedup
+            // Bucket bright Gaia stars into 181 Galactic-Z latitude strips for O(1) dedup
             type Strips = Vec<Vec<(f32, f32, f32, f32)>>;
             let strips = |stars: &mut dyn Iterator<Item = (f32, f32, f32, f32)>| {
                 let mut strips: Strips = vec![Vec::new(); 181];
                 for (x, y, z, g) in stars {
                     let dist = (x * x + y * y + z * z).sqrt();
-                    if g < 6.8 && dist > 0.05 {
+                    if (g as f64) < hipparcos::BRIGHT_G && dist > 0.05 {
                         let (ux, uy, uz) = (x / dist, y / dist, z / dist);
                         let bin = (((uz + 1.0) * 90.0).floor() as isize).clamp(0, 180) as usize;
                         strips[bin].push((ux, uy, uz, g));
@@ -3859,9 +3854,8 @@ impl Gaia3DState {
                 }
                 _ => strips(&mut std::iter::empty()),
             };
-            // Match within 90 arcsec (0.025 deg, covers 25yr Hipparcos->Gaia proper motion) & similar mag
             // The cosine of such a small angle would be lost in single precision.
-            let max_chord2 = 0.025_f32.to_radians().powi(2);
+            let max_chord2 = hipparcos::MATCH_DEG.to_radians().powi(2);
 
             for &hs in bright {
                 if hs.dist_pc <= 0.05 {
@@ -3877,19 +3871,18 @@ impl Gaia3DState {
                     let bin = (((uz + 1.0) * 90.0).floor() as isize).clamp(0, 180) as usize;
                     let near = strips[bin.saturating_sub(1)..=(bin + 1).min(180)].iter().flatten();
                     let near = near.map(|&(gx, gy, gz, g)| ((ux - gx).powi(2) + (uy - gy).powi(2) + (uz - gz).powi(2), g));
-                    near.filter(|&(chord2, g)| g < hs.g_mag + 2.0 && chord2 <= max_chord2)
+                    near.filter(|&(chord2, g)| hipparcos::could_be_same(g, hs.g_mag) && chord2 <= max_chord2)
                         .min_by(|a, b| a.0.total_cmp(&b.0))
                 };
-                let is_alone = hs.g_mag < HIPPARCOS_ALONE_V;
                 let in_dr3 = find_in(&in_dr3);
                 let shown = in_dr4.as_ref().map_or(in_dr3, find_in);
-                let hidden = find_in(&hidden_in_dr4).filter(|h| shown.is_none_or(|s| h.0 < s.0));
-                let is_good = (hs.plx_err_mas as f64) < HIPPARCOS_PARALLAX_ERROR * 1000.0 / hs.dist_pc as f64;
-                if is_alone && shown.is_none() || hidden.is_some() && (is_alone || is_good) {
+                let away = |found: Option<(f32, f32)>| found.map(|f| f.0);
+                let (shown, hidden) = (away(shown), away(find_in(&hidden_in_dr4)));
+                if hipparcos::is_added(hs.g_mag, hs.dist_pc as f64, hs.plx_err_mas as f64, shown, hidden) {
                     flat.push(hs);
                     patched_count += 1;
                 }
-                if in_dr3.is_none() && is_alone {
+                if in_dr3.is_none() && hs.g_mag < hipparcos::ALONE_V {
                     // Store ICRS unit vector for 2D Gaia sky-map patching
                     let icrs_u = galactic_to_icrs(Vec3::new(ux as f64, uy as f64, uz as f64)).normalize();
                     missing_2d.push(BrightStar2D {

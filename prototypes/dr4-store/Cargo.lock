@@ -318,9 +318,9 @@ dependencies = [
  "cdshealpix",
  "crossbeam-channel",
  "half",
- "parquet",
  "reqwest",
  "rusqlite",
+ "science",
  "serde",
  "serde_json",
  "zstd",
@@ -832,6 +832,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cef28b23f82a86b32a30cfbd8e45fb66645bd677b150636ae277ac9295054c44"
 
 [[package]]
+name = "md5"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1280,6 +1286,20 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "science"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "cdshealpix",
+ "md5",
+ "parquet",
+ "reqwest",
+ "serde_json",
+ "zstd",
+]
 
 [[package]]
 name = "seq-macro"

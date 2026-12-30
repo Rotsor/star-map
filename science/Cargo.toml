@@ -1,0 +1,26 @@
+[package]
+name = "science"
+version = "0.1.0"
+edition = "2021"
+description = "Every decision about which stars are in the map and where: what is read, how it is filtered, and how far away each star is"
+
+[features]
+default = ["files"]
+# Reading and downloading the catalogues, for the program `science` and for `prototypes/dr4-store`. The app only needs the rules, which
+# depend on nothing.
+files = ["dep:anyhow", "dep:bytes", "dep:cdshealpix", "dep:md5", "dep:parquet", "dep:reqwest", "dep:serde_json", "dep:zstd"]
+
+[[bin]]
+name = "science"
+path = "src/main.rs"
+required-features = ["files"]
+
+[dependencies]
+anyhow = { version = "1", optional = true }
+bytes = { version = "1", optional = true }
+cdshealpix = { version = "0.10", optional = true }
+md5 = { version = "0.8", optional = true }
+parquet = { version = "60.3.0", default-features = false, features = ["zstd"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip"], optional = true }
+serde_json = { version = "1", optional = true }
+zstd = { version = "0.14.6", optional = true }

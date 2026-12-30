@@ -1,45 +1,12 @@
-//! HEALPix and coordinate helpers. A Gaia `source_id` starts with the star's nested ICRS pixel.
+//! HEALPix helpers. A Gaia `source_id` starts with the star's nested ICRS pixel.
 
 use crate::model::{Cell, Grid};
+pub use science::files::id_range;
+pub use science::star::{galactic_to_lonlat, lb_to_galactic, radec_to_galactic};
 use std::f64::consts::PI;
 
-const ICRS_TO_GAL: [[f64; 3]; 3] = [
-    [
-        -0.0548755604162154,
-        -0.8734370902348850,
-        -0.4838350155487132,
-    ],
-    [0.4941094278755837, -0.4448296299600112, 0.7469822444972189],
-    [-0.8676661490190047, -0.1980763734312015, 0.4559837761750669],
-];
 /// Stars keep the ID of the pixel they were first seen in, so they can sit just outside it.
 const PAD_RAD: f64 = 2.0 / 60.0 * PI / 180.0;
-
-pub fn radec_to_galactic(ra: f64, dec: f64) -> [f64; 3] {
-    let ((sa, ca), (sd, cd)) = (ra.to_radians().sin_cos(), dec.to_radians().sin_cos());
-    let v = [cd * ca, cd * sa, sd];
-    ICRS_TO_GAL.map(|m| m[0] * v[0] + m[1] * v[1] + m[2] * v[2])
-}
-
-pub fn galactic_to_lonlat(p: [f64; 3]) -> (f64, f64) {
-    let v: [f64; 3] = std::array::from_fn(|i| (0..3).map(|k| ICRS_TO_GAL[k][i] * p[k]).sum());
-    let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-    (
-        v[1].atan2(v[0]).rem_euclid(2.0 * PI),
-        (v[2] / n).clamp(-1.0, 1.0).asin(),
-    )
-}
-
-pub fn lb_to_galactic(l: f64, b: f64, d: f64) -> [f64; 3] {
-    let ((sl, cl), (sb, cb)) = (l.to_radians().sin_cos(), b.to_radians().sin_cos());
-    [d * cb * cl, d * cb * sl, d * sb]
-}
-
-/// Inclusive `source_id` range of a pixel.
-pub fn id_range(order: u8, ipix: u64) -> (u64, u64) {
-    let shift = 59 - 2 * order as u32;
-    (ipix << shift, ((ipix + 1) << shift) - 1)
-}
 
 pub fn pixel_of(source_id: u64, order: u8) -> u64 {
     source_id >> (59 - 2 * order as u32)

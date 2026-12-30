@@ -2,10 +2,12 @@
 
 A standalone program that turns Gaia DR4 into the files that the app reads. It can also fill a SQLite store, either file by file (offline) or on demand (lazy), to compare ways of doing so. The app does not run it. The designs are in [docs/dr4](../../docs/dr4/offline-population.md).
 
+**Which stars there are, and how far away they are, is decided in [science](../../science/README.md)**, which also downloads the catalogues. This program only packs them.
+
 Run it from this folder. To make all files for a server, which are two sets of [chunk files](../../docs/dr4/chunks.md) with their [haze](../../docs/dr4/haze.md):
 
 ```
-cargo run --release -- fetch         --cache <cache folder> --all yes
+cargo run --release -p science -- fetch --gaia <cache folder> --all yes        # in the main folder
 cargo run --release -- chunks        --cache <cache folder> --out <new folder> --all yes
 cargo run --release -- verify-chunks --out <new folder> [--against <packed files>]
 # The light of every star in some views, to compare the web version with, see docs/dr4/perfect-frames.md
@@ -14,12 +16,14 @@ cargo run --release -- perfect-frames --chunks <new folder> --views perfect-fram
 
 The first set is in the folder `dust`, and the second one, for views without dust, in `nodust`. See [Without dust](../../docs/dr4/chunks.md#without-dust). `--bands seen` or `--bands free` makes only one of them.
 
+For the new distances, add `--distvel <folder> --distvel-mode prefer-kinegeo`, or `kinegeo-members` with `--members <folder>`. With `--root <folder> --id <name> --label <text>` instead of `--out`, the files become a version that the desktop app offers when `--dr4-source` is that folder. One version has 2.0 billion stars and 81 GB, and needs about 45 GB more while it is made.
+
 `cargo run --release -- haze --chunks <chunk files>` makes only the haze, for chunk files that are already there.
 
 The older packed files, which the app also reads:
 
 ```
-cargo run --release -- fetch  --cache <cache folder> --all yes
+cargo run --release -p science -- fetch --gaia <cache folder> --all yes        # in the main folder
 cargo run --release -- build  --cache <cache folder> --out <new folder> --all yes
 cargo run --release -- verify --out <new folder>
 ```
@@ -28,7 +32,7 @@ cargo run --release -- verify --out <new folder>
 - `build` needs about 50 GB of free space for a while, and 35 GB for the result. It does not use the network, except for the list of files the first time.
 - `layout-sample` and `layouts` simulate how much data typical views need from other ways to cut the stars. The brightness table in the description of chunk files comes from them.
 - With `--region 110,0012` instead of `--all yes`, both work on parts of the sky.
-- A new column in `COLUMNS` means fetching everything again. Other changes in `model.rs` only need a new `build`.
+- A new column in `COLUMNS` of `science` means fetching everything again.
 
 The SQLite store and the experiments with it:
 
@@ -51,9 +55,8 @@ cargo run --release -- verify   --out data/pack
 
 | File | Contents |
 |---|---|
-| `model.rs` | distance, cell and 26-byte record of a star |
+| `model.rs` | cell and 26-byte record of a star |
 | `sky.rs` | HEALPix pixels that can hold a cell's stars |
-| `source_cdn.rs` | column and page reads from ESA's Parquet files over HTTP, and the cache |
 | `build.rs` | makes the packed files from the cache |
 | `source_tap.rs` | queries to ESA's database |
 | `store.rs` | SQLite store with atomic batches |

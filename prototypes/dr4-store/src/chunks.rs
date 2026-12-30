@@ -10,13 +10,13 @@
 //! 3. Halve the parts further, down to chunks, and write them in order.
 
 use crate::build::parallel;
-use crate::members::Members;
-use crate::model::{place_with, DistVelMode, Grid, Row, AG, DETAIL_BYTES, EBPMINRP, NO_DUST};
+use crate::model::{place_with, Grid, AG, DETAIL_BYTES, EBPMINRP, NO_DUST};
 use crate::pack::{in_order, shuffle, unshuffle};
-use crate::source_cdn::{self, SkyFile};
-use crate::source_distvel;
 use crate::star_files::{self, StarFiles, MAX_FILE};
 use anyhow::{ensure, Context, Result};
+use science::files::gaia::SkyFile;
+use science::files::{Inputs, ALL_IDS};
+use science::{Mode, RawStar};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -36,7 +36,7 @@ const HEAD: usize = 25;
 const LEVEL: i32 = 9;
 const ROOT_MAGIC: &[u8] = b"DR4ROOT2";
 /// Stars this bright from Earth are listed in `root.bin`, to compare them with the Hipparcos catalog.
-const BRIGHT_G: f64 = 6.8;
+use science::hipparcos::BRIGHT_G;
 const TEMP: usize = 30;
 /// Bytes per page in `root.bin`, and per chunk in `index.bin`.
 const PAGE_ENTRY: usize = 47;
@@ -54,7 +54,7 @@ pub struct Star {
 }
 
 impl Star {
-    fn new(r: &Row, grid: &Grid, mode: DistVelMode) -> Option<Self> {
+    fn new(r: &RawStar, grid: &Grid, mode: Mode) -> Option<Self> {
         let p = place_with(r, grid, mode)?;
         Some(Self {
             p: p.position.map(|v| v as f32),
@@ -598,61 +598,34 @@ fn read_temp(mut file: &[u8]) -> Result<Vec<Star>> {
 }
 
 pub struct Options<'a> {
-    pub cache: &'a Path,
+    pub inputs: &'a Inputs,
     pub out: &'a Path,
     pub jobs: usize,
     pub whole_sky: bool,
     pub bands: Bands,
-    pub distvel: Option<&'a Path>,
-    pub distvel_mode: DistVelMode,
-    /// When true, regions missing from `--distvel` fall back to `DistVelMode::None` instead of failing.
+    pub mode: Mode,
+    /// Where gdr4distvel is not downloaded yet, use `Mode::GaiaOnly` instead of failing. Only for trials.
     pub partial_distvel: bool,
-    /// For `DistVelMode::Members`.
-    pub members: Option<&'a Members>,
 }
 
 pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     let start = Instant::now();
     let seconds = || start.elapsed().as_secs_f64();
-    let client = source_cdn::client()?;
-    let missing = files.iter().filter(|f| !source_cdn::cached_path(o.cache, f).exists()).count();
-    ensure!(missing == 0, "{missing} files are not in the cache: run `fetch` first");
-    if let Some(dv) = o.distvel {
-        if !o.partial_distvel {
-            let dv_missing = source_distvel::unique_regions(files)
-                .into_iter()
-                .filter(|&(order, ipix)| !source_distvel::cached_path(dv, order, ipix).exists())
-                .count();
-            ensure!(dv_missing == 0, "{dv_missing} regions are not in --distvel: run `fetch-distvel` first");
-        }
-    }
-    ensure!((o.distvel_mode == DistVelMode::Members) == o.members.is_some(), "--members goes with the mode kinegeo-members");
+    // Where some of it is not there yet, only the rest is used.
+    let mode_of = |f: &SkyFile| if o.partial_distvel && !o.inputs.has_distances(f) { Mode::GaiaOnly } else { o.mode };
+    o.inputs.check(files, if o.partial_distvel { Mode::GaiaOnly } else { o.mode })?;
     ensure!(!o.out.join("manifest.json").exists(), "{:?} already has files: choose another folder", o.out);
     let temp = o.out.join("temp");
     std::fs::create_dir_all(&temp)?;
     // Only used for the parts of `place` that this format does without.
     let grid = Grid { base_pc: 2560.0, min_pc: 80.0 };
     let read = |f: &SkyFile, ids: (u64, u64), stars: &mut Vec<Star>| -> Result<(u64, u64)> {
-        let dv_table = match o.distvel {
-            Some(dir) if !o.partial_distvel || source_distvel::cached_path(dir, f.order, f.ipix).exists() => {
-                Some(source_distvel::load_region(dir, f.order, f.ipix)?)
-            }
-            _ => None,
-        };
-        let row_mode = if dv_table.is_some() { o.distvel_mode } else { DistVelMode::None };
-        let (mut rows, before) = (0, stars.len());
-        source_cdn::read_file(&client, Some(o.cache), f, &[ids], |mut part| {
-            if let Some(t) = &dv_table {
-                t.attach(&mut part);
-            }
-            if let Some(m) = o.members {
-                m.attach(&mut part);
-            }
+        let (mode, before, mut rows) = (mode_of(f), stars.len(), 0);
+        o.inputs.read(f, ids, mode, |part| {
             rows += part.len() as u64;
-            stars.extend(part.iter().filter_map(|r| Star::new(r, &grid, row_mode)));
+            stars.extend(part.iter().filter_map(|r| Star::new(r, &grid, mode)));
             Ok(())
-        })
-        .with_context(|| f.path.clone())?;
+        })?;
         Ok((rows, rows - (stars.len() - before) as u64))
     };
 
@@ -689,7 +662,7 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     let [rows, unplaced, stored, identities, done] = [const { AtomicU64::new(0) }; 5];
     parallel(files.len(), o.jobs, |i| {
         let mut stars = Vec::new();
-        let (r, u) = read(&files[i], (0, u64::MAX >> 1), &mut stars)?;
+        let (r, u) = read(&files[i], ALL_IDS, &mut stars)?;
         let mut order: Vec<(u32, u32)> = stars
             .iter()
             .enumerate()
@@ -788,7 +761,7 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     let checksum = mix_bytes(layout, &root);
     rename(&folder, &o.out.join(star_files::folder(checksum)))?;
     let manifest = serde_json::json!({
-        "format": FORMAT, "bands": o.bands.name(), "distances": o.distvel_mode.name(),
+        "format": FORMAT, "bands": o.bands.name(), "distances": o.mode.name(),
         "stars": stars, "chunks": chunks, "pages": pages.len(),
         "checksum": format!("{checksum:016x}"),
         "stars_checksum": format!("{sum:016x}"),

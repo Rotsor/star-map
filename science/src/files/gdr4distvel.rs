@@ -7,9 +7,9 @@
 //! Both streams are sorted by `source_id`, so joining them during `chunks` or analysis is a
 //! single linear merge.
 
-use crate::model::Row;
-use crate::sky::id_range;
-use crate::source_cdn::SkyFile;
+use super::gaia::SkyFile;
+use super::id_range;
+use crate::star::RawStar;
 use anyhow::{anyhow, ensure, Context, Result};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -61,9 +61,9 @@ pub struct DistVelTable {
 }
 
 impl DistVelTable {
-    /// Merge-join onto a slice of `Row`s sorted by `source_id`.
+    /// Merge-join onto a slice of `RawStar`s sorted by `source_id`.
     /// Returns the number of rows that matched an entry in this table.
-    pub fn attach(&self, rows: &mut [Row]) -> usize {
+    pub fn attach(&self, rows: &mut [RawStar]) -> usize {
         if rows.is_empty() || self.ids.is_empty() {
             return 0;
         }
@@ -77,7 +77,6 @@ impl DistVelTable {
                 let v = self.vals[j];
                 r.r_med_geo = v.r_med_geo;
                 r.r_med_kinegeo = v.r_med_kinegeo;
-                r.distvel_flag = v.flag;
                 matched += 1;
                 j += 1;
             }
@@ -107,7 +106,7 @@ pub fn client() -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(300))
-        .user_agent("star-map-dr4-store/0.1 (gdr4distvel prototype)")
+        .user_agent("gdr4distvel-client/1.0")
         .build()?)
 }
 

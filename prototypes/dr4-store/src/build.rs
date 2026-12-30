@@ -10,14 +10,13 @@ use crate::pack::{self, Chunk, Packed};
 use crate::source_cdn::{self, SkyFile};
 use crate::store::Store;
 use anyhow::{Context, Result};
+pub use science::files::{parallel, ALL_ROWS};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// Rows of `gaiadr4.gaia_source`.
-pub const ALL_ROWS: u64 = 2_000_033_276;
 /// Bytes before each run of stars in one cell: cell and number of stars.
 const RUN_BYTES: usize = 12;
 
@@ -28,31 +27,6 @@ pub struct Options<'a> {
     pub parts: usize,
     pub grid: Grid,
     pub whole_sky: bool,
-}
-
-/// Runs `work` for 0..n on `jobs` threads, until one fails.
-pub fn parallel(n: usize, jobs: usize, work: impl Fn(usize) -> Result<()> + Sync) -> Result<()> {
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        let threads: Vec<_> = (0..jobs)
-            .map(|_| {
-                s.spawn(|| loop {
-                    let i = next.fetch_add(1, Relaxed);
-                    if i >= n {
-                        return Ok(());
-                    }
-                    if let Err(e) = work(i) {
-                        next.store(n, Relaxed);
-                        return Err(e);
-                    }
-                })
-            })
-            .collect();
-        threads
-            .into_iter()
-            .map(|t| t.join().expect("worker panicked"))
-            .fold(Ok(()), |all, r| all.and(r))
-    })
 }
 
 /// First cells of all parts but the first.

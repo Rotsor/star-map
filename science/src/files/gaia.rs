@@ -4,7 +4,8 @@
 //! The files tile the sky in HEALPix regions, are sorted by `source_id`, and store every column in
 //! pages of 20,000 stars that can be fetched and decoded one by one.
 
-use crate::model::{Row, COLUMNS};
+use super::id_range;
+use crate::star::{RawStar, COLUMNS};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use parquet::column::reader::{get_typed_column_reader, ColumnReader};
@@ -13,6 +14,8 @@ use parquet::errors::ParquetError;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::reader::{ChunkReader, FileReader, Length, SerializedFileReader};
 use parquet::file::serialized_reader::ReadOptionsBuilder;
+use parquet::record::Field;
+use parquet::schema::types::Type;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -401,13 +404,56 @@ pub fn read_cluster_members(path: &Path) -> Result<(Vec<u64>, Vec<i32>, Vec<f64>
     Ok((ids, clusters, probabilities))
 }
 
+/// A row of `clusters.parquet` of Hunt et al. 2026.
+pub struct ClusterRow {
+    pub id: i32,
+    pub name: String,
+    /// `g` for globular clusters.
+    pub kind: String,
+    /// In one of the Magellanic Clouds.
+    pub is_in_clouds: bool,
+    pub ra: f64,
+    pub dec: f64,
+}
+
+pub fn read_clusters(path: &Path) -> Result<Vec<ClusterRow>> {
+    let reader = SerializedFileReader::new(std::fs::File::open(path).with_context(|| format!("{path:?}"))?)?;
+    let columns = ["id", "name", "type", "smc_lmc", "ra", "dec"].map(|n| n.to_string());
+    let schema = reader.metadata().file_metadata().schema().clone();
+    let fields: Vec<_> = schema.get_fields().iter().filter(|f| columns.contains(&f.name().to_string())).cloned().collect();
+    anyhow::ensure!(fields.len() == columns.len(), "{path:?} lacks columns");
+    let some = Type::group_type_builder(schema.name()).with_fields(fields).build()?;
+    let mut out = Vec::new();
+    for row in reader.get_row_iter(Some(some))? {
+        let row = row?;
+        let field = |name: &str| row.get_column_iter().find(|c| c.0 == name).map(|c| c.1).context("column");
+        let text = |name: &str| match field(name)? {
+            Field::Str(s) => Ok(s.clone()),
+            Field::Bytes(b) => Ok(b.as_utf8()?.to_string()),
+            f => Err(anyhow!("{name} is {f}")),
+        };
+        let number = |name: &str| if let Field::Double(v) = field(name)? { Ok(*v) } else { Err(anyhow!("{name} is no number")) };
+        // There are several types for whole numbers.
+        let id = field("id")?.to_string().parse().context("the number of a cluster")?;
+        out.push(ClusterRow {
+            id,
+            name: text("name")?,
+            kind: text("type")?,
+            is_in_clouds: matches!(field("smc_lmc")?, Field::Bool(true)),
+            ra: number("ra")?,
+            dec: number("dec")?,
+        });
+    }
+    Ok(out)
+}
+
 /// Stream the stars of `file` with IDs in any of the (sorted) `ranges` to `sink`, one row group at a time.
 pub fn read_file(
     client: &reqwest::blocking::Client,
     cache: Option<&Path>,
     file: &SkyFile,
     ranges: &[(u64, u64)],
-    mut sink: impl FnMut(Vec<Row>) -> Result<()>,
+    mut sink: impl FnMut(Vec<RawStar>) -> Result<()>,
 ) -> Result<Cost> {
     let url = format!("{BASE}{}", file.path);
     let remote = match cache.map(|c| cached_path(c, file)).filter(|p| p.exists()) {
@@ -479,7 +525,7 @@ pub fn read_file(
         remote.release_data();
         let rows = (0..n)
             .filter(|&i| ranges.iter().any(|r| (r.0..=r.1).contains(&(id[i] as u64))))
-            .map(|i| Row {
+            .map(|i| RawStar {
                 source_id: id[i] as u64,
                 ra: ra[i],
                 dec: dec[i],
@@ -496,8 +542,7 @@ pub fn read_file(
                 unmarked: bad[i] != bad_or_none[i],
                 r_med_geo: f32::NAN,
                 r_med_kinegeo: f32::NAN,
-                distvel_flag: 0,
-                member_pc: f32::NAN,
+                member_of: None,
             })
             .collect();
         sink(rows)?;
@@ -512,7 +557,7 @@ pub fn read_file(
 /// Files that hold any of the IDs.
 pub fn files_for<'a>(files: &'a [SkyFile], ranges: &[(u64, u64)]) -> Vec<&'a SkyFile> {
     let hit = |f: &&SkyFile| {
-        let (a, b) = crate::sky::id_range(f.order, f.ipix);
+        let (a, b) = id_range(f.order, f.ipix);
         ranges.iter().any(|r| a <= r.1 && b >= r.0)
     };
     files.iter().filter(hit).collect()
@@ -523,7 +568,7 @@ pub fn read_ranges(
     client: &reqwest::blocking::Client,
     files: &[SkyFile],
     ranges: &[(u64, u64)],
-) -> Result<(Vec<Row>, Cost)> {
+) -> Result<(Vec<RawStar>, Cost)> {
     let (mut rows, mut total) = (Vec::new(), Cost::default());
     for f in files_for(files, ranges) {
         let c = read_file(client, None, f, ranges, |r| {

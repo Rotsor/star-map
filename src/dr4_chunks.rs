@@ -658,7 +658,7 @@ pub fn test_files(stars: &[(Vec3, [u8; 14], [u8; DETAIL])], dust_free: bool, is_
             let g = abs_mag(mag(s)) + 5.0 * s.0.norm().max(0.01).log10() - 5.0;
             let all = [s.0.x as f32, s.0.y as f32, s.0.z as f32, g as f32];
             let bytes: Vec<u8> = all.iter().flat_map(|v| v.to_le_bytes()).collect();
-            (g < 6.8).then(|| bytes.try_into().unwrap())
+            (g < science::hipparcos::BRIGHT_G).then(|| bytes.try_into().unwrap())
         })
         .collect();
     let mut root = ROOT_MAGIC.to_vec();
@@ -677,7 +677,7 @@ pub fn test_files(stars: &[(Vec3, [u8; 14], [u8; DETAIL])], dust_free: bool, is_
     if is_cut {
         manifest["format"] = FORMAT.into();
         // Older files lack this.
-        let is_bright = |s: &&Record| abs_mag(mag(s)) + 5.0 * s.0.norm().max(0.01).log10() - 5.0 < 6.8;
+        let is_bright = |s: &&Record| abs_mag(mag(s)) + 5.0 * s.0.norm().max(0.01).log10() - 5.0 < science::hipparcos::BRIGHT_G;
         manifest["bright"] = [0, 1, 2].map(|kind| stars.iter().filter(is_bright).filter(|s| group(s) >> 4 == kind).count()).into();
         for (list, data, i) in [("render", render, 39), ("detail", detail, 43)] {
             let (mut firsts, mut this) = (Vec::new(), Vec::new());
