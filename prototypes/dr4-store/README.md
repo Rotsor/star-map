@@ -11,7 +11,7 @@ cargo run --release -p science -- fetch --gaia <cache folder> --all yes        #
 cargo run --release -- chunks        --cache <cache folder> --out <new folder> --all yes
 cargo run --release -- verify-chunks --out <new folder> [--against <packed files>]
 # The light of every star in some views, to compare the web version with, see docs/dr4/perfect-frames.md
-cargo run --release -- perfect-frames --chunks <new folder> --views perfect-frames.json --hipparcos ../../web/hipparcos.json --out <frames>
+cargo run --release -- perfect-frames --chunks <new folder> --views perfect-frames.json --out <frames>
 ```
 
 The first set is in the folder `dust`, and the second one, for views without dust, in `nodust`. See [Without dust](../../docs/dr4/chunks.md#without-dust). `--bands seen` or `--bands free` makes only one of them.

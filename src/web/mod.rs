@@ -2,7 +2,6 @@
 //! does by default. See `docs/web.md`.
 //!
 //! - `web/index.html` is the page, and `cargo xtask web` builds it.
-//! - [`hipparcos`] has the few stars that Gaia lacks.
 //! - [`decode`] turns chunks of [`crate::dr4_chunks`] into stars for the graphics card, in web workers
 //!   (`web/worker.js`) that [`loader`] gives work to.
 //! - [`state`] decides what to load for the current view, and [`view`] what to draw of it.
@@ -12,14 +11,12 @@
 //! - [`keys`] makes hotkeys work in all keyboard layouts.
 //! - [`app`] is the window with its panels. Most of that is shared with the desktop app.
 //!
-//! The desktop app contains only the parts that its haze needs or its tests can check, and the export of Hipparcos
-//! stars.
+//! The desktop app contains only the parts that its haze needs or its tests can check.
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub mod decode;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub mod gpu;
-pub mod hipparcos;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod interface;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]

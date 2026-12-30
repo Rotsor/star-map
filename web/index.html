@@ -166,7 +166,7 @@
   const oldFolders = { dust: STARS, nodust: `${STARS}without-dust/` };
   // The server may lack the light of all faint stars (haze), and all that is without dust.
   const starFiles = [
-    "dust/manifest.json", "dust/root.bin", "hipparcos.json", "dust/haze.json",
+    "dust/manifest.json", "dust/root.bin", "dust/haze.json",
     "nodust/manifest.json", "nodust/root.bin", "nodust/haze.json",
   ];
   async function fetchFile(url, cache) {
@@ -200,7 +200,6 @@
     return file;
   }
   async function getStarFile(name) {
-    if (name === "hipparcos.json") return fetchFile("PROGRAM/hipparcos.json", "default");
     if (name === "star-names.bin" || name === "star-numbers.bin") {
       // They are next to the page too, in case they were not uploaded to the server with the stars.
       const file = `STAR_NAMES/${name}`;

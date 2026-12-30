@@ -266,7 +266,8 @@ def main():
             mags[oid] = float(row["mag"])
     print(f"{len(lacks)} names of the IAU are of objects that SIMBAD does not list by them: {', '.join(lacks)}")
 
-    only_hipparcos = {s["hip"] for s in json.loads(Path("web/hipparcos.json").read_text(encoding="utf8"))}
+    lines = [line.split(",") for line in Path("science/src/bright_stars.csv").read_text(encoding="utf8").splitlines()[2:]]
+    only_hipparcos = {int(cells[1]) for cells in lines if not cells[0]}
     counts = {"G": 0, "H": 0, "P": 0}
     unplaced = 0
     with open(out, "w", encoding="utf8", newline="\n") as f:

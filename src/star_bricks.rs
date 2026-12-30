@@ -8,9 +8,10 @@
 //! Files are read, parsed and sorted on worker threads, so loading never blocks a frame, and the
 //! least recently seen bricks are dropped once the store exceeds its budget (they reload from disk).
 
+use crate::bright_stars;
 use crate::desktop_gpu::{wgsl_jitter_offset, BrickPackingMap};
 use crate::gaia3d::{
-    load_stars_cache, CacheBackend3D, Gaia3DSettings, Star3D,
+    load_stars_cache, CacheBackend3D, Gaia3DSettings, Star3D, LAYER_REPLACED,
 };
 use crate::dr4_source::OpenDr4;
 use crate::dr4_store::{Dr4Cube, Dr4Distances, NUM_DR4_TIERS};
@@ -502,6 +503,13 @@ fn run_worker(shared: &Shared, tx: &Sender<(u64, LoadedBrick)>, repaint: Option<
         };
         let bricks = load(&req).map(|mut stars| {
             stars.retain(|s| !base.contain(s));
+            if let BrickKey::Dr4(_) = req.key {
+                for s in &mut stars {
+                    if bright_stars::replaces(s.catalog_id) {
+                        s.layer = LAYER_REPLACED;
+                    }
+                }
+            }
             // The boxes of DR3 are small enough, but a single cell of DR4 can
             // have more than 100,000 stars.
             let max_stars = if let BrickKey::Dr4(_) = req.key { MAX_STARS_PER_BRICK } else { usize::MAX };

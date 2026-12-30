@@ -1,8 +1,7 @@
 //! Which stars to load for the current view, and everything that the page remembers.
 
-use super::decode::{BrickHeader, ChunksJob, HazeJob, Identity, IdentifyJob, GPU_STAR, ORDER};
+use super::decode::{mark_replaced, BrickHeader, ChunksJob, HazeJob, Identity, IdentifyJob, GPU_STAR, ORDER};
 use super::gpu::{StarGpu, MODE_COUNT};
-use super::hipparcos::HipparcosStar;
 use super::loader::{Failure, FileError, Loader, Output, Part};
 use super::ticks::Ticks;
 use super::view::{passes_cutoffs, Frames, PickedStar};
@@ -50,7 +49,7 @@ const HAZE_JOBS: [usize; 2] = [2, 8];
 /// More jobs for pieces of pages that were downloaded before.
 const HELD_JOBS: usize = 6;
 /// What the page needs first. `web/index.html` knows where they are.
-const FIRST_FILES: [&str; 3] = ["dust/manifest.json", "dust/root.bin", "hipparcos.json"];
+const FIRST_FILES: [&str; 2] = ["dust/manifest.json", "dust/root.bin"];
 /// The first two of the files for views without dust.
 const DUST_FREE_FILES: [&str; 2] = ["nodust/manifest.json", "nodust/root.bin"];
 
@@ -59,8 +58,8 @@ pub struct Brick {
     pub header: BrickHeader,
     /// Number of its first star there.
     pub start: u32,
-    /// Stars that Gaia lacks.
-    pub is_hipparcos: bool,
+    /// The stars of `src/bright_stars.rs`.
+    pub is_bright: bool,
     /// Frame in which it was needed last.
     last_needed: u64,
 }
@@ -258,8 +257,8 @@ pub struct Gaia3DState {
     pub(super) frames: Frames,
     loader: Loader,
     jobs: HashMap<u32, Job>,
-    pub(super) hipparcos: Vec<HipparcosStar>,
-    pub(super) hipparcos_brick: Option<Brick>,
+    /// The stars of `src/bright_stars.rs`: as they look, and without dust.
+    bright_bricks: [Option<Brick>; 2],
     pub(super) chunks: BTreeMap<Dr4Cube, Brick>,
     /// Whether the chunks that are drawn are those of the files for views without dust.
     pub(super) shows_dust_free: bool,
@@ -351,8 +350,7 @@ impl Gaia3DState {
             frames: Frames::default(),
             loader: Loader::new(ctx.clone()),
             jobs: HashMap::new(),
-            hipparcos: Vec::new(),
-            hipparcos_brick: None,
+            bright_bricks: [None, None],
             chunks: BTreeMap::new(),
             shows_dust_free: false,
             switch: None,
@@ -623,7 +621,7 @@ impl Gaia3DState {
     pub fn loaded_star_count(&self) -> usize {
         let distances = self.dr4.distances as usize;
         let chunks = self.shown_chunks().map(|(_, b)| b).filter(|b| b.header.kind <= distances);
-        self.hipparcos.len() + chunks.map(|b| b.header.stars).sum::<usize>()
+        crate::bright_stars::stars(false).len() + chunks.map(|b| b.header.stars).sum::<usize>()
     }
 
     /// Pages of the index that are there.
@@ -678,19 +676,18 @@ impl Gaia3DState {
     // ------------------------------------------------------------------ What has arrived
 
     fn open(&mut self) -> Result<()> {
-        let [manifest, root, hipparcos] = FIRST_FILES.map(|name| &self.first_files[name]);
+        let [manifest, root] = FIRST_FILES.map(|name| &self.first_files[name]);
         let manifest = Manifest::read(manifest)?;
         ensure!(manifest.has_chunks(), "the server has star files of an older format");
         let index = ChunkIndex::read(&manifest, root)?;
-        let hipparcos: Vec<HipparcosStar> = serde_json::from_slice(hipparcos)?;
         self.loader.start_workers(&format!("{:016x}", manifest.checksum))?;
         self.dr4.open = Some(index);
-        let mut stars = Vec::new();
-        let header = super::view::hipparcos_brick(&hipparcos, &mut stars);
-        if let Some(start) = self.upload(&stars, &[]) {
-            self.hipparcos_brick = Some(Brick { header, start, is_hipparcos: true, last_needed: u64::MAX });
+        for without_dust in [false, true] {
+            let mut stars = Vec::new();
+            let header = super::view::bright_brick(crate::bright_stars::stars(without_dust), &mut stars);
+            self.bright_bricks[without_dust as usize] =
+                self.upload(&stars, &[]).map(|start| Brick { header, start, is_bright: true, last_needed: u64::MAX });
         }
-        self.hipparcos = hipparcos;
         self.first_files.clear();
         Ok(())
     }
@@ -780,7 +777,12 @@ impl Gaia3DState {
         self.ctx.request_repaint();
     }
 
-    fn take_in(&mut self, job: Job, Output { header, stars, pages: packed }: Output) -> Result<()> {
+    /// The stars that never come from files, as the user wants to see them.
+    pub(super) fn bright_brick(&self) -> Option<&Brick> {
+        self.bright_bricks[self.dr4.is_without_dust() as usize].as_ref()
+    }
+
+    fn take_in(&mut self, job: Job, Output { header, mut stars, pages: packed }: Output) -> Result<()> {
         match job {
             Job::Pages { dust_free, pages } => {
                 let Some(open) = self.dr4.index_of(dust_free) else { return Ok(()) };
@@ -814,11 +816,14 @@ impl Gaia3DState {
                 let headers: Vec<BrickHeader> = serde_json::from_str(&header)?;
                 ensure!(headers.len() == cubes.len(), "a web worker lost some chunks");
                 let num_stars: usize = headers.iter().map(|h| h.stars).sum();
-                let (mut rest, mut orders) = stars.split_at(num_stars * GPU_STAR);
+                let (mut rest, mut orders) = stars.split_at_mut(num_stars * GPU_STAR);
                 for (cube, header) in cubes.into_iter().zip(headers) {
-                    let (this, others) = rest.split_at(header.stars * GPU_STAR);
+                    let (this, others) = rest.split_at_mut(header.stars * GPU_STAR);
                     rest = others;
-                    let (order, others) = orders.split_at(header.stars * ORDER);
+                    if let Some(open) = self.dr4.index_of(cube.is_dust_free()) {
+                        mark_replaced(&header, this, &open.replaced);
+                    }
+                    let (order, others) = orders.split_at_mut(header.stars * ORDER);
                     orders = others;
                     self.failures.remove(&cube);
                     if let Some(old) = self.chunks.remove(&cube) {
@@ -826,7 +831,7 @@ impl Gaia3DState {
                     }
                     if let Some(start) = self.upload(this, order) {
                         let last_needed = self.frame;
-                        let brick = Brick { header, start, is_hipparcos: false, last_needed };
+                        let brick = Brick { header, start, is_bright: false, last_needed };
                         self.chunks.insert(cube, brick);
                     }
                 }
@@ -1073,7 +1078,7 @@ impl Gaia3DState {
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut wanted: Vec<Dr4Cube> = ranked.into_iter().map(|(_, cube)| cube).collect();
         // Only as many as fit on the graphics card.
-        let room = self.gpu.max_stars().saturating_sub(self.hipparcos.len());
+        let room = self.gpu.max_stars().saturating_sub(2 * crate::bright_stars::stars(false).len());
         let mut room = (room as f64 * self.usable) as u64;
         let fits = wanted.iter().position(|&cube| {
             let stars = open.stars_in(cube, distances);

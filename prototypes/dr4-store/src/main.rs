@@ -48,10 +48,10 @@ dr4-store chunks  (--out DIR | --root DIR --id ID [--label TEXT] [--set-default 
 dr4-store haze    --chunks DIR [--out DIR] [--stars 4] [--distances every|parallax|spectrum|all]
                                                                only the haze for chunk files that are there: the light
                                                                of all stars as trees of blobs, down to this many stars
-dr4-store perfect-frames --chunks DIR --views FILE --hipparcos FILE --out DIR [--jobs 8]
+dr4-store perfect-frames --chunks DIR --views FILE --out DIR [--jobs 8]
                                                                add up every star in some views, to compare the web
                                                                version with, see docs/dr4/perfect-frames.md
-dr4-store verify-chunks --out DIR [--against DIR] [--mark yes]               read both sets and their haze back, compare with packed
+dr4-store verify-chunks --out DIR [--against DIR]                            read both sets and their haze back, compare with packed
                                                                files
 dr4-store layout-sample --packed DIR --out F                    take 1 star in 16 from packed files ...
 dr4-store layouts --packed DIR --sample F [--size 4096]         ... to compare ways to cut them into chunks
@@ -233,7 +233,6 @@ fn main() -> Result<()> {
         "perfect-frames" => frames::build(
             Path::new(a.need("chunks")?),
             Path::new(a.need("views")?),
-            Path::new(a.need("hipparcos")?),
             Path::new(a.need("out")?),
             a.num("jobs", 8)?,
         ),
@@ -246,7 +245,7 @@ fn main() -> Result<()> {
             }
             for out in &sets {
                 println!("reading {}", out.display());
-                chunks::verify(out, a.get("against").map(Path::new), a.get("mark") == Some("yes"), a.num("jobs", 12)?)?;
+                chunks::verify(out, a.get("against").map(Path::new), a.num("jobs", 12)?)?;
                 haze::verify(out)?;
             }
             Ok(())

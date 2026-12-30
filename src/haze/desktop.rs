@@ -350,6 +350,8 @@ fn pack_stars(bricks: &[&Arc<StarBrick>]) -> (BrickHeader, Vec<u8>, Vec<u8>) {
             // The limits that need it hide the haze.
             quality: 0,
             err: 0,
+            // This makes no difference for the haze.
+            is_replaced: false,
         })
         .collect();
     let mut data = Vec::new();

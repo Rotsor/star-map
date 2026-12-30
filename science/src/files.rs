@@ -1,5 +1,6 @@
 //! Downloads and reads the published catalogues, and joins them star by star. It decides nothing: see the other modules.
 
+pub mod bright;
 pub mod clusters;
 pub mod gaia;
 pub mod gdr4distvel;

@@ -15,7 +15,7 @@
 
 use crate::dr4_packed::Manifest;
 use crate::dr4_store::{
-    abs_mag, distance_range, Aabb, BrightStar, Dr4Cube, Dr4Distances, Dr4Version, NEARBY_PC, NUM_DISTANCE_KINDS, NUM_DR4_TIERS,
+    abs_mag, distance_range, Aabb, Dr4Cube, Dr4Distances, Dr4Version, NEARBY_PC, NUM_DR4_TIERS,
 };
 use crate::gaia3d::ViewFrustum;
 use crate::star_files::StarFiles;
@@ -140,10 +140,8 @@ pub const OLD_SETS: [&str; 2] = ["", "without-dust"];
 pub struct ChunkIndex {
     pub version: Dr4Version,
     pub pages: Vec<Page>,
-    /// Stars as bright as those in the Hipparcos catalog.
-    pub bright: Vec<BrightStar>,
-    /// How many of these, from the start, are shown with each choice of distances.
-    bright_shown: [usize; NUM_DISTANCE_KINDS],
+    /// Where the stars are that others are shown instead of, see `src/bright_stars.rs`.
+    pub replaced: Vec<Vec3>,
     /// Whether these are the files for views without dust. All others leave this `false`.
     pub dust_free: bool,
     /// The index, the render and the detail files.
@@ -193,34 +191,17 @@ impl ChunkIndex {
             .collect::<Result<_>>()?;
         let stars = pages.iter().map(|p| p.stars as u64).sum::<u64>();
         ensure!(manifest.is_about(stars, first, at), "root.bin does not belong to manifest.json");
-        // They are in the order of the pages, which are sorted by kind.
-        let mut bright_shown = [num_bright; NUM_DISTANCE_KINDS];
-        if let Some(of_kind) = manifest.bright {
-            let mut sum = 0u64;
-            for (shown, n) in bright_shown.iter_mut().zip(of_kind) {
-                sum = sum.saturating_add(n);
-                *shown = sum as usize;
-            }
-            ensure!(sum == num_bright as u64, "root.bin does not belong to manifest.json");
-        }
-        let bright = entries::<16>(bright)
-            .map(|e| {
-                let f = |i: usize| f32::from_bits(u32_at(&e, 4 * i));
-                BrightStar { x: f(0), y: f(1), z: f(2), g: f(3) }
-            })
-            .collect();
+        let bright = entries::<16>(bright).map(|e| {
+            let f = |i: usize| f32::from_bits(u32_at(&e, 4 * i));
+            ([f(0), f(1), f(2)], f(3))
+        });
+        let replaced = science::bright::replaced(bright).into_iter().map(|p| {
+            let [x, y, z] = p.map(|v| v as f64);
+            Vec3::new(x, y, z)
+        });
+        let replaced = replaced.collect();
         let files = manifest.star_files(pages.iter().map(|p| p.bytes))?;
-        Ok(Self { version: manifest.version(), pages, bright, bright_shown, dust_free: false, files })
-    }
-
-    /// Stars as bright as those in the Hipparcos catalog that are shown.
-    pub fn bright(&self, distances: Dr4Distances) -> &[BrightStar] {
-        &self.bright[..self.bright_shown[distances as usize]]
-    }
-
-    /// And those that are not.
-    pub fn hidden_bright(&self, distances: Dr4Distances) -> &[BrightStar] {
-        &self.bright[self.bright_shown[distances as usize]..]
+        Ok(Self { version: manifest.version(), pages, replaced, dust_free: false, files })
     }
 
     /// Unpack a page of `index.bin`.
@@ -677,8 +658,6 @@ pub fn test_files(stars: &[(Vec3, [u8; 14], [u8; DETAIL])], dust_free: bool, is_
     if is_cut {
         manifest["format"] = FORMAT.into();
         // Older files lack this.
-        let is_bright = |s: &&Record| abs_mag(mag(s)) + 5.0 * s.0.norm().max(0.01).log10() - 5.0 < science::hipparcos::BRIGHT_G;
-        manifest["bright"] = [0, 1, 2].map(|kind| stars.iter().filter(is_bright).filter(|s| group(s) >> 4 == kind).count()).into();
         for (list, data, i) in [("render", render, 39), ("detail", detail, 43)] {
             let (mut firsts, mut this) = (Vec::new(), Vec::new());
             let mut at = 0;

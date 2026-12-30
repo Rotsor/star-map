@@ -13,7 +13,7 @@ cargo xtask web
 
 `cargo xtask web --dev` compiles faster, for tests.
 
-[web/hipparcos.json](../web/hipparcos.json) has the 65 bright stars that Gaia lacks. If the DR4 files get other stars, make it again: `cargo run --release -- --export-hipparcos <folder with DR4 files> web/hipparcos.json`.
+The page and the desktop app contain the same [list of bright stars](../science/README.md).
 
 [star-names.md](star-names.md) does the same for `web/star-names.bin` and `web/star-numbers.bin`, the names of stars.
 

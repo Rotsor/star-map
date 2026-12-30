@@ -3,12 +3,11 @@
 
 use super::decode::{pack, BrickHeader, Identity, PlacedStar};
 use super::gpu::{Found, Layer, NightImage, MODE_COUNT, MODE_NIGHT, MODE_SPRITES};
-use super::hipparcos::HipparcosStar;
 use super::state::{star_key, Brick, Gaia3DState, StarKey};
 use crate::dr4_store::{abs_mag, bp_rp, distance_range, kind_of, Aabb, Dr4Cube, NEARBY_PC};
 use crate::gaia3d::{
     bp_rp_to_rgb, ErrorBarMode, Gaia3DFrameStats, Gaia3DSettings, Star3D, View3D, DISTANCE_FROM_SPECTRUM,
-    DISTANCE_GUESSED, LAYER_CURATED, LAYER_DR4, LAYER_DR4_NEARBY, NEARBY_EXTRA_MAG, SPRITE_PAD,
+    DISTANCE_GUESSED, LAYER_DR4, LAYER_DR4_NEARBY, NEARBY_EXTRA_MAG, SPRITE_PAD,
 };
 use crate::haze::gpu::HazeView;
 use crate::haze::stars::{Frame, GpuBrick};
@@ -19,8 +18,8 @@ use std::collections::{HashMap, VecDeque};
 
 /// Stars from this many magnitudes above the visibility limit on are drawn on top of all others.
 const BRIGHT_LUM: f32 = 5.2;
-/// Parallax errors of Hipparcos stars count these steps, in mas.
-const HIPPARCOS_ERR_STEP: f32 = 1e-3;
+/// Parallax errors of the stars in `src/bright_stars.rs` count these steps, in mas.
+const BRIGHT_ERR_STEP: f32 = 1e-3;
 /// The jitter experiment moves no star by more than this many standard deviations: that is where the
 /// random numbers of `stars.wgsl` end.
 const MAX_JITTER_SIGMA: f64 = 6.0;
@@ -69,7 +68,8 @@ impl PickedStar {
 /// Which stars are in a brick.
 #[derive(Clone, Copy)]
 enum BrickId {
-    Hipparcos,
+    /// The stars of `src/bright_stars.rs`.
+    Bright,
     Chunk(Dr4Cube),
 }
 
@@ -91,33 +91,28 @@ pub fn passes_cutoffs(settings: &Gaia3DSettings, pivot: Vec3, aabb: Aabb) -> boo
             || distance_range(aabb, pivot).0 <= settings.focus_radius_pc as f64)
 }
 
-/// The records for the graphics card are added to `out`.
-pub fn hipparcos_brick(stars: &[HipparcosStar], out: &mut Vec<u8>) -> BrickHeader {
+/// The stars of `src/bright_stars.rs`. The records for the graphics card are added to `out`.
+pub fn bright_brick(stars: &[Star3D], out: &mut Vec<u8>) -> BrickHeader {
     const STEPS: f64 = ((1u32 << 24) - 1) as f64;
     let (mut lo, mut hi) = ([0f64; 3], [0f64; 3]);
     for s in stars {
-        for (i, v) in s.position.into_iter().enumerate() {
+        for (i, v) in [s.x, s.y, s.z].into_iter().enumerate() {
             (lo[i], hi[i]) = (lo[i].min(v as f64), hi[i].max(v as f64));
         }
     }
     let step = ((0..3).map(|i| hi[i] - lo[i]).fold(0.0, f64::max) / STEPS).max(1e-9);
-    let place = |s: &HipparcosStar| {
-        let position = Vec3::new(s.position[0] as f64, s.position[1] as f64, s.position[2] as f64);
-        let abs_mag = s.g_mag as f64 - 5.0 * position.norm().max(0.01).log10() + 5.0;
-        PlacedStar {
-            steps: std::array::from_fn(|i| {
-                ((s.position[i] as f64 - lo[i]) / step).round().clamp(0.0, STEPS) as u32
-            }),
-            mag: ((abs_mag + 20.0) * 1000.0).round() as u16,
-            color: ((s.bp_rp + 1.0) * 36.0).clamp(1.0, 255.0) as u8,
-            // A distance from a parallax.
-            quality: 1 << 6,
-            err: (s.plx_err_mas / HIPPARCOS_ERR_STEP).round() as u16,
-        }
+    let place = |s: &Star3D| PlacedStar {
+        steps: [(s.x, 0), (s.y, 1), (s.z, 2)].map(|(v, i)| ((v as f64 - lo[i]) / step).round().clamp(0.0, STEPS) as u32),
+        mag: ((s.abs_mag + 20.0) * 1000.0).round().clamp(0.0, 65_535.0) as u16,
+        color: ((s.bp_rp + 1.0) * 36.0).clamp(1.0, 255.0) as u8,
+        // A distance from a parallax.
+        quality: 1 << 6,
+        err: (s.plx_err_mas / BRIGHT_ERR_STEP).round() as u16,
+        is_replaced: false,
     };
     let mut placed: Vec<PlacedStar> = stars.iter().map(place).collect();
     placed.sort_by_key(|s| s.mag);
-    pack(&placed, lo, step, HIPPARCOS_ERR_STEP, true, out)
+    pack(&placed, lo, step, BRIGHT_ERR_STEP, true, out)
 }
 
 impl Gaia3DState {
@@ -130,8 +125,8 @@ impl Gaia3DState {
     fn bricks(&self) -> impl Iterator<Item = (BrickId, &Brick)> {
         let distances = self.dr4.distances as usize;
         let chunks = self.shown_chunks().filter(move |(_, brick)| brick.header.kind <= distances);
-        let hipparcos = self.hipparcos_brick.iter().map(|brick| (BrickId::Hipparcos, brick));
-        hipparcos.chain(chunks.map(|(cube, brick)| (BrickId::Chunk(*cube), brick)))
+        let bright = self.bright_brick().map(|brick| (BrickId::Bright, brick));
+        bright.into_iter().chain(chunks.map(|(cube, brick)| (BrickId::Chunk(*cube), brick)))
     }
 
     /// The first stars of all bricks for which `count` says how many are needed.
@@ -155,7 +150,7 @@ impl Gaia3DState {
                 continue;
             }
             chosen.0.push(id);
-            chosen.1.push(GpuBrick::new(h, eye, brick.start, num_stars, brick.is_hipparcos));
+            chosen.1.push(GpuBrick::new(h, eye, brick.start, num_stars, brick.is_bright));
         }
         chosen
     }
@@ -188,16 +183,16 @@ impl Gaia3DState {
         }
         let shown = view.frustum_of(area);
         let (_, bricks) = self.choose_bricks(view.eye, |brick, aabb| {
-            if brick.is_hipparcos && shown.touches(aabb) { brick.header.stars } else { 0 }
+            if brick.is_bright && shown.touches(aabb) { brick.header.stars } else { 0 }
         });
         // Wherever they are, because blobs that reach into the view can be of chunks that do not.
         let (ids, with_dots) = self.choose_bricks(view.eye, |brick, aabb| {
-            let has_dots = !brick.is_hipparcos && count_visible(view, brick, aabb, faintest_mag, 0.0) > 0;
+            let has_dots = !brick.is_bright && count_visible(view, brick, aabb, faintest_mag, 0.0) > 0;
             if has_dots { brick.header.stars } else { 0 }
         });
         let with_dots = ids.into_iter().zip(with_dots).filter_map(|(id, brick)| match id {
             BrickId::Chunk(cube) => Some((cube.chunk_number()?, brick)),
-            BrickId::Hipparcos => None,
+            BrickId::Bright => None,
         });
         let eye = [view.eye.x, view.eye.y, view.eye.z].map(|v| v as f32);
         Some(HazeView { eye, quality, bricks, with_dots: with_dots.collect() })
@@ -258,7 +253,7 @@ impl Gaia3DState {
         let picked = found.picked.and_then(|picked| {
             let id = *bricks?.1.get(picked.brick)?;
             let (brick, chunk) = match id {
-                BrickId::Hipparcos => (self.hipparcos_brick.as_ref()?, None),
+                BrickId::Bright => (self.bright_brick()?, None),
                 BrickId::Chunk(cube) => (self.chunks.get(&cube)?, Some(cube)),
             };
             let [x, y, z] = picked.offset;
@@ -283,28 +278,10 @@ impl Gaia3DState {
         let h = &brick.header;
         let at = |i: usize| h.corner[i] + (words[i] & 0xff_ffff) as f64 * h.step;
         let position = Vec3::new(at(0), at(1), at(2));
-        if brick.is_hipparcos {
-            let distance = |s: &HipparcosStar| {
-                let [x, y, z] = s.position.map(|v| v as f64);
-                Vec3::new(x, y, z).sub(position).norm()
-            };
-            let nearest = self.hipparcos.iter().min_by(|a, b| distance(a).total_cmp(&distance(b)));
-            if let Some(s) = nearest {
-                let [x, y, z] = s.position;
-                let dist_pc = Vec3::new(x as f64, y as f64, z as f64).norm() as f32;
-                let star = Star3D {
-                    catalog_id: s.hip,
-                    x,
-                    y,
-                    z,
-                    dist_pc,
-                    plx_err_mas: s.plx_err_mas,
-                    abs_mag: s.g_mag - 5.0 * dist_pc.log10() + 5.0,
-                    g_mag: s.g_mag,
-                    bp_rp: s.bp_rp,
-                    color_rgb: bp_rp_to_rgb(s.bp_rp),
-                    layer: LAYER_CURATED,
-                };
+        if brick.is_bright {
+            let bright = crate::bright_stars::stars(self.dr4.is_without_dust());
+            let distance = |s: &Star3D| s.pos().sub(position).norm();
+            if let Some(&star) = bright.iter().min_by(|a, b| distance(a).total_cmp(&distance(b))) {
                 return PickedStar { star, words, chunk: None, offset };
             }
         }
@@ -349,7 +326,7 @@ impl Gaia3DState {
 /// Number of leading stars of a brick that can appear brighter than `mag_limit`.
 fn count_visible(view: &View3D, brick: &Brick, aabb: Aabb, mag_limit: f32, extra: f32) -> usize {
     let nearest = distance_range(aabb, view.eye).0.max(0.05);
-    let fades_late = brick.is_hipparcos || distance_range(brick.header.aabb(), SUN).0 <= NEARBY_PC;
+    let fades_late = brick.is_bright || distance_range(brick.header.aabb(), SUN).0 <= NEARBY_PC;
     let mag_limit = (mag_limit + if fades_late { extra } else { 0.0 }) as f64;
     brick.header.count_brighter_than(mag_limit + 5.0 - 5.0 * nearest.log10() + 0.01)
 }

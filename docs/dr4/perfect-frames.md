@@ -9,7 +9,7 @@ This was made after a wrong blue blob as large as half of the screen got through
 Compute the frames once, and again after the star files or the list of views change. That takes under two minutes and 130 MB for 12 views:
 
 ```powershell
-dr4-store perfect-frames --chunks D:/dr4-cache/r2/gaia-dr4 --views prototypes/dr4-store/perfect-frames.json --hipparcos web/hipparcos.json --out D:/dr4-cache/perfect-frames-current
+dr4-store perfect-frames --chunks D:/dr4-cache/r2/gaia-dr4 --views prototypes/dr4-store/perfect-frames.json --out D:/dr4-cache/perfect-frames-current
 ```
 
 Then compare the page with them, after every change of the haze or the dots. It takes one to two minutes, and needs Chrome and Node 24:
@@ -23,7 +23,7 @@ node tools/compare-frames.mjs target/web D:/dr4-cache/r2/gaia-dr4 D:/dr4-cache/p
 - `--views earth,pleiades` picks views.
 - `--out <folder>` writes pictures: the haze of the page, the perfect one, and four times the difference.
 
-For another version of the star files, first write its own list of added stars with `roman-star-map --export-hipparcos <folder> <file>`, and use that as `--hipparcos`.
+The frames also change with [the list of bright stars](../../science/DISTANCES.md#bright-stars), which is part of both programs.
 
 To add a view, copy its link into [perfect-frames.json](../../prototypes/dr4-store/perfect-frames.json) and compute the frames again. A name that ends in `-nodust` belongs to a view without dust. Views that were wrong once should stay in the list.
 
@@ -36,7 +36,7 @@ cargo build --release
 node tools/compare-frames.mjs target/release/roman-star-map.exe D:/dr4-cache/r2/gaia-dr4 D:/dr4-cache/perfect-frames-current
 ```
 
-It uses `--haze-light` of the app, which opens no window and goes to all views one after the other. So this also tests what is loaded and replaced on the way. The catalog of Hipparcos has to be in the data folder, where the app puts it when it starts (`--data` for another one).
+It uses `--haze-light` of the app, which opens no window and goes to all views one after the other. So this also tests what is loaded and replaced on the way.
 
 The haze is added to the dots after that. `--verify-gpu-stars dr4` compares its pictures with those of the CPU, four of them with haze.
 

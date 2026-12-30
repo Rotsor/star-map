@@ -8,7 +8,7 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use science::distance::{MAX_PC, NO_DISTANCE_PC};
 use science::files::gaia::{self, SkyFile};
-use science::files::{clusters, files_at, gdr4distvel, members, parallel, Inputs, ALL_IDS};
+use science::files::{bright, clusters, files_at, gdr4distvel, members, parallel, Inputs, ALL_IDS};
 use science::{place, Kind, Mode, PlacedStar, RawStar};
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,6 +22,8 @@ science members  --members DIR --cluster-members members.parquet    download ESA
                                                                  add those of globular clusters. With --gaia DIR, also compare
                                                                  our plane of the Large Cloud with ESA's
 science clusters --clusters clusters.parquet --page parameter.html  print globular_clusters.csv, made from these two files
+science bright   --answers DIR --out bright_stars.csv             make the list of bright stars that need a better distance, from
+                                                                 tables in ESA's archive. Its answers are kept in the folder
 science check    --gaia DIR --distances DIR                      whether the downloads are complete and fit together
 science ingest   --gaia DIR [--distances DIR] [--members DIR] PLACE [--mode MODE] [--out DIR] [--jobs 8]
                                                                  decide where each star is. Prints a summary with a checksum, and
@@ -90,6 +92,7 @@ fn main() -> Result<()> {
             print!("{}", clusters::table(a.need("clusters")?, a.need("page")?)?);
             Ok(())
         }
+        "bright" => Ok(std::fs::write(a.need("out")?, bright::table(a.need("answers")?)?)?),
         "check" => measure::check(a.need("gaia")?, a.need("distances")?, a.jobs(8)?),
         "ingest" => ingest(&a),
         "measure" => {

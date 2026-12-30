@@ -10,6 +10,7 @@
 
 use crate::dr4_chunks::{decompress, ChunkStar};
 use crate::dr4_store::star_at;
+use crate::bright_stars;
 use crate::gaia3d::{bp_rp_to_rgb, Star3D, LAYER_CURATED, LAYER_DR4, LAYER_DR4_NEARBY};
 use crate::i18n::names::{self, Reading};
 use crate::i18n::{lang, Lang};
@@ -227,6 +228,10 @@ impl Names {
 
     fn star(&self, i: usize, without_dust: bool) -> Star3D {
         let r = &self.records[i];
+        // The map shows these instead of what the star files have.
+        if let Some(star) = bright_stars::find(id_of(r), without_dust) {
+            return *star;
+        }
         let [x, y, z] = [8, 12, 16].map(|at| f32::from_bits(u32_at(r, at)) as f64);
         let look = ChunkStar { steps: [0; 3], mag: u16_at(r, 20), color: r[22], quality: r[23], dust: [r[24], r[25]] };
         let look = if without_dust { look.without_dust() } else { look };
@@ -235,7 +240,7 @@ impl Names {
         detail[8..].copy_from_slice(&r[26..30]);
         let mut star = star_at(Vec3::new(x, y, z), look.mag, look.color, look.quality, &detail);
         if star.catalog_id < FIRST_GAIA {
-            // The map adds these from another file, see `web/hipparcos.rs`.
+            // Only if the list in `src/bright_stars.rs` has changed since the names were written.
             (star.layer, star.plx_err_mas) = (LAYER_CURATED, u16_at(r, 26) as f32 / 1000.0);
             star.g_mag = u16_at(r, 28) as f32 / 1000.0 - BRIGHTEST;
             star.color_rgb = bp_rp_to_rgb(star.bp_rp);
@@ -529,9 +534,8 @@ fn search_stars(typed: &str, most: usize, without_dust: bool) -> Vec<Match> {
 desktop! {
 use crate::dr4_packed::{Folder, Packed};
 use crate::dr4_source::Dr4Source;
-use crate::web::hipparcos::HipparcosStar;
 use crate::wcs::{icrs_to_galactic, radec_deg_to_vec};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 /// Years from the places in SIMBAD to those in Gaia DR4.
@@ -603,13 +607,12 @@ pub fn export(dir: &Path, list: &Path, out: &Path) -> Result<()> {
     let (mut records, mut bright) = scan(&packed, index.num_chunks(), &entries)?;
     println!("looked at all stars in {:.0} s, found {} of {} by their ID", start.elapsed().as_secs_f64(), records.len(), entries.len());
 
-    // Those that only Hipparcos has can be found by their place too.
-    let stars: Vec<HipparcosStar> = serde_json::from_str(include_str!("../web/hipparcos.json"))?;
-    for s in &stars {
+    // The map shows these with every version of the files, so all of them can have names. Some files lack a few.
+    bright.retain(|b| !bright_stars::replaces(id_of(&b.2)));
+    for s in bright_stars::stars(false) {
         let record = record_of(s);
-        let [x, y, z] = s.position.map(|v| v as f64);
-        bright.push((Vec3::new(x, y, z).normalize(), s.g_mag, record));
-        records.insert(s.hip, record);
+        bright.push((s.pos().normalize(), s.g_mag, record));
+        records.insert(s.catalog_id, record);
     }
     // In rings of this height, because most of the sky can be left out then.
     let ring = |p: Vec3| ((p.z + 1.0) * 5_000.0) as i32;
@@ -633,6 +636,17 @@ pub fn export(dir: &Path, list: &Path, out: &Path) -> Result<()> {
         }
     }
     println!("found {placed} of {} by their place", places.len());
+
+    // SIMBAD lacks the number of some of these. In a pair, the brighter star gets it.
+    let mut numbered: HashSet<u32> = entries.values().map(|e| e.numbers[1]).collect();
+    let mut listed: Vec<_> = science::bright::stars().iter().zip(bright_stars::stars(false)).filter(|(s, _)| s.hip > 0).collect();
+    listed.sort_by(|a, b| a.1.g_mag.total_cmp(&b.1.g_mag));
+    for (s, star) in listed {
+        let number = &mut entries.entry(star.catalog_id).or_default().numbers[1];
+        if *number == 0 && numbered.insert(s.hip) {
+            *number = s.hip;
+        }
+    }
 
     let mut files: [Vec<(Record, String)>; 2] = Default::default();
     for (id, mut record) in records {
@@ -665,13 +679,11 @@ fn write(stars: &[(Record, String)]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn record_of(s: &HipparcosStar) -> Record {
+fn record_of(s: &Star3D) -> Record {
     let mut r = [0; RECORD];
-    r[..8].copy_from_slice(&s.hip.to_le_bytes());
-    (0..3).for_each(|i| r[8 + 4 * i..12 + 4 * i].copy_from_slice(&s.position[i].to_le_bytes()));
-    let distance = s.position.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
-    let mag = s.g_mag as f64 - 5.0 * distance.max(0.01).log10() + 5.0;
-    r[20..22].copy_from_slice(&(((mag + 20.0) * 1000.0).round() as u16).to_le_bytes());
+    r[..8].copy_from_slice(&s.catalog_id.to_le_bytes());
+    (0..3).for_each(|i| r[8 + 4 * i..12 + 4 * i].copy_from_slice(&[s.x, s.y, s.z][i].to_le_bytes()));
+    r[20..22].copy_from_slice(&(((s.abs_mag + 20.0) * 1000.0).round() as u16).to_le_bytes());
     // The color, a distance from a parallax, and no estimate of the dust.
     r[22..26].copy_from_slice(&[((s.bp_rp + 1.0) * 36.0).round().clamp(1.0, 255.0) as u8, 1 << 6, 255, 255]);
     r[26..28].copy_from_slice(&((s.plx_err_mas * 1000.0).round() as u16).to_le_bytes());
@@ -841,17 +853,24 @@ mod tests {
     }
 
     #[test]
-    fn test_stars_that_only_hipparcos_has_are_named_and_equal_those_on_the_map() {
+    fn test_listed_bright_stars_are_named_and_equal_those_on_the_map() {
         load_built_in();
-        let stars: Vec<HipparcosStar> = serde_json::from_str(include_str!("../web/hipparcos.json")).unwrap();
-        for s in stars {
-            let found = first(&format!("HIP {}", s.hip)).star;
-            assert_eq!((found.catalog_id, [found.x, found.y, found.z]), (s.hip, s.position));
-            assert!((found.g_mag - s.g_mag).abs() < 1e-3 && (found.plx_err_mas - s.plx_err_mas).abs() < 1e-3, "{found:?} {s:?}");
-            assert_eq!(found.layer, LAYER_CURATED);
-            let known = known(&found).unwrap();
-            assert!(!known.name.is_empty() && !known.others.iter().any(|o| o.starts_with("HIP")), "{known:?}");
+        let (mut unnamed, mut others_of_pairs) = (Vec::new(), 0);
+        for (listed, s) in science::bright::stars().iter().zip(bright_stars::stars(false)).filter(|(listed, _)| listed.hip > 0) {
+            let found = search(&format!("HIP {}", listed.hip), 5, false);
+            match found.first() {
+                Some(found) if found.star.catalog_id == s.catalog_id => {
+                    assert_eq!(found.star, *s);
+                    // Those that Gaia lacks already have it as their designation.
+                    let others = known(&found.star).unwrap().others;
+                    assert!(s.layer != LAYER_CURATED || !others.iter().any(|o| o.starts_with("HIP")), "{others:?}");
+                }
+                // The two stars of a pair can share a number, and one of them has it.
+                Some(found) if found.star.pos().normalize().sub(s.pos().normalize()).norm().to_degrees() < 0.02 => others_of_pairs += 1,
+                _ => unnamed.push((listed.hip, s.g_mag)),
+            }
         }
+        assert!(unnamed.is_empty() && others_of_pairs < 150, "{others_of_pairs}, and {} have no name: {unnamed:?}", unnamed.len());
     }
 
     #[test]

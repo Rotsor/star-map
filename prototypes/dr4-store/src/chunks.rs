@@ -35,8 +35,8 @@ const RENDER: usize = 15;
 const HEAD: usize = 25;
 const LEVEL: i32 = 9;
 const ROOT_MAGIC: &[u8] = b"DR4ROOT2";
-/// Stars this bright from Earth are listed in `root.bin`, to compare them with the Hipparcos catalog.
-use science::hipparcos::BRIGHT_G;
+/// Stars this bright from Earth are listed in `root.bin`, so that the app can find those that `science::bright` replaces.
+use science::bright::BRIGHT_G;
 const TEMP: usize = 30;
 /// Bytes per page in `root.bin`, and per chunk in `index.bin`.
 const PAGE_ENTRY: usize = 47;
@@ -699,7 +699,6 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     let [mut rf, mut df] = ["render", "detail"].map(|list| Cutter::new(&folder, list, MAX_FILE));
     let mut xf = BufWriter::new(File::create(folder.join("index.bin"))?);
     let (mut pages, mut bright, mut sum, mut layout) = (Vec::<Entry>::new(), Vec::new(), 0u64, 0u64);
-    let mut bright_of_kind = [0u64; 3];
     let worker = || {
         Ok(|i: usize| {
             let mut stars = read_temp(&std::fs::read(path(i))?)?;
@@ -729,7 +728,6 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
             xf.write_all(&index)?;
             layout = mix_bytes(layout, &index);
             sum = sum.wrapping_add(p.identities);
-            bright_of_kind[(p.group >> 4) as usize] += p.bright.len() as u64;
             bright.extend(p.bright);
             pages.push(Entry {
                 group: p.group,
@@ -765,7 +763,6 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
         "stars": stars, "chunks": chunks, "pages": pages.len(),
         "checksum": format!("{checksum:016x}"),
         "stars_checksum": format!("{sum:016x}"),
-        "bright": bright_of_kind,
         "index_bytes": bytes[0], "render_bytes": bytes[1], "detail_bytes": bytes[2],
         // The first page of each file.
         "files": {"render": rf.firsts, "detail": df.firsts},
@@ -789,8 +786,6 @@ fn is_picked(id: u64) -> bool {
     mix(id, 7) % 4096 == 0
 }
 
-/// Reads chunk files back from disk: checks each star against the index and all of them against the
-/// manifest. With packed files in `against`, both must have the same stars, in the same places.
 /// How many of the bright stars are of each kind. `found` has those of the pages, a bit more than needed. Fails if one
 /// of the list is not in its page.
 fn count_bright(list: &[[f32; 4]], pages: &[Entry], found: &[Vec<[f64; 4]>]) -> Result<[u64; 3]> {
@@ -810,8 +805,9 @@ fn count_bright(list: &[[f32; 4]], pages: &[Entry], found: &[Vec<[f64; 4]>]) -> 
     Ok(counts)
 }
 
-/// With `mark`, finished files from before the manifest had the numbers of bright stars get them.
-pub fn verify(dir: &Path, against: Option<&Path>, mark: bool, jobs: usize) -> Result<()> {
+/// Reads chunk files back from disk: checks each star against the index and all of them against the
+/// manifest. With packed files in `against`, both must have the same stars, in the same places.
+pub fn verify(dir: &Path, against: Option<&Path>, jobs: usize) -> Result<()> {
     let start = Instant::now();
     let files = ChunkFiles::open(dir)?;
     let (manifest, pages) = (&files.manifest, &files.pages);
@@ -877,18 +873,6 @@ pub fn verify(dir: &Path, against: Option<&Path>, mark: bool, jobs: usize) -> Re
     );
     println!("{count} stars are as the index and the manifest say: {:.0} s", start.elapsed().as_secs_f64());
     println!("bright from Earth: {} with a good distance, {} others, and {} unreliable ones", bright[0], bright[1], bright[2]);
-    match manifest.get("bright") {
-        Some(b) => ensure!(*b == serde_json::json!(bright), "the manifest has other numbers of bright stars"),
-        None if mark => {
-            let mut manifest = manifest.clone();
-            manifest["bright"] = serde_json::json!(bright);
-            let new = dir.join("manifest.new");
-            std::fs::write(&new, serde_json::to_string_pretty(&manifest)?)?;
-            std::fs::rename(&new, dir.join("manifest.json"))?;
-            println!("wrote these numbers to the manifest");
-        }
-        None => println!("the manifest lacks these numbers, which --mark yes adds"),
-    }
     let Some(against) = against else { return Ok(()) };
     let (others, other_sum, mut other_picked) = crate::pack::scan(against, jobs, is_picked)?;
     ensure!((others, format!("{other_sum:016x}")) == (count, sum), "the packed files have other stars");

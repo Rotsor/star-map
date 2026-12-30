@@ -121,10 +121,9 @@ impl Frame {
     }
 }
 
-/// `views` is a list of names and links, `extra` is `web/hipparcos.json`, and `dir` has the sets of chunk files.
-pub fn build(dir: &Path, views: &Path, extra: &Path, out: &Path, jobs: usize) -> Result<()> {
+/// `views` is a list of names and links, and `dir` has the sets of chunk files.
+pub fn build(dir: &Path, views: &Path, out: &Path, jobs: usize) -> Result<()> {
     let views: serde_json::Value = serde_json::from_slice(&std::fs::read(views).context("no list of views")?)?;
-    let extra: serde_json::Value = serde_json::from_slice(&std::fs::read(extra).context("no hipparcos.json")?)?;
     std::fs::create_dir_all(out)?;
     let colors: Vec<[f32; 3]> = (0..=255).map(rgb).collect();
     let lights: Vec<f64> = (0..=u16::MAX).map(light_of).collect();
@@ -147,6 +146,9 @@ pub fn build(dir: &Path, views: &Path, extra: &Path, out: &Path, jobs: usize) ->
         let files = ChunkFiles::open(&dir.join(folder))?;
         let without_dust = files.manifest["bands"] == "free";
         ensure!(without_dust == (folder == "nodust"), "{folder} has the other stars, not {bands:?}");
+        // The app shows others instead of these, see `src/bright_stars.rs`.
+        let replaced = science::bright::replaced(files.bright.iter().map(|&[x, y, z, g]| ([x, y, z], g)));
+        println!("{folder}: {} of {} listed stars are in the files", replaced.len(), science::bright::stars().len());
         parallel(files.pages.len(), jobs, |n| {
             let page = &files.pages[n];
             let seen = |lo: V, hi: V| frames.iter().any(|f| f.camera.could_see(lo, hi));
@@ -173,7 +175,17 @@ pub fn build(dir: &Path, views: &Path, extra: &Path, out: &Path, jobs: usize) ->
                 if seen.is_empty() {
                     continue;
                 }
+                let is_near = |r: &[f32; 3]| (0..3).all(|i| {
+                    let slack = 0.01 + 1e-4 * r[i].abs() as f64;
+                    r[i] as f64 >= lo[i] - slack && r[i] as f64 <= hi[i] + slack
+                });
+                let replaced: Vec<V> = replaced.iter().filter(|r| is_near(r)).map(|r| r.map(|v| v as f64)).collect();
+                let step = if replaced.is_empty() { 0.0 } else { crate::haze::step_of(this, u16_at(16) as usize)? };
                 for (p, mag, look) in unpack(this, u16_at(16) as usize)? {
+                    let apart2 = |r: &V| (0..3).map(|i| (r[i] - p[i]).powi(2)).sum::<f64>();
+                    if replaced.iter().any(|r| apart2(r).sqrt() <= step + 1e-6 * dot(p, p).sqrt()) {
+                        continue;
+                    }
                     let (mag, color) =
                         if without_dust { (free(mag, look[3]), free_color(look[0], look[2])) } else { (mag, look[0]) };
                     for &f in &seen {
@@ -184,13 +196,12 @@ pub fn build(dir: &Path, views: &Path, extra: &Path, out: &Path, jobs: usize) ->
             frames.iter().zip(&found).for_each(|(f, stars)| f.add(stars));
             Ok(())
         })?;
-        for star in extra.as_array().context("hipparcos.json is no list")? {
-            let number = |v: &serde_json::Value| v.as_f64().context("hipparcos.json has a bad star");
-            let p = [number(&star["position"][0])?, number(&star["position"][1])?, number(&star["position"][2])?];
+        for star in science::bright::stars() {
+            let (ag, reddening) = if without_dust { (star.ag, star.ebpminrp) } else { (0.0, 0.0) };
+            let (p, mag) = (star.position(), (star.mag - ag) as f64 - 5.0 * star.distance_pc().log10() + 5.0);
             // Absolute, like the stars of Gaia.
-            let mag = number(&star["g_mag"])? - 5.0 * dot(p, p).sqrt().log10() + 5.0;
             let light = 10f64.powf(-0.4 * (mag - 5.0 - 2.5));
-            let code = ((number(&star["bp_rp"])? + 1.0) * 36.0).floor().clamp(1.0, 255.0) as usize;
+            let code = ((star.bp_rp - reddening + 1.0) * 36.0).floor().clamp(1.0, 255.0) as usize;
             frames.iter().for_each(|f| f.add(f.place(p, light, colors[code]).as_slice()));
         }
         for f in frames {

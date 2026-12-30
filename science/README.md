@@ -9,7 +9,8 @@ Every decision about which stars are in the map, and where. Everything else in t
 | [star.rs](src/star.rs) | which columns are used, and how a star gets its place and brightness |
 | [distance.rs](src/distance.rs) | how far away it is, in each version |
 | [members.rs](src/members.rs) | members of the Magellanic Clouds and of globular clusters |
-| [hipparcos.rs](src/hipparcos.rs) | bright stars that Gaia lacks |
+| [bright.rs](src/bright.rs), [bright_stars.csv](src/bright_stars.csv) | bright stars that are shown instead of those in the star files, and which parallax they have |
+| [hipparcos.rs](src/hipparcos.rs) | how stars of Hipparcos are found in Gaia |
 | [files.rs](src/files.rs) and `files/` | downloads and reads the published catalogues. It decides nothing |
 | [main.rs](src/main.rs), [measure.rs](src/measure.rs) | the program below |
 
@@ -58,8 +59,12 @@ To try it with a small part of the sky, use `--sky 309.1,14.97` instead of `--al
 - `measure` compares the distances with each other and with clusters and galaxies whose distance is known. The numbers in DISTANCES.md come from there.
 - `clusters` makes [globular_clusters.csv](src/globular_clusters.csv) again, from `clusters.parquet` on Zenodo and the saved [page of Baumgardt et al.](https://people.smp.uq.edu.au/HolgerBaumgardt/globular/parameter.html)
 
+- `bright --answers <folder> --out science/src/bright_stars.csv` makes the list of bright stars again. It asks ESA's archive for six tables, and keeps the answers in the folder.
+
 ## Changing a decision
 
 1. Change the rule, its test and DISTANCES.md, with the source.
 2. Run `ingest` and `measure`, and update the numbers.
 3. Make new star files with `dr4-store chunks`. Files that are finished keep the old decision.
+
+The list of bright stars is part of the app. Changing it only needs a new version of the app, and new [names](../docs/star-names.md) if other stars are on it.

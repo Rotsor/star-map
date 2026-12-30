@@ -5,7 +5,7 @@
 //! analytic motion-blur streaks, bright-star glows, haze compositing, and light spill to `StarGpu`.
 
 use crate::gaia3d::{
-    Gaia3DSettings, Star3D, View3D, DISTANCE_FROM_SPECTRUM, DISTANCE_GUESSED,
+    Gaia3DSettings, Star3D, View3D, DISTANCE_FROM_SPECTRUM, DISTANCE_GUESSED, LAYER_REPLACED,
 };
 use crate::haze::desktop::HazeImage;
 use crate::haze::stars::{palette, Frame, GpuBrick};
@@ -643,6 +643,7 @@ pub fn place_star(s: &Star3D, p: &BrickPacking) -> PlacedStar {
         color: ((s.bp_rp + 1.0) * 36.0).floor().clamp(1.0, 255.0) as u8,
         quality,
         err,
+        is_replaced: s.layer == LAYER_REPLACED,
     }
 }
 

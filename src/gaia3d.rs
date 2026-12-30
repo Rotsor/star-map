@@ -72,6 +72,8 @@ pub const LAYER_CELL: u8 = 4;
 /// Stars from Gaia DR4, and those of them within 67 pc.
 pub const LAYER_DR4: u8 = 5;
 pub const LAYER_DR4_NEARBY: u8 = 6;
+/// Another star is shown instead of this one of DR4, see `src/bright_stars.rs`.
+pub const LAYER_REPLACED: u8 = 7;
 /// Stand in for the parallax error of stars whose distance is not from a parallax.
 pub const DISTANCE_FROM_SPECTRUM: f32 = -1.0;
 pub const DISTANCE_GUESSED: f32 = -2.0;
@@ -1503,7 +1505,7 @@ impl CatalogJobKind {
     pub fn cache_filename(&self) -> String {
         match self {
             CatalogJobKind::AllSkyBright => "allsky_g82.bin".to_string(),
-            CatalogJobKind::HipparcosBright => "hipparcos_2017.bin".to_string(),
+            CatalogJobKind::HipparcosBright => "hipparcos_2017_v5.bin".to_string(),
         }
     }
 
@@ -1540,7 +1542,7 @@ pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Resul
         .build()?;
 
     if matches!(job, CatalogJobKind::HipparcosBright) {
-        let faintest = hipparcos::FETCH_V;
+        let faintest = hipparcos::ALONE_V;
         let q_gavo = format!("SELECT hipno, ra, dec, parallax, e_parallax, vmag, pmra, pmde, sptype FROM hipparcos.main WHERE vmag < {faintest:?}");
         let q_esa = format!("SELECT hip, ra, dec, plx, e_plx, hp_mag, b_v, pm_ra, pm_de FROM public.hipparcos_newreduction WHERE hp_mag < {faintest:?}");
         let stars = match run_tap_query(&client, GAVO_TAP_URL, &q_gavo) {
@@ -2291,6 +2293,9 @@ impl Gaia3DSettings {
 
     #[inline]
     pub fn star_passes_cutoff(&self, star: &Star3D, pivot: Vec3) -> bool {
+        if star.layer == LAYER_REPLACED {
+            return false;
+        }
         if self.use_dist_cutoff && (star.dist_pc < self.min_dist_pc || star.dist_pc > self.max_dist_pc) {
             return false;
         }
@@ -3863,7 +3868,7 @@ impl Gaia3DState {
                     }
                     if let Some(pinned) = self.selected_star.as_mut().filter(|_| self.dr4.has_old_pinned_star) {
                         let mut stars = bricks.iter().flat_map(|b| &b.stars);
-                        if let Some(now) = stars.find(|s| s.catalog_id == pinned.catalog_id) {
+                        if let Some(now) = stars.find(|s| s.catalog_id == pinned.catalog_id && s.layer != LAYER_REPLACED) {
                             *pinned = *now;
                             self.dr4.has_old_pinned_star = false;
                         }
@@ -3919,85 +3924,42 @@ impl Gaia3DState {
         self.bricks.clear();
         self.stream_epoch += 1;
 
-        // Deduplicate Hipparcos bright stars (or fallback 28-star curated list while Hipparcos loads)
-        // strictly against Gaia DR3 `allsky` so Gaia's superior parallax ALWAYS wins when present,
-        // and Hipparcos fills EVERY saturated bright star missing from Gaia DR3 (both 3D & 2D!).
-        let bright_source: Option<&[Star3D]> = self
-            .datasets
-            .get("hipparcos")
-            .or_else(|| self.datasets.get("curated"))
-            .map(|v| v.as_slice());
-
+        // The bright stars of DR4 come with the program.
+        if self.cache_backend == CacheBackend3D::Dr4 {
+            let bright = crate::bright_stars::stars(self.dr4.without_dust);
+            flat.extend(bright);
+            if let Some(pinned) = self.selected_star.as_mut().filter(|_| self.dr4.has_old_pinned_star) {
+                if let Some(now) = bright.iter().find(|s| s.catalog_id == pinned.catalog_id) {
+                    *pinned = *now;
+                    self.dr4.has_old_pinned_star = false;
+                }
+            }
+        }
+        // DR3 lacks bright stars, which come from Hipparcos, or from a short list while that loads. The 2D map shows DR3 with
+        // every backend.
+        let from_hipparcos = self.datasets.get("hipparcos").or_else(|| self.datasets.get("curated"));
+        // The unit vectors and magnitudes of the bright stars that DR3 has, in strips along the Galactic Z axis.
+        let strip = |uz: f32| (((uz + 1.0) * 90.0).floor() as isize).clamp(0, 180) as usize;
+        let mut strips: Vec<Vec<(Vec3, f32)>> = vec![Vec::new(); 181];
+        for s in self.datasets.get("allsky").into_iter().flatten() {
+            if (s.g_mag as f64) < hipparcos::BRIGHT_G && s.dist_pc > 0.05 {
+                let u = s.pos().normalize();
+                strips[strip(u.z as f32)].push((u, s.g_mag));
+            }
+        }
+        // The cosine of such a small angle would be lost in single precision.
+        let max_chord = (hipparcos::MATCH_DEG as f64).to_radians();
         let mut missing_2d = Vec::new();
-        let mut patched_count = 0usize;
-
-        if let Some(bright) = bright_source {
-            // Bucket bright Gaia stars into 181 Galactic-Z latitude strips for O(1) dedup
-            type Strips = Vec<Vec<(f32, f32, f32, f32)>>;
-            let strips = |stars: &mut dyn Iterator<Item = (f32, f32, f32, f32)>| {
-                let mut strips: Strips = vec![Vec::new(); 181];
-                for (x, y, z, g) in stars {
-                    let dist = (x * x + y * y + z * z).sqrt();
-                    if (g as f64) < hipparcos::BRIGHT_G && dist > 0.05 {
-                        let (ux, uy, uz) = (x / dist, y / dist, z / dist);
-                        let bin = (((uz + 1.0) * 90.0).floor() as isize).clamp(0, 180) as usize;
-                        strips[bin].push((ux, uy, uz, g));
-                    }
-                }
-                strips
-            };
-            let allsky = self.datasets.get("allsky").into_iter().flatten();
-            let in_dr3 = strips(&mut allsky.map(|s| (s.x, s.y, s.z, s.g_mag)));
-            // The 2D map shows DR3 with every backend.
-            let in_dr4 = match (&self.dr4.open, self.cache_backend) {
-                (Some(open), CacheBackend3D::Dr4) => {
-                    Some(strips(&mut open.index.bright(self.dr4.distances).iter().map(|s| (s.x, s.y, s.z, s.g))))
-                }
-                _ => None,
-            };
-            let hidden_in_dr4 = match (&self.dr4.open, self.cache_backend) {
-                (Some(open), CacheBackend3D::Dr4) => {
-                    strips(&mut open.index.hidden_bright(self.dr4.distances).iter().map(|s| (s.x, s.y, s.z, s.g)))
-                }
-                _ => strips(&mut std::iter::empty()),
-            };
-            // The cosine of such a small angle would be lost in single precision.
-            let max_chord2 = hipparcos::MATCH_DEG.to_radians().powi(2);
-
-            for &hs in bright {
-                if hs.dist_pc <= 0.05 {
-                    continue;
-                }
-                let inv = 1.0 / hs.dist_pc;
-                let ux = hs.x * inv;
-                let uy = hs.y * inv;
-                let uz = hs.z * inv;
-
-                // By how much the brightness of the most similar match differs.
-                let find_in = |strips: &Strips| {
-                    let bin = (((uz + 1.0) * 90.0).floor() as isize).clamp(0, 180) as usize;
-                    let near = strips[bin.saturating_sub(1)..=(bin + 1).min(180)].iter().flatten();
-                    let near = near.map(|&(gx, gy, gz, g)| ((ux - gx).powi(2) + (uy - gy).powi(2) + (uz - gz).powi(2), g));
-                    near.filter(|&(chord2, g)| hipparcos::could_be_same(g, hs.g_mag) && chord2 <= max_chord2)
-                        .map(|(_, g)| (g - hs.g_mag).abs())
-                        .min_by(f32::total_cmp)
-                };
-                let in_dr3 = find_in(&in_dr3);
-                let shown = in_dr4.as_ref().map_or(in_dr3, find_in);
-                let hidden = find_in(&hidden_in_dr4);
-                if hipparcos::is_added(hs.g_mag, hs.dist_pc as f64, hs.plx_err_mas as f64, shown, hidden) {
-                    flat.push(hs);
-                    patched_count += 1;
-                }
-                if in_dr3.is_none() && hs.g_mag < hipparcos::ALONE_V {
-                    // Store ICRS unit vector for 2D Gaia sky-map patching
-                    let icrs_u = galactic_to_icrs(Vec3::new(ux as f64, uy as f64, uz as f64)).normalize();
-                    missing_2d.push(BrightStar2D {
-                        icrs_unit: icrs_u,
-                        v_mag: hs.g_mag,
-                        color_rgb: hs.color_rgb,
-                    });
-                }
+        for hs in from_hipparcos.into_iter().flatten().filter(|s| s.dist_pc > 0.05 && s.g_mag < hipparcos::ALONE_V) {
+            let u = hs.pos().normalize();
+            let bin = strip(u.z as f32);
+            let mut near = strips[bin.saturating_sub(1)..=(bin + 1).min(180)].iter().flatten();
+            if near.any(|&(v, g)| hipparcos::could_be_same(g, hs.g_mag) && v.sub(u).norm() <= max_chord) {
+                continue;
+            }
+            missing_2d.push(BrightStar2D { icrs_unit: galactic_to_icrs(u).normalize(), v_mag: hs.g_mag, color_rgb: hs.color_rgb });
+            if uses_allsky {
+                flat.push(*hs);
             }
         }
 
@@ -4007,8 +3969,8 @@ impl Gaia3DState {
                 .partial_cmp(&a.v_mag)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        self.hipparcos_patched_count = missing_2d.len();
         self.missing_bright_2d = missing_2d;
-        self.hipparcos_patched_count = patched_count;
         self.stars = Arc::new(StarBrick::new(flat));
     }
 
@@ -7014,26 +6976,26 @@ mod tests {
         st.set_cache_backend(CacheBackend3D::Dr4);
         st.wait_for_dr4();
         load_everything_on_disk(&mut st, rect);
-        let as_seen = st.loaded_stars().count();
+        let as_seen = from_files(&st).count();
         assert!(as_seen > 100);
         let is_dust_free = |st: &Gaia3DState| st.dr4.open.as_ref().unwrap().index.is_dust_free();
 
         // The sky is never dark in between, not even if nothing arrives. That can take a while.
         let stuck = Behavior { delay: Duration::from_millis(500), ..Default::default() };
         st.set_without_dust(true);
-        assert_eq!(st.loaded_stars().count(), as_seen);
+        assert_eq!(from_files(&st).count(), as_seen);
         st.wait_for_dr4();
         assert!(is_dust_free(&st));
         server.set_behavior(stuck);
         for (clock, shown) in [(1.0, as_seen), (2.0, as_seen), (1.0 + MAX_SWITCH_S, 0)] {
             st.update_visible_cell_streaming(rect, clock);
-            assert_eq!(st.loaded_stars().count(), shown, "at {clock}");
+            assert_eq!(from_files(&st).count(), shown, "at {clock}");
         }
         server.set_behavior(Behavior::default());
         st.set_without_dust(false);
         st.wait_for_dr4();
         load_everything_on_disk(&mut st, rect);
-        assert_eq!(st.loaded_stars().count(), as_seen);
+        assert_eq!(from_files(&st).count(), as_seen);
         // Start over with nothing on disk.
         let source = st.dr4.source.clone();
         st.dr4.open = None;
@@ -7056,14 +7018,14 @@ mod tests {
         st.update_visible_cell_streaming(rect, 1.0);
         assert!(st.dr4.problem().unwrap().contains("paused"));
         assert!(st.dr4.wants_no_dust() && !st.dr4.is_without_dust());
-        assert_eq!((server.requests(), st.loaded_stars().count()), (requests, as_seen));
+        assert_eq!((server.requests(), from_files(&st).count()), (requests, as_seen));
         st.set_offline_mode(false);
         st.update_visible_cell_streaming(rect, 1.0);
         st.wait_for_dr4();
         assert!(st.dr4.is_without_dust() && is_dust_free(&st));
         assert_eq!(st.dr4.problem(), None);
         load_everything_on_disk(&mut st, rect);
-        let without_dust = st.loaded_stars().count();
+        let without_dust = from_files(&st).count();
         assert!(without_dust > as_seen);
 
         // Back and forth faster than files can be opened.
@@ -7073,7 +7035,7 @@ mod tests {
         st.wait_for_dr4();
         load_everything_on_disk(&mut st, rect);
         assert!(is_dust_free(&st));
-        assert_eq!(st.loaded_stars().count(), without_dust);
+        assert_eq!(from_files(&st).count(), without_dust);
 
         // Both are kept on disk by now.
         st.set_offline_mode(true);
@@ -7083,7 +7045,7 @@ mod tests {
             st.wait_for_dr4();
             assert_eq!((st.dr4.is_without_dust(), is_dust_free(&st)), (wants_no_dust, wants_no_dust));
             load_everything_on_disk(&mut st, rect);
-            assert!(st.loaded_stars().count() >= as_seen);
+            assert!(from_files(&st).count() >= as_seen);
         }
         assert_eq!(server.requests(), requests);
 
@@ -7097,8 +7059,13 @@ mod tests {
         assert!(st.dr4.is_without_dust() && !is_dust_free(&st));
         load_everything_on_disk(&mut st, rect);
         assert_eq!(st.dr4.problem(), None);
-        assert!(st.loaded_stars().count() > as_seen);
+        assert!(from_files(&st).count() > as_seen);
         let _ = fs::remove_dir_all(&st.cache_dir);
+    }
+
+    /// Without those of the list in `src/bright_stars.rs`.
+    fn from_files(st: &Gaia3DState) -> impl Iterator<Item = &Star3D> {
+        st.loaded_stars().filter(|s| s.layer != LAYER_CURATED && !crate::bright_stars::replaces(s.catalog_id))
     }
 
     /// Compare what several views show with all stars of a source.
@@ -7125,7 +7092,8 @@ mod tests {
         }
         assert_eq!(st.dr4.error, None);
         let base: Vec<u64> = st.stars.stars.iter().map(|s| s.catalog_id).collect();
-        assert_eq!(base, [2]);
+        assert_eq!(base.len(), crate::bright_stars::stars(false).len());
+        assert!(!base.contains(&2), "DR4 does not need the catalog of Hipparcos");
         assert_eq!(st.missing_bright_2d.len(), 1, "the 2D map goes by DR3");
 
         // The same stars without dust. Many of them are a lot brighter.
@@ -7177,7 +7145,7 @@ mod tests {
                 let view = st.camera.build_view(rect);
                 let wanted = all.iter().filter(|s| s.catalog_id % 3 <= distances as u64);
                 let expected = ids_on_screen(&view, limit, wanted);
-                let stars = st.loaded_stars().filter(|s| s.layer != LAYER_CURATED);
+                let stars = from_files(&st);
                 assert_eq!(ids_on_screen(&view, limit, stars), expected);
                 assert!(expected.len() > seen, "only {} stars", expected.len());
                 seen = expected.len();
@@ -7187,11 +7155,11 @@ mod tests {
                 if knows_dust {
                     let wanted = without_dust.iter().filter(|s| s.catalog_id % 3 <= distances as u64);
                     let more = ids_on_screen(&view, limit, wanted);
-                    let stars = st.loaded_stars().filter(|s| s.layer != LAYER_CURATED);
+                    let stars = from_files(&st);
                     assert_eq!(ids_on_screen(&view, limit, stars), more);
                     assert!(more.len() > expected.len(), "{} and {} stars", more.len(), expected.len());
                 } else {
-                    let stars = st.loaded_stars().filter(|s| s.layer != LAYER_CURATED);
+                    let stars = from_files(&st);
                     assert_eq!(ids_on_screen(&view, limit, stars), expected);
                 }
                 set_without_dust(&mut st, false);
@@ -7201,7 +7169,7 @@ mod tests {
         assert!(st.loaded_stars().any(|s| s.catalog_designation().starts_with("Gaia DR4 ")));
         // Only the first kind of stars has a parallax to show, and to limit the error of.
         st.settings.max_plx_rel_err_pct = 19.0;
-        for s in st.loaded_stars().filter(|s| s.layer != LAYER_CURATED && s.catalog_id % 3 > 0) {
+        for s in from_files(&st).filter(|s| s.catalog_id % 3 > 0) {
             assert_eq!(s.dist_bounds_sigma(1.0), (s.dist_pc, s.dist_pc));
             assert!(!st.settings.star_passes_cutoff(s, st.camera.target));
         }
@@ -7218,34 +7186,32 @@ mod tests {
     }
 
     #[test]
-    fn test_hipparcos_replaces_bright_stars_that_are_hidden() {
-        let mut st = empty_state("dr4 hidden", CacheBackend3D::Dr3);
+    fn test_bright_stars_come_from_the_list_and_never_move() {
+        let mut st = empty_state("dr4 bright", CacheBackend3D::Dr3);
+        // The files have some stars of the list at another distance, as good, estimated and unreliable ones.
+        let listed: Vec<Star3D> = crate::bright_stars::stars(false).iter().filter(|s| s.layer != LAYER_CURATED).step_by(97).copied().collect();
         let files = st.cache_dir.join("chunks");
-        let all = crate::dr4_packed::write_test_chunks(&files);
-        // Bright stars of each kind, which is the ID modulo 3, and the same ones in Hipparcos. Every other one has a
-        // bad parallax there.
-        let g = |s: &Star3D| s.abs_mag + 5.0 * s.dist_pc.log10() - 5.0;
-        let bright: Vec<&Star3D> = all.iter().filter(|s| (5.1..6.7).contains(&g(s))).collect();
-        let error = |s: &Star3D| if s.catalog_id / 3 % 2 == 0 { 0.1 } else { 0.3 };
-        let hipparcos = bright.iter().map(|s| {
-            Star3D { g_mag: g(s), plx_err_mas: error(s) * 1000.0 / s.dist_pc, layer: LAYER_CURATED, ..**s }
-        });
-        let faint_and_alone = Star3D { catalog_id: 1 << 40, x: 0.0, y: 0.0, z: 50.0, dist_pc: 50.0, g_mag: 5.5, ..all[0] };
-        st.datasets.insert("hipparcos".to_string(), hipparcos.chain([faint_and_alone]).collect());
+        let all = crate::dr4_packed::write_test_chunks_with(&files, &listed);
         st.dr4.source = Dr4Source::Folder(files);
         st.set_cache_backend(CacheBackend3D::Dr4);
         st.wait_for_dr4();
         assert_eq!(st.dr4.error, None);
+        let rect = test_viewport();
+        let open = st.dr4.open.clone().unwrap();
+        let crate::dr4_source::Dr4Map::Chunks(index) = &open.index else { panic!() };
+        assert_eq!(index.replaced.len(), listed.len());
+        let mut shown_before = None;
         for distances in Dr4Distances::CHOICES {
             st.set_dr4_distances(distances);
-            let mut added: Vec<u64> = st.stars.stars.iter().map(|s| s.catalog_id).collect();
-            let is_hidden = |s: &&&Star3D| s.catalog_id % 3 > distances as u64 && error(s) < 0.2;
-            let mut expected: Vec<u64> = bright.iter().filter(is_hidden).map(|s| s.catalog_id).collect();
-            added.sort_unstable();
-            expected.sort_unstable();
-            assert_eq!(expected.is_empty(), distances == Dr4Distances::All);
-            assert_eq!(added, expected);
+            (st.camera.target, st.camera.distance, st.settings.viz_mag_limit) = (Vec3::new(0.0, 0.0, 0.0), 1.0, 30.0);
+            load_everything_on_disk(&mut st, rect);
+            let is_shown = |s: &&Star3D| st.settings.star_passes_cutoff(s, st.camera.target);
+            let of = |id: u64| st.loaded_stars().filter(is_shown).filter(move |s| s.catalog_id == id).copied().collect::<Vec<_>>();
+            let shown: Vec<Vec<Star3D>> = listed.iter().map(|s| of(s.catalog_id)).collect();
+            assert!(shown.iter().zip(&listed).all(|(shown, s)| shown == &[*s]), "each is shown once, where the list has it");
+            assert_eq!(*shown_before.get_or_insert(shown.clone()), shown);
         }
+        assert!(all > listed.len());
         let _ = fs::remove_dir_all(&st.cache_dir);
     }
 

@@ -27,6 +27,7 @@ mod i18n;
 // This reads the files of the haze, and `prototypes/dr4-store` writes them.
 #[cfg_attr(not(test), allow(dead_code))]
 mod haze_tree;
+mod bright_stars;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod night_sky;
 mod panel;
@@ -154,12 +155,6 @@ fn main() -> Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--index-dr4") {
         let dir = args.get(i + 1).ok_or_else(|| anyhow::anyhow!("--index-dr4 needs a folder"))?;
         return dr4_packed::write_octree(std::path::Path::new(dir), &data_root.join("gaia3d"));
-    }
-    if let Some(i) = args.iter().position(|a| a == "--export-hipparcos") {
-        let (Some(dir), Some(out)) = (args.get(i + 1), args.get(i + 2)) else {
-            anyhow::bail!("--export-hipparcos needs the folder with the DR4 files and a file to write");
-        };
-        return web::hipparcos::export(&data_root, Path::new(dir), Path::new(out));
     }
     if let Some(i) = args.iter().position(|a| a == "--export-star-names") {
         let (Some(dir), Some(list), Some(out)) = (args.get(i + 1), args.get(i + 2), args.get(i + 3)) else {
@@ -313,7 +308,6 @@ USAGE:
                                                   SQLite store (*.db), instead of the default server
     roman-star-map --check-dr4 [--against <...>]  Check random parts of Gaia DR4, or compare them star by star with another source
     roman-star-map --index-dr4 <folder>           Write octree.bin next to packed files, which a web server needs
-    roman-star-map --export-hipparcos <folder> <file> Write web/hipparcos.json, the stars that Gaia DR4 in <folder> lacks
     roman-star-map --export-star-names <folder> <list> <out> Write the names of stars from tools/star-names/build.py to the folder <out>
                                                   (see docs/web.md)
     roman-star-map --perfect-view <view> <file>   Render a view with every star, as JPEG and OpenEXR. The stars are those that

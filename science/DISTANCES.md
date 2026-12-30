@@ -7,7 +7,7 @@ Each decision is marked:
 - 📄 **Published**: it follows a paper or ESA's documentation.
 - ✋ **Ours**: no publication says this. These decide what is shown and how, or fill in where nothing better exists.
 
-The code is in [distance.rs](src/distance.rs), [members.rs](src/members.rs), [hipparcos.rs](src/hipparcos.rs) and [star.rs](src/star.rs). There is no second copy of these rules.
+The code is in [distance.rs](src/distance.rs), [members.rs](src/members.rs), [bright.rs](src/bright.rs), [hipparcos.rs](src/hipparcos.rs) and [star.rs](src/star.rs). There is no second copy of these rules.
 
 | Version | Short answer | Name in files |
 |---|---|---|
@@ -23,7 +23,7 @@ ESA marks measurements that may be wrong (`unreliable_astrometry`). Without that
 
 - 📄 **ESA's mark is a warning, not a verdict.** [ESA says](https://gea.esac.esa.int/archive/documentation/GDR4/Gaia_archive/chap_datamodel/sec_dm_main_source_catalogue/ssec_dm_gaia_source.html) that many marked stars are fine. So they are not deleted, only in the second group.
 - ✋ **Two groups with these names.** ESA does not say how a map should show marked stars.
-- ✋ **Stars without any mark** are *unreliable* in versions 2 and 3, because ESA could not decide. They come from a separate calculation for stars close to another one. In version 1 they count as good. This is strict: [Hunt et al. 2026](https://arxiv.org/abs/2612.39517) use them if the error of the parallax is below 0.2 mas.
+- ⚠️ **Stars without any mark** are *unreliable* in versions 2 and 3. That is a mistake of ours, see [What is still wrong](#what-is-still-wrong). In version 1 they count as good.
 
 ## For every star
 
@@ -107,19 +107,37 @@ Gaia cannot measure this. With one distance for all of its stars, a cluster woul
 
 ### What is still wrong
 
+- **Stars without a mark are in the wrong group**, in version 2 as well. ESA's `unreliable_astrometry` says whether the usual calculation is unreliable. It is empty for stars whose numbers come from another one, above all double stars and stars close to others. We took that for "ESA could not decide". Double stars with a calculated orbit or path have some of the best distances of all. By a sample of 4 million stars, about 7 million of them are only in *+ Unreliable*, and so are about 64 million stars from the calculation for close neighbours, for which [Hunt et al. 2026](https://arxiv.org/abs/2612.39517) ask for an error below 0.2 mas. Their distances are right, only the group is not. The star files are sorted by group, so this needs new ones. The bright ones are fixed by the [list](#bright-stars).
 - The lists end at magnitude 20.5 for the Clouds and 20 for clusters, and lack stars in the most crowded places. Those stay a few thousand parsecs from the Sun, mostly in *+ Unreliable*.
 - Dwarf galaxies, such as the one in Sagittarius, are not in place. Hunt et al. have members of 25 of them.
 - Open clusters are not changed. Most are close enough for the parallax to be good.
 
-## Bright stars from Hipparcos
+## Bright stars
 
-Gaia cannot measure the very brightest stars. The app adds those from the older [Hipparcos catalogue](https://www.cosmos.esa.int/web/hipparcos), in every version.
+About 2,900 of the stars that the eye can see have a better distance than the one in the star files, or a good one that was hidden, or are not in Gaia. They are on one list, [bright_stars.csv](src/bright_stars.csv). The app shows them from there in every version, with and without *+ Unreliable*, instead of what the star files have. So none of them moves when that changes, and a better distance needs no new star files. The rules are in [bright.rs](src/bright.rs).
 
-- ✋ **Up to magnitude 5**, a star is added if Gaia lacks it. Gaia has nearly all fainter ones.
-- ✋ **Up to magnitude 8**, a star replaces one that Gaia has but that is hidden, because its distance is unreliable. Its parallax has to be known to better than 20%, 📄 the same limit as in version 1. Without this, 2,938 bright stars would be missing in the *Plausible* view of version 2.
-- 📄 **Places** are moved to the date of Gaia DR4 (2017.5) by the motions in Hipparcos (1991.25). The fastest of these stars moved by more than two arcminutes.
+**Which stars:**
+
+- ✋ Stars of Gaia up to G = 6.79, unless their distance is a plain measurement that ESA marks as fine. That one needs no help.
+- ✋ Stars of Hipparcos up to V = 5 that Gaia lacks. Gaia has nearly all fainter ones.
+
+**Which parallax:** the first of these that is known to better than 20%, 📄 the same limit as in version 1.
+
+1. **Gaia's own**, for 2,706 stars, unless ESA marks it. Most of these are double stars, for which 📄 ESA calculated the orbit or the curved path as well (the `nss` tables, [described here](https://arxiv.org/abs/2612.06191)). Their errors are around 0.01 to 0.02 mas. Those of Hipparcos are 30 to 50 times larger. The two agree within the errors.
+2. **The one with the smaller error of these two:**
+   - 📄 `bright_source_astrometry`, special observations by Gaia of the very brightest stars. Only 21 stars have a parallax there, and it is the best one for 2.
+   - 📄 The new reduction of Hipparcos ([van Leeuwen 2007](https://arxiv.org/abs/0708.1752)), for 218 stars. It is up to four times better than the catalogue of 1997.
+
+18 stars have no good parallax anywhere, and stay as they are in the star files.
+
+- 📄 **Places** of stars that Gaia lacks are moved to the date of Gaia DR4 (2017.5) by the motions in Hipparcos (1991.25). The fastest of these stars moved by more than two arcminutes.
 - ✋ **The same star** is one within 10 arcseconds after that, and not more than 2 magnitudes fainter in Gaia. In double stars, the one with the most similar brightness counts.
-- ✋ **Distance** is the inverse of the parallax, but at most 4,000 pc.
+
+**Known, but not used yet:**
+
+- Hipparcos parallaxes are too small or too large by 0.06 mas on average, says [ESA's validation](https://arxiv.org/abs/2612.02792). We do not correct that.
+- [Orbits of double stars](https://arxiv.org/abs/2502.08068) give another 249 parallaxes, and the [Catalogue of Nearby Stars](https://arxiv.org/abs/2211.01449) has the best ones for stars within 25 pc.
+- Some famous stars, such as Betelgeuse, have special measurements of their own.
 
 DR3, which the desktop app can show for comparison, only has stars with a parallax of more than 5 times its error, and the inverse of that as the distance.
 

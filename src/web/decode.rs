@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 /// [`BrickHeader::mags`] has the magnitude of every star whose number is a multiple of this.
 const MAG_STEP: usize = 64;
 /// Bytes per star on the graphics card: three positions of 24 bits, each with a byte above them for the
-/// color, the quality and nothing, then the magnitude with the parallax error above it. `stars.wgsl` reads
+/// color, the quality and whether another star is shown instead, then the magnitude with the parallax error above it. `stars.wgsl` reads
 /// them.
 pub const GPU_STAR: usize = 16;
 /// Bytes per star for [`space_order`].
@@ -66,6 +66,8 @@ pub struct PlacedStar {
     pub color: u8,
     pub quality: u8,
     pub err: u16,
+    /// Another star is shown instead, see `src/bright_stars.rs`.
+    pub is_replaced: bool,
 }
 
 /// Uncertainty of the distance in pc from the parallax and its error, like `Star3D::dist_bounds_sigma`.
@@ -112,7 +114,7 @@ pub fn pack(
         let words = [
             x | (s.color as u32) << 24,
             y | (s.quality as u32) << 24,
-            z,
+            z | (s.is_replaced as u32) << 24,
             s.mag as u32 | (s.err as u32) << 16,
         ];
         out.extend(words.into_iter().flat_map(u32::to_le_bytes));
@@ -128,6 +130,23 @@ pub fn pack(
         max_sigma: max_sigma as f32,
         kind,
         mags: stars.iter().step_by(MAG_STEP).map(|s| s.mag).collect(),
+    }
+}
+
+/// Mark the stars of a brick that others are shown instead of. `records` are those for the graphics card.
+pub fn mark_replaced(header: &BrickHeader, records: &mut [u8], replaced: &[Vec3]) {
+    let here = crate::bright_stars::within(replaced, header.aabb());
+    if here.is_empty() {
+        return;
+    }
+    for star in records.chunks_exact_mut(GPU_STAR) {
+        let at = |i: usize| {
+            let word = u32::from_le_bytes(star[4 * i..4 * i + 4].try_into().unwrap());
+            header.corner[i] + (word & 0xff_ffff) as f64 * header.step
+        };
+        if crate::bright_stars::is_at(&here, Vec3::new(at(0), at(1), at(2)), header.step) {
+            star[11] = 1;
+        }
     }
 }
 
@@ -187,7 +206,7 @@ pub fn load_chunks(
             let err = details.as_ref().map_or(0, |d| u16::from_le_bytes([d[8 * stars + i], d[9 * stars + i]]));
             let s = if job.without_dust { s.without_dust() } else { s };
             let (steps, mag, color, quality) = (s.steps, s.mag, s.color, s.quality);
-            placed.push(PlacedStar { steps, mag, color, quality, err });
+            placed.push(PlacedStar { steps, mag, color, quality, err, is_replaced: false });
         });
         if job.without_dust {
             // Others can be the brightest ones now.
@@ -307,7 +326,8 @@ pub fn load_haze(job: &HazeJob, mut data: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dr4_packed::{open_folder, write_test_chunks};
+    use crate::dr4_packed::{open_folder, write_test_chunks_with};
+    use crate::gaia3d::{Star3D, LAYER_CURATED};
     use crate::dr4_source::Dr4Map;
     use crate::dr4_store::{abs_mag, distance_range, Dr4Distances};
     use std::sync::atomic::AtomicU64;
@@ -320,7 +340,7 @@ mod tests {
             seed >> 12
         };
         for num_stars in [0, 1, 2, 63, 64, 100, 2048] {
-            let place = |_| PlacedStar { steps: [random(), random(), random()], mag: 0, color: 0, quality: 0, err: 0 };
+            let place = |_| PlacedStar { steps: [random(), random(), random()], mag: 0, color: 0, quality: 0, err: 0, is_replaced: false };
             let stars: Vec<PlacedStar> = (0..num_stars).map(place).collect();
             let order = space_order(&stars);
             let mut all = order.clone();
@@ -376,7 +396,8 @@ mod tests {
     fn test_chunks_have_the_same_stars_as_on_the_desktop() {
         let dir = std::env::temp_dir().join(format!("web_chunks_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        write_test_chunks(&dir);
+        let listed: Vec<Star3D> = crate::bright_stars::stars(false).iter().filter(|s| s.layer != LAYER_CURATED).step_by(29).copied().collect();
+        write_test_chunks_with(&dir, &listed);
         let (packed, index) = open_folder(&dir, &dir, &AtomicU64::new(0)).unwrap();
         let Dr4Map::Chunks(index) = index else { panic!("not chunk files") };
         let [pages, render, detail] = index
@@ -397,6 +418,8 @@ mod tests {
 
         let all: Vec<_> = index.chunks().map(|(cube, chunk)| (cube, *chunk)).collect();
         assert!(all.len() > 600);
+        assert_eq!(index.replaced.len(), listed.len());
+        let mut num_replaced = 0;
         for (i, neighbours) in all.chunks(5).step_by(3).enumerate() {
             let without_dust = i % 2 == 1;
             let chunks = neighbours.iter().map(|(_, c)| (c.stars, c.bytes)).collect();
@@ -411,12 +434,27 @@ mod tests {
             assert!(load_chunks(&job, &render[1..], None).is_err());
             let (stars, orders) = stars.split_at(stars.len() / (GPU_STAR + ORDER) * GPU_STAR);
             assert_eq!(orders.len(), headers.iter().map(|h| h.stars * ORDER).sum::<usize>());
+            let mut marked = Vec::new();
+            let mut left = stars;
+            for h in &headers {
+                let (this, rest) = left.split_at(h.stars * GPU_STAR);
+                left = rest;
+                let mut this = this.to_vec();
+                mark_replaced(h, &mut this, &index.replaced);
+                marked.push(this);
+            }
             let mut words = stars.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
             for (n, (h, (cube, _))) in headers.iter().zip(neighbours).enumerate() {
                 let mut wanted = packed.load_as(*cube, Dr4Distances::All, without_dust).unwrap();
                 wanted.sort_by(|a, b| a.abs_mag.total_cmp(&b.abs_mag));
                 assert_eq!((h.stars, h.without_dust), (wanted.len(), without_dust));
                 assert_eq!(Some(h.kind as u8), index.kind(*cube));
+                // Exactly those stars are marked that the list has.
+                for (record, s) in marked[n].chunks_exact(GPU_STAR).zip(&wanted) {
+                    let is_listed = crate::bright_stars::replaces(s.catalog_id);
+                    assert_eq!(record[11] != 0, is_listed, "{s:?}");
+                    num_replaced += is_listed as usize;
+                }
                 let mine: Vec<[u32; 4]> =
                     wanted.iter().map(|_| std::array::from_fn(|_| words.next().unwrap())).collect();
                 for (w, s) in mine.iter().zip(&wanted) {
@@ -448,6 +486,7 @@ mod tests {
             }
             assert!(words.next().is_none());
         }
+        assert!(num_replaced > 20, "only {num_replaced}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

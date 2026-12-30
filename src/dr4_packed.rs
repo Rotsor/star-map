@@ -85,8 +85,6 @@ pub struct Manifest {
     chunk_files: Option<[u64; 3]>,
     /// The first page of each render file, and of each detail file. `None` if each is a single file.
     firsts: Option<[Vec<u32>; 2]>,
-    /// How many of the stars that are bright from Earth are of each kind. Older chunk files do not say it.
-    pub bright: Option<[u64; 3]>,
 }
 
 impl Manifest {
@@ -109,11 +107,7 @@ impl Manifest {
                 ["stars", "chunks", "index_bytes", "render_bytes", "detail_bytes"].map(|n| number(&manifest[n]));
             let (blocks, chunk_files) = (blocks?, Some([index?, render?, detail?]));
             ensure!(blocks < 1 << 26, "manifest.json has too many chunks");
-            let bright = match manifest.get("bright") {
-                Some(list) => Some(serde_json::from_value(list.clone()).context("manifest.json is damaged")?),
-                None => None,
-            };
-            return Ok(Self { checksum, stars: stars?, blocks, chunk_files, firsts, bright });
+            return Ok(Self { checksum, stars: stars?, blocks, chunk_files, firsts });
         }
         for (record, bytes) in [("render_record", RENDER), ("detail_record", DETAIL)] {
             let found = number(&manifest[record]["bytes"])?;
@@ -121,7 +115,7 @@ impl Manifest {
         }
         let (stars, blocks) = (number(&manifest["stars"])?, number(&manifest["blocks"])?);
         ensure!(blocks < 1 << 26, "manifest.json has too many blocks");
-        Ok(Self { checksum, stars, blocks, chunk_files: None, firsts: None, bright: None })
+        Ok(Self { checksum, stars, blocks, chunk_files: None, firsts: None })
     }
 
     /// Path of one of the files that belong to it.
@@ -744,8 +738,38 @@ fn write_files(dir: &Path, files: Vec<(String, Vec<u8>)>) {
 
 #[cfg(test)]
 fn write_test_chunks_as(dir: &Path, dust_free: bool, is_cut: bool) -> Vec<Star3D> {
+    let (records, stars) = test_records();
+    write_files(dir, dr4_chunks::test_files(&records, dust_free, is_cut));
+    stars
+}
+
+/// Chunk files that also have these stars of `src/bright_stars.rs`, at wrong distances and with all kinds of them. Returns
+/// how many stars there are.
+#[cfg(test)]
+pub fn write_test_chunks_with(dir: &Path, listed: &[Star3D]) -> usize {
+    let (mut records, _) = test_records();
+    for (i, s) in listed.iter().enumerate() {
+        let position = s.pos().normalize().scale([150.0, 400.0, 1500.0][i / 3 % 3]);
+        let mag = ((s.g_mag as f64 - 5.0 * position.norm().log10() + 25.0) * 1000.0).round() as u16;
+        let mut r = [255; RENDER];
+        r[8..10].copy_from_slice(&mag.to_le_bytes());
+        (r[10], r[11]) = (80, ((i % 3 + 1) as u8) << 6);
+        let mut d = [0; DETAIL];
+        d[..8].copy_from_slice(&s.catalog_id.to_le_bytes());
+        d[10..12].copy_from_slice(&((s.g_mag * 1000.0).round() as u16).to_le_bytes());
+        records.push((position, r, d));
+    }
+    write_files(dir, dr4_chunks::test_files(&records, false, true));
+    records.len()
+}
+
+#[cfg(test)]
+type TestRecord = (crate::wcs::Vec3, [u8; RENDER], [u8; DETAIL]);
+
+#[cfg(test)]
+fn test_records() -> (Vec<TestRecord>, Vec<Star3D>) {
     let (fragments, stars) = crate::dr4_store::test_stars(RENDER);
-    let mut records = Vec::new();
+    let mut records: Vec<TestRecord> = Vec::new();
     for ((cell, _), (render, detail)) in &fragments {
         let (origin, size) = Dr4Cube { first: *cell, level: 0 }.origin_and_size();
         for (r, d) in render.chunks_exact(RENDER).zip(detail.chunks_exact(DETAIL)) {
@@ -756,8 +780,7 @@ fn write_test_chunks_as(dir: &Path, dust_free: bool, is_cut: bool) -> Vec<Star3D
             records.push((position, r, d.try_into().unwrap()));
         }
     }
-    write_files(dir, dr4_chunks::test_files(&records, dust_free, is_cut));
-    stars
+    (records, stars)
 }
 
 #[cfg(test)]

@@ -134,7 +134,9 @@ fn read_star(star: vec4u, brick: Brick) -> Star {
     s.app_mag = abs_mag + 5.0 * 0.30102999566 * log2(max(length(s.rel), 0.05)) - 5.0;
     s.fades_late = (brick.flags & FADES_LATE) != 0u || s.dist <= 1000.0 / 15.0;
     let from_pivot = s.pos - frame.focus.xyz;
-    s.shown = kind <= frame.max_kind
+    // Above the last coordinate is whether another star is shown instead, see `src/bright_stars.rs`.
+    s.shown = (star.z >> 24u) == 0u
+        && kind <= frame.max_kind
         && s.dist >= frame.dist_range.x && s.dist <= frame.dist_range.y
         && rel_err * 100.0 <= frame.max_plx_rel_err_pct
         && dot(from_pivot, from_pivot) <= frame.focus.w;

@@ -11,7 +11,7 @@ use crate::dr4_store::{abs_mag, bp_rp, Dr4Distances};
 use crate::gaia3d::{bp_rp_to_rgb, Camera3D, Gaia3DSettings, Gaia3DState, View3D};
 use crate::night_sky::{self, unit_luminance_color, Optics, PointLight, FLUX_ONE_MAG};
 use crate::wcs::Vec3;
-use crate::web::hipparcos::HipparcosStar;
+use crate::bright_stars;
 use anyhow::{bail, ensure, Context, Result};
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -31,11 +31,6 @@ const NEAREST_PC: f64 = 0.05;
 /// their pixel. Dots of these have less than a hundredth of the light of a white pixel.
 const EXACT_FLUX: f32 = 0.01;
 const JPEG_QUALITY: u8 = 95;
-
-/// Stars that Gaia lacks, the same as in the web version.
-fn hipparcos() -> Vec<HipparcosStar> {
-    serde_json::from_str(include_str!("../web/hipparcos.json")).expect("web/hipparcos.json is damaged")
-}
 
 #[derive(Clone)]
 pub struct Shot {
@@ -213,23 +208,27 @@ fn collect(files: &Packed, index: &ChunkIndex, shots: &[Shot], progress: &Progre
     let work = |page: usize| -> Result<()> {
         let kind = index.pages[page].kind;
         // The chunks that are needed, and for which views.
-        let mut wanted: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut wanted: Vec<(usize, Vec<usize>, Vec<Vec3>)> = Vec::new();
         for (chunk, bounds, brightest) in index.chunks_of(page) {
             let brightest = abs_mag(brightest[without_dust as usize]);
             let needs = |f: &usize| kind <= shots[*f].distances as u8 && frames[*f].needs(bounds, brightest);
             let views: Vec<usize> = (0..frames.len()).filter(needs).collect();
             if !views.is_empty() {
-                wanted.push((chunk, views));
+                // And its stars that others are shown instead of.
+                wanted.push((chunk, views, bright_stars::within(&index.replaced, bounds)));
             }
         }
         let mut found: Vec<Vec<Seen>> = frames.iter().map(|_| Vec::new()).collect();
         for run in wanted.chunk_by(|a, b| a.0 + 1 == b.0) {
-            let mut views = run.iter().map(|(_, views)| views);
+            let mut chunks = run.iter();
             files.each_chunk(run[0].0..run[run.len() - 1].0 + 1, |stars| {
-                let views = views.next().unwrap();
+                let (_, views, replaced) = chunks.next().unwrap();
                 stars.each(|_, star| {
                     let star = if without_dust { star.without_dust() } else { star };
                     let (p, light) = (stars.position(&star), lights[star.mag as usize]);
+                    if bright_stars::is_at(replaced, p, stars.step) {
+                        return;
+                    }
                     for &f in views {
                         found[f].extend(frames[f].see(p, light, colors[star.color as usize]));
                     }
@@ -258,11 +257,9 @@ fn collect(files: &Packed, index: &ChunkIndex, shots: &[Shot], progress: &Progre
         let threads: Vec<_> = (0..threads).map(|_| s.spawn(run)).collect();
         threads.into_iter().try_for_each(|t| t.join().expect("a thread that reads stars has crashed"))
     })?;
-    for star in hipparcos() {
-        let [x, y, z] = star.position.map(|v| v as f64);
-        let p = Vec3::new(x, y, z);
-        // Absolute, like the stars of Gaia, and with a color that they can have.
-        let light = light_at_1_pc(star.g_mag as f64 - 5.0 * p.norm().log10() + 5.0);
+    for star in bright_stars::stars(without_dust) {
+        // With a color that the stars in the files can have.
+        let (p, light) = (star.pos(), light_at_1_pc(star.abs_mag as f64));
         let color = colors[((star.bp_rp + 1.0) * 36.0).clamp(1.0, 255.0) as usize];
         frames.iter().for_each(|f| f.add(f.see(p, light, color).into_iter().collect()));
     }
@@ -528,9 +525,8 @@ mod tests {
                     add(s.abs_mag, [s.x, s.y, s.z]);
                 }
             }
-            for s in hipparcos() {
-                let distance = s.position.iter().map(|v| v * v).sum::<f32>().sqrt();
-                add(s.g_mag - 5.0 * distance.log10() + 5.0, s.position);
+            for s in bright_stars::stars(without_dust) {
+                add(s.abs_mag, [s.x, s.y, s.z]);
             }
             assert!(stars > 1000, "only {stars} stars");
             assert_eq!(light.stars, stars);

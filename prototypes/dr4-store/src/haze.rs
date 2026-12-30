@@ -403,6 +403,13 @@ fn verify_header(dir: &Path, header_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The step of the positions in a chunk, in pc.
+pub fn step_of(chunk: &[u8], count: usize) -> Result<f64> {
+    let data = zstd::bulk::decompress(chunk, HEAD + count * RENDER)?;
+    ensure!(data.len() >= HEAD, "a chunk has the wrong size");
+    Ok(2f64.powi(data[24] as i8 as i32))
+}
+
 /// Position, stored magnitude, and color, quality and dust of the stars of a chunk, from its part of the render file.
 pub fn unpack(chunk: &[u8], count: usize) -> Result<Vec<(V, u16, [u8; 4])>> {
     let data = zstd::bulk::decompress(chunk, HEAD + count * RENDER)?;

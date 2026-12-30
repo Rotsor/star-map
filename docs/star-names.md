@@ -16,7 +16,7 @@ No catalog has names for the IDs of DR4 (as of December 2026). ESA made no cross
 
 **An ID of DR3 must not be used for DR4 directly.** It is often the same, as for δ Cephei, but can be gone or mean another star.
 
-Bright stars that DR3 lacks are found by their place: at most 3″ away (6″ up to magnitude 7), and at most 1.5 mag brighter or fainter. That adds 4,299. The 65 stars that only Hipparcos has are found by their HIP number.
+Bright stars that DR3 lacks are found by their place: at most 3″ away (6″ up to magnitude 7), and at most 1.5 mag brighter or fainter. That adds 4,299. The 48 stars that only Hipparcos has are found by their HIP number. So are 82 of the [list of bright stars](../science/DISTANCES.md#bright-stars) whose number SIMBAD lacks.
 
 **Still without a name:** stars that DR4 lacks or that the map has no place for, such as R CrB and β LMi, and the fainter stars of close pairs. A name of a whole system is at the star of it that Gaia has: Algieba is at γ² Leonis, because γ¹ is too bright. Views of DR3 use the older table.
 

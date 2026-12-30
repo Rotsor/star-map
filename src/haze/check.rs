@@ -54,7 +54,6 @@ fn write_view(ctx: &egui::Context, state: &mut Gaia3DState, rect: egui::Rect, vi
         std::thread::sleep(Duration::from_millis(2));
     }
     ensure!(calm >= 10, "the stars take too long to load");
-    ensure!(state.datasets.contains_key("hipparcos"), "the catalog of Hipparcos is not in the data folder");
     let stars_after = start.elapsed();
     let view = state.camera.build_view(rect);
     let (haze, is_complete) = settle_haze(ctx, &view, state);

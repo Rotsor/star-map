@@ -835,16 +835,14 @@ impl StarMapApp {
             ui.add_space(4.0);
             let n_all = self.gaia3d.datasets.get("allsky").map(|v| v.len()).unwrap_or(0);
             let n_hip = self.gaia3d.hipparcos_patched_count;
-            let gaia = match cur_backend {
-                CacheBackend3D::Dr4 => String::new(),
-                CacheBackend3D::Dr3 => format!("All-Sky (G<8.2): {}  •  ", n_all),
-            };
-            ui.label(
-                egui::RichText::new(format!("{}Hipparcos: +{}", gaia, n_hip))
-                .monospace()
-                .size(10.0)
-                .color(egui::Color32::from_rgb(155, 175, 200)),
-            );
+            if cur_backend == CacheBackend3D::Dr3 {
+                ui.label(
+                    egui::RichText::new(format!("All-Sky (G<8.2): {}  •  Hipparcos: +{}", n_all, n_hip))
+                        .monospace()
+                        .size(10.0)
+                        .color(egui::Color32::from_rgb(155, 175, 200)),
+                );
+            }
             let active_batches = self.gaia3d.active_tiered_jobs_count();
             let active_leaves = self.gaia3d.in_flight_leaf_cells();
             let missing_vis = self.gaia3d.active_unloaded_count();

@@ -54,9 +54,7 @@ fn build_web(root: &Path, dev: bool) -> Result<()> {
         .generate(&program)
         .with_context(|| format!("wasm-bindgen failed on {}", wasm.display()))?;
     compress(&program.join("star-map_bg.wasm"))?;
-    for file in ["worker.js", "hipparcos.json"] {
-        fs::copy(root.join("web").join(file), program.join(file))?;
-    }
+    fs::copy(root.join("web").join("worker.js"), program.join("worker.js"))?;
 
     // Not with the program, because they rarely change and the public page gets them from another server.
     let names = out.join("names");

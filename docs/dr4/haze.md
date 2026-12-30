@@ -158,7 +158,7 @@ It costs 16 KB of video memory for each chunk with dots, and 4 bytes for each st
 
 The haze used to load the stars of chunks close to the camera whose smallest blobs would be blurry, and to add them one by one. So there were blurry spots of single stars, even with `Faintest Star` at `None`. For the graphics card, such a star takes longer than a dot, and it looks worse.
 
-Now it does not load any stars. Chunks without dots are blobs from the files, and chunks with dots are blobs of up to 8 stars, which are smooth too. Only the stars of Hipparcos that Gaia does not have are still added one by one, because no blob has them.
+Now it does not load any stars. Chunks without dots are blobs from the files, and chunks with dots are blobs of up to 8 stars, which are smooth too. Only the stars of [the list of bright stars](../../science/DISTANCES.md#bright-stars) are still added one by one, because no blob has them at their right place.
 
 At +2 EV, quality 2 and dots to magnitude 11, compared with the old haze at quality 5:
 
@@ -286,7 +286,7 @@ Only in the realistic night sky. Data Viz stays as it is.
 
 1. **Choose.** A compute shader goes down all trees at the same time, level by level. Whether the stars of a chunk are in memory makes no difference for the haze, so the picture does not depend on where the user has been before.
 2. **Add up blobs** in light images with 1/8 of the resolution (1/4 from quality 2, 1/2 from quality 4), and then half as much each time. Each blob goes into the one where it is 1 to 2 pixels wide (standard deviation), so large blobs cost no more than small ones. The images are then enlarged smoothly and added up. Each blob is a soft ellipse with the light `L / (d² + size²)`, so flying through one does not flash. Half floats have few digits, so eight copies of the images share the blobs and are added up at the end.
-3. **Take the light of dots away** from the blobs of their chunks. The stars of Hipparcos have no blobs, so their light is added to the finest of these images one by one: `(1 - fade) * flux` of each star, spread over the four pixels around it.
+3. **Take the light of dots away** from the blobs of their chunks. Stars of the list are taken away in the same way where the files have them. At their right place they have no blobs, so their light is added to the finest of these images one by one: `(1 - fade) * flux` of each star, spread over the four pixels around it.
 4. **Combine.** The last shader adds the smoothly enlarged haze to the light of the dots, before it compresses the sum to screen colors.
 
 The two renderers have to agree: `src/web/*.wgsl` on the graphics card, in the web version and the desktop app, and `src/night_sky.rs` on the CPU as the reference.
