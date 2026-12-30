@@ -38,7 +38,7 @@ impl LandmarkKind {
             LandmarkKind::BlackHole => "◎",
             LandmarkKind::StarCluster => "★",
             LandmarkKind::Nebula => "◇",
-            LandmarkKind::Galaxy => "⬭",
+            LandmarkKind::Galaxy => "◎",
             LandmarkKind::Star => "★",
             LandmarkKind::GalaxyCluster => "◈",
         }

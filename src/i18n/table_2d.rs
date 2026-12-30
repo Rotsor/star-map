@@ -179,7 +179,7 @@ pub const ENTRIES: &[Entry] = &[
     ("Sign Out", ["退出登录", "Cerrar sesión", "Déconnexion", "Sair", "Выйти", "Вийти", "Чыгуу"]),
     ("Signed out of ESA", ["已退出 ESA 账号", "Sesión de ESA cerrada", "Déconnecté de l'ESA", "Desconectado da ESA", "Выход из ESA выполнен", "Вихід із ESA виконано", "ESAдан чыгып кеттиңиз"]),
     ("ESA: Anonymous (4 async)", ["ESA：匿名（4 并发）", "ESA: Anónimo (4 asínc.)", "ESA : Anonyme (4 async)", "ESA: Anônimo (4 asínc.)", "ESA: Анонимно (4 потока)", "ESA: Анонімно (4 потоки)", "ESA: Анонимдүү (4 агым)"]),
-    ("✖ Close", ["✖ 关闭", "✖ Cerrar", "✖ Fermer", "✖ Fechar", "✖ Закрыть", "✖ Закрити", "✖ Жабуу"]),
+    ("× Close", ["× 关闭", "× Cerrar", "× Fermer", "× Fechar", "× Закрыть", "× Закрити", "× Жабуу"]),
     ("🔑 ESA Login", ["🔑 ESA 登录", "🔑 Iniciar ESA", "🔑 Connexion ESA", "🔑 Login ESA", "🔑 Вход ESA", "🔑 Вхід ESA", "🔑 ESA кирүү"]),
     ("Sign in with a free ESA Cosmos / Gaia Archive account (or set ESA_GAIA_USER & ESA_GAIA_PASS env vars)", [
         "使用免费 ESA Cosmos / Gaia Archive 账号登录（或设置环境变量 ESA_GAIA_USER 与 ESA_GAIA_PASS）",
@@ -306,9 +306,9 @@ pub const ENTRIES: &[Entry] = &[
     ("⏸ Pause All Downloads (Offline Mode)", ["⏸ 暂停所有下载（离线模式）", "⏸ Pausar descargas (Modo sin conexión)", "⏸ Suspendre téléchargements (Hors ligne)", "⏸ Pausar downloads (Modo offline)", "⏸ Пауза всех загрузок (Офлайн)", "⏸ Пауза всіх завантажень (Офлайн)", "⏸ Бардык жүктөөнү токтотуу (Оффлайн)"]),
     ("↻ Retry & Reset Connections", ["↻ 重试并重置连接", "↻ Reintentar y reiniciar conexiones", "↻ Réessayer et réinitialiser", "↻ Tentar e reiniciar conexões", "↻ Повторить и сбросить соединения", "↻ Повторити та скинути з'єднання", "↻ Байланышты жаңыртуу"]),
     ("Clear 404 Cache", ["清除 404 缓存", "Limpiar caché 404", "Vider le cache 404", "Limpar cache 404", "Очистить кэш 404", "Очистити кеш 404", "404 кэшин тазалоо"]),
-    ("✖ Cancel JPEG Downloads", ["✖ 取消 JPEG 下载", "✖ Cancelar descargas JPEG", "✖ Annuler téléchargements JPEG", "✖ Cancelar downloads JPEG", "✖ Отменить загрузки JPEG", "✖ Скасувати завантаження JPEG", "✖ JPEG жүктөөлөрүн токтотуу"]),
+    ("× Cancel JPEG Downloads", ["× 取消 JPEG 下载", "× Cancelar descargas JPEG", "× Annuler téléchargements JPEG", "× Cancelar downloads JPEG", "× Отменить загрузки JPEG", "× Скасувати завантаження JPEG", "× JPEG жүктөөлөрүн токтотуу"]),
     ("Clear Log", ["清空日志", "Limpiar registro", "Effacer le journal", "Limpar registro", "Очистить журнал", "Очистити журнал", "Журналды тазалоо"]),
-    ("✖ Cancel", ["✖ 取消", "✖ Cancelar", "✖ Annuler", "✖ Cancelar", "✖ Отмена", "✖ Скасувати", "✖ Жокко чыгаруу"]),
+    ("× Cancel", ["× 取消", "× Cancelar", "× Annuler", "× Cancelar", "× Отмена", "× Скасувати", "× Жокко чыгаруу"]),
     ("No network errors recorded — all transfers healthy.", [
         "未记录到网络错误——所有传输正常。",
         "Sin errores de red registrados — todas las transferencias funcionan bien.",

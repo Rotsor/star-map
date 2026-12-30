@@ -3,6 +3,7 @@
 use super::gpu::HazeHeader;
 use crate::dr4_server::{save, NotThere, Server, CACHE_DIR};
 use crate::dr4_source::Dr4Source;
+use crate::dr4_store::Dr4Distances;
 use crate::web::decode::{load_haze, HazeJob};
 use anyhow::{ensure, Context, Result};
 use std::collections::HashMap;
@@ -15,6 +16,15 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 const HEADER: &str = "haze.json";
+
+/// Header file name for each distance filtering mode (`+ Spectrum` keeps `haze.json`).
+pub fn header_name(distances: Dr4Distances) -> &'static str {
+    match distances {
+        Dr4Distances::Parallax => "haze-parallax.json",
+        Dr4Distances::Spectrum => HEADER,
+        Dr4Distances::All => "haze-all.json",
+    }
+}
 const MAX_HEADER_BYTES: u64 = 1_000_000;
 /// Bytes to download for nothing if that saves a request.
 const MAX_GAP: u64 = 16_000;
@@ -55,19 +65,28 @@ pub struct Opened {
 }
 
 impl HazeFiles {
-    /// The haze next to the star files at `source`, which have this checksum. `None` if they have none.
+    /// The haze next to the star files at `source`, which have this checksum. `None` if they have none. Files without
+    /// a haze of all stars, as on the server until now, show the usual one with them.
     pub fn open(
         source: &Dr4Source,
         checksum: u64,
+        distances: Dr4Distances,
         cache_dir: &Path,
         online: Arc<AtomicBool>,
     ) -> Result<Option<Opened>> {
-        Self::open_with_limit(source, checksum, cache_dir, online, CACHE_BYTES)
+        let open = |distances| {
+            Self::open_with_limit(source, checksum, header_name(distances), cache_dir, online.clone(), CACHE_BYTES)
+        };
+        match open(distances)? {
+            None if distances == Dr4Distances::All => open(Dr4Distances::Spectrum),
+            opened => Ok(opened),
+        }
     }
 
     fn open_with_limit(
         source: &Dr4Source,
         checksum: u64,
+        header_file: &str,
         cache_dir: &Path,
         online: Arc<AtomicBool>,
         limit: u64,
@@ -83,9 +102,9 @@ impl HazeFiles {
         match source {
             Dr4Source::Sqlite(_) => Ok(None),
             Dr4Source::Folder(dir) => {
-                let json = match std::fs::read(dir.join(HEADER)) {
+                let json = match std::fs::read(dir.join(header_file)) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    json => json.context(HEADER)?,
+                    json => json.with_context(|| header_file.to_string())?,
                 };
                 let Some(header) = parse(&json) else { return Ok(None) };
                 let file = format!("{}.bin", header.index().0);
@@ -96,17 +115,18 @@ impl HazeFiles {
             Dr4Source::Server(url) => {
                 let server = Server::new(url, online)?;
                 let root = cache_dir.join(CACHE_DIR);
-                let dir = root.join(format!("{checksum:016x}")).join("haze");
-                let header = match server.get(HEADER, MAX_HEADER_BYTES) {
+                // Each haze has its own folder, because opening one deletes others from it.
+                let dir = root.join(format!("{checksum:016x}")).join(header_file.trim_end_matches(".json"));
+                let header = match server.get(header_file, MAX_HEADER_BYTES) {
                     Ok(json) => {
                         let Some(header) = parse(&json) else { return Ok(None) };
                         std::fs::create_dir_all(&dir)?;
-                        save(&dir.join(HEADER), &json)?;
+                        save(&dir.join(header_file), &json)?;
                         header
                     }
                     Err(e) if e.is::<NotThere>() => return Ok(None),
                     // Without a network, the one from last time is as good.
-                    Err(e) => match std::fs::read(dir.join(HEADER)).ok().and_then(|json| parse(&json)) {
+                    Err(e) => match std::fs::read(dir.join(header_file)).ok().and_then(|json| parse(&json)) {
                         Some(header) => header,
                         None => return Err(e),
                     },
@@ -227,7 +247,8 @@ impl HazeFiles {
 
 /// Delete the haze of star files that have not been used for longest.
 fn delete_others(root: &Path, this: &Path) {
-    let folders = std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path().join("haze"));
+    let folders = std::fs::read_dir(root).into_iter().flatten().flatten();
+    let folders = folders.flat_map(|d| ["haze", "haze-all", "haze-parallax"].map(|name| d.path().join(name)));
     let used = |dir: &PathBuf| std::fs::metadata(dir.join(LOCK)).and_then(|m| m.modified()).ok();
     let mut others: Vec<_> = folders.filter(|dir| dir != this).filter_map(|dir| Some((used(&dir)?, dir))).collect();
     others.sort();
@@ -324,7 +345,13 @@ impl Store {
 impl Cache {
     fn open(dir: &Path, id: &str, limit: u64) -> Result<Self> {
         let lock = File::options().write(true).create(true).truncate(false).open(dir.join(LOCK))?;
-        lock.try_lock().context("another app uses the downloaded haze")?;
+        // After a change of settings, the last downloads of this app can still hold it for a moment.
+        let mut tries = 0;
+        while let Err(e) = lock.try_lock() {
+            tries += 1;
+            ensure!(tries < 10, "another app uses the downloaded haze: {e}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         lock.set_modified(SystemTime::now())?;
         for old in std::fs::read_dir(dir)?.flatten() {
             let name = old.file_name();
@@ -431,7 +458,7 @@ mod tests {
         fn open(&self, url: &str, online: bool, limit: u64) -> Result<Option<Opened>> {
             let online = Arc::new(AtomicBool::new(online));
             let source = Dr4Source::Server(url.to_string());
-            HazeFiles::open_with_limit(&source, CHECKSUM, &self.root.join("cache"), online, limit)
+            HazeFiles::open_with_limit(&source, CHECKSUM, HEADER, &self.root.join("cache"), online, limit)
         }
 
         /// Some pages in another order, and what they should be.
@@ -446,7 +473,7 @@ mod tests {
         let setup = Setup::new("same");
         let server = TestServer::start(&setup.folder(), Behavior::default());
         let folder = Dr4Source::Folder(setup.folder());
-        let folder = HazeFiles::open(&folder, CHECKSUM, &setup.root, Arc::default()).unwrap().unwrap();
+        let folder = HazeFiles::open(&folder, CHECKSUM, Dr4Distances::Spectrum, &setup.root, Arc::default()).unwrap().unwrap();
         let online = setup.open(&server.url, true, CACHE_BYTES).unwrap().unwrap();
         assert_eq!(folder.sizes, online.sizes);
         assert_eq!(folder.header.num_pages(), PAGES);
@@ -461,10 +488,20 @@ mod tests {
     }
 
     #[test]
+    fn test_all_stars_use_the_usual_haze_if_they_have_none() {
+        let setup = Setup::new("fallback");
+        let open = |distances| {
+            HazeFiles::open(&Dr4Source::Folder(setup.folder()), CHECKSUM, distances, &setup.root, Arc::default()).unwrap()
+        };
+        assert!(open(Dr4Distances::All).is_some());
+        assert!(open(Dr4Distances::Parallax).is_none());
+    }
+
+    #[test]
     fn test_other_stars_and_missing_files_have_no_haze() {
         let setup = Setup::new("missing");
         let open = |dir: PathBuf, checksum| {
-            HazeFiles::open(&Dr4Source::Folder(dir), checksum, &setup.root, Arc::default()).unwrap()
+            HazeFiles::open(&Dr4Source::Folder(dir), checksum, Dr4Distances::Spectrum, &setup.root, Arc::default()).unwrap()
         };
         assert!(open(setup.folder(), CHECKSUM).is_some());
         assert!(open(setup.folder(), CHECKSUM + 1).is_none());

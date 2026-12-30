@@ -46,6 +46,7 @@ mod app;
 mod bench3d;
 mod catalog;
 mod desktop_gpu;
+mod dr4_catalog;
 mod dr4_server;
 mod dr4_source;
 mod esa_tap;

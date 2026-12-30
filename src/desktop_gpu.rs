@@ -418,6 +418,9 @@ impl DesktopStarGpu {
             ..Self::base_frame(settings, pivot, MODE_SPRITES)
         };
         self.gpu.set_external_haze(None);
+        if settings.continuous_redraw {
+            self.gpu.draw_again();
+        }
         let _ = self.gpu.found();
         self.frame_num += 1;
         let _ = self.gpu.draw(frame, gpu_bricks, None, None, self.frame_num);
@@ -540,6 +543,9 @@ impl DesktopStarGpu {
             })
         });
         self.gpu.set_external_haze(ext_haze);
+        if settings.continuous_redraw {
+            self.gpu.draw_again();
+        }
         for (_, found) in self.gpu.found() {
             self.last_counts = found.counts;
         }

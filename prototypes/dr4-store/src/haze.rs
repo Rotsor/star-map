@@ -307,38 +307,99 @@ fn file_name(n: usize) -> String {
     format!("{n:04}.bin")
 }
 
-/// Checks that the haze is complete, undamaged and about the chunk files next to it.
+/// Distance filtering tier covered by a haze tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HazeDistances {
+    /// Good parallaxes only (`kind == 0`).
+    Parallax,
+    /// Good parallaxes + `distance_gspphot` (`kind <= 1`). Default, written to `haze.json`.
+    Spectrum,
+    /// All placed stars including `+ Guesses` / `gdr4distvel` (`kind <= 2`).
+    All,
+}
+
+impl HazeDistances {
+    pub const ALL: [Self; 3] = [Self::Parallax, Self::Spectrum, Self::All];
+
+    pub fn max_kind(self) -> u8 {
+        match self {
+            Self::Parallax => 0,
+            Self::Spectrum => 1,
+            Self::All => 2,
+        }
+    }
+
+    pub fn header_name(self) -> &'static str {
+        match self {
+            Self::Parallax => "haze-parallax.json",
+            Self::Spectrum => "haze.json",
+            Self::All => "haze-all.json",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Parallax => "parallax",
+            Self::Spectrum => "spectrum",
+            Self::All => "all",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Vec<Self>> {
+        match s {
+            "parallax" => Ok(vec![Self::Parallax]),
+            "spectrum" => Ok(vec![Self::Spectrum]),
+            "all" => Ok(vec![Self::All]),
+            "two" => Ok(vec![Self::Spectrum, Self::All]),
+            "every" => Ok(Self::ALL.to_vec()),
+            _ => anyhow::bail!("--distances must be parallax, spectrum, all, two or every, not {s:?}"),
+        }
+    }
+}
+
+/// Checks that every haze present next to the chunk files is complete, undamaged and about them.
 pub fn verify(dir: &Path) -> Result<()> {
+    verify_header(dir, HazeDistances::Spectrum.header_name())?;
+    for dist in [HazeDistances::Parallax, HazeDistances::All] {
+        let name = dist.header_name();
+        if dir.join(name).is_file() {
+            verify_header(dir, name)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_header(dir: &Path, header_name: &str) -> Result<()> {
     let start = Instant::now();
     let json = |name: &str| -> Result<serde_json::Value> {
         Ok(serde_json::from_slice(&std::fs::read(dir.join(name)).with_context(|| format!("{name} is missing"))?)?)
     };
-    let (manifest, header) = (json("manifest.json")?, json("haze.json")?);
-    ensure!(header["format"] == tree::FORMAT, "the haze has the unknown format {}", header["format"]);
-    ensure!(header["checksum"] == manifest["checksum"], "the haze is about other chunk files");
-    let number = |v: &serde_json::Value| v.as_u64().context("haze.json is damaged");
+    let (manifest, header) = (json("manifest.json")?, json(header_name)?);
+    ensure!(header["format"] == tree::FORMAT, "{header_name} has the unknown format {}", header["format"]);
+    ensure!(header["checksum"] == manifest["checksum"], "{header_name} is about other chunk files");
+    let number = |v: &serde_json::Value| v.as_u64().with_context(|| format!("{header_name} is damaged"));
     let pages = header["layers"].as_array().and_then(|l| l.last()).map_or(Ok(0), number)? as usize;
-    let folder = dir.join(format!("haze-{}", header["id"].as_str().context("haze.json is damaged")?));
+    let folder = dir.join(format!("haze-{}", header["id"].as_str().with_context(|| format!("{header_name} is damaged"))?));
     let index = std::fs::read(folder.join("index.bin"))?;
-    ensure!(index.len() as u64 == number(&header["index"])?, "the index of the haze has the wrong size");
+    ensure!(index.len() as u64 == number(&header["index"])?, "the index of {header_name} has the wrong size");
     let index = zstd::bulk::decompress(&index, 4 * pages)?;
     let sizes = unshuffle::<4>(&index);
-    ensure!(sizes.len() == pages, "the index of the haze has the wrong size");
-    let mut files = header["files"].as_array().context("haze.json is damaged")?.iter().map(number).collect::<Result<Vec<_>>>()?;
+    ensure!(sizes.len() == pages, "the index of {header_name} has the wrong size");
+    let mut files = header["files"].as_array().with_context(|| format!("{header_name} is damaged"))?.iter().map(number).collect::<Result<Vec<_>>>()?;
     files.push(pages as u64);
     let mut id = FIRST_HASH;
     for (n, pages) in files.windows(2).enumerate() {
         let data = std::fs::read(folder.join(file_name(n)))?;
         let mut rest = &data[..];
-        for &size in sizes.get(pages[0] as usize..pages[1] as usize).context("haze.json is damaged")? {
+        for &size in sizes.get(pages[0] as usize..pages[1] as usize).with_context(|| format!("{header_name} is damaged"))? {
             let (page, others) =
                 rest.split_at_checked(u32::from_le_bytes(size) as usize).with_context(|| format!("file {n} is too short"))?;
             (id, rest) = (hash(id, page), others);
         }
         ensure!(rest.is_empty(), "file {n} is too long");
     }
-    ensure!(header["id"] == format!("{id:016x}"), "the haze is damaged");
-    println!("the haze has {pages} undamaged pages about these stars: {:.0} s", start.elapsed().as_secs_f64());
+    ensure!(header["id"] == format!("{id:016x}"), "{header_name} is damaged");
+    println!("{header_name} has {pages} undamaged pages about these stars: {:.0} s", start.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -357,7 +418,21 @@ pub fn unpack(chunk: &[u8], count: usize) -> Result<Vec<(V, u16, [u8; 4])>> {
     Ok(stars.collect())
 }
 
+/// Builds the two-tier haze set (`haze.json` for Reliable + `haze-all.json` for + Unreliable).
+pub fn build_all(dir: &Path, out: &Path, few: usize, jobs: usize) -> Result<()> {
+    for dist in [HazeDistances::Spectrum, HazeDistances::All] {
+        build_for(dir, out, few, jobs, dist)?;
+    }
+    Ok(())
+}
+
+/// Builds the default (`+ Spectrum`) haze.
+#[allow(dead_code)]
 pub fn build(dir: &Path, out: &Path, few: usize, jobs: usize) -> Result<()> {
+    build_for(dir, out, few, jobs, HazeDistances::Spectrum)
+}
+
+pub fn build_for(dir: &Path, out: &Path, few: usize, jobs: usize, dist: HazeDistances) -> Result<()> {
     let start = Instant::now();
     let files = ChunkFiles::open(dir)?;
     let (manifest, pages) = (&files.manifest, &files.pages);
@@ -370,11 +445,12 @@ pub fn build(dir: &Path, out: &Path, few: usize, jobs: usize) -> Result<()> {
     let colors: Vec<[f32; 2]> = (0..=255).map(red_and_blue).collect();
     let lights: Vec<f64> = (0..=u16::MAX).map(light_of).collect();
 
+    let max_kind = dist.max_kind();
     let found = Mutex::new(Vec::new());
     parallel(pages.len(), jobs, |n| {
         let (page, first_chunk) = (&pages[n], first_chunks[n]);
-        if page.group >> 4 > 1 {
-            return Ok(()); // Guesses.
+        if page.group >> 4 > max_kind {
+            return Ok(());
         }
         let index = zstd::bulk::decompress(&files.read(n, 0)?, CHUNK_ENTRY * page.chunks as usize)?;
         let render = files.read(n, 1)?;
@@ -417,9 +493,16 @@ pub fn build(dir: &Path, out: &Path, few: usize, jobs: usize) -> Result<()> {
     let mut chunks_in = [0; 16];
     found.iter().for_each(|(n, _, nodes)| chunks_in[(pages[*n].group & 15) as usize] += nodes.len());
     found.retain(|(n, ..)| chunks_in[(pages[*n].group & 15) as usize] > 1);
-    ensure!(!found.is_empty(), "there are too few stars for a haze");
+    if found.is_empty() {
+        println!(
+            "skipping {} ({}): fewer than 2 chunks in every band",
+            dist.header_name(),
+            dist.label()
+        );
+        return Ok(());
+    }
     let all_light: f64 = found.iter().map(|f| f.1).sum();
-    println!("read all stars: {:.1} s", start.elapsed().as_secs_f64());
+    println!("[{}] read all stars: {:.1} s", dist.label(), start.elapsed().as_secs_f64());
 
     // The first nodes are the chunks.
     let mut bands: BTreeMap<u8, Vec<u32>> = Default::default();
@@ -590,10 +673,17 @@ pub fn build(dir: &Path, out: &Path, few: usize, jobs: usize) -> Result<()> {
         "files": files,
         "index": index.len(),
     });
-    std::fs::rename(&folder, out.join(format!("haze-{id:016x}"))).context("this haze seems to be there already")?;
-    std::fs::write(out.join("haze.json"), serde_json::to_string(&header)?)?;
+    let target_folder = out.join(format!("haze-{id:016x}"));
+    if target_folder.exists() {
+        std::fs::remove_dir_all(&folder)?;
+    } else {
+        std::fs::rename(&folder, &target_folder).context("cannot rename haze-new")?;
+    }
+    std::fs::write(out.join(dist.header_name()), serde_json::to_string(&header)?)?;
     println!(
-        "{} files with {:.0} MB, {:.1} M nodes, {:.2} bytes each ({:.2} before compression), light {:+.3}%: {:.1} s",
+        "[{} -> {}] {} files with {:.1} MB, {:.2} M nodes, {:.2} bytes each ({:.2} before compression), light {:+.3}%: {:.1} s",
+        dist.label(),
+        dist.header_name(),
         files.len(),
         bytes as f64 / 1e6,
         nodes as f64 / 1e6,
