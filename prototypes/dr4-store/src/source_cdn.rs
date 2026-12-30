@@ -354,6 +354,37 @@ where
     Ok(out)
 }
 
+/// All IDs of another table of DR4, and some of its columns with 32-bit numbers. NaN if missing.
+pub fn read_floats<const N: usize>(
+    client: &reqwest::blocking::Client,
+    url: String,
+    names: [&str; N],
+) -> Result<(Vec<u64>, [Vec<f32>; N])> {
+    let remote = Remote::open(client, url)?;
+    let reader = SerializedFileReader::new(remote.clone())?;
+    let schema = reader.metadata().file_metadata().schema_descr_ptr();
+    let number = |name: &str| schema.columns().iter().position(|c| c.name() == name).with_context(|| format!("column {name}"));
+    let (id, mut columns) = (number("source_id")?, [0; N]);
+    for (c, name) in columns.iter_mut().zip(names) {
+        *c = number(name)?;
+    }
+    let (mut ids, mut out) = (Vec::new(), [const { Vec::new() }; N]);
+    for (g, meta) in reader.metadata().row_groups().iter().enumerate() {
+        let range = |c: usize| {
+            let (start, len) = meta.column(c).byte_range();
+            (start, start + len)
+        };
+        remote.prefetch(std::iter::once(id).chain(columns).map(range).collect())?;
+        let (group, n) = (reader.get_row_group(g)?, meta.num_rows() as usize);
+        ids.extend(read_column::<Int64Type>(group.get_column_reader(id)?, 0, n, 0)?.into_iter().map(|i| i as u64));
+        for (c, out) in columns.into_iter().zip(&mut out) {
+            out.extend(read_column::<FloatType>(group.get_column_reader(c)?, 0, n, f32::NAN)?);
+        }
+        remote.release_data();
+    }
+    Ok((ids, out))
+}
+
 /// Stream the stars of `file` with IDs in any of the (sorted) `ranges` to `sink`, one row group at a time.
 pub fn read_file(
     client: &reqwest::blocking::Client,
@@ -427,7 +458,8 @@ pub fn read_file(
         let (ra, dec, plx, err, poe) = (f64s(1)?, f64s(2)?, f64s(3)?, f32s(4)?, f32s(5)?);
         let (gmag, col, dist, bias) = (f32s(6)?, f32s(7)?, f32s(8)?, f64s(9)?);
         let (ebp, ag) = (f32s(10)?, f32s(11)?);
-        let bad = read_column::<BoolType>(group.get_column_reader(cols[12])?, r0, n, false)?;
+        let marks = |null| read_column::<BoolType>(group.get_column_reader(cols[12])?, r0, n, null);
+        let (bad, bad_or_none) = (marks(false)?, marks(true)?);
         remote.release_data();
         let rows = (0..n)
             .filter(|&i| ranges.iter().any(|r| (r.0..=r.1).contains(&(id[i] as u64))))
@@ -445,9 +477,11 @@ pub fn read_file(
                 ebpminrp: ebp[i],
                 ag: ag[i],
                 unreliable: bad[i],
+                unmarked: bad[i] != bad_or_none[i],
                 r_med_geo: f32::NAN,
                 r_med_kinegeo: f32::NAN,
                 distvel_flag: 0,
+                member_pc: f32::NAN,
             })
             .collect();
         sink(rows)?;

@@ -795,13 +795,14 @@ pub fn distances_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
                 .on_hover_text(t("Only stars whose parallax is known to better than 20%, the same rule as for DR3"));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let is_distvel = gaia3d.dr4.active_release_entry().is_some_and(|r| r.recipe.distvel_mode == "prefer-kinegeo");
+        let recipe = gaia3d.dr4.active_release_entry().map_or("", |r| r.recipe.distvel_mode.as_str());
         #[cfg(target_arch = "wasm32")]
-        let is_distvel = false;
+        let recipe = "";
+        let (is_distvel, has_members) = (recipe == "prefer-kinegeo" || recipe == "kinegeo-members", recipe == "kinegeo-members");
         let help = if is_distvel {
             [
                 "Stars whose measurement ESA does not mark as unreliable, at the distance from gdr4distvel. If the parallax is much too uncertain, that is mostly where a model of the Milky Way expects them",
-                "Also stars that ESA marks as unreliable, and stars without any distance, on a sphere of 110 kpc around the Sun",
+                "Also stars that ESA marks as unreliable or says nothing about, and stars without any distance, on a sphere of 110 kpc around the Sun",
             ]
         } else {
             [
@@ -810,7 +811,10 @@ pub fn distances_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
             ]
         };
         for (d, help) in Dr4Distances::UI_CHOICES.into_iter().zip(help) {
-            ui.selectable_value(&mut chosen, d, small(t(d.ui_label()))).on_hover_text(t(help));
+            let button = ui.selectable_value(&mut chosen, d, small(t(d.ui_label()))).on_hover_text(t(help));
+            if has_members {
+                button.on_hover_text(t(MEMBERS_HELP));
+            }
         }
     });
     gaia3d.set_dr4_distances(chosen);
@@ -829,6 +833,7 @@ pub fn distances_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
 }
 
 pub const BASELINE_HELP: &str = "The current stars, with distances from their parallax or their spectrum";
+const MEMBERS_HELP: &str = "The same, but stars on ESA's list of the Magellanic Clouds are there. The Clouds have their published shape, and the depth of each single star in them is simulated";
 pub const UPCOMING_HELP: &str = "Better distances by Bailer-Jones and Malhan, which also use how stars move and where the Milky Way has its stars. Not ready yet";
 
 const HAZE_HELP: &str = "The light of all stars that are too faint for a dot, which is what makes the Milky Way glow. It is drawn as soft blobs, and each step allows only half their size: sharper, but more to download and to draw. 0 is off";

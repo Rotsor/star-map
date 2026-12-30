@@ -34,12 +34,16 @@ pub struct Row {
     pub ag: f32,
     /// ESA's warning that the position fit, and so the parallax, may be wrong. Missing counts as false.
     pub unreliable: bool,
+    /// ESA has no such mark for this star, because something it depends on is unknown. That is not the same as a good fit.
+    pub unmarked: bool,
     /// Optional Bailer-Jones & Malhan (`gdr4distvel.main`) geometric distance median (pc). NaN if absent.
     pub r_med_geo: f32,
     /// Optional Bailer-Jones & Malhan (`gdr4distvel.main`) kinegeometric distance median (pc). NaN if absent.
     pub r_med_kinegeo: f32,
     /// Optional `gdr4distvel.main` processing flag `1ABCD` (0 if absent).
     pub distvel_flag: u16,
+    /// Distance (pc) from the shape of an object that the star is a member of, see `members.rs`. NaN for other stars.
+    pub member_pc: f32,
 }
 
 /// How optional `gdr4distvel` distances are incorporated into [`Row::distance_with`].
@@ -52,13 +56,14 @@ pub enum DistVelMode {
     ReplaceWeak,
     /// Keep `Parallax` and `Gspphot`; replace `Weak` with purely geometric `r_med_geo`.
     GeoOnly,
-    /// Scientist-aligned 2-tier model:
-    /// - Plausible (`Parallax`/`Gspphot`, `haze.json`): all `unreliable_astrometry == false` stars
-    ///   using `r_med_kinegeo` (fallback `r_med_geo` -> `distance_gspphot` -> `1000/w`).
-    /// - + Unreliable (`Weak`, `haze-all.json`): `unreliable_astrometry == true` stars (using
-    ///   `distance_gspphot` when present to avoid `<25 pc` artifacts, else `r_med_kinegeo`/clamped
-    ///   fallback up to `MAX_DIST_PC`), plus 2-parameter no-distance stars on `NO_DISTANCE_SHELL_PC`.
+    /// Every star of the catalogue at its distance there, `r_med_kinegeo`, or `r_med_geo` if that is missing. No
+    /// rules of our own about distances, see `docs/dr4/distvel.md`. ESA's mark only decides about the group:
+    /// - Plausible (`Parallax`/`Gspphot`, `haze.json`): ESA says that the measurement is not unreliable.
+    /// - + Unreliable (`Weak`, `haze-all.json`): ESA says that it is, or nothing. Also stars without any distance,
+    ///   at `NO_DISTANCE_SHELL_PC`, so that their light is in the view from Earth.
     PreferKinegeo,
+    /// The same, but members of the Magellanic Clouds are there, where the catalogue does not put any star.
+    Members,
 }
 
 impl DistVelMode {
@@ -68,6 +73,7 @@ impl DistVelMode {
             Self::ReplaceWeak => "replace-weak",
             Self::GeoOnly => "geo-only",
             Self::PreferKinegeo => "prefer-kinegeo",
+            Self::Members => "kinegeo-members",
         }
     }
 
@@ -77,8 +83,9 @@ impl DistVelMode {
             "replace-weak" => Ok(Self::ReplaceWeak),
             "geo-only" => Ok(Self::GeoOnly),
             "prefer-kinegeo" => Ok(Self::PreferKinegeo),
+            "kinegeo-members" => Ok(Self::Members),
             _ => anyhow::bail!(
-                "--distvel-mode must be none, replace-weak, geo-only or prefer-kinegeo, not {s:?}"
+                "--distvel-mode must be none, replace-weak, geo-only, prefer-kinegeo or kinegeo-members, not {s:?}"
             ),
         }
     }
@@ -145,41 +152,22 @@ impl Row {
                 None
             }
         };
-        // Clean 2-tier scientist-aligned model:
-        // - Reliable astrometry (!unreliable): uniformly use r_med_kinegeo (no SNR=5 seam) in OK-ish tier.
-        // - Unreliable astrometry: strictly in Very bad tier (prefer gspphot so broken parallaxes don't swarm <25 pc).
-        // - 2-parameter stars with no distance at all: placed on NO_DISTANCE_SHELL_PC (110 kpc) in Very bad tier.
-        if mode == DistVelMode::PreferKinegeo {
-            if !self.unreliable {
-                if let Some(d) = distvel_kine_or_geo() {
-                    let kind = if self.parallax_over_error >= 5.0 && w > 0.0 {
-                        DistKind::Parallax
-                    } else {
-                        DistKind::Gspphot
-                    };
-                    return Some((d.min(MAX_DIST_PC), kind));
-                }
-                if self.distance_gspphot > 0.0 {
-                    return Some(((self.distance_gspphot as f64).min(MAX_DIST_PC), DistKind::Gspphot));
-                }
-                if self.parallax_over_error >= 5.0 && w > 0.0 {
-                    return Some(((1000.0 / w).min(MAX_DIST_PC), DistKind::Parallax));
-                }
-                if let Some(d) = weak_fallback() {
-                    return Some((d.min(MAX_DIST_PC), DistKind::Weak));
-                }
-            } else {
-                if self.distance_gspphot > 0.0 {
-                    return Some(((self.distance_gspphot as f64).min(MAX_DIST_PC), DistKind::Weak));
-                }
-                if let Some(d) = distvel_kine_or_geo().or_else(weak_fallback) {
-                    return Some((d.min(MAX_DIST_PC), DistKind::Weak));
-                }
+        if mode == DistVelMode::Members && self.member_pc > 0.0 {
+            return Some((self.member_pc as f64, DistKind::Gspphot));
+        }
+        if matches!(mode, DistVelMode::PreferKinegeo | DistVelMode::Members) {
+            if let Some(d) = distvel_kine_or_geo() {
+                let kind = if self.unreliable || self.unmarked {
+                    DistKind::Weak
+                } else if self.parallax_over_error >= 5.0 && w > 0.0 {
+                    DistKind::Parallax
+                } else {
+                    DistKind::Gspphot
+                };
+                return Some((d.min(MAX_DIST_PC), kind));
             }
-            if self.ra.is_finite() && self.dec.is_finite() {
-                return Some((NO_DISTANCE_SHELL_PC, DistKind::Weak));
-            }
-            return None;
+            let is_somewhere = self.ra.is_finite() && self.dec.is_finite();
+            return is_somewhere.then_some((NO_DISTANCE_SHELL_PC, DistKind::Weak));
         }
         // Flagged parallaxes put millions of distant stars next to the Sun, see docs/dr4.
         let (d, kind) = if self.parallax_over_error >= 5.0 && w > 0.0 && !self.unreliable {
@@ -197,7 +185,7 @@ impl Row {
                         weak_fallback()?
                     }
                 }
-                DistVelMode::PreferKinegeo => unreachable!(),
+                DistVelMode::PreferKinegeo | DistVelMode::Members => unreachable!(),
             };
             (d, DistKind::Weak)
         };
@@ -466,9 +454,11 @@ mod tests {
             ebpminrp: 0.5,
             ag: 1.0,
             unreliable: false,
+            unmarked: false,
             r_med_geo: f32::NAN,
             r_med_kinegeo: f32::NAN,
             distvel_flag: 0,
+            member_pc: f32::NAN,
         }
     }
 
@@ -600,39 +590,22 @@ mod tests {
         };
         assert_eq!(geo_only.distance_with(DistVelMode::ReplaceWeak), Some((4200.0, DistKind::Weak)));
 
-        // PreferKinegeo 2-tier checks:
-        // 1. High-SNR reliable parallax also uses r_med_kinegeo (no SNR=5 discontinuity).
-        let high_snr = Row {
-            r_med_geo: 290.0,
-            r_med_kinegeo: 285.0,
-            ..row()
-        };
-        assert_eq!(
-            high_snr.distance_with(DistVelMode::PreferKinegeo),
-            Some((285.0, DistKind::Parallax))
-        );
-        // 2. Unreliable astrometry goes strictly to Weak, preferring gspphot over poisoned kinegeo.
-        let unrel_with_gsp = Row {
-            unreliable: true,
-            distance_gspphot: 2100.0,
-            r_med_kinegeo: 22.0,
-            ..weak
-        };
-        assert_eq!(
-            unrel_with_gsp.distance_with(DistVelMode::PreferKinegeo),
-            Some((2100.0, DistKind::Weak))
-        );
-        let unrel_no_gsp = Row {
-            unreliable: true,
-            distance_gspphot: f32::NAN,
-            r_med_kinegeo: 7000.0,
-            ..weak
-        };
-        assert_eq!(
-            unrel_no_gsp.distance_with(DistVelMode::PreferKinegeo),
-            Some((7000.0, DistKind::Weak))
-        );
-        // 3. 2-parameter star (no parallax, no distvel, no gspphot) lands on the 110 kpc shell in Weak.
+        // 1. A good parallax does not matter: all distances are those of the catalogue.
+        let high_snr = Row { r_med_geo: 290.0, r_med_kinegeo: 285.0, ..row() };
+        assert_eq!(high_snr.distance_with(DistVelMode::PreferKinegeo), Some((285.0, DistKind::Parallax)));
+        // 2. ESA's mark, or none, changes the group but not the distance.
+        for (unreliable, unmarked) in [(true, false), (false, true)] {
+            let r = Row { unreliable, unmarked, distance_gspphot: 2100.0, r_med_kinegeo: 22.0, ..weak };
+            assert_eq!(r.distance_with(DistVelMode::PreferKinegeo), Some((22.0, DistKind::Weak)));
+        }
+        // 3. Members of other objects are there in one of the modes, marked or not.
+        let member = Row { member_pc: 49_000.0, unreliable: true, ..weak };
+        assert_eq!(member.distance_with(DistVelMode::Members), Some((49_000.0, DistKind::Gspphot)));
+        assert_eq!(member.distance_with(DistVelMode::PreferKinegeo), Some((3800.0, DistKind::Weak)));
+        assert_eq!(high_snr.distance_with(DistVelMode::Members), high_snr.distance_with(DistVelMode::PreferKinegeo));
+        // The rule of the current files is as before: no mark counts as a good one.
+        assert_eq!(Row { unmarked: true, ..row() }.distance(), row().distance());
+        // 3. 2-parameter star (no parallax, no distvel, no gspphot) goes to 110 kpc, and so does one that the catalogue lacks.
         let no_dist = Row {
             parallax: f64::NAN,
             parallax_error: f32::NAN,
@@ -646,5 +619,7 @@ mod tests {
             no_dist.distance_with(DistVelMode::PreferKinegeo),
             Some((NO_DISTANCE_SHELL_PC, DistKind::Weak))
         );
+        let lacking = Row { distance_gspphot: 500.0, r_med_geo: f32::NAN, r_med_kinegeo: f32::NAN, ..row() };
+        assert_eq!(lacking.distance_with(DistVelMode::PreferKinegeo), Some((NO_DISTANCE_SHELL_PC, DistKind::Weak)));
     }
 }

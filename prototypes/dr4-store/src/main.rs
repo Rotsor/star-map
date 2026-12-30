@@ -11,6 +11,7 @@ mod haze;
 mod haze_tree;
 mod layouts;
 mod lazy;
+mod members;
 mod model;
 mod pack;
 mod simulate;
@@ -38,15 +39,18 @@ dr4-store files   [--sky L,B | --region R]                     list ESA's files,
 dr4-store fetch   --cache DIR (--all yes | --region R | --sky L,B) [--jobs 4]          keep the needed columns of ESA's files
 dr4-store fetch-distvel (--out DIR | --root DIR) (--all yes | --region R | --sky L,B) [--cache DIR] [--jobs 4]
                                                                fetch gdr4distvel.main from GAVO TAP into sidecar files
+dr4-store fetch-members --out DIR [--cache DIR]                 fetch ESA's list of the stars of the Magellanic Clouds.
+                                                               With --cache, compare the tilt of the LMC with ESA's
+dr4-store check-distvel --cache DIR --distvel DIR [--jobs 10]     compare the stars of a finished download with ESA's
 dr4-store compare-distvel --cache DIR --distvel DIR (--all yes | --region R | --sky L,B)
                                                                compare Gaia DR4 distances with gdr4distvel on cached regions
-dr4-store known-distances --cache DIR --distvel DIR              where each way to choose distances puts clusters and
+dr4-store known-distances --cache DIR --distvel DIR [--members DIR]   where each way to choose distances puts clusters and
                                                                galaxies whose distance is known
 dr4-store register --root DIR --id ID --path REL [--label TEXT] [--all yes | --region R | --sky L,B] [--cache DIR] [--distvel-mode MODE] [--set-default yes]
                                                                register an existing chunk release folder in <root>/catalog.json
 dr4-store build   --cache DIR --out DIR (--all yes | --region R | --sky L,B) [--jobs 12] [--parts 1024]
                                                                make packed files straight from the cache
-dr4-store chunks  (--out DIR | --root DIR --id ID [--label TEXT] [--set-default yes]) [--cache DIR] (--all yes | --region R | --sky L,B) [--jobs 12] [--bands both|seen|free|middle] [--distvel DIR] [--distvel-mode replace-weak|geo-only|prefer-kinegeo] [--partial-distvel yes]
+dr4-store chunks  (--out DIR | --root DIR --id ID [--label TEXT] [--set-default yes]) [--cache DIR] (--all yes | --region R | --sky L,B) [--jobs 12] [--bands both|seen|free|middle] [--distvel DIR] [--distvel-mode replace-weak|geo-only|prefer-kinegeo|kinegeo-members] [--members DIR] [--partial-distvel yes]
                                                                make everything that the app reads, straight from the
                                                                cache: chunk files and their haze, for views with dust
                                                                in the folder `dust`, and for others in `nodust`. With
@@ -119,6 +123,27 @@ fn main() -> Result<()> {
         "files" => files(&a),
         "fetch" => fetch(&a),
         "fetch-distvel" => fetch_distvel(&a),
+        "fetch-members" => {
+            members::fetch(Path::new(a.need("out")?), a.num("jobs", 4)?)?;
+            let Some(cache) = a.get("cache").map(Path::new) else { return Ok(()) };
+            let client = source_cdn::client()?;
+            let all = source_cdn::catalog(&client, &catalog_dir_for(Some(cache)))?;
+            members::check_plane(|ids| {
+                let mut places = Vec::new();
+                let has = |f: &&source_cdn::SkyFile| {
+                    let (lo, hi) = sky::id_range(f.order, f.ipix);
+                    ids.partition_point(|id| *id < lo) < ids.partition_point(|id| *id <= hi)
+                };
+                for f in all.iter().filter(has).step_by(5) {
+                    source_cdn::read_file(&client, Some(cache), f, &[(0, u64::MAX >> 1)], |part| {
+                        places.extend(part.iter().map(|r| (r.source_id, r.ra, r.dec)));
+                        Ok(())
+                    })?;
+                }
+                Ok(places)
+            })
+        }
+        "check-distvel" => check_distvel(&a),
         "compare-distvel" => compare_distvel(&a),
         "known-distances" => known_distances(&a),
         "register" => register_release(&a),
@@ -181,6 +206,7 @@ fn main() -> Result<()> {
                 (None, None) => model::DistVelMode::None,
             };
             let partial_distvel = a.get("partial-distvel") == Some("yes");
+            let members = a.get("members").map(|d| members::Members::load(Path::new(d))).transpose()?;
             let whole_sky = a.get("all") == Some("yes");
             for (bands, out) in &sets {
                 println!("making {}", out.display());
@@ -195,6 +221,7 @@ fn main() -> Result<()> {
                         distvel,
                         distvel_mode,
                         partial_distvel,
+                        members: members.as_ref(),
                     },
                 )?;
                 haze::build_all(out, out, HAZE_STARS, jobs)?;
@@ -496,6 +523,60 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     }
     let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
     sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Whether `gdr4distvel` files of the whole sky are undamaged, and have the same stars with a parallax as ESA's.
+fn check_distvel(a: &Args) -> Result<()> {
+    let (cache, dir) = (Path::new(a.need("cache")?), Path::new(a.need("distvel")?));
+    let client = source_cdn::client()?;
+    let all = source_cdn::catalog(&client, &catalog_dir_for(Some(cache)))?;
+    let regions = source_distvel::unique_regions(&all);
+    // Rows here, rows there, in both, with a parallax, those of them that are missing here, no distance here, a
+    // range that does not contain the distance, and stars in both without a parallax, and without a brightness.
+    let sums = Mutex::new([0u64; 9]);
+    let examples = Mutex::new(Vec::new());
+    build::parallel(regions.len(), a.num("jobs", 10)?, |i| {
+        let (order, ipix) = regions[i];
+        anyhow::ensure!(source_distvel::is_complete(dir, order, ipix), "order {order} pixel {ipix} is not complete");
+        let table = source_distvel::load_region(dir, order, ipix)?;
+        anyhow::ensure!(table.ids.is_sorted_by(|a, b| a < b), "order {order} pixel {ipix} is not sorted");
+        let mut n = [0u64; 9];
+        n[0] = table.ids.len() as u64;
+        for v in &table.vals {
+            n[5] += !(v.r_med_kinegeo > 0.0) as u64;
+            n[6] += (v.r_med_kinegeo > 0.0 && !(v.r_lo_kinegeo <= v.r_med_kinegeo && v.r_med_kinegeo <= v.r_hi_kinegeo)) as u64;
+        }
+        let mut found = Vec::new();
+        for f in all.iter().filter(|f| (f.order, f.ipix) == (order, ipix)) {
+            source_cdn::read_file(&client, Some(cache), f, &[(0, u64::MAX >> 1)], |part| {
+                n[1] += part.len() as u64;
+                for r in &part {
+                    let (has, is_here) = (r.parallax.is_finite(), table.ids.binary_search(&r.source_id).is_ok());
+                    n[2] += is_here as u64;
+                    n[3] += has as u64;
+                    n[4] += (has && !is_here) as u64;
+                    n[7] += (is_here && !has) as u64;
+                    n[8] += (is_here && r.g.is_nan()) as u64;
+                    if has != is_here {
+                        found.push(r.source_id);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let mut sums = sums.lock().unwrap();
+        sums.iter_mut().zip(n).for_each(|(sum, n)| *sum += n);
+        examples.lock().unwrap().extend(found.into_iter().take(1));
+        Ok(())
+    })?;
+    let [here, there, both, parallax, missing, none, odd, without, dark] = sums.into_inner().unwrap();
+    println!("{} regions are undamaged: {here} stars, {none} without a distance, {odd} with a range that does not contain it", regions.len());
+    println!("ESA has {there} stars, {parallax} with a parallax, of which {missing} are missing here");
+    println!("{} stars here are not in ESA's files, {without} have no parallax there, and {dark} no brightness", here - both);
+    let mut examples = examples.into_inner().unwrap();
+    examples.sort_unstable();
+    println!("some that differ: {:?}", &examples[..examples.len().min(5)]);
+    Ok(())
 }
 
 /// Joins cached `gaia-columns` with `gdr4distvel` sidecars and prints quantitative comparisons.
@@ -831,6 +912,7 @@ const KNOWN: [(&str, f64, f64, f64, f64); 12] = [
 /// Where each way to choose distances puts the stars of [`KNOWN`] objects.
 fn known_distances(a: &Args) -> Result<()> {
     let (cache, dir) = (Path::new(a.need("cache")?), Path::new(a.need("distvel")?));
+    let members = a.get("members").map(|d| members::Members::load(Path::new(d))).transpose()?;
     let client = source_cdn::client()?;
     let all = source_cdn::catalog(&client, &catalog_dir_for(Some(cache)))?;
     println!("Median distance in pc, and stars within 20% of the true one. `plausible` is what the app shows without `+ Unreliable`");
@@ -847,6 +929,9 @@ fn known_distances(a: &Args) -> Result<()> {
             };
             source_cdn::read_file(&client, Some(cache), f, &[(0, u64::MAX >> 1)], |mut part| {
                 table.attach(&mut part);
+                if let Some(m) = &members {
+                    m.attach(&mut part);
+                }
                 rows.extend(part.into_iter().filter(|r| {
                     let p = sky::radec_to_galactic(r.ra, r.dec);
                     p.iter().zip(middle).map(|(a, b)| a * b).sum::<f64>() > radius.to_radians().cos()
@@ -855,7 +940,7 @@ fn known_distances(a: &Args) -> Result<()> {
             })?;
         }
         let mut text = format!("{name}: {} stars, {truth} pc", rows.len());
-        for mode in [model::DistVelMode::None, model::DistVelMode::PreferKinegeo] {
+        for mode in [model::DistVelMode::None, model::DistVelMode::PreferKinegeo, model::DistVelMode::Members] {
             for (tier, guesses) in [("plausible", false), ("all", true)] {
                 let mut found: Vec<f64> = rows
                     .iter()

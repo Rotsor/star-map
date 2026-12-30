@@ -33,15 +33,14 @@ struct Node {
     size: u32, size_reach: u32,
     // Red and blue in 1/80 of the luminance. Then its brightest star, or the rest of the number.
     color: u32,
-    // The pair of its halves in the file, and what it is.
+    // The pair of its halves in the file, or 0 if there are none, and what it is.
     children: u32,
 }
-const HAS_CHILDREN = 0x80000000u;
-const ABOVE_CHUNKS = 0x40000000u;
-const IS_CHUNK = 0x20000000u;
+const ABOVE_CHUNKS = 0x80000000u;
+const IS_CHUNK = 0x40000000u;
 // Its pair is counted through `nodes` and not through the files, because it is there.
-const DIRECT = 0x10000000u;
-const PAIR_MASK = 0x0fffffffu;
+const DIRECT = 0x20000000u;
+const PAIR_MASK = 0x1fffffffu;
 const PAIR_BITS = 9u;
 const PIECE_PAIRS = 7u;
 const NONE = 0xffffffffu;
@@ -150,7 +149,7 @@ fn descend(@builtin(global_invocation_id) id: vec3u) {
             blur = 1e9;
         }
     }
-    if (is_enough || (n.children & HAS_CHILDREN) == 0u) {
+    if (is_enough || (n.children & PAIR_MASK) == 0u) {
         choose(at);
         return;
     }
@@ -390,9 +389,10 @@ fn gather_debug(@builtin(global_invocation_id) id: vec3u) {
     let place = drawn[idx];
     var n = node_at(place);
     if ((place & IS_OWN) != 0u) {
-        n.children = (n.children & ~DEBUG_IS_OWN) | DEBUG_IS_OWN;
+        n.children = DEBUG_IS_OWN;
     } else {
-        n.children = n.children & ~DEBUG_IS_OWN;
+        // The pair would be in the way.
+        n.children = (n.children & ~PAIR_MASK) | u32((n.children & PAIR_MASK) != 0u);
     }
     debug_out[k] = n;
 }

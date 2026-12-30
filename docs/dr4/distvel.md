@@ -2,10 +2,31 @@
 
 [gdr4distvel](https://dc.g-vo.org/tableinfo/gdr4distvel.main) is a catalogue by Bailer-Jones and Malhan with distances for 1.86 billion stars of Gaia DR4. Its *kinegeometric* distances combine the parallax, the motion of the star, and a model of where the Milky Way has its stars and dust. `dr4-store` can download it and use it for new star files. Nothing on the server uses it yet.
 
-`--distvel-mode prefer-kinegeo` makes two groups:
+## Versions
 
-- **Plausible:** all stars that ESA does not mark as unreliable, at their kinegeometric distance.
-- **+ Unreliable:** those that ESA marks, and stars without any distance, on a sphere of 110 kpc around the Sun.
+`catalog.json` lists versions of the star files, and the desktop app shows them as `Version` when `--dr4-source` is the folder with that file.
+
+| Version | `--distvel-mode` | Distances |
+|---|---|---|
+| Current | `none` | a parallax known to 20%, else ESA's estimate from the spectrum, else a rough guess |
+| New | `prefer-kinegeo` | those of gdr4distvel for all stars that it has |
+| New, with members | `kinegeo-members` | the same, but stars on ESA's list of the Magellanic Clouds are there |
+
+**We do not make up rules about distances.** Each comes from a publication:
+
+| Decision | Source |
+|---|---|
+| Distances of single stars | `r_med_kinegeo` of gdr4distvel. The [method](https://arxiv.org/abs/2611.17231) and the [model of the Milky Way](https://arxiv.org/abs/2612.23146) are published, the paper about the catalogue is not yet (2026-12-30) |
+| Which stars are in the Clouds | ESA's table `gaiadr4.lmc_smc_members`, with a score above 0.01 as in [its paper](https://arxiv.org/abs/2612.04025) |
+| Large Cloud | in the plane of its disc, as in that paper: 49.5 kpc away, tilted by 28.5°, with the major axis at 318° |
+| Small Cloud | 62.8 kpc away, as in that paper |
+| Depth | normally distributed along the line of sight: 3.44 kpc for the Large Cloud and 4.23 kpc for the Small one, the [measured](https://arxiv.org/abs/0809.4362) standard deviations for their disks |
+
+**Our own choices** are only about what is shown:
+
+- **Two groups.** *Plausible* has the stars that ESA does not mark as unreliable, and members of the Clouds. *+ Unreliable* also has those that ESA marks, and those without any mark, because ESA could not decide. ESA [warns](https://gea.esac.esa.int/archive/documentation/GDR4/Gaia_archive/chap_datamodel/sec_dm_main_source_catalogue/ssec_dm_gaia_source.html) that many marked ones are fine.
+- **Stars without a distance** are on a sphere of 110 kpc around the Sun, in *+ Unreliable*, so that their light is there in the view from Earth.
+- **The depth of a single star is drawn by its ID.** Gaia cannot measure it. At one distance for all, the Clouds would be flat. The authors say that stars of different kinds add to the measured depth, so the Clouds may be thinner.
 
 ## Measured (2026-12-30)
 
@@ -36,10 +57,35 @@ From Earth, all of this looks the same. From elsewhere, the Magellanic Cloud bec
 
 **ESA marks many good stars in crowded places.** Toward M7 it marks 59% of the stars with a parallax. Their distances are spread like those of the others, and only 2.5% are within 100 pc. Without them, the plausible group has a fifth fewer stars there than now.
 
-## Before new star files are made
+## With members of the Clouds
 
-1. **Download the range of each distance too** (`r_lo_kinegeo` and `r_hi_kinegeo`). `fetch-distvel` does so since 2026-12-30, and replaces older files without it last. The first group can then mean that the distance itself is known, for example to 30%.
-2. **Put known objects where they are:** stars of the Magellanic Clouds and of globular clusters, by their place and motion on the sky.
-3. **Keep marked stars** in the first group if their distance is well known otherwise, or not suspiciously small.
-4. **Say in `manifest.json` where the distances come from.** The app calls the second kind `from spectrum`, which would be wrong. Only `catalog.json` says it now, which the web version does not read.
-5. **Let the web version read `haze-all.json`.** It only knows `haze.json`.
+ESA's list has 14,013,185 stars of the Large Cloud and 2,356,728 of the Small one, the numbers in the paper. Our plane differs from the coordinates in that table by 2.5% of the distance from the centre in the median, probably because those use older angles.
+
+Stars in the middle of both, within 20% of the true distance:
+
+| | Now | prefer-kinegeo | kinegeo-members |
+|---|---:|---:|---:|
+| Large Cloud, Plausible | 5.5% | 0% | 78% |
+| Large Cloud, + Unreliable | 1.8% | 0% | 34% |
+| Small Cloud, Plausible | 5.2% | 0% | 71% |
+| Small Cloud, + Unreliable | 2.1% | 0% | 49% |
+
+The list ends at magnitude 20.5 and lacks many stars in crowded places. Those stay where gdr4distvel has them, about 2 kpc from the Sun.
+
+## How to make them
+
+```powershell
+dr4-store fetch-distvel --out D:/dr4-cache/gdr4distvel --cache gaia-columns --all yes
+dr4-store check-distvel --distvel D:/dr4-cache/gdr4distvel --cache gaia-columns
+dr4-store fetch-members --out D:/dr4-cache/members
+dr4-store chunks --root D:/dr4-cache --id with-members --label "New, with members" --cache gaia-columns --distvel D:/dr4-cache/gdr4distvel --distvel-mode kinegeo-members --members D:/dr4-cache/members --all yes
+```
+
+The distances take about 10 hours and 30 GB. `check-distvel` found all 1,852,748,614 stars that have a parallax in ESA's files, and 3,536,522 more. Those match a [known issue](https://www.cosmos.esa.int/web/gaia/dr4-known-issues) of DR4: nearly 3 million binary stars lack their parallax there.
+
+A version has 2.0 billion stars, needs about 80 GB, and 60 GB more while it is made.
+
+## Not done yet
+
+- **Globular clusters.** [Hunt et al. 2026](https://arxiv.org/abs/2612.39517) have lists of the members of 167 of them.
+- **The website** only reads `haze.json`, and cannot switch between versions.

@@ -1564,11 +1564,11 @@ impl HazeGpu {
                     let ch = words[o + 7];
                     let kind = if (ch & 0x0800_0000) != 0 {
                         DebugBlobKind::OwnChunk
-                    } else if (ch & 0x4000_0000) != 0 {
+                    } else if (ch & crate::haze_tree::ABOVE_CHUNKS) != 0 {
                         DebugBlobKind::AboveChunks
-                    } else if (ch & 0x2000_0000) != 0 {
+                    } else if (ch & crate::haze_tree::IS_CHUNK) != 0 {
                         DebugBlobKind::WholeChunk
-                    } else if (ch & 0x8000_0000) == 0 {
+                    } else if (ch & 1) == 0 {
                         DebugBlobKind::Leaf4Star
                     } else {
                         DebugBlobKind::BelowInternal

@@ -616,10 +616,10 @@ pub fn build_for(dir: &Path, out: &Path, few: usize, jobs: usize, dist: HazeDist
             for node in nodes.chunks_exact(tree::NODE) {
                 let word = |i: usize| u32::from_le_bytes(node[4 * i..4 * i + 4].try_into().unwrap());
                 count += (word(3) != 0) as usize;
-                if word(7) & tree::HAS_CHILDREN == 0 {
+                if word(7) & tree::PAIR_MASK == 0 {
                     light += f32::from_bits(word(3)) as f64;
                 } else {
-                    let target = (word(7) & (tree::IS_CHUNK - 1)) as usize;
+                    let target = (word(7) & tree::PAIR_MASK) as usize;
                     if target / PAGE_PAIRS != page {
                         targets.push(target);
                     }

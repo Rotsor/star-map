@@ -27,17 +27,17 @@ pub const PAGE_BYTES: usize = 2 * PAGE_PAIRS * NODE;
 pub const PIECE_PAIRS: usize = 7;
 pub const PIECE_BYTES: usize = 2 * PIECE_PAIRS * NODE;
 /// Most pages that fit in [`Node::children`].
-pub const MAX_PAGES: usize = 1 << (28 - PAIR_BITS);
+pub const MAX_PAGES: usize = (PAIR_MASK as usize + 1) >> PAIR_BITS;
 
 /// Bits of the last word of a node for the graphics card. Below them is the pair of its halves, counted
-/// through all pages.
-pub const HAS_CHILDREN: u32 = 1 << 31;
+/// through all pages, or 0 if there are none: the first pair of all is at the top, so nothing leads there.
+pub const PAIR_MASK: u32 = DIRECT - 1;
 /// A blob of one or more whole chunks, with the brightest star and the reach of all of them.
-pub const ABOVE_CHUNKS: u32 = 1 << 30;
+pub const ABOVE_CHUNKS: u32 = 1 << 31;
 /// A blob of one whole chunk, with its number.
-pub const IS_CHUNK: u32 = 1 << 29;
+pub const IS_CHUNK: u32 = 1 << 30;
 /// The pair is counted through video memory instead, or through a piece while that is on its way there.
-pub const DIRECT: u32 = 1 << 28;
+pub const DIRECT: u32 = 1 << 29;
 
 /// Light with a center and a standard deviation along each axis.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -329,7 +329,6 @@ fn read(mut data: &[u8], page: u32, next: u32, below_chunks: u32, firsts: Option
                     (false, false) => 0,
                 };
                 if has_children {
-                    last |= HAS_CHILDREN;
                     if level < levels && !is_chunk {
                         last |= base + (end - first) as u32;
                         end += 1;
@@ -338,7 +337,7 @@ fn read(mut data: &[u8], page: u32, next: u32, below_chunks: u32, firsts: Option
                         let i = far.next().context("a page of the haze is damaged")?;
                         target = target.wrapping_add(u32::from_le_bytes(pointers(i)));
                         let first = if is_chunk { below_chunks } else { next };
-                        last |= (target + (first << PAIR_BITS)) & (IS_CHUNK - 1);
+                        last |= (target + (first << PAIR_BITS)) & PAIR_MASK;
                     }
                 }
                 if !is_wanted {
@@ -483,11 +482,11 @@ mod tests {
             u32::from_le_bytes(out[node * NODE + 4 * i..][..4].try_into().unwrap())
         };
         let last = |node| word(node, 7);
-        assert_eq!(last(0), HAS_CHILDREN | ABOVE_CHUNKS | 3 << 9 | 1);
-        assert_eq!(last(1), HAS_CHILDREN | IS_CHUNK | 9 << 9);
-        assert_eq!(last(2), HAS_CHILDREN | ABOVE_CHUNKS | 4 << 9 | 100);
-        assert_eq!(last(3), HAS_CHILDREN | IS_CHUNK | 9 << 9 | 7);
-        assert_eq!(last(5), HAS_CHILDREN | IS_CHUNK | 9 << 9 | 114);
+        assert_eq!(last(0), ABOVE_CHUNKS | 3 << 9 | 1);
+        assert_eq!(last(1), IS_CHUNK | 9 << 9);
+        assert_eq!(last(2), ABOVE_CHUNKS | 4 << 9 | 100);
+        assert_eq!(last(3), IS_CHUNK | 9 << 9 | 7);
+        assert_eq!(last(5), IS_CHUNK | 9 << 9 | 114);
         assert_eq!((word(1, 5) >> 16, word(1, 6) >> 16), (70000 & 0xffff, 70000 >> 16));
         assert_eq!(last(6), 0);
         for (node, blob) in [(0, blob(8)), (1, blob(9)), (4, blob(9))] {
@@ -502,7 +501,7 @@ mod tests {
         let units = [unit(9, &[[below(true), below(false)], [below(true), below(false)]])];
         let data = write_page(&[&units[0]], 2, &[33]);
         read_page(&data, 0, 2, 0, &mut out).unwrap();
-        assert_eq!(u32::from_le_bytes(out[2 * NODE + 28..][..4].try_into().unwrap()), HAS_CHILDREN | 2 << 9 | 33);
+        assert_eq!(u32::from_le_bytes(out[2 * NODE + 28..][..4].try_into().unwrap()), 2 << 9 | 33);
     }
 
     #[test]

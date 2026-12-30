@@ -10,6 +10,7 @@
 //! 3. Halve the parts further, down to chunks, and write them in order.
 
 use crate::build::parallel;
+use crate::members::Members;
 use crate::model::{place_with, DistVelMode, Grid, Row, AG, DETAIL_BYTES, EBPMINRP, NO_DUST};
 use crate::pack::{in_order, shuffle, unshuffle};
 use crate::source_cdn::{self, SkyFile};
@@ -574,6 +575,8 @@ pub struct Options<'a> {
     pub distvel_mode: DistVelMode,
     /// When true, regions missing from `--distvel` fall back to `DistVelMode::None` instead of failing.
     pub partial_distvel: bool,
+    /// For `DistVelMode::Members`.
+    pub members: Option<&'a Members>,
 }
 
 pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
@@ -591,6 +594,7 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
             ensure!(dv_missing == 0, "{dv_missing} regions are not in --distvel: run `fetch-distvel` first");
         }
     }
+    ensure!((o.distvel_mode == DistVelMode::Members) == o.members.is_some(), "--members goes with the mode kinegeo-members");
     ensure!(!o.out.join("manifest.json").exists(), "{:?} already has files: choose another folder", o.out);
     let temp = o.out.join("temp");
     std::fs::create_dir_all(&temp)?;
@@ -608,6 +612,9 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
         source_cdn::read_file(&client, Some(o.cache), f, &[ids], |mut part| {
             if let Some(t) = &dv_table {
                 t.attach(&mut part);
+            }
+            if let Some(m) = o.members {
+                m.attach(&mut part);
             }
             rows += part.len() as u64;
             stars.extend(part.iter().filter_map(|r| Star::new(r, &grid, row_mode)));
@@ -746,7 +753,7 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     let checksum = mix_bytes(layout, &root);
     rename(&folder, &o.out.join(star_files::folder(checksum)))?;
     let manifest = serde_json::json!({
-        "format": FORMAT, "bands": o.bands.name(),
+        "format": FORMAT, "bands": o.bands.name(), "distances": o.distvel_mode.name(),
         "stars": stars, "chunks": chunks, "pages": pages.len(),
         "checksum": format!("{checksum:016x}"),
         "stars_checksum": format!("{sum:016x}"),

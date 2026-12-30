@@ -1,8 +1,8 @@
 // Puts pieces of the haze that have arrived where they belong, see `src/haze/pieces.rs`. First, `change_links`
 // tells the blobs that lead to them, and those that led to what was there before.
 
-const DIRECT = 0x10000000u;
-const PAIR_MASK = 0x0fffffffu;
+const DIRECT = 0x20000000u;
+const PAIR_MASK = 0x1fffffffu;
 // Of a piece. The last word of each is where it leads.
 const NODES = 14u;
 const NODE_WORDS = 8u;

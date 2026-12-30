@@ -12,7 +12,6 @@ struct Node {
     color: u32,
     children: u32,
 }
-const HAS_CHILDREN = 0x80000000u;
 
 // For each brick, the numbers of its stars from one part of its space to the next, see `space_order`.
 @group(0) @binding(4) var<storage, read> order: array<u32>;
@@ -89,7 +88,7 @@ fn write(brick: Brick, n: u32, s: Sum) {
         brick.from_sun + s.middle, s.light,
         pack2x16float(size.xy), pack2x16float(vec2f(size.z, 0.0)),
         color.x | (color.y << 8u),
-        select(0u, HAS_CHILDREN | (PARTS * place + n), n < PARTS),
+        select(0u, PARTS * place + n, n < PARTS),
     );
 }
 
