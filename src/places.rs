@@ -5,7 +5,8 @@
 
 use crate::constellations::{ConstStar, Constellation};
 use crate::gaia3d::{Landmark3D, Landmark3DKind as Kind};
-use crate::star_names::{fit, words};
+use crate::i18n::names::{self, Reading};
+use crate::star_names::{best_fit, words};
 use crate::wcs::{vec_to_radec_deg, Vec3};
 use std::sync::OnceLock;
 
@@ -35,7 +36,9 @@ pub struct Facts {
 impl Facts {
     fn words(&self, landmark: &Landmark3D) -> &[String] {
         let names = || [landmark.name, landmark.short_name].into_iter().chain(self.others.iter().copied());
-        self.words.get_or_init(|| names().map(plain).collect())
+        // In all languages, whichever is chosen.
+        let translated = || [landmark.name, landmark.short_name].into_iter().flat_map(names::all);
+        self.words.get_or_init(|| names().map(plain).chain(translated().map(|n| plain(&n))).collect())
     }
 }
 
@@ -199,10 +202,14 @@ pub fn around(landmarks: &[Landmark3D], point: Vec3) -> Option<&Landmark3D> {
     around.map(|(l, _)| l).min_by(|a, b| a.radius_pc.total_cmp(&b.radius_pc))
 }
 
-/// Words with a space between letters and numbers: `m 13` for `M13`.
 fn plain(name: &str) -> String {
+    spaced(&words(name))
+}
+
+/// Words with a space between letters and numbers: `m 13` for `M13`.
+fn spaced(words: &[String]) -> String {
     let mut out = String::new();
-    for c in words(name).join(" ").chars() {
+    for c in words.join(" ").chars() {
         let before = out.chars().last().unwrap_or(' ');
         if (before.is_alphabetic() && c.is_ascii_digit()) || (before.is_ascii_digit() && c.is_alphabetic()) {
             out.push(' ');
@@ -215,18 +222,21 @@ fn plain(name: &str) -> String {
 /// Landmarks by any of their names, the best ones first, and whether the whole name was typed. Stars are left out,
 /// because they are found as stars.
 pub fn search(typed: &str, landmarks: &[Landmark3D], most: usize) -> Vec<(usize, bool)> {
-    let typed = plain(typed);
-    let typed: Vec<String> = typed.split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let split = |r: Reading| {
+        let words = spaced(&r.words).split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect();
+        Reading { words, ..r }
+    };
+    let readings: Vec<Reading> = names::readings(typed).into_iter().map(split).collect();
+    let typed = &readings[0].words;
     if typed.is_empty() {
         return Vec::new();
     }
     let is_messier = typed[0] == "m" && typed.get(1).is_some_and(|w| w.starts_with(|c: char| c.is_ascii_digit()));
     let mut found: Vec<(u8, i32, usize)> = Vec::new();
     for (i, (l, f)) in landmarks.iter().zip(facts()).enumerate().filter(|(_, (l, _))| l.kind != Kind::Star) {
-        let translated = Some(crate::i18n::t(l.name)).filter(|t| *t != l.name).map(plain);
         // `M11` is not `Melotte 111`.
         let is_allowed = |name: &&String| !is_messier || name.starts_with("m ");
-        let best = f.words(l).iter().chain(&translated).filter(is_allowed).filter_map(|name| fit(&typed, name)).min();
+        let best = f.words(l).iter().filter(is_allowed).filter_map(|name| best_fit(&readings, name)).min();
         let Some(best) = best else { continue };
         // As bright as from Earth, with constellations and what the map has always listed first.
         let from_here = if l.priority > 0 || l.kind == Kind::Constellation {
@@ -262,6 +272,10 @@ mod tests {
             ("m45", "Pleiades"), ("Orion", "Orion"), ("uma", "Ursa Major"), ("cepheus", "Cepheus"), ("bootes", "Boötes"), ("m31", "Andromeda Galaxy"),
             ("andromeda", "Andromeda"), ("lmc", "Large Magellanic"), ("horsehead", "Horsehead"), ("m42", "Orion Nebula"), ("sgr a*", "Galactic Center"),
             ("theia 1643", "NGC 6193"), ("stephan's quintet", "Stephan's Quintet"), ("hyades", "Hyades"), ("m24", "Sagittarius Star Cloud"),
+            // In any language, whichever is chosen.
+            ("орион", "Orion"), ("большая медведица", "Ursa Major"), ("仙王座", "Cepheus"), ("галактика андромеды", "Andromeda Galaxy"),
+            ("туманность орёл", "Eagle Nebula"), ("омега центавра", "Omega Centauri"), ("nébuleuse du crabe", "Crab"), ("плеяды", "Pleiades"),
+            ("蟹状星云", "Crab"), ("большое магелланово", "Large Magellanic"),
         ] {
             let found = search(typed, &all, 5);
             let names: Vec<_> = found.iter().map(|(i, _)| all[*i].name).collect();

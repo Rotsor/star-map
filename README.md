@@ -32,7 +32,7 @@ A vastly zoomable (`450,000×+` continuous zoom) native GPU Rust desktop **2D Sk
 - **Parallax Uncertainty & Error Bars (`[P]`)**: Displays exact asymmetric radial distance bounds ($d = 1000 / (\varpi \pm k\sigma_\varpi)$) along the Solar System → Star sightline on hover or across all visible stars (`1σ / 2σ / 3σ / 5σ`), plus a live **`Max parallax error (%)`** precision filter.
 - **Transverse $\sigma_r$ Jitter Experiment (`[J]`)**: Optional toggle that adds independent deterministic Gaussian offsets perpendicular to the Sun–star line matching each star's own 1σ radial parallax uncertainty, letting you visually test how much of a cluster's radial "Finger of God" elongation is caused by parallax error.
 - **Motion Blur (web and desktop)**: `Motion Blur` draws stars as the streaks a camera would see while the view moves, calculated exactly instead of mixed from several frames. `FPS limit` shows how that looks at 5 to 60 frames per second.
-- **Eight Languages**: English, Chinese, Spanish, French, Portuguese, Russian, Ukrainian and Kyrgyz, chosen at the bottom of the window. Some tooltips of the 2D map are in English only.
+- **Eight Languages**: English, Chinese, Spanish, French, Portuguese, Russian, Ukrainian and Kyrgyz, chosen at the bottom of the window. The search understands names in all of them, such as `дельта Цефея`, `Антарес` or `仙王座δ`. Some tooltips of the 2D map are in English only.
 
 ## Quick Start
 

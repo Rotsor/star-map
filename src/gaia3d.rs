@@ -6216,7 +6216,7 @@ fn draw_3d_landmarks(
                 let away = l.pos_pc().sub(view.eye).norm();
                 format!("{} {}  {}", kind.glyph(), crate::i18n::t(l.short_name), settings.format_dist(away))
             }
-            (LabelOf::Star(name, _), _) => crate::i18n::name(name).to_string(),
+            (LabelOf::Star(name, _), _) => name.clone(),
             _ => continue,
         };
         let font = egui::FontId::proportional(if is_strong { 11.5 } else { 10.5 });

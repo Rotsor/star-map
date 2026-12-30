@@ -11,6 +11,8 @@
 use crate::dr4_chunks::{decompress, ChunkStar};
 use crate::dr4_store::star_at;
 use crate::gaia3d::{bp_rp_to_rgb, Star3D, LAYER_CURATED, LAYER_DR4, LAYER_DR4_NEARBY};
+use crate::i18n::names::{self, Reading};
+use crate::i18n::{lang, Lang};
 use crate::wcs::Vec3;
 use anyhow::{ensure, Context, Result};
 use std::sync::{Arc, RwLock};
@@ -42,7 +44,7 @@ const RANKS: [Rank; 7] =
     [Rank::Official, Rank::Bayer, Rank::Flamsteed, Rank::Common, Rank::Variable, Rank::Catalog, Rank::Other];
 
 /// Abbreviation, name and genitive of the constellations.
-const CONSTELLATIONS: [(&str, &str, &str); 88] = [
+pub const CONSTELLATIONS: [(&str, &str, &str); 88] = [
     ("And", "Andromeda", "Andromedae"), ("Ant", "Antlia", "Antliae"), ("Aps", "Apus", "Apodis"),
     ("Aql", "Aquila", "Aquilae"), ("Aqr", "Aquarius", "Aquarii"), ("Ara", "Ara", "Arae"),
     ("Ari", "Aries", "Arietis"), ("Aur", "Auriga", "Aurigae"), ("Boo", "Bootes", "Bootis"),
@@ -87,12 +89,13 @@ const GREEK: [(char, &str, &str); 24] = [
     ('ω', "omega", "ome"),
 ];
 
-/// `δ Cephei` for `δ Cep`.
-fn in_full(name: &str) -> String {
-    let word = |w: &str| CONSTELLATIONS.iter().find(|c| c.0 == w).map_or(w.to_string(), |c| c.2.to_string());
-    // The first word is a letter or a number, even if it looks like a constellation.
-    let words = name.split(' ').enumerate().map(|(i, w)| if i == 0 { w.to_string() } else { word(w) });
-    words.collect::<Vec<_>>().join(" ")
+/// A name as people write it in a language.
+fn in_words(l: Lang, rank: Rank, name: &str) -> String {
+    match rank {
+        Rank::Bayer | Rank::Flamsteed | Rank::Variable => names::designation(l, name),
+        Rank::Official | Rank::Common => names::star(l, name).unwrap_or_else(|| name.to_string()),
+        Rank::Catalog | Rank::Other => name.to_string(),
+    }
 }
 
 /// The words of each abbreviation, name and genitive in [`CONSTELLATIONS`], in small letters.
@@ -102,8 +105,8 @@ fn constellation_words() -> &'static [[Vec<String>; 3]] {
     WORDS.get_or_init(|| CONSTELLATIONS.iter().map(|c| [split(c.0), split(c.1), split(c.2)]).collect())
 }
 
-/// The words of a name or of what somebody typed, so that all ways to write a name give the same ones.
-pub fn words(text: &str) -> Vec<String> {
+/// The words of a text in small letters, without accents, and with the names of Greek letters.
+pub fn plain_words(text: &str) -> Vec<String> {
     let mut plain = String::with_capacity(text.len() + 8);
     let mut before = ' ';
     for c in text.chars().flat_map(char::to_lowercase) {
@@ -114,13 +117,19 @@ pub fn words(text: &str) -> Vec<String> {
             _ if greek.is_some() => plain.push_str(greek.unwrap().1),
             _ if superscript.is_some() => plain.push((b'0' + superscript.unwrap() as u8) as char),
             _ if latin.is_some() => plain.push(b"aaaaaaceeeeiiiinooooouuuuyaeiousz"[latin.unwrap()] as char),
-            '\'' | '’' | '‘' | 'ʻ' | '`' => {}
+            '\'' | '’' | '‘' | 'ʻ' | 'ʼ' | '`' => {}
+            'ё' => plain.push('е'),
             _ if c.is_alphanumeric() || c == '+' || (c == '.' && before.is_ascii_digit()) => plain.push(c),
             _ => plain.push(' '),
         }
         before = c;
     }
-    let mut words: Vec<String> = plain.split_whitespace().map(|w| w.trim_end_matches('.').to_string()).collect();
+    plain.split_whitespace().map(|w| w.trim_end_matches('.').to_string()).collect()
+}
+
+/// The words of a name or of what somebody typed, so that all ways to write a name give the same ones.
+pub fn words(text: &str) -> Vec<String> {
+    let mut words = plain_words(text);
     // `alf02` is `alpha2`.
     if let Some(first) = words.first_mut() {
         let letters = first.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -314,11 +323,11 @@ pub struct Known {
 pub fn known(star: &Star3D) -> Option<Known> {
     let files = loaded();
     let (names, i) = files.iter().flatten().find_map(|names| Some((names, names.find(star)?)))?;
-    Some(names.known(i))
+    Some(names.known(i, lang()))
 }
 
 impl Names {
-    fn known(&self, i: usize) -> Known {
+    fn known(&self, i: usize, l: Lang) -> Known {
         let is_hipparcos = id_of(&self.records[i]) < FIRST_GAIA;
         let mut all: Vec<(Rank, String)> = self.names(i).map(|(rank, name)| (rank, name.to_string())).collect();
         let numbers = self.numbers(i);
@@ -330,23 +339,40 @@ impl Names {
         all.sort_by_key(|(rank, _)| *rank);
         let mut all = all.into_iter();
         let Some((rank, name)) = all.next() else { return Known { name: String::new(), others: Vec::new() } };
-        let name = if matches!(rank, Rank::Bayer | Rank::Flamsteed | Rank::Variable) { in_full(&name) } else { name };
+        let translated = in_words(l, rank, &name);
+        let is_word = matches!(rank, Rank::Official | Rank::Common);
         // One of each kind says more than three catalogs.
         let mut others: Vec<(Rank, String)> = Vec::new();
+        // The Chinese names are not those of the IAU in other letters, but older ones, so both are worth knowing.
+        if l == Lang::Zh && is_word && translated != name {
+            others.push((rank, name));
+        }
         for (other, text) in all {
             if other != rank && others.len() < 2 && others.iter().all(|o| o.0 != other) && other != Rank::Other {
                 others.push((other, text));
             }
         }
-        Known { name, others: others.into_iter().map(|o| o.1).collect() }
+        Known { name: translated, others: others.into_iter().map(|o| o.1).collect() }
     }
 
     fn all_words(&self) -> &[(String, u32, Rank)] {
         self.words.get_or_init(|| {
-            let of = |i: usize| self.names(i).map(move |(rank, name)| (words(name).join(" "), i as u32, rank));
+            let of = |i: usize| {
+                let each = move |(rank, name)| spellings(rank, name).into_iter().map(move |n| (words(&n).join(" "), i as u32, rank));
+                self.names(i).flat_map(each)
+            };
             (0..self.records.len()).flat_map(of).collect()
         })
     }
+}
+
+/// A name, and what it is in other languages if it is in words. All of them can be searched for.
+fn spellings(rank: Rank, name: &str) -> Vec<String> {
+    let mut all = vec![name.to_string()];
+    if matches!(rank, Rank::Official | Rank::Common) {
+        all.extend(names::all(name));
+    }
+    all
 }
 
 /// A star with a name that people know, for labels on the map.
@@ -375,7 +401,7 @@ impl Names {
     }
 
     pub fn name_and_star(&self, notable: &Notable, without_dust: bool) -> (String, Star3D) {
-        (self.known(notable.star).name, self.star(notable.star, without_dust))
+        (self.known(notable.star, lang()).name, self.star(notable.star, without_dust))
     }
 }
 
@@ -417,6 +443,11 @@ pub fn fit(typed: &[String], name: &str) -> Option<u8> {
     Some(if skipped { 2 } else if is_whole { 0 } else { 1 })
 }
 
+/// The same for all that was typed may mean.
+pub fn best_fit(readings: &[Reading], name: &str) -> Option<u8> {
+    readings.iter().filter_map(|r| fit(&r.words, name).map(|f| f.max(r.is_cut as u8))).min()
+}
+
 /// The star of a planet: `TRAPPIST-1` for `TRAPPIST-1 e` or `trappist-1e`.
 fn host(typed: &str) -> Option<&str> {
     let typed = typed.trim_end();
@@ -440,7 +471,8 @@ pub fn search(typed: &str, most: usize, without_dust: bool) -> Vec<Match> {
 
 fn search_stars(typed: &str, most: usize, without_dust: bool) -> Vec<Match> {
     let files = loaded();
-    let typed_words = words(typed);
+    let readings = names::readings(typed);
+    let typed_words = &readings[0].words;
     if typed_words.is_empty() {
         return Vec::new();
     }
@@ -457,7 +489,7 @@ fn search_stars(typed: &str, most: usize, without_dust: bool) -> Vec<Match> {
     for (f, names) in files.iter().enumerate().filter_map(|(f, n)| Some((f, n.as_ref()?))) {
         let mag = |i: usize| (names.star(i, false).g_mag * 1000.0) as i32;
         for (name, i, rank) in names.all_words() {
-            if let Some(fit) = fit(&typed_words, name) {
+            if let Some(fit) = best_fit(&readings, name) {
                 found.push(((fit, *rank, mag(*i as usize)), f, *i as usize, None));
             }
         }
@@ -483,12 +515,12 @@ fn search_stars(typed: &str, most: usize, without_dust: bool) -> Vec<Match> {
     found.retain(|(_, f, i, _)| seen.insert((*f, *i)));
     let to_match = |((fit_of_name, rank, _), f, i, number): ((u8, Rank, i32), usize, usize, Option<String>)| {
         let names = files[f].as_ref().unwrap();
-        let known = names.known(i);
+        let known = names.known(i, lang());
         let found_as = number.or_else(|| {
-            let fits = |(r, n): &(Rank, &str)| *r == rank && fit(&typed_words, &words(n).join(" ")).is_some();
-            names.names(i).find(fits).map(|(_, n)| n.to_string())
+            let mut all = names.names(i).filter(|n| n.0 == rank).flat_map(|(rank, n)| spellings(rank, n));
+            all.find(|n| best_fit(&readings, &words(n).join(" ")).is_some())
         });
-        let is_shown = |n: &String| *n == known.name || in_full(n) == known.name || known.others.contains(n);
+        let is_shown = |n: &String| *n == known.name || in_words(lang(), rank, n) == known.name || known.others.contains(n);
         Match { star: names.star(i, without_dust), found_as: found_as.filter(|n| !is_shown(n)), known, is_whole: fit_of_name == 0 }
     };
     found.into_iter().take(most).map(to_match).collect()
@@ -751,6 +783,29 @@ mod tests {
         }
         assert!(search("", 8, false).is_empty() && search("  ", 8, false).is_empty());
         assert!(search("no such star", 8, false).is_empty());
+    }
+
+    #[test]
+    fn test_stars_are_found_and_named_in_other_languages() {
+        for (typed, latin) in [
+            ("дельта Цефея", "δ Cep"), ("дельта цеф", "δ Cep"), ("δ Цефея", "δ Cep"), ("仙王座δ", "δ Cep"), ("delta de cefeo", "δ Cep"),
+            ("альфа большой медведицы", "Dubhe"), ("Антарес", "Antares"), ("антар", "Antares"), ("心宿二", "Antares"), ("бетельг", "Betelgeuse"),
+            ("Алголь", "Algol"), ("альфа центавра", "alpha cen"), ("полярная звезда", "Polaris"), ("Полярна зоря", "Polaris"),
+            ("звезда барнарда", "Barnard's Star"), ("61 лебедя", "61 Cyg"), ("天鹅座61", "61 Cyg"), ("Régulus", "Regulus"), ("51 пегаса b", "51 Peg"),
+        ] {
+            assert_eq!(first(typed).star.catalog_id, first(latin).star.catalog_id, "{typed}: {:?}", first(typed).known);
+        }
+        assert_eq!(first("антарес").found_as.as_deref(), Some("Антарес"), "what fits is shown");
+
+        let names = for_labels().unwrap();
+        for (star, l, name, others) in [
+            ("δ Cep", Lang::Ru, "δ Цефея", ["27 Cep", "HR 8571"]), ("δ Cep", Lang::Zh, "仙王座δ", ["27 Cep", "HR 8571"]),
+            ("δ Cep", Lang::Fr, "δ Cephei", ["27 Cep", "HR 8571"]), ("Antares", Lang::Uk, "Антарес", ["α Sco", "21 Sco"]),
+            ("Antares", Lang::Zh, "心宿二", ["Antares", "α Sco"]), ("Barnard's Star", Lang::Ru, "Звезда Барнарда", ["Barnard Star", "V2500 Oph"]),
+        ] {
+            let i = names.find(&first(star).star).unwrap();
+            assert_eq!(names.known(i, l), Known { name: name.into(), others: others.map(String::from).into() });
+        }
     }
 
     #[test]

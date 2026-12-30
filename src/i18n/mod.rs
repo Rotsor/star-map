@@ -3,6 +3,7 @@
 //! Supported languages: English (default), Chinese (Simplified), Spanish, French, Portuguese,
 //! Russian, Ukrainian, and Kyrgyz. Keybindings are intentionally never translated.
 
+pub mod names;
 mod table_2d;
 mod table_3d;
 mod table_astro;
@@ -149,28 +150,14 @@ fn lookup_map() -> &'static HashMap<&'static str, &'static [&'static str; 7]> {
 
 /// Translate an English string into the currently selected language.
 #[inline]
-/// A name that is not in the code. Only some of them are translated.
-pub fn name(en: &str) -> &str {
-    match lang() {
-        Lang::En => en,
-        other => lookup_map().get(en).map_or(en, |row| row[other as usize - 1]),
-    }
-}
-
 pub fn t(en: &'static str) -> &'static str {
     t_in(lang(), en)
 }
 
-/// Translate an English string into a specific language.
+/// Translate an English string into a specific language. Names of places can lack a translation.
 #[inline]
 pub fn t_in(l: Lang, en: &'static str) -> &'static str {
-    if l == Lang::En {
-        return en;
-    }
-    match lookup_map().get(en) {
-        Some(row) => row[(l as usize) - 1],
-        None => en,
-    }
+    names::translated(l, en).unwrap_or(en)
 }
 
 /// Format a translated template containing `{0}`.
@@ -264,11 +251,11 @@ fn number_in(l: Lang, value: f64, decimals: usize) -> String {
     out
 }
 
-/// Subsets of Noto Sans SC (SIL OFL) with all Chinese glyphs used in the UI. The second one has those that only the
-/// names of constellations need.
+/// Subsets of Noto Sans SC (SIL OFL) with all Chinese glyphs used in the UI. The second one has those that only
+/// names of stars and places need. `tools/star-names/font.py` makes it.
 const CJK_FONTS: [(&str, &[u8]); 2] = [
     ("noto_sc_subset", include_bytes!("../../assets/fonts/cjk_subset.ttf")),
-    ("noto_sc_constellations", include_bytes!("../../assets/fonts/cjk_subset_constellations.ttf")),
+    ("noto_sc_names", include_bytes!("../../assets/fonts/cjk_subset_names.ttf")),
 ];
 
 /// Register the bundled CJK fallback font so Chinese renders identically on desktop and web.
@@ -523,6 +510,7 @@ mod tests {
                 }
             }
         }
+        missing.extend(names::LIST.chars().filter(|c| is_cjk(*c as u32) && !covered.contains(&(*c as u32))));
         missing.sort();
         missing.dedup();
         assert!(

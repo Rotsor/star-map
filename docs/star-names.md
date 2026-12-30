@@ -45,6 +45,20 @@ Bright stars that DR3 lacks are found by their place: at most 3″ away (6″ up
 - Nebulae, galaxies and constellations by their size, and galaxies by their brightness too.
 - Nothing that is around the camera. The status line says `Inside Wild Duck Cluster (M11), 3.0 pc from its center` instead.
 
+## Other languages
+
+| Kind of name | In other languages |
+|---|---|
+| A letter or number and a constellation | made by a rule in [names.rs](../src/i18n/names.rs): `δ Цефея`, `仙王座δ`. Spanish, French, Portuguese and Kyrgyz keep the Latin `δ Cephei` |
+| Words: `Antares`, `Tulip Nebula` | [names.tsv](../src/i18n/names.tsv), 25 KB and part of the program. It is made from [Wikidata](https://www.wikidata.org/) (CC0). The 33 listed landmarks, the constellations and a few stars are in the tables of [src/i18n](../src/i18n), which come first |
+| Catalog numbers | the same everywhere |
+
+**The search knows all languages at once**, whichever is chosen: `дельта Цефея`, `дельта цеф`, `alfa do Centauro`, `心宿二` and `Régulus` work in English too.
+
+**A name without a translation stays in English**, because an invented one would be worse. That is so for about half of the names in words in Chinese, and for most of the others. The others often have none, or use the Latin one. Kyrgyz has almost none.
+
+`translate.py` takes something in Wikidata only if it has the same name and is at the same place in the sky, and leaves out numbers, other scripts, and star names that do not sound like the English one (not in Chinese, which has its own old names). It also has a short list of corrections typed in by hand, `FIXED`. Nobody who speaks all of the languages has checked the list.
+
 ## Make them again
 
 This is worth it when SIMBAD has IDs of DR4 (then the second step can go), when the IAU has new names, or when the star files change:
@@ -56,7 +70,14 @@ cargo run --release -- --export-star-names <folder with DR4 files> names.tsv web
 
 `python tools/star-names/places.py <folder for downloads>` makes the list of places in less than a minute.
 
-The first takes about 10 minutes, because ESA stops queries after 60 s, so the IDs go there in 84 parts. Downloads in the folder are used again. The second reads the details of all stars and takes 25 s. It needs the chunk files with `detail`, on a fast disk.
+For the translations, with the same `names.tsv`, about 5 minutes because Wikidata allows few requests, and then the font with their Chinese characters:
+
+```bash
+python tools/star-names/translate.py <folder for downloads> names.tsv
+python tools/star-names/font.py
+```
+
+`build.py` takes about 10 minutes, because ESA stops queries after 60 s, so the IDs go there in 84 parts. Downloads in the folder are used again. `--export-star-names` reads the details of all stars and takes 25 s. It needs the chunk files with `detail`, on a fast disk.
 
 `build.py` asks a mirror of SIMBAD in South Africa, because the original was not available in December 2026.
 

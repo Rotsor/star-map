@@ -138,7 +138,7 @@ The same flight as a video in 4K comes from `node tools/film/film-4k.mjs`, which
 
 ## Languages
 
-The page takes the first of these that it knows: `?lang=ru` in the address, the last choice, the languages of the browser. The texts are in [src/i18n](../src/i18n), with English as the key. The font has only the Chinese characters that the texts use. A test finds missing ones.
+The page takes the first of these that it knows: `?lang=ru` in the address, the last choice, the languages of the browser. The texts are in [src/i18n](../src/i18n), with English as the key. Names of stars and places are in [names.tsv](star-names.md#other-languages). The fonts have only the Chinese characters that the texts use. A test finds missing ones.
 
 ## Test it
 
