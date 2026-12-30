@@ -1421,6 +1421,9 @@ fn parse_hipparcos_gavo_csv(csv: &str) -> Vec<Star3D> {
         let Some(vmag) = cols.next().and_then(|s| s.trim().parse::<f32>().ok()) else {
             continue;
         };
+        // Also in degrees, per year.
+        let mut motion = || cols.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        let (ra, dec) = hipparcos::at_gaias_date(ra, dec, motion(), motion());
         let sptype = cols.next().unwrap_or("");
         if !ra.is_finite() || !dec.is_finite() || !vmag.is_finite() {
             continue;
@@ -1470,6 +1473,8 @@ fn parse_hipparcos_esa_csv(csv: &str) -> Vec<Star3D> {
             continue;
         };
         let bv = cols.next().and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(0.65);
+        let mut motion = || cols.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0) / 3_600_000.0;
+        let (ra, dec) = hipparcos::at_gaias_date(ra, dec, motion(), motion());
         if !ra.is_finite() || !dec.is_finite() || !hpmag.is_finite() {
             continue;
         }
@@ -1499,7 +1504,7 @@ impl CatalogJobKind {
     pub fn cache_filename(&self) -> String {
         match self {
             CatalogJobKind::AllSkyBright => "allsky_g82.bin".to_string(),
-            CatalogJobKind::HipparcosBright => "hipparcos_v8.bin".to_string(),
+            CatalogJobKind::HipparcosBright => "hipparcos_2017.bin".to_string(),
         }
     }
 
@@ -1537,14 +1542,14 @@ pub fn fetch_or_load_gaia3d_job(cache_dir: &Path, job: &CatalogJobKind) -> Resul
 
     if matches!(job, CatalogJobKind::HipparcosBright) {
         let faintest = hipparcos::FETCH_V;
-        let q_gavo = format!("SELECT hipno, ra, dec, parallax, e_parallax, vmag, sptype FROM hipparcos.main WHERE vmag < {faintest:?}");
-        let q_esa = format!("SELECT hip, ra, dec, plx, e_plx, hpmag, b_v FROM public.hipparcos_newreduction WHERE hpmag < {faintest:?}");
+        let q_gavo = format!("SELECT hipno, ra, dec, parallax, e_parallax, vmag, pmra, pmde, sptype FROM hipparcos.main WHERE vmag < {faintest:?}");
+        let q_esa = format!("SELECT hip, ra, dec, plx, e_plx, hp_mag, b_v, pm_ra, pm_de FROM public.hipparcos_newreduction WHERE hp_mag < {faintest:?}");
         let stars = match run_tap_query(&client, GAVO_TAP_URL, &q_gavo) {
             Ok(csv) => parse_hipparcos_gavo_csv(&csv),
             Err(_) => {
                 match run_tap_query(&client, ESA_TAP_URL, &q_esa) {
                     Ok(csv) => parse_hipparcos_esa_csv(&csv),
-                    // From older versions of the app, with stars down to magnitude 5.
+                    // From older versions of the app, with stars down to magnitude 5, at their places in 1991. A few are shown twice then.
                     Err(e) => return load_stars_cache(&cache_dir.join("hipparcos_bright.bin")).map_err(|_| e),
                 }
             }
@@ -3866,18 +3871,18 @@ impl Gaia3DState {
                 let uy = hs.y * inv;
                 let uz = hs.z * inv;
 
-                // How far away the closest match is on the sky, and its magnitude.
+                // By how much the brightness of the most similar match differs.
                 let find_in = |strips: &Strips| {
                     let bin = (((uz + 1.0) * 90.0).floor() as isize).clamp(0, 180) as usize;
                     let near = strips[bin.saturating_sub(1)..=(bin + 1).min(180)].iter().flatten();
                     let near = near.map(|&(gx, gy, gz, g)| ((ux - gx).powi(2) + (uy - gy).powi(2) + (uz - gz).powi(2), g));
                     near.filter(|&(chord2, g)| hipparcos::could_be_same(g, hs.g_mag) && chord2 <= max_chord2)
-                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|(_, g)| (g - hs.g_mag).abs())
+                        .min_by(f32::total_cmp)
                 };
                 let in_dr3 = find_in(&in_dr3);
                 let shown = in_dr4.as_ref().map_or(in_dr3, find_in);
-                let away = |found: Option<(f32, f32)>| found.map(|f| f.0);
-                let (shown, hidden) = (away(shown), away(find_in(&hidden_in_dr4)));
+                let hidden = find_in(&hidden_in_dr4);
                 if hipparcos::is_added(hs.g_mag, hs.dist_pc as f64, hs.plx_err_mas as f64, shown, hidden) {
                     flat.push(hs);
                     patched_count += 1;

@@ -117,7 +117,8 @@ Gaia cannot measure the very brightest stars. The app adds those from the older 
 
 - ✋ **Up to magnitude 5**, a star is added if Gaia lacks it. Gaia has nearly all fainter ones.
 - ✋ **Up to magnitude 8**, a star replaces one that Gaia has but that is hidden, because its distance is unreliable. Its parallax has to be known to better than 20%, 📄 the same limit as in version 1. Without this, 2,938 bright stars would be missing in the *Plausible* view of version 2.
-- ✋ **The same star** is one within 90 arcseconds, because stars moved in the 26 years between both catalogues, and not more than 2 magnitudes fainter in Gaia.
+- 📄 **Places** are moved to the date of Gaia DR4 (2017.5) by the motions in Hipparcos (1991.25). The fastest of these stars moved by more than two arcminutes.
+- ✋ **The same star** is one within 10 arcseconds after that, and not more than 2 magnitudes fainter in Gaia. In double stars, the one with the most similar brightness counts.
 - ✋ **Distance** is the inverse of the parallax, but at most 4,000 pc.
 
 DR3, which the desktop app can show for comparison, only has stars with a parallax of more than 5 times its error, and the inverse of that as the distance.
