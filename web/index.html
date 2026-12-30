@@ -112,23 +112,29 @@
       oom: "Видеокартанын эси толуп калды, картанын айрым бөлүктөрү көрүнбөй калышы мүмкүн. Туман сапатын, чечилишти же экспозицияны азайтыңыз.",
     },
   };
+  // The first one that there is, in the same order as `init_web` in src/i18n/mod.rs.
   const pickUiLang = () => {
-    const q = new URLSearchParams(location.search).get("lang");
     const saved = (() => { try { return localStorage.getItem("star_map_lang"); } catch { return null; } })();
-    const raw = (q || saved || navigator.language || "en").split(/[-_]/)[0].toLowerCase();
-    return UI_TEXT[raw] ? raw : (raw === "ua" ? "uk" : raw === "kg" ? "ky" : "en");
+    const wanted = [new URLSearchParams(location.search).get("lang"), saved, navigator.language];
+    const codes = wanted.map(l => (l ?? "").trim().split(/[-_]/)[0].toLowerCase());
+    return codes.map(c => ({ ua: "uk", kg: "ky" })[c] ?? c).find(c => Object.hasOwn(UI_TEXT, c)) ?? "en";
   };
   const uiLang = pickUiLang();
   const uiStr = UI_TEXT[uiLang];
   document.documentElement.lang = uiLang;
   document.title = uiStr.title;
   document.getElementById("message").textContent = uiStr.loading;
-  document.getElementById("trouble-reload").textContent = uiStr.reload;
-  document.getElementById("trouble-hide").textContent = uiStr.hide;
+  // The language can change later.
+  const labelButtons = () => {
+    document.getElementById("trouble-reload").textContent = UI_TEXT[pickUiLang()].reload;
+    document.getElementById("trouble-hide").textContent = UI_TEXT[pickUiLang()].hide;
+  };
+  labelButtons();
 
   // Without this, the map would just freeze. It is done here because the device of wgpu 24 loses its callback.
   if (window.GPUAdapter) {
     const showTrouble = text => {
+      labelButtons();
       document.getElementById("trouble-text").textContent = text;
       document.getElementById("trouble").hidden = false;
     };
@@ -137,11 +143,11 @@
       const device = await requestDevice.apply(this, options);
       device.lost.then(info => {
         console.error("The graphics card was lost:", info.reason, info.message);
-        showTrouble((UI_TEXT[pickUiLang()] || uiStr).lost);
+        showTrouble(UI_TEXT[pickUiLang()].lost);
       });
       device.addEventListener("uncapturederror", event => {
         if (event.error instanceof GPUOutOfMemoryError) {
-          showTrouble((UI_TEXT[pickUiLang()] || uiStr).oom);
+          showTrouble(UI_TEXT[pickUiLang()].oom);
         }
       });
       return device;

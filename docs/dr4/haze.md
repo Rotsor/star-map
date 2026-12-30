@@ -289,11 +289,11 @@ Only in the realistic night sky. Data Viz stays as it is.
 3. **Take the light of dots away** from the blobs of their chunks. The stars of Hipparcos have no blobs, so their light is added to the finest of these images one by one: `(1 - fade) * flux` of each star, spread over the four pixels around it.
 4. **Combine.** The last shader adds the smoothly enlarged haze to the light of the dots, before it compresses the sum to screen colors.
 
-The three renderers have to agree: `src/web/*.wgsl`, `src/night_gpu.rs`, and `src/night_sky.rs` on the CPU as the reference.
+The two renderers have to agree: `src/web/*.wgsl` on the graphics card, in the web version and the desktop app, and `src/night_sky.rs` on the CPU as the reference.
 
 ### In the desktop app
 
-The desktop app draws with OpenGL, which has no compute shaders on every computer. So the haze has [a graphics device of its own](../../src/haze/desktop.rs), without a window, that uses Vulkan, DirectX 12 or Metal. It runs the same Rust code and the same shaders as the web version. That makes one small image (364 × 229 pixels at quality 2 for a window of 1440 × 900 points), which comes back to main memory. OpenGL then adds it to the dots, or the renderer on the CPU does.
+The desktop app draws with Vulkan, DirectX 12 or Metal, and the [haze](../../src/haze/desktop.rs) uses the graphics device of the window. It runs the same Rust code and the same shaders as the web version. That makes one small image (364 × 229 pixels at quality 2 for a window of 1440 × 900 points). It stays in video memory, where the shaders for the dots add it to them. Only for the renderer on the CPU, it comes back to main memory. Until 2026-12-28, the app drew with OpenGL, and the haze had a device of its own.
 
 - **The light is the same.** In all 14 [perfect frames](perfect-frames.md#the-desktop-app), the numbers are those of the web version.
 - **The shaders need the stars of chunks with dots**, so those are in video memory twice, with 20 bytes for each star the second time.
@@ -367,7 +367,7 @@ Voxels would be the better choice if the map ever gets **dust that dims what is 
 1. **File:** `dr4-store chunks` and `haze`. **Done.**
 2. **Web version:** choose and draw the blobs. **Done**, open on a weak graphics card.
 3. **The rest of the needed chunks**, loading by view, and the slider. **Done.**
-4. **Desktop app:** OpenGL and CPU, compared by `--verify-gpu-stars`. **Done.**
+4. **Desktop app:** graphics card and CPU, compared by `--verify-gpu-stars`. **Done.**
 5. **Without dust:** a second set of haze files, and the app changes between the two. **Done.**
 
 **Since then**, the [star files](chunks.md#the-files) are cut, too.

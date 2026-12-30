@@ -792,6 +792,15 @@ impl StarGpu {
         self.last = None;
     }
 
+    /// Forget all stars and free their video memory, which [`Self::release`] keeps for others.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn free_stars(&mut self) {
+        self.stars = StarStore::new(&self.device, &self.queue, self.stars.max_stars() as u32);
+        (self.painter, self.last) = (None, None);
+        // This would keep the buffers until something is drawn again.
+        PAINTER.set(None);
+    }
+
     /// Everything that arrived since the last call: results of [`Self::draw`] and [`Self::count`].
     pub fn found(&mut self) -> Vec<(u32, Found)> {
         #[cfg(not(target_arch = "wasm32"))]

@@ -79,14 +79,16 @@ fn look_at(i: u32, brick: Brick, star: vec4u) {
         let center0 = mix(frame.center_px, frame.prev_center_px, frame.motion_shutter);
         let focal0 = mix(frame.focal_px, frame.prev_focal_px, frame.motion_shutter);
         let px0 = select(vec2f(1e9), center0 + c0.xy * (focal0 / max(c0.z, 0.05)), in0);
-        if (app_mag < frame.glow_mag && ((in1 && within(px1, frame.glow_bounds)) || (in0 && within(px0, frame.glow_bounds)))) {
-            mark(1u, i);
-        }
-        // Include if either endpoint is inside the view, or if the segment crosses the near plane / spans the view.
+        // Also streaks that cross the area with both ends outside, or that start behind the camera. The glow needs
+        // the same rule as the dot, which leaves out the light that the glow should have.
         let lo = min(px0, px1);
         let hi = max(px0, px1);
-        let crosses = in0 && in1 && all(hi >= frame.bounds.xy) && all(lo <= frame.bounds.zw);
-        if ((in1 && within(px1, frame.bounds)) || (in0 && within(px0, frame.bounds)) || crosses || (in0 != in1)) {
+        let partly_behind = in0 != in1;
+        if (app_mag < frame.glow_mag
+            && (partly_behind || (all(hi >= frame.glow_bounds.xy) && all(lo <= frame.glow_bounds.zw)))) {
+            mark(1u, i);
+        }
+        if (partly_behind || (all(hi >= frame.bounds.xy) && all(lo <= frame.bounds.zw))) {
             mark(0u, i);
             if (in1) {
                 let reach = clamp(glow_radius(exposed_flux(app_mag)) / frame.px_per_point, 7.0, 16.0);

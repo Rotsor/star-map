@@ -369,6 +369,8 @@ pub fn render_star_sprites(
         stats.stars_drawn += state.frames.drawn;
         return state.hit(hover_pos);
     }
+    // The camera can go anywhere until the night sky is shown again.
+    state.prev_view = None;
     let bounds = view.rect.expand(SPRITE_PAD);
     let shown = view.frustum_of(bounds);
     let mag_limit = state.settings.viz_mag_limit + 0.6;
@@ -448,10 +450,11 @@ pub fn render_night_sky(
         .flatten();
     let image = NightImage { origin_px: origin_px.into(), size, scale, around, tone: s.night_tone, cursor };
 
-    let fps_limit = s.fps_limit;
-    let moved = state.prev_view.is_some_and(|p| p != *view);
+    let fps_limit = s.fps_cap();
+    let moved_from = view.moved_from(state.prev_view);
     let shutter = state.motion_blur_throttle.effective_shutter(s.night_motion_blur, fps_limit);
-    let prev_view = state.prev_view.filter(|&p| p != *view && shutter > 0.0);
+    let prev_view = moved_from.filter(|_| shutter > 0.0);
+    let is_blurred = s.night_motion_blur > 0.0;
     let optics = Optics::new(s, ppp);
     let faintest_mag = s.faintest_night_mag();
     let near = view.rect.expand((optics.dot.max_reach + 1) as f32 / ppp);
@@ -535,10 +538,10 @@ pub fn render_night_sky(
     painter.add(state.gpu.layer(view.rect, Layer::NightSky));
     stats.stars_drawn += state.frames.drawn;
     state.prev_view = Some(*view);
-    state.motion_blur_throttle.note_motion(moved);
-    state.frame_gate.needs_settle = prev_view.is_some();
-    if prev_view.is_some() {
-        // Request one settle frame so streaks return to crisp dots as soon as the camera stops.
+    state.motion_blur_throttle.note_motion(moved_from.is_some());
+    if moved_from.is_some() && is_blurred {
+        // One more frame, so that streaks become sharp dots as soon as the camera stops. Also without streaks, or
+        // the throttle would take the pause until the next motion for a slow frame.
         if fps_limit > 0.0 {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(1.0 / fps_limit as f64));
         } else {

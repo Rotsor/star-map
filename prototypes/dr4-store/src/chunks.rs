@@ -10,9 +10,10 @@
 //! 3. Halve the parts further, down to chunks, and write them in order.
 
 use crate::build::parallel;
-use crate::model::{place, Grid, Row, AG, DETAIL_BYTES, EBPMINRP, NO_DUST};
+use crate::model::{place_with, DistVelMode, Grid, Row, AG, DETAIL_BYTES, EBPMINRP, NO_DUST};
 use crate::pack::{in_order, shuffle, unshuffle};
 use crate::source_cdn::{self, SkyFile};
+use crate::source_distvel;
 use crate::star_files::{self, StarFiles, MAX_FILE};
 use anyhow::{ensure, Context, Result};
 use std::fs::File;
@@ -52,8 +53,8 @@ pub struct Star {
 }
 
 impl Star {
-    fn new(r: &Row, grid: &Grid) -> Option<Self> {
-        let p = place(r, grid)?;
+    fn new(r: &Row, grid: &Grid, mode: DistVelMode) -> Option<Self> {
+        let p = place_with(r, grid, mode)?;
         Some(Self {
             p: p.position.map(|v| v as f32),
             mag: p.star.mag,
@@ -569,6 +570,10 @@ pub struct Options<'a> {
     pub jobs: usize,
     pub whole_sky: bool,
     pub bands: Bands,
+    pub distvel: Option<&'a Path>,
+    pub distvel_mode: DistVelMode,
+    /// When true, regions missing from `--distvel` fall back to `DistVelMode::None` instead of failing.
+    pub partial_distvel: bool,
 }
 
 pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
@@ -577,16 +582,35 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     let client = source_cdn::client()?;
     let missing = files.iter().filter(|f| !source_cdn::cached_path(o.cache, f).exists()).count();
     ensure!(missing == 0, "{missing} files are not in the cache: run `fetch` first");
+    if let Some(dv) = o.distvel {
+        if !o.partial_distvel {
+            let dv_missing = source_distvel::unique_regions(files)
+                .into_iter()
+                .filter(|&(order, ipix)| !source_distvel::cached_path(dv, order, ipix).exists())
+                .count();
+            ensure!(dv_missing == 0, "{dv_missing} regions are not in --distvel: run `fetch-distvel` first");
+        }
+    }
     ensure!(!o.out.join("manifest.json").exists(), "{:?} already has files: choose another folder", o.out);
     let temp = o.out.join("temp");
     std::fs::create_dir_all(&temp)?;
     // Only used for the parts of `place` that this format does without.
     let grid = Grid { base_pc: 2560.0, min_pc: 80.0 };
     let read = |f: &SkyFile, ids: (u64, u64), stars: &mut Vec<Star>| -> Result<(u64, u64)> {
+        let dv_table = match o.distvel {
+            Some(dir) if !o.partial_distvel || source_distvel::cached_path(dir, f.order, f.ipix).exists() => {
+                Some(source_distvel::load_region(dir, f.order, f.ipix)?)
+            }
+            _ => None,
+        };
+        let row_mode = if dv_table.is_some() { o.distvel_mode } else { DistVelMode::None };
         let (mut rows, before) = (0, stars.len());
-        source_cdn::read_file(&client, Some(o.cache), f, &[ids], |part| {
+        source_cdn::read_file(&client, Some(o.cache), f, &[ids], |mut part| {
+            if let Some(t) = &dv_table {
+                t.attach(&mut part);
+            }
             rows += part.len() as u64;
-            stars.extend(part.iter().filter_map(|r| Star::new(r, &grid)));
+            stars.extend(part.iter().filter_map(|r| Star::new(r, &grid, row_mode)));
             Ok(())
         })
         .with_context(|| f.path.clone())?;

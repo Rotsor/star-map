@@ -49,6 +49,7 @@ mod app;
 mod bench3d;
 mod catalog;
 mod desktop_gpu;
+mod dr4_catalog;
 mod dr4_server;
 mod dr4_source;
 mod esa_tap;
@@ -266,7 +267,7 @@ fn main() -> Result<()> {
             Ok(Box::new(app))
         }),
     )
-    .map_err(|e| anyhow::anyhow!("eframe error: {}", e))
+    .map_err(|e| anyhow::anyhow!("The map cannot start. It needs a graphics driver for DirectX 12, Vulkan or Metal. ({e})"))
 }
 
 /// Shared `wgpu` configuration for desktop windows (requests limits needed for 24M stars and haze).

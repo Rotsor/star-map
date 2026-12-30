@@ -31,6 +31,8 @@ A vastly zoomable (`450,000×+` continuous zoom) native GPU Rust desktop **2D Sk
 - **Distance Cutoff Controls**: Heliocentric `Min` / `Max` distance shell sliders (`pc` or `ly`) + optional **Focus Sphere Cutoff** around your orbit pivot to strip away foreground and Milky Way bulge stars and isolate clusters like **M7** (`245–315 pc`) in 3D space.
 - **Parallax Uncertainty & Error Bars (`[P]`)**: Displays exact asymmetric radial distance bounds ($d = 1000 / (\varpi \pm k\sigma_\varpi)$) along the Solar System → Star sightline on hover or across all visible stars (`1σ / 2σ / 3σ / 5σ`), plus a live **`Max parallax error (%)`** precision filter.
 - **Transverse $\sigma_r$ Jitter Experiment (`[J]`)**: Optional toggle that adds independent deterministic Gaussian offsets perpendicular to the Sun–star line matching each star's own 1σ radial parallax uncertainty, letting you visually test how much of a cluster's radial "Finger of God" elongation is caused by parallax error.
+- **Motion Blur (web and desktop)**: `Motion Blur` draws stars as the streaks a camera would see while the view moves, calculated exactly instead of mixed from several frames. `FPS limit` shows how that looks at 5 to 60 frames per second.
+- **Eight Languages**: English, Chinese, Spanish, French, Portuguese, Russian, Ukrainian and Kyrgyz, chosen at the bottom of the window. Some tooltips of the 2D map are in English only.
 
 ## Quick Start
 
@@ -55,6 +57,8 @@ The app opens in the 3D night sky. To open the **2D sky map** instead (`V` switc
 ```bash
 cargo run --release -- --2d
 ```
+
+The app needs a graphics driver with DirectX 12, Vulkan or Metal.
 
 If 3D stars look wrong or the graphics driver has trouble, set **Star projection** to **CPU** in the 3D Display & Photometry panel, or start with `--cpu-stars`. This applies to both Data Viz and Realistic Night-Sky. It looks the same but is slower with many stars. The app switches by itself when the GPU reports an error, and while the jitter experiment is on.
 

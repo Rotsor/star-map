@@ -152,7 +152,7 @@ impl App {
         let mut gaia3d = Gaia3DState::new(ctx.clone(), gpu);
         gaia3d.start_on_earth();
         let search = location().and_then(|l| l.search().ok()).unwrap_or_default();
-        let film = search.contains("film");
+        let film = search.trim_start_matches('?').split('&').any(|o| o == "film" || o.starts_with("film="));
         gaia3d.settings.show_hud = !film;
 
         let changed = Rc::new(Cell::new(true));
@@ -214,11 +214,15 @@ impl App {
         shared.collect::<Vec<_>>().join("&")
     }
 
-    /// Go to a view from a link or from the desktop app.
+    /// Go to a view from a link or from the desktop app. This ends the tour, which would move on from there.
     fn apply(&mut self, text: &str) -> bool {
         let view = text.rsplit('#').next().unwrap_or_default().replace('&', " ");
         if !gaia3d_ui::is_3d_view_config(&view) {
             return false;
+        }
+        if self.tour.active {
+            // First, because the view brings settings of its own.
+            self.tour.stop(&mut self.gaia3d, &mut self.sidebar_open);
         }
         let (applied, _) = gaia3d_ui::apply_view(&mut self.gaia3d, &view);
         applied
@@ -259,10 +263,19 @@ impl App {
         self.film_views += 1;
     }
 
+    fn start_tour(&mut self, t: f64) {
+        // egui does not know the size of the window before the first frame.
+        let width = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|w| w.as_f64());
+        let is_narrow = width.is_some_and(|w| (w as f32) < NARROW);
+        self.tour.start(t, &mut self.gaia3d, &mut self.sidebar_open, is_narrow);
+        self.apply_tour_shot(&tour::shot_at(t), true);
+    }
+
     fn apply_tour_shot(&mut self, shot: &tour::TourShot, clear_prev: bool) {
         shot.apply_to_camera(&mut self.gaia3d.camera);
         self.gaia3d.settings.exposure_ev = shot.ev as f32;
-        self.gaia3d.set_without_dust(shot.nodust >= 0.5);
+        // The film can fade between both. Here, the change comes with the caption that announces it.
+        self.gaia3d.set_without_dust(shot.nodust > 0.1);
         self.gaia3d.animation = None;
         if clear_prev {
             self.gaia3d.prev_view = None;
@@ -274,11 +287,9 @@ impl App {
             let fragment = read_fragment();
             if fragment != self.link.written {
                 if let Some(t) = tour::parse_tour_fragment(&fragment) {
-                    self.tour.start(t, &mut self.gaia3d.settings, &mut self.sidebar_open);
-                    let shot = tour::shot_at(t);
-                    self.apply_tour_shot(&shot, true);
-                } else if self.apply(&fragment) && self.tour.active {
-                    self.tour.stop(&mut self.gaia3d.settings, &mut self.sidebar_open);
+                    self.start_tour(t);
+                } else {
+                    self.apply(&fragment);
                 }
                 self.link.written = fragment;
             }
@@ -372,6 +383,16 @@ impl App {
                     let title = RichText::new("GAIA DR4").strong().size(10.5);
                     ui.label(title.color(Color32::from_rgb(165, 185, 215)));
                 });
+            });
+            ui.horizontal(|ui| {
+                let small = |text: &str| RichText::new(text).size(9.5);
+                ui.label(small(t("Catalog:")));
+                let _ = ui
+                    .selectable_label(true, small("DR4 baseline"))
+                    .on_hover_text(t(gaia3d_ui::BASELINE_HELP));
+                let upcoming = small(t("gdr4distvel (upcoming)"));
+                ui.add_enabled(false, egui::SelectableLabel::new(false, upcoming))
+                    .on_disabled_hover_text(t(gaia3d_ui::UPCOMING_HELP));
             });
             gaia3d_ui::distances_row(ui, &mut self.gaia3d);
             gaia3d_ui::dust_row(ui, &mut self.gaia3d);
@@ -544,29 +565,34 @@ impl eframe::App for App {
             ctx.request_repaint();
             return;
         }
-        if self.gaia3d.settings.fps_limit <= 0.0 {
+        if self.gaia3d.settings.fps_cap() <= 0.0 {
             if let Some(prev) = self.last_frame_time {
                 let dt = now - prev;
                 self.gaia3d.motion_blur_throttle.record_frame(dt, 0.0);
-                if dt > 1e-4 && dt < 1.0 {
-                    let inst_fps = (1.0 / dt) as f32;
-                    self.fps_ema = if self.fps_ema == 0.0 {
-                        inst_fps
-                    } else {
-                        self.fps_ema * 0.85 + inst_fps * 0.15
-                    };
-                    self.gaia3d.measured_fps = self.fps_ema;
-                }
+                let dt_ms = (dt > 1e-4 && dt < 1.0).then_some((dt * 1000.0) as f32);
+                self.gaia3d.frame_perf.record(now, dt_ms, 0.0);
+                self.fps_ema = self.gaia3d.frame_perf.avg_fps;
+                self.gaia3d.measured_fps = self.fps_ema;
             }
         } else {
             self.fps_ema = self.gaia3d.measured_fps;
+        }
+        if self.gaia3d.settings.continuous_redraw {
+            self.gaia3d.gpu.draw_again();
+            let fps_limit = self.gaia3d.settings.fps_cap();
+            if fps_limit > 0.0 {
+                let wait = self.gaia3d.frame_gate_wait(now);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            } else {
+                ctx.request_repaint();
+            }
         }
         self.last_frame_time = Some(now);
         self.follow_address();
         if let Some(flight) = self.gaia3d.animation.take() {
             if flight.apply(&mut self.gaia3d.camera, now) {
                 self.gaia3d.animation = Some(flight);
-                let fps_limit = self.gaia3d.settings.fps_limit;
+                let fps_limit = self.gaia3d.settings.fps_cap();
                 if fps_limit > 0.0 {
                     let wait = self.gaia3d.frame_gate_wait(now);
                     ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
@@ -578,13 +604,8 @@ impl eframe::App for App {
         let mut copy_view = false;
         if !ctx.wants_keyboard_input() {
             if self.tour.active && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-                if self.tour.t >= tour::LENGTH - 0.1 {
-                    self.tour.seek(0.0, true);
-                    let shot = tour::shot_at(0.0);
-                    self.apply_tour_shot(&shot, true);
-                } else {
-                    self.tour.playing = !self.tour.playing;
-                    self.tour.user_paused = false;
+                if self.tour.toggle() {
+                    self.apply_tour_shot(&tour::shot_at(0.0), true);
                 }
             }
             copy_view =
@@ -605,9 +626,7 @@ impl eframe::App for App {
                         .on_hover_text(t("Play the 3-minute Milky Way film tour with chapters"))
                         .clicked()
                     {
-                        self.tour.start(0.0, &mut self.gaia3d.settings, &mut self.sidebar_open);
-                        let shot = tour::shot_at(0.0);
-                        self.apply_tour_shot(&shot, true);
+                        self.start_tour(0.0);
                     }
                 } else if !self.tour.pane_open {
                     if ui
@@ -634,7 +653,7 @@ impl eframe::App for App {
         let loading_chunks = self.gaia3d.active_queue_len() + self.gaia3d.active_tiered_jobs_count();
         let tour_ui = tour::chapter_pane(ctx, &mut self.tour, stars_ready, loading_chunks);
         if tour_ui.exit {
-            self.tour.stop(&mut self.gaia3d.settings, &mut self.sidebar_open);
+            self.tour.stop(&mut self.gaia3d, &mut self.sidebar_open);
         }
         if tour_ui.copy_tour_link {
             let hash = self.tour.current_hash();
@@ -643,16 +662,15 @@ impl eframe::App for App {
             self.toast(t("Copied Film Tour chapter link!"), now);
         }
         let tour_shot = if self.tour.active {
-            if self.gaia3d.animation.is_some() && self.tour.playing {
-                self.tour.playing = false;
-                self.tour.user_paused = true;
+            if self.gaia3d.animation.is_some() {
+                self.tour.explore();
             }
             let (shot, jumped) = self.tour.step(now, stars_ready);
             if self.tour.playing || tour_ui.sought {
                 self.apply_tour_shot(&shot, jumped || tour_ui.sought);
             }
             if self.tour.playing {
-                if self.gaia3d.settings.fps_limit > 0.0 {
+                if self.gaia3d.settings.fps_cap() > 0.0 {
                     let wait = self.gaia3d.frame_gate_wait(now);
                     ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
                 } else {
@@ -683,13 +701,13 @@ impl eframe::App for App {
                     || (c.yaw - cam_before.2).abs() > 1e-9
                     || (c.pitch - cam_before.3).abs() > 1e-9
                     || (c.fov_deg - cam_before.4).abs() > 1e-9;
-                if moved && self.tour.playing {
-                    self.tour.playing = false;
-                    self.tour.user_paused = true;
+                if moved {
+                    self.tour.explore();
                 }
                 if let Some(shot) = tour_shot {
                     let overlay = ui.painter().with_clip_rect(rect);
-                    tour::draw_overlays(&overlay, rect, self.gaia3d.displayed_camera(), &self.tour, &shot);
+                    let bottom = self.gaia3d.controls.sticks_top(rect).unwrap_or(rect.bottom());
+                    tour::draw_overlays(&overlay, rect, bottom, self.gaia3d.displayed_camera(), &self.tour, &shot);
                 }
             }
         });

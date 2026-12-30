@@ -374,3 +374,25 @@ fn add_levels(@builtin(position) position: vec4f) -> @location(0) vec4f {
     }
     return vec4f(sum, 0.0);
 }
+
+// ---------------------------------------------------------------------- Debug readback of active blobs
+
+@group(0) @binding(13) var<storage, read_write> debug_out: array<Node>;
+const DEBUG_IS_OWN = 0x08000000u;
+
+@compute @workgroup_size(64)
+fn gather_debug(@builtin(global_invocation_id) id: vec3u) {
+    let total = min(atomicLoad(&state.drawn), arrayLength(&drawn));
+    let cap = arrayLength(&debug_out);
+    let k = id.x;
+    if (k >= cap || k >= total) { return; }
+    let idx = select(k, u32(f32(k) * f32(total) / f32(cap)), total > cap);
+    let place = drawn[idx];
+    var n = node_at(place);
+    if ((place & IS_OWN) != 0u) {
+        n.children = (n.children & ~DEBUG_IS_OWN) | DEBUG_IS_OWN;
+    } else {
+        n.children = n.children & ~DEBUG_IS_OWN;
+    }
+    debug_out[k] = n;
+}

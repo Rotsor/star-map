@@ -33,10 +33,11 @@ export async function serve(web, stars, extra = {}, put = () => {}) {
   return { port: server.address().port, close: () => { server.closeAllConnections(); server.close(); } };
 }
 
-const chrome = ["C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome"].find(existsSync);
+const chrome = [process.env.CHROME ?? "", "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome"].find(existsSync);
 
 /// Opens the page with a view of this size, and calls `work` with a function that runs code in it.
 export async function browse(port, width, height, work) {
+  if (!chrome) throw new Error("Google Chrome was not found. Set CHROME to the path of its program.");
   const profile = mkdtempSync(join(tmpdir(), "film-"));
   const child = spawn(chrome, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--disable-extensions", "--autoplay-policy=no-user-gesture-required", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", `--window-size=${width},${height}`, "about:blank"], { stdio: "ignore" });
   try {

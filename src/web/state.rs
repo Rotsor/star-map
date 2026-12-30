@@ -213,7 +213,6 @@ struct Count {
 pub(super) struct FrameGate {
     pub(super) holding: bool,
     pub(super) disabled: bool,
-    pub(super) needs_settle: bool,
     displayed: Option<Camera3D>,
     last_rect: Option<egui::Rect>,
     last_realistic: Option<bool>,
@@ -245,6 +244,8 @@ pub struct Gaia3DState {
     pub motion_blur_throttle: crate::night_sky::MotionBlurThrottle,
     /// Smoothed measured frames per second (updated by the app loop).
     pub measured_fps: f32,
+    /// Rolling 1-second frame timing stats.
+    pub frame_perf: crate::gaia3d::FramePerf,
     pub(super) frame_gate: FrameGate,
     pub(crate) star_sprite: Option<egui::TextureHandle>,
 
@@ -336,6 +337,7 @@ impl Gaia3DState {
             prev_view: None,
             motion_blur_throttle: crate::night_sky::MotionBlurThrottle::default(),
             measured_fps: 0.0,
+            frame_perf: crate::gaia3d::FramePerf::default(),
             frame_gate: FrameGate::default(),
             star_sprite: None,
             gpu,
@@ -386,14 +388,13 @@ impl Gaia3DState {
     /// temporarily swaps `self.camera` with the last displayed camera and returns the live camera
     /// so [`Self::end_viewport_frame`] can restore it after overlays finish painting.
     pub fn begin_viewport_frame(&mut self, _ctx: &egui::Context, rect: egui::Rect, now: f64) -> Option<Camera3D> {
-        let fps_limit = self.settings.fps_limit;
+        let fps_limit = self.settings.fps_cap();
         if fps_limit <= 0.0 || self.frame_gate.disabled {
             self.frame_gate.holding = false;
             self.frame_gate.displayed = None;
             self.frame_gate.next_due = 0.0;
             self.frame_gate.last_advance = None;
             self.frame_gate.last_fps_limit = 0.0;
-            self.frame_gate.needs_settle = false;
             return None;
         }
         let period = 1.0 / fps_limit as f64;
@@ -423,12 +424,8 @@ impl Gaia3DState {
                 let dt = now - prev;
                 self.motion_blur_throttle.record_frame(dt, fps_limit);
                 if dt > 1e-4 && dt < 2.0 {
-                    let inst = (1.0 / dt) as f32;
-                    self.measured_fps = if self.measured_fps == 0.0 {
-                        inst
-                    } else {
-                        self.measured_fps * 0.85 + inst * 0.15
-                    };
+                    self.frame_perf.record(now, Some((dt * 1000.0) as f32), 0.0);
+                    self.measured_fps = self.frame_perf.avg_fps;
                 }
             }
             self.frame_gate.last_advance = Some(now);
@@ -443,22 +440,14 @@ impl Gaia3DState {
         }
     }
 
-    /// Restore the live camera after a held frame and wake up right when the next capped frame is due.
+    /// Restore the live camera after a held frame, and come back when the next one is due. Always, because not only the
+    /// camera may have changed: also settings, the pointer, or stars and haze that have just been loaded. If nothing
+    /// has, that one frame draws nothing new and asks for no other.
     pub fn end_viewport_frame(&mut self, ctx: &egui::Context, held_live_camera: Option<Camera3D>, now: f64) {
         if let Some(live) = held_live_camera {
-            let cam_diff = (live.target.x - self.camera.target.x).abs() > 1e-12
-                || (live.target.y - self.camera.target.y).abs() > 1e-12
-                || (live.target.z - self.camera.target.z).abs() > 1e-12
-                || (live.distance - self.camera.distance).abs() > 1e-12
-                || (live.yaw - self.camera.yaw).abs() > 1e-12
-                || (live.pitch - self.camera.pitch).abs() > 1e-12
-                || (live.fov_deg - self.camera.fov_deg).abs() > 1e-12;
             self.camera = live;
             self.frame_gate.holding = false;
-            if cam_diff || self.frame_gate.needs_settle {
-                let wait = (self.frame_gate.next_due - now).max(0.001);
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
-            }
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(self.frame_gate_wait(now)));
         }
     }
 
@@ -466,8 +455,8 @@ impl Gaia3DState {
     pub fn frame_gate_wait(&self, now: f64) -> f64 {
         if self.frame_gate.next_due > now {
             (self.frame_gate.next_due - now).max(0.001)
-        } else if self.settings.fps_limit > 0.0 {
-            1.0 / self.settings.fps_limit as f64
+        } else if self.settings.fps_cap() > 0.0 {
+            1.0 / self.settings.fps_cap() as f64
         } else {
             0.0
         }
@@ -475,7 +464,7 @@ impl Gaia3DState {
 
     /// Camera currently shown on screen (equals `self.camera` unless holding between capped frames).
     pub fn displayed_camera(&self) -> &Camera3D {
-        if self.settings.fps_limit > 0.0 {
+        if self.settings.fps_cap() > 0.0 {
             self.frame_gate.displayed.as_ref().unwrap_or(&self.camera)
         } else {
             &self.camera
@@ -722,7 +711,7 @@ impl Gaia3DState {
                 if self.first_files.len() == FIRST_FILES.len() { self.open() } else { Ok(()) }
             });
             if let Err(e) = opened {
-                self.dr4.error = Some(format!("{e:#}. Please reload the page"));
+                self.dr4.error = Some(crate::i18n::tf1("{0}. Please reload the page", format!("{e:#}")));
             }
         }
     }

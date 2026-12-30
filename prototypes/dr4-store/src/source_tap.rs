@@ -186,6 +186,9 @@ pub fn parse_csv(text: &str) -> Result<Vec<Row>> {
                 ebpminrp: num(f[10], f32::NAN)?,
                 ag: num(f[11], f32::NAN)?,
                 unreliable: num(&f[12].to_lowercase(), false)?,
+                r_med_geo: f32::NAN,
+                r_med_kinegeo: f32::NAN,
+                distvel_flag: 0,
             })
         })
         .collect()

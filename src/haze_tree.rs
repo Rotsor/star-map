@@ -212,8 +212,7 @@ pub fn write_page(units: &[&Unit], levels: usize, pointers: &[u32]) -> Vec<u8> {
             .map(|n| match n.kind {
                 Kind::Chunk(number) => number.to_le_bytes(),
                 Kind::Above { reach, brightest } => {
-                    // Rounded up to five digits.
-                    let reach = (half::f16::from_f32(reach).to_bits() | 31) + 1;
+                    let reach = reach_bits(reach);
                     let [a, b] = reach.to_le_bytes();
                     let [c, d] = brightest.to_le_bytes();
                     [a, b, c, d]
@@ -364,9 +363,16 @@ fn read(mut data: &[u8], page: u32, next: u32, below_chunks: u32, firsts: Option
     Ok(())
 }
 
+/// A half float that is not smaller, with five digits. What does not fit becomes infinity, so that the shader always
+/// looks closer. NaN would hide everything, and a smaller number the stars at the edge.
+fn reach_bits(reach: f32) -> u16 {
+    let bits = half::f16::from_f32(reach).to_bits();
+    ((bits | 31) + 1).min(half::f16::INFINITY.to_bits())
+}
+
 /// `Node` in `src/haze/haze.wgsl`.
 fn node(blob: &Blob, extra: u32, last: u32, out: &mut [u8]) {
-    let half = |v: f32| half::f16::from_f32(v).to_bits() as u32;
+    let half = |v: f32| half::f16::from_f32(v.min(65_500.0)).to_bits() as u32;
     let color = blob.color.map(|c| (c * 80.0).round().clamp(0.0, 255.0) as u32);
     let words = [
         blob.center[0].to_bits(),
@@ -422,6 +428,14 @@ mod tests {
             color: std::array::from_fn(|i| ka * a.color[i] + kb * b.color[i]),
             size: std::array::from_fn(|i| (part(ka, a, i) + part(kb, b, i)).sqrt()),
             center,
+        }
+    }
+
+    #[test]
+    fn test_reach_is_never_smaller_and_never_nan() {
+        for reach in [0.05, 5.0, 1_000.0, 64_000.0, 65_000.0, 65_504.0, 110_000.0, 200_000.0f32] {
+            let kept = half::f16::from_bits(reach_bits(reach)).to_f32();
+            assert!(kept >= reach && (kept < reach * 1.07 || reach > 63_000.0), "{reach} became {kept}");
         }
     }
 
