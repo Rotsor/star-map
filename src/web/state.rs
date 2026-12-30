@@ -4,6 +4,7 @@ use super::decode::{BrickHeader, ChunksJob, HazeJob, Identity, IdentifyJob, GPU_
 use super::gpu::{StarGpu, MODE_COUNT};
 use super::hipparcos::HipparcosStar;
 use super::loader::{Failure, FileError, Loader, Output, Part};
+use super::ticks::Ticks;
 use super::view::{passes_cutoffs, Frames, PickedStar};
 use crate::constellations::{all_constellations, Constellation};
 use crate::controls::Controls;
@@ -247,6 +248,7 @@ pub struct Gaia3DState {
     /// Rolling 1-second frame timing stats.
     pub frame_perf: crate::gaia3d::FramePerf,
     pub(super) frame_gate: FrameGate,
+    pub(super) ticks: Ticks,
     pub(crate) star_sprite: Option<egui::TextureHandle>,
 
     ctx: egui::Context,
@@ -339,6 +341,7 @@ impl Gaia3DState {
             measured_fps: 0.0,
             frame_perf: crate::gaia3d::FramePerf::default(),
             frame_gate: FrameGate::default(),
+            ticks: Ticks::listen(),
             star_sprite: None,
             gpu,
             frames: Frames::default(),
@@ -410,6 +413,8 @@ impl Gaia3DState {
                 self.measured_fps = 0.0;
                 self.frame_gate.last_advance = None;
             }
+            // Pauses in which nothing had to be drawn are not slow frames.
+            let was_idle = self.ticks.was_idle_since(self.frame_gate.next_due);
             self.frame_gate.holding = false;
             self.frame_gate.last_fps_limit = fps_limit;
             self.frame_gate.next_due = if self.frame_gate.next_due > 0.0
@@ -423,7 +428,7 @@ impl Gaia3DState {
             if let Some(prev) = self.frame_gate.last_advance {
                 let dt = now - prev;
                 self.motion_blur_throttle.record_frame(dt, fps_limit);
-                if dt > 1e-4 && dt < 2.0 {
+                if !was_idle && dt > 1e-4 && dt < 2.0 {
                     self.frame_perf.record(now, Some((dt * 1000.0) as f32), 0.0);
                     self.measured_fps = self.frame_perf.avg_fps;
                 }

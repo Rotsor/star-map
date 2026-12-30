@@ -531,6 +531,8 @@ impl App {
             "missing": g.active_unloaded_count(),
             "downloaded": g.downloaded,
             "frames": g.gpu.frames,
+            "fps": g.frame_perf.avg_fps,
+            "worst_frame_ms": g.frame_perf.worst_ms,
             "film_views": self.film_views,
             "star_bytes": g.gpu.star_bytes(),
             "viewport": [self.viewport.x, self.viewport.y],
@@ -569,7 +571,10 @@ impl eframe::App for App {
             if let Some(prev) = self.last_frame_time {
                 let dt = now - prev;
                 self.gaia3d.motion_blur_throttle.record_frame(dt, 0.0);
-                let dt_ms = (dt > 1e-4 && dt < 1.0).then_some((dt * 1000.0) as f32);
+                // Pauses in which nothing had to be drawn are not slow frames. They end when the address follows the
+                // view, for example, or when stars arrive.
+                let is_frame = !self.gaia3d.ticks.was_idle_since(prev) && dt > 1e-4 && dt < 1.0;
+                let dt_ms = is_frame.then_some((dt * 1000.0) as f32);
                 self.gaia3d.frame_perf.record(now, dt_ms, 0.0);
                 self.fps_ema = self.gaia3d.frame_perf.avg_fps;
                 self.gaia3d.measured_fps = self.fps_ema;
