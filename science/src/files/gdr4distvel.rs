@@ -298,7 +298,7 @@ fn write_sidecar(path: &Path, lo: u64, hi: u64, entries: &[(u64, DistVel)]) -> R
 pub fn load_region(dir: &Path, order: u8, ipix: u64) -> Result<DistVelTable> {
     let path = cached_path(dir, order, ipix);
     let bytes = std::fs::read(&path)
-        .with_context(|| format!("missing distvel cache file {:?}: run `fetch-distvel` first", path))?;
+        .with_context(|| format!("{:?} is missing: run `science fetch --distances <folder>` first", path))?;
     let is_old = bytes.starts_with(OLD_MAGIC);
     ensure!(bytes.len() >= 28 && (is_old || bytes.starts_with(MAGIC)), "{path:?} is not a file of distances");
     let star_bytes = if is_old { 18 } else { 26 };
