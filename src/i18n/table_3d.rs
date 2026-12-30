@@ -8,7 +8,6 @@ pub const ENTRIES: &[Entry] = &[
     ("Language", ["语言", "Idioma", "Langue", "Idioma", "Язык", "Мова", "Тил"]),
     ("Star Map Explorer", ["星图探索者", "Explorador de Mapa Estelar", "Explorateur de Carte Stellaire", "Explorador de Mapa Estelar", "Исследователь звёздной карты", "Дослідник зоряної карти", "Жылдыз картасы изилдөөчүсү"]),
     ("★ STAR MAP EXPLORER", ["★ 星图探索者", "★ MAPA ESTELAR", "★ CARTE STELLAIRE", "★ MAPA ESTELAR", "★ ЗВЁЗДНАЯ КАРТА", "★ ЗОРЯНА КАРТА", "★ ЖЫЛДЫЗ КАРТАСЫ"]),
-    ("✦ STAR MAP EXPLORER", ["✦ 星图探索者", "✦ MAPA ESTELAR", "✦ CARTE STELLAIRE", "✦ MAPA ESTELAR", "✦ ЗВЁЗДНАЯ КАРТА", "✦ ЗОРЯНА КАРТА", "✦ ЖЫЛДЫЗ КАРТАСЫ"]),
     ("Overview [0]", ["总览 [0]", "Vista general [0]", "Vue globale [0]", "Visão geral [0]", "Обзор [0]", "Огляд [0]", "Жалпы көрүнүш [0]"]),
     ("The source code of this map, and its desktop version, on GitHub", [
         "本地图及其桌面版的源代码（GitHub）",

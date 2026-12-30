@@ -57,6 +57,80 @@ const MAX_READBACKS: usize = 3;
 const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Where the arguments for drawing are.
 const DRAW: u64 = 16;
+/// Most active haze blobs read back for the debug grid overlay.
+#[cfg(not(target_arch = "wasm32"))]
+pub const MAX_DEBUG_BLOBS: usize = 4096;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebugBlobKind {
+    AboveChunks,
+    WholeChunk,
+    BelowInternal,
+    Leaf4Star,
+    OwnChunk,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy)]
+pub struct DebugHazeBlob {
+    pub center: [f32; 3],
+    pub light: f32,
+    pub size: [f32; 3],
+    pub kind: DebugBlobKind,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Default)]
+pub struct DebugHazeSnapshot {
+    pub total_drawn: u32,
+    pub blobs: Vec<DebugHazeBlob>,
+    pub cell_px: f32,
+    pub exposure: f32,
+    pub tolerance: f32,
+    pub num_levels: u32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct DebugReadback {
+    latest: Option<DebugHazeSnapshot>,
+    free: Vec<wgpu::Buffer>,
+    made: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DebugPipe {
+    gather: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    out: wgpu::Buffer,
+    shared: Arc<Mutex<DebugReadback>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x3ff) as u32;
+    if exp == 0 {
+        if frac == 0 {
+            f32::from_bits(sign)
+        } else {
+            let mut m = frac;
+            let mut e = -14i32;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            f32::from_bits(sign | (((e + 127) as u32) << 23) | (m << 13))
+        }
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7f80_0000 | (frac << 13))
+    } else {
+        f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (frac << 13))
+    }
+}
 
 /// `haze.json`.
 #[derive(Debug, Clone, Deserialize)]
@@ -348,6 +422,8 @@ pub struct HazeGpu {
     add_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     images: Option<Images>,
+    #[cfg(not(target_arch = "wasm32"))]
+    debug: DebugPipe,
 }
 
 fn texture(device: &wgpu::Device, [width, height]: [u32; 2]) -> wgpu::Texture {
@@ -560,6 +636,22 @@ impl HazeGpu {
             bricks: buffer(1 << 16, U::STORAGE | U::COPY_DST),
             list: buffer(1 << 20, U::STORAGE | U::INDIRECT | U::COPY_DST),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let debug = {
+            let debug_layout = layout(&[
+                entry(1, S::COMPUTE, storage(true)),
+                entry(4, S::COMPUTE, storage(false)),
+                entry(7, S::COMPUTE, storage(true)),
+                entry(12, S::COMPUTE, storage(true)),
+                entry(13, S::COMPUTE, storage(false)),
+            ]);
+            DebugPipe {
+                gather: compute("gather_debug", &debug_layout),
+                layout: debug_layout,
+                out: buffer((MAX_DEBUG_BLOBS * NODE) as u64, U::STORAGE | U::COPY_SRC),
+                shared: Arc::default(),
+            }
+        };
         Self {
             prepare: compute("prepare", &prepare_layout),
             descend: compute("descend", &descend_layout),
@@ -597,6 +689,8 @@ impl HazeGpu {
             next_step,
             add_layout,
             images: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            debug,
         }
     }
 
@@ -609,9 +703,19 @@ impl HazeGpu {
         let Rest { bricks, list, .. } = self.rest;
         let Arrivals { links, places, pieces, .. } = self.arrivals;
         let buffers = [bricks, list, self.own.bricks, self.own.nodes, self.tables, self.marks, links, places, pieces];
+        #[cfg(not(target_arch = "wasm32"))]
+        let debug_buf = std::iter::once(Old::Buffer(self.debug.out));
+        #[cfg(target_arch = "wasm32")]
+        let debug_buf = std::iter::empty();
         let buffers = buffers.map(Old::Buffer);
         let pool = self.pool.into_iter().flat_map(Pool::retire);
-        self.old.into_iter().chain(buffers).chain(pool).chain(self.images.into_iter().flat_map(Images::retire)).collect()
+        self.old
+            .into_iter()
+            .chain(buffers)
+            .chain(debug_buf)
+            .chain(pool)
+            .chain(self.images.into_iter().flat_map(Images::retire))
+            .collect()
     }
 
     // ------------------------------------------------------------------ Pages
@@ -891,6 +995,9 @@ impl HazeGpu {
 
     /// Take in what a worker has unpacked. The next frame brings it to the graphics card.
     pub fn insert(&mut self, pages: &[(u32, Vec<Request>)], mut data: &[u8]) {
+        if self.pool.is_none() {
+            self.grow();
+        }
         let Some(pool) = &self.pool else { return };
         for (page, requests) in pages {
             if self.pieces.is_above(*page) {
@@ -1240,6 +1347,81 @@ impl HazeGpu {
         }
     }
 
+    /// Re-render the exact frozen `chosen` blobs from a new camera viewpoint without running `descend`,
+    /// `own.grow`, or piece arrivals.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn draw_frozen(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &Frame,
+        size: [u32; 2],
+        view: &HazeView,
+    ) {
+        let cell_px = Self::cell_px(frame, view.quality);
+        let first_chunk = self.header.above();
+        let tolerance = detail(view.quality).tolerance * self.coarser;
+        let images = self.images(size, cell_px);
+        let mut levels = [[0.0; 4]; 8];
+        levels[..images.levels.len()].copy_from_slice(&images.levels);
+        let [width, height] = frame.target_px;
+        let [x, y] = frame.center_px;
+        let uniform = HazeFrame {
+            eye: view.eye,
+            focal_px: frame.focal_px,
+            right: frame.right,
+            faintest_mag: frame.faintest_mag,
+            up: frame.up,
+            tolerance,
+            forward: frame.forward,
+            scale: SCALE * frame.px_per_point * frame.px_per_point,
+            center_px: frame.center_px,
+            half_view: [x.max(width - x) / frame.focal_px, y.max(height - y) / frame.focal_px],
+            atlas_px: images.atlas_px,
+            cell_px,
+            focal_points: frame.focal_px / frame.px_per_point,
+            num_levels: images.levels.len() as u32,
+            first_chunk: first_chunk as u32,
+            target_px: frame.target_px,
+            levels,
+        };
+        let Some(pool) = &self.pool else { return };
+        self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
+        let images = self.images.as_ref().unwrap();
+        let steps = [&images.copies, &images.atlas, &images.sum];
+        for (step, target) in steps.into_iter().enumerate() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("haze_frozen"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: None,
+                ..Default::default()
+            });
+            match step {
+                0 => {
+                    pass.set_pipeline(&self.blobs);
+                    pass.set_bind_group(0, &pool.blobs_group, &[]);
+                    pass.draw_indirect(&self.next_step, DRAW);
+                }
+                1 => {
+                    pass.set_pipeline(&self.add_copies);
+                    pass.set_bind_group(0, &images.copies_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                _ => {
+                    pass.set_pipeline(&self.add_levels);
+                    pass.set_bind_group(0, &images.add_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+        }
+    }
+
     /// Record that the list of pieces comes back. Returns what [`Self::read_wanted`] needs.
     pub fn copy_wanted(&self, encoder: &mut wgpu::CommandEncoder) -> Option<wgpu::Buffer> {
         let mut wanted = self.wanted.lock().unwrap();
@@ -1300,5 +1482,116 @@ impl HazeGpu {
     /// Counters of the last frame.
     pub fn state(&self) -> &wgpu::Buffer {
         &self.state
+    }
+
+    /// Gather up to [`MAX_DEBUG_BLOBS`] active blobs into a staging buffer for the debug overlay.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn copy_debug(&self, encoder: &mut wgpu::CommandEncoder) -> Option<wgpu::Buffer> {
+        let pool = self.pool.as_ref()?;
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("haze_debug"),
+            layout: &self.debug.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 1, resource: pool.nodes.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: self.state.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: pool.chosen.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: self.own.nodes.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 13, resource: self.debug.out.as_entire_binding() },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("haze_debug_gather"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.debug.gather);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups((MAX_DEBUG_BLOBS as u32).div_ceil(64), 1, 1);
+        }
+        let size = 16 + (MAX_DEBUG_BLOBS * NODE) as u64;
+        let mut shared = self.debug.shared.lock().unwrap();
+        let buffer = shared.free.pop().or_else(|| {
+            if shared.made >= MAX_READBACKS {
+                return None;
+            }
+            shared.made += 1;
+            Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("haze_debug_readback"),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }))
+        })?;
+        encoder.copy_buffer_to_buffer(&self.state, 0, &buffer, 0, 16);
+        encoder.copy_buffer_to_buffer(&self.debug.out, 0, &buffer, 16, (MAX_DEBUG_BLOBS * NODE) as u64);
+        Some(buffer)
+    }
+
+    /// Decode the staged active blobs after submission.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_debug(&self, buffer: Option<wgpu::Buffer>, cell_px: f32, exposure: f32, quality: f32) {
+        let Some(buffer) = buffer else { return };
+        let (shared, mapped, ctx) = (self.debug.shared.clone(), buffer.clone(), self.ctx.clone());
+        let tolerance = detail(quality).tolerance * self.coarser;
+        let num_levels = self.images.as_ref().map_or(1, |i| i.levels.len() as u32);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |outcome| {
+            let mut st = shared.lock().unwrap();
+            if outcome.is_err() {
+                st.made = st.made.saturating_sub(1);
+                return;
+            }
+            {
+                let data = mapped.slice(..).get_mapped_range();
+                let words: &[u32] = bytemuck::cast_slice(&data);
+                let total_drawn = words[3];
+                let count = (total_drawn as usize).min(MAX_DEBUG_BLOBS);
+                let mut blobs = Vec::with_capacity(count);
+                for k in 0..count {
+                    let o = 4 + k * (NODE / 4);
+                    let center = [
+                        f32::from_bits(words[o]),
+                        f32::from_bits(words[o + 1]),
+                        f32::from_bits(words[o + 2]),
+                    ];
+                    let light = f32::from_bits(words[o + 3]);
+                    let s_xy = words[o + 4];
+                    let s_zr = words[o + 5];
+                    let size = [
+                        f16_to_f32((s_xy & 0xffff) as u16),
+                        f16_to_f32((s_xy >> 16) as u16),
+                        f16_to_f32((s_zr & 0xffff) as u16),
+                    ];
+                    let ch = words[o + 7];
+                    let kind = if (ch & 0x0800_0000) != 0 {
+                        DebugBlobKind::OwnChunk
+                    } else if (ch & 0x4000_0000) != 0 {
+                        DebugBlobKind::AboveChunks
+                    } else if (ch & 0x2000_0000) != 0 {
+                        DebugBlobKind::WholeChunk
+                    } else if (ch & 0x8000_0000) == 0 {
+                        DebugBlobKind::Leaf4Star
+                    } else {
+                        DebugBlobKind::BelowInternal
+                    };
+                    blobs.push(DebugHazeBlob { center, light, size, kind });
+                }
+                st.latest = Some(DebugHazeSnapshot {
+                    total_drawn,
+                    blobs,
+                    cell_px,
+                    exposure,
+                    tolerance,
+                    num_levels,
+                });
+            }
+            mapped.unmap();
+            st.free.push(mapped);
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn debug_snapshot(&self) -> Option<DebugHazeSnapshot> {
+        self.debug.shared.lock().unwrap().latest.clone()
     }
 }

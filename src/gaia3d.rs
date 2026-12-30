@@ -11,6 +11,7 @@ use std::f64::consts::PI;
 use std::sync::Arc;
 
 desktop! {
+use crate::dr4_catalog::{CoveredRegion, Dr4Catalog, ReleaseEntry};
 use crate::dr4_server::Downloads;
 use crate::dr4_source::{Dr4Source, OpenDr4};
 use crate::constellations::all_constellations;
@@ -2087,6 +2088,8 @@ pub struct Gaia3DSettings {
     pub night_motion_blur: f32,
     /// Optional frame rate cap (`0.0` = unlimited) for previewing motion blur at lower framerates (e.g. 30, 24, 15 fps).
     pub fps_limit: f32,
+    /// Redraw continuously every frame even when idle (bypassing idle & GPU frame caches) to measure real frame times.
+    pub continuous_redraw: bool,
     /// Show the color of a star all over its glow. Otherwise the dim parts are gray, like all dim light.
     pub night_star_colors: bool,
     /// How the finished image of the night sky gets its shades on the screen.
@@ -2126,6 +2129,12 @@ pub struct Gaia3DSettings {
     pub missing_viz_mode: MissingDataVizMode,
     /// Opacity multiplier for the missing-data visualization overlay (`0.2..=2.0`, default `1.0`).
     pub missing_viz_opacity: f32,
+    /// Draw a debug overlay of the active haze blobs chosen by the GPU (desktop Night-Sky mode).
+    pub debug_haze_blocks: bool,
+    /// Freeze the currently loaded star chunks and chosen haze blobs so you can fly around inspecting them.
+    pub freeze_selection: bool,
+    /// Show the floating help card explaining the haze debug legend, terminology, and rendering algorithm.
+    pub show_haze_debug_help: bool,
 }
 
 impl Default for Gaia3DSettings {
@@ -2154,6 +2163,7 @@ impl Default for Gaia3DSettings {
             night_star_blur: 0.0,
             night_motion_blur: 0.0,
             fps_limit: 0.0,
+            continuous_redraw: false,
             night_star_colors: true,
             night_tone: crate::night_sky::Tone::USUAL,
             night_lights_menus: true,
@@ -2176,6 +2186,9 @@ impl Default for Gaia3DSettings {
             stream_visible_cells: true,
             missing_viz_mode: MissingDataVizMode::VisiblePartsQuestionMarks,
             missing_viz_opacity: 1.0,
+            debug_haze_blocks: false,
+            freeze_selection: false,
+            show_haze_debug_help: false,
         }
     }
 }
@@ -2292,6 +2305,50 @@ pub struct Gaia3DFrameStats {
     pub clickable_landmarks: Vec<(usize, egui::Rect)>,
 }
 
+/// Rolling 1-second frame timing statistics: true harmonic FPS (`1000 / mean(dt_ms)`),
+/// worst frame spike, 95th-percentile frame time, and CPU `update()` time.
+#[derive(Debug, Clone, Default)]
+pub struct FramePerf {
+    /// `(timestamp_s, dt_ms, cpu_ms)` samples within the last 1.0 s window (`dt_ms == 0` for idle wakeup).
+    samples: std::collections::VecDeque<(f64, f32, f32)>,
+    pub avg_fps: f32,
+    pub avg_ms: f32,
+    pub worst_ms: f32,
+    pub p95_ms: f32,
+    pub avg_cpu_ms: f32,
+    pub worst_cpu_ms: f32,
+    pub frames_1s: usize,
+}
+
+impl FramePerf {
+    pub fn record(&mut self, now_s: f64, dt_ms: Option<f32>, cpu_ms: f32) {
+        self.samples.push_back((now_s, dt_ms.unwrap_or(0.0), cpu_ms.max(0.0)));
+        while self.samples.len() > 1 && now_s - self.samples[0].0 > 1.0 {
+            self.samples.pop_front();
+        }
+        // Cap in case of weird clock bursts.
+        while self.samples.len() > 1000 {
+            self.samples.pop_front();
+        }
+
+        let mut dts: Vec<f32> = self.samples.iter().filter_map(|&(_, dt, _)| (dt > 0.0).then_some(dt)).collect();
+        self.frames_1s = self.samples.len();
+        let cpu_sum: f32 = self.samples.iter().map(|&(_, _, c)| c).sum();
+        self.avg_cpu_ms = if self.samples.is_empty() { 0.0 } else { cpu_sum / self.samples.len() as f32 };
+        self.worst_cpu_ms = self.samples.iter().map(|&(_, _, c)| c).fold(0.0_f32, f32::max);
+
+        if !dts.is_empty() {
+            let sum: f32 = dts.iter().sum();
+            self.avg_ms = sum / dts.len() as f32;
+            self.avg_fps = if self.avg_ms > 0.01 { 1000.0 / self.avg_ms } else { 0.0 };
+            dts.sort_by(|a, b| a.total_cmp(b));
+            self.worst_ms = *dts.last().unwrap_or(&0.0);
+            let p95_idx = ((dts.len() as f32 * 0.95).ceil() as usize).saturating_sub(1).min(dts.len() - 1);
+            self.p95_ms = dts[p95_idx];
+        }
+    }
+}
+
 /// Where the stars of the 3D map come from. The panel switches between them live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheBackend3D {
@@ -2360,9 +2417,27 @@ struct CutoffSignature {
     focus: Option<(f32, [f64; 3])>,
 }
 
+struct Dr4OpenOutcome {
+    catalog: Option<Dr4Catalog>,
+    active_release: Option<String>,
+    resolved_source: Dr4Source,
+    open: Result<Option<OpenDr4>, String>,
+}
+
 /// Gaia DR4 and what is known about it.
 pub struct Dr4State {
+    /// Root folder or URL chosen by the user (`--dr4-source` or `From:`).
+    pub root_source: Dr4Source,
+    /// Concrete release folder or URL currently open (same as `root_source` when no `catalog.json`).
     pub source: Dr4Source,
+    /// Optional versioned catalog loaded from `<root_source>/catalog.json`.
+    pub catalog: Option<Dr4Catalog>,
+    /// Active release ID inside `catalog`.
+    pub active_release: Option<String>,
+    /// Previously viewed release ID inside `catalog` for one-click A/B blinking.
+    pub prev_release: Option<String>,
+    /// Draw the 3D cone boundary of partial/patched releases when active.
+    pub show_coverage_bounds: bool,
     pub open: Option<Arc<OpenDr4>>,
     pub distances: Dr4Distances,
     /// What the user chose. The files for it may still have to be opened.
@@ -2389,8 +2464,8 @@ pub struct Dr4State {
     /// Visible cubes that are not downloaded yet, and whether they are on their way.
     unloaded_visible: Vec<(Dr4Cube, bool)>,
     /// Nothing if there are no files for views without dust.
-    tx: Sender<(u64, Result<Option<OpenDr4>, String>)>,
-    rx: Receiver<(u64, Result<Option<OpenDr4>, String>)>,
+    tx: Sender<(u64, Dr4OpenOutcome)>,
+    rx: Receiver<(u64, Dr4OpenOutcome)>,
 }
 
 impl Dr4State {
@@ -2399,7 +2474,12 @@ impl Dr4State {
         // Rough guesses add hardly any stars to most views, but take long to load and can mislead.
         let distances = Dr4Distances::Spectrum;
         Self {
+            root_source: source.clone(),
             source,
+            catalog: None,
+            active_release: None,
+            prev_release: None,
+            show_coverage_bounds: true,
             open: None,
             distances,
             wants_no_dust: false,
@@ -2417,6 +2497,30 @@ impl Dr4State {
             tx,
             rx,
         }
+    }
+
+    pub fn active_release_entry(&self) -> Option<&ReleaseEntry> {
+        let id = self.active_release.as_deref()?;
+        self.catalog.as_ref()?.release(id)
+    }
+
+    /// Release to jump to on a quick A/B swap: the previously viewed release, or another release in the catalog.
+    pub fn swap_candidate(&self) -> Option<&ReleaseEntry> {
+        let cat = self.catalog.as_ref()?;
+        let cur = self.active_release.as_deref()?;
+        if let Some(prev) = self.prev_release.as_deref() {
+            if prev != cur {
+                if let Some(entry) = cat.release(prev) {
+                    return Some(entry);
+                }
+            }
+        }
+        if cat.default != cur {
+            if let Some(entry) = cat.release(&cat.default) {
+                return Some(entry);
+            }
+        }
+        cat.releases.iter().rev().find(|r| r.id != cur)
     }
 
     /// Whether anything may be requested from a server, for others that do so.
@@ -2526,11 +2630,15 @@ pub struct Gaia3DState {
     pub motion_blur_throttle: crate::night_sky::MotionBlurThrottle,
     /// Smoothed measured frames per second (updated by the app loop).
     pub measured_fps: f32,
+    /// Rolling 1-second frame timing stats (harmonic FPS, worst frame, p95, CPU update time).
+    pub frame_perf: FramePerf,
 
     star_sprite: Option<egui::TextureHandle>,
     /// Shared `wgpu` star renderer (DX12 / Vulkan / Metal) using the same WGSL pipeline as web.
     pub star_gpu: Option<DesktopStarGpu>,
     pub star_counter: StarCounter,
+    /// Frozen camera frustum captured when `settings.freeze_selection` is turned on.
+    pub frozen_camera: Option<FrozenCamera>,
     /// The haze of the Milky Way, see [`Self::enable_haze`].
     pub haze: Option<crate::haze::desktop::Haze>,
     pub(crate) night_texture: Option<egui::TextureHandle>,
@@ -2600,9 +2708,11 @@ impl Gaia3DState {
             prev_view: None,
             motion_blur_throttle: crate::night_sky::MotionBlurThrottle::default(),
             measured_fps: 0.0,
+            frame_perf: FramePerf::default(),
             star_sprite: None,
             star_gpu: None,
             star_counter: StarCounter::default(),
+            frozen_camera: None,
             haze: None,
             night_texture: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2711,16 +2821,119 @@ impl Gaia3DState {
         self.dr4.attempt += 1;
         self.dr4.online.store(self.is_online(), Ordering::SeqCst);
         let online = self.dr4.online.clone();
-        let (source, attempt) = (self.dr4.source.clone(), self.dr4.attempt);
+        let cur_source = self.dr4.source.clone();
+        let known_catalog = self.dr4.catalog.clone();
+        let preferred_release = self.dr4.active_release.clone();
+        let attempt = self.dr4.attempt;
         let (cache_dir, tx) = (self.cache_dir.clone(), self.dr4.tx.clone());
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let open = match dust_free {
-                None => OpenDr4::open(&source, &cache_dir, &progress, online, ctx.clone()).map(Some),
-                Some(stars) => OpenDr4::open_dust_free(&source, stars, &cache_dir, online, ctx.clone()),
+            let outcome = match dust_free {
+                None => {
+                    if let Some(cat) = known_catalog {
+                        let open = OpenDr4::open(&cur_source, &cache_dir, &progress, online, ctx.clone())
+                            .map(Some)
+                            .map_err(|e| format!("{e:#}"));
+                        Dr4OpenOutcome {
+                            catalog: Some(cat),
+                            active_release: preferred_release,
+                            resolved_source: cur_source,
+                            open,
+                        }
+                    } else if matches!(cur_source, Dr4Source::Folder(_)) {
+                        // Local folder: cheap stat for `catalog.json` first (even if root also has `dust/`).
+                        match Dr4Catalog::load(&cur_source, false) {
+                            Ok(Some(cat)) => {
+                                let id = cat.pick_release_id(preferred_release.as_deref()).to_string();
+                                let resolved = cat
+                                    .resolve(&cur_source, &id)
+                                    .unwrap_or_else(|| cur_source.clone());
+                                let open = OpenDr4::open(&resolved, &cache_dir, &progress, online, ctx.clone())
+                                    .map(Some)
+                                    .map_err(|e| format!("{e:#}"));
+                                Dr4OpenOutcome {
+                                    catalog: Some(cat),
+                                    active_release: Some(id),
+                                    resolved_source: resolved,
+                                    open,
+                                }
+                            }
+                            Ok(None) => {
+                                let open = OpenDr4::open(&cur_source, &cache_dir, &progress, online, ctx.clone())
+                                    .map(Some)
+                                    .map_err(|e| format!("{e:#}"));
+                                Dr4OpenOutcome {
+                                    catalog: None,
+                                    active_release: None,
+                                    resolved_source: cur_source,
+                                    open,
+                                }
+                            }
+                            Err(e) => Dr4OpenOutcome {
+                                catalog: None,
+                                active_release: None,
+                                resolved_source: cur_source,
+                                open: Err(format!("{e:#}")),
+                            },
+                        }
+                    } else {
+                        // Server / SQLite: open directly first (no extra HTTP round-trip on single-release
+                        // servers); if a server has no direct manifest, fall back to probing `catalog.json`.
+                        let direct = OpenDr4::open(&cur_source, &cache_dir, &progress, online.clone(), ctx.clone());
+                        match direct {
+                            Ok(open) => Dr4OpenOutcome {
+                                catalog: None,
+                                active_release: None,
+                                resolved_source: cur_source,
+                                open: Ok(Some(open)),
+                            },
+                            Err(direct_err) => {
+                                let is_online = online.load(Ordering::SeqCst);
+                                match Dr4Catalog::load(&cur_source, is_online) {
+                                    Ok(Some(cat)) => {
+                                        let id = cat.pick_release_id(preferred_release.as_deref()).to_string();
+                                        let resolved = cat
+                                            .resolve(&cur_source, &id)
+                                            .unwrap_or_else(|| cur_source.clone());
+                                        let open = OpenDr4::open(&resolved, &cache_dir, &progress, online, ctx.clone())
+                                            .map(Some)
+                                            .map_err(|e| format!("{e:#}"));
+                                        Dr4OpenOutcome {
+                                            catalog: Some(cat),
+                                            active_release: Some(id),
+                                            resolved_source: resolved,
+                                            open,
+                                        }
+                                    }
+                                    Ok(None) => Dr4OpenOutcome {
+                                        catalog: None,
+                                        active_release: None,
+                                        resolved_source: cur_source,
+                                        open: Err(format!("{direct_err:#}")),
+                                    },
+                                    Err(e) => Dr4OpenOutcome {
+                                        catalog: None,
+                                        active_release: None,
+                                        resolved_source: cur_source,
+                                        open: Err(format!("{e:#}")),
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(stars) => {
+                    let open = OpenDr4::open_dust_free(&cur_source, stars, &cache_dir, online, ctx.clone())
+                        .map_err(|e| format!("{e:#}"));
+                    Dr4OpenOutcome {
+                        catalog: known_catalog,
+                        active_release: preferred_release,
+                        resolved_source: cur_source,
+                        open,
+                    }
+                }
             };
-            let open = open.map_err(|e| format!("{e:#}"));
-            let _ = tx.send((attempt, open));
+            let _ = tx.send((attempt, outcome));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -2744,11 +2957,64 @@ impl Gaia3DState {
 
     /// Read DR4 from somewhere else, or open the same place again.
     pub fn set_dr4_source(&mut self, source: Dr4Source) {
+        self.dr4.root_source = source.clone();
         self.dr4.source = source;
+        self.dr4.catalog = None;
+        self.dr4.active_release = None;
+        self.dr4.prev_release = None;
         self.dr4.open = None;
         self.dr4.lacks_dust_free = false;
         self.rebuild_base_stars();
         self.open_dr4();
+    }
+
+    /// Switch to another release inside the currently loaded `catalog.json`, keeping the previous
+    /// release visible until the new chunks load.
+    pub fn select_dr4_release(&mut self, id: &str) {
+        if self.dr4.active_release.as_deref() == Some(id) {
+            return;
+        }
+        let Some(resolved) = self
+            .dr4
+            .catalog
+            .as_ref()
+            .and_then(|c| c.resolve(&self.dr4.root_source, id))
+        else {
+            return;
+        };
+        self.dr4.prev_release = self.dr4.active_release.clone();
+        self.dr4.active_release = Some(id.to_string());
+        self.dr4.source = resolved;
+        self.dr4.lacks_dust_free = false;
+        self.dr4.has_old_pinned_star = true;
+        self.open_dr4();
+    }
+
+    /// Quick A/B swap between the current release and the previous (or default/latest) release.
+    pub fn swap_dr4_release(&mut self) {
+        if let Some(id) = self.dr4.swap_candidate().map(|r| r.id.clone()) {
+            self.select_dr4_release(&id);
+        }
+    }
+
+    /// Fly the 3D camera to a 3/4 side view along a Galactic direction `(l_deg, b_deg)`,
+    /// so radial distance differences along the cone are immediately visible.
+    pub fn fly_to_galactic_region(&mut self, l_deg: f64, b_deg: f64, now: f64) {
+        let l = l_deg.to_radians();
+        let b = b_deg.to_radians();
+        let (sl, cl) = l.sin_cos();
+        let (sb, cb) = b.sin_cos();
+        let dir = Vec3::new(cb * cl, cb * sl, sb);
+        let target = dir.scale(2_500.0);
+        self.animation = Some(Camera3DAnimation::new(
+            &self.camera,
+            target,
+            4_500.0,
+            l - 0.85,
+            0.22,
+            now,
+            1.0,
+        ));
     }
 
     pub fn set_dr4_distances(&mut self, distances: Dr4Distances) {
@@ -3024,6 +3290,26 @@ impl Gaia3DState {
         if !self.initialized {
             self.clear_visible_state();
             return;
+        }
+        if self.settings.freeze_selection {
+            if self.frozen_camera.is_none() {
+                let view = self.camera.build_view(rect);
+                let half_tan_x = (rect.width() as f64 * 0.5) / view.focal_px;
+                let half_tan_y = (rect.height() as f64 * 0.5) / view.focal_px;
+                self.frozen_camera = Some(FrozenCamera {
+                    eye: view.eye,
+                    forward: view.forward,
+                    right: view.right,
+                    up: view.up,
+                    half_tan_x,
+                    half_tan_y,
+                    bricks_count: self.active_ram_loaded_count(),
+                    stars_count: self.loaded_star_count(),
+                });
+            }
+            return;
+        } else if self.frozen_camera.take().is_some() {
+            self.stream_epoch += 1;
         }
         let moving = self.note_camera_motion(now);
         let online = self.is_online();
@@ -3391,12 +3677,15 @@ impl Gaia3DState {
                 }
             }
         }
-        while let Ok((attempt, open)) = self.dr4.rx.try_recv() {
+        while let Ok((attempt, outcome)) = self.dr4.rx.try_recv() {
             if attempt != self.dr4.attempt {
                 continue;
             }
             self.dr4.opening = None;
-            match open {
+            self.dr4.catalog = outcome.catalog;
+            self.dr4.active_release = outcome.active_release;
+            self.dr4.source = outcome.resolved_source;
+            match outcome.open {
                 Ok(Some(open)) => {
                     let without_dust = open.index.is_dust_free();
                     self.dr4.has_old_pinned_star |= self.dr4.without_dust != without_dust;
@@ -3874,12 +4163,29 @@ pub fn render_gaia_3d_viewport(
             draw_m7_guide(&cp, &view, m7);
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if state.cache_backend == CacheBackend3D::Dr4 && state.dr4.show_coverage_bounds {
+        if let Some(entry) = state.dr4.active_release_entry() {
+            let regions = entry.coverage.highlighted_regions();
+            if !regions.is_empty() {
+                draw_dr4_coverage_bounds(&cp, &view, regions, entry.coverage.is_partial());
+            }
+        }
+    }
 
     // 3. Data-Viz star sprites, or radial error bars on top of the realistic sky.
     if realistic {
         draw_realistic_error_bars(&cp, &view, state);
+        #[cfg(not(target_arch = "wasm32"))]
+        if state.settings.debug_haze_blocks {
+            draw_haze_debug_grid(&cp, &view, state, hover_pos);
+        }
     } else {
         best_hover = render_star_sprites(ctx, &cp, &view, state, hover_pos, &mut stats);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(fc) = state.frozen_camera {
+        draw_frozen_camera_overlay(&cp, &view, state, fc);
     }
 
     // 3b. Honest missing-data visualization inside unloaded visible cubes
@@ -5129,6 +5435,512 @@ fn draw_cutoff_shell_rings(
             egui::Stroke::new(0.85_f32, egui::Color32::from_rgba_unmultiplied(110, 245, 195, 65)),
             true,
         );
+    }
+}
+
+/// Captured viewpoint when `settings.freeze_selection` is enabled, so the user can fly around
+/// inspecting the exact star chunks and haze blobs selected from this camera.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy)]
+pub struct FrozenCamera {
+    pub eye: Vec3,
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub half_tan_x: f64,
+    pub half_tan_y: f64,
+    pub bricks_count: usize,
+    pub stars_count: usize,
+}
+
+/// Draws the frozen camera's 3D frustum pyramid, optional frozen chunk AABBs (when debug is on),
+/// and a top-center status pill reminding the user that star/haze selection is frozen.
+#[cfg(not(target_arch = "wasm32"))]
+fn draw_frozen_camera_overlay(
+    painter: &egui::Painter,
+    view: &View3D,
+    state: &Gaia3DState,
+    fc: FrozenCamera,
+) {
+    let cam_col = egui::Color32::from_rgba_unmultiplied(255, 175, 70, 220);
+    let ray_col = egui::Color32::from_rgba_unmultiplied(255, 175, 70, 120);
+    let near_d = 4.0;
+    let far_d = 250.0;
+    let corner = |d: f64, sx: f64, sy: f64| {
+        fc.eye
+            .add(fc.forward.scale(d))
+            .add(fc.right.scale(d * fc.half_tan_x * sx))
+            .add(fc.up.scale(d * fc.half_tan_y * sy))
+    };
+    let signs = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    let near: [Vec3; 4] = std::array::from_fn(|i| corner(near_d, signs[i].0, signs[i].1));
+    let far: [Vec3; 4] = std::array::from_fn(|i| corner(far_d, signs[i].0, signs[i].1));
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        if let Some((a, b)) = view.project_segment(fc.eye, far[i]) {
+            painter.line_segment([a, b], egui::Stroke::new(1.1_f32, ray_col));
+        }
+        if let Some((a, b)) = view.project_segment(near[i], near[j]) {
+            painter.line_segment([a, b], egui::Stroke::new(1.4_f32, cam_col));
+        }
+        if let Some((a, b)) = view.project_segment(far[i], far[j]) {
+            painter.line_segment([a, b], egui::Stroke::new(1.0_f32, ray_col));
+        }
+    }
+    if let Some((p, _)) = view.project(fc.eye) {
+        if view.rect.contains(p) {
+            painter.circle_filled(p, 4.5, cam_col);
+            painter.text(
+                p + egui::vec2(8.0, -6.0),
+                egui::Align2::LEFT_CENTER,
+                "FROZEN CAM",
+                egui::FontId::monospace(10.0),
+                cam_col,
+            );
+        }
+    }
+
+    // When debug is also enabled, outline the frozen loaded star bricks (3D AABBs) in subtle slate.
+    if state.settings.debug_haze_blocks {
+        let box_col = egui::Color32::from_rgba_unmultiplied(150, 170, 210, 55);
+        let edges = [
+            (0, 1), (1, 3), (3, 2), (2, 0),
+            (4, 5), (5, 7), (7, 6), (6, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
+        ];
+        for brick in state.bricks.bricks(state.cache_backend).take(256) {
+            let ((x0, x1), (y0, y1), (z0, z1)) = brick.aabb;
+            let c = [
+                Vec3::new(x0, y0, z0), Vec3::new(x1, y0, z0),
+                Vec3::new(x0, y1, z0), Vec3::new(x1, y1, z0),
+                Vec3::new(x0, y0, z1), Vec3::new(x1, y0, z1),
+                Vec3::new(x0, y1, z1), Vec3::new(x1, y1, z1),
+            ];
+            for (a, b) in edges {
+                if let Some((pa, pb)) = view.project_segment(c[a], c[b]) {
+                    painter.line_segment([pa, pb], egui::Stroke::new(0.8_f32, box_col));
+                }
+            }
+        }
+    }
+
+    // Top-center status banner.
+    let blobs = state
+        .haze_debug_snapshot()
+        .map_or(0, |s| s.total_drawn);
+    let text = format!(
+        "FROZEN SELECTION  •  {} star chunks ({} stars)  •  {} haze blobs  •  uncheck 'Freeze selection' to resume",
+        fc.bricks_count, fc.stars_count, blobs
+    );
+    let font = egui::FontId::monospace(10.5);
+    let galley = painter.layout_no_wrap(text, font, cam_col);
+    let pad = egui::vec2(10.0, 5.0);
+    let pos = egui::pos2(
+        view.rect.center().x - (galley.size().x * 0.5 + pad.x),
+        view.rect.top() + 10.0,
+    );
+    let bg = egui::Rect::from_min_size(pos, galley.size() + pad * 2.0);
+    painter.rect_filled(bg, 5.0, egui::Color32::from_rgba_unmultiplied(18, 14, 10, 225));
+    painter.rect_stroke(bg, 5.0, egui::Stroke::new(1.0_f32, cam_col), egui::StrokeKind::Inside);
+    painter.galley(pos + pad, galley, egui::Color32::WHITE);
+}
+
+/// Draws each active haze block as a true 3D wireframe box in Galactic space (`center ± √3·σ`,
+/// matching the uniform-density half-widths of its underlying k-d cell), color-coded by tree level,
+/// plus a compact HUD summary and interactive hover readout (with 3D `1σ` ellipsoid rings).
+#[cfg(not(target_arch = "wasm32"))]
+fn draw_haze_debug_grid(
+    painter: &egui::Painter,
+    view: &View3D,
+    state: &Gaia3DState,
+    hover_pos: Option<egui::Pos2>,
+) {
+    use crate::haze::gpu::DebugBlobKind;
+
+    let Some(snap) = state.haze_debug_snapshot() else {
+        return;
+    };
+    const WIDER: f64 = 1.5;
+    const REACH: f64 = 2.8;
+    const AT_REACH: f64 = 0.0198411;
+    const NORM: f64 = 1.0 / (2.0 * PI * (1.0 - AT_REACH * (1.0 + 0.5 * REACH * REACH)));
+    /// For a uniform 3D box of half-width `h`, `σ = h / √3`, so `h = √3 · σ`.
+    const BOX_HALF_SIGMA: f64 = 1.732_050_807_568_877_2;
+    const MAX_DRAWN_BOXES: usize = 1024;
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1), (1, 3), (3, 2), (2, 0),
+        (4, 5), (5, 7), (7, 6), (6, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+
+    let kind_color = |k: DebugBlobKind| -> (egui::Color32, &'static str) {
+        match k {
+            DebugBlobKind::Leaf4Star => (egui::Color32::from_rgb(80, 220, 255), "4-star leaf"),
+            DebugBlobKind::BelowInternal => (egui::Color32::from_rgb(110, 235, 140), "Below internal"),
+            DebugBlobKind::WholeChunk => (egui::Color32::from_rgb(255, 195, 85), "Whole chunk"),
+            DebugBlobKind::AboveChunks => (egui::Color32::from_rgb(235, 120, 255), "Above chunks"),
+            DebugBlobKind::OwnChunk => (egui::Color32::from_rgb(255, 245, 160), "Live chunk (dots)"),
+        }
+    };
+
+    let rect = view.rect;
+    let vw = rect.width() as f64;
+    let vh = rect.height() as f64;
+    let cell_px = (snap.cell_px as f64).max(1.0);
+    let exp_mult = 2.0_f64.powf(state.settings.exposure_ev as f64);
+
+    let box_corners = |center: Vec3, half: Vec3| -> [Vec3; 8] {
+        [
+            Vec3::new(center.x - half.x, center.y - half.y, center.z - half.z),
+            Vec3::new(center.x + half.x, center.y - half.y, center.z - half.z),
+            Vec3::new(center.x - half.x, center.y + half.y, center.z - half.z),
+            Vec3::new(center.x + half.x, center.y + half.y, center.z - half.z),
+            Vec3::new(center.x - half.x, center.y - half.y, center.z + half.z),
+            Vec3::new(center.x + half.x, center.y - half.y, center.z + half.z),
+            Vec3::new(center.x - half.x, center.y + half.y, center.z + half.z),
+            Vec3::new(center.x + half.x, center.y + half.y, center.z + half.z),
+        ]
+    };
+
+    struct ProjectedBlob {
+        blob: crate::haze::gpu::DebugHazeBlob,
+        center: Vec3,
+        half: Vec3,
+        center_px: Option<egui::Pos2>,
+        sigma_px: [f64; 2],
+        reach_px: [f64; 2],
+        dist_pc: f64,
+        level: u32,
+        flux: f64,
+        exposed_peak: f64,
+        screen_frac: f64,
+    }
+
+    let mut counts = [0u32; 5];
+    let mut screen_filling = 0u32;
+    let mut max_exposed_peak = 0.0f64;
+    let mut total_flux = 0.0f64;
+    let mut drawn_boxes = 0usize;
+    let mut best_hover: Option<(f64, ProjectedBlob)> = None;
+
+    let stride = (snap.blobs.len() / MAX_DRAWN_BOXES).max(1);
+
+    for (bi, &b) in snap.blobs.iter().enumerate() {
+        let idx = match b.kind {
+            DebugBlobKind::Leaf4Star => 0,
+            DebugBlobKind::BelowInternal => 1,
+            DebugBlobKind::WholeChunk => 2,
+            DebugBlobKind::AboveChunks => 3,
+            DebugBlobKind::OwnChunk => 4,
+        };
+        counts[idx] += 1;
+
+        let center = Vec3::new(b.center[0] as f64, b.center[1] as f64, b.center[2] as f64);
+        let rel = center.sub(view.eye);
+        let size = Vec3::new(b.size[0] as f64, b.size[1] as f64, b.size[2] as f64);
+        let half = Vec3::new(
+            (size.x * BOX_HALF_SIGMA).max(0.02),
+            (size.y * BOX_HALF_SIGMA).max(0.02),
+            (size.z * BOX_HALF_SIGMA).max(0.02),
+        );
+        let var3 = Vec3::new(size.x * size.x * WIDER, size.y * size.y * WIDER, size.z * size.z * WIDER);
+        let z = rel.dot(view.forward);
+        let deep = var3.x * view.forward.x * view.forward.x
+            + var3.y * view.forward.y * view.forward.y
+            + var3.z * view.forward.z * view.forward.z;
+        let mut part = 1.0;
+        if z < 3.0 * deep.sqrt() {
+            let t = z / deep.sqrt().max(1e-6);
+            part = 1.0 / (1.0 + (-1.7 * t).exp());
+            if t < -2.5 {
+                continue;
+            }
+        }
+        let depth = (z * z + deep).sqrt().max(1e-4);
+        let sx = rel.dot(view.right) / depth;
+        let sy = -rel.dot(view.up) / depth;
+
+        let k = view.focal_px / depth / cell_px;
+        let jx = view.right.sub(view.forward.scale(sx)).scale(k);
+        let jy = view.up.scale(-1.0).sub(view.forward.scale(sy)).scale(k);
+        let cov_x = var3.x * jx.x * jx.x + var3.y * jx.y * jx.y + var3.z * jx.z * jx.z;
+        let cov_y = var3.x * jy.x * jy.x + var3.y * jy.y * jy.y + var3.z * jy.z * jy.z;
+        let cov_xy = var3.x * jx.x * jy.x + var3.y * jx.y * jy.y + var3.z * jx.z * jy.z;
+        let mean = 0.5 * (cov_x + cov_y);
+        let apart = (mean * mean - cov_x * cov_y + cov_xy * cov_xy).max(0.0).sqrt();
+        let narrow = (mean - apart).max(1e-6);
+        let level = (0.5 * narrow.log2())
+            .floor()
+            .clamp(0.0, (snap.num_levels.saturating_sub(1)) as f64) as u32;
+        let scale = (-((level) as f64)).exp2();
+        let extra = if level == 0 { 0.2 } else { -0.3 };
+        let c_x = (cov_x * scale * scale + extra).max(0.2);
+        let c_y = (cov_y * scale * scale + extra).max(0.2);
+        let c_xy = cov_xy * scale * scale;
+        let det = (c_x * c_y - c_xy * c_xy).max(0.04);
+
+        let px_per_cell = cell_px / scale;
+        let sigma_x = c_x.sqrt() * px_per_cell;
+        let sigma_y = c_y.sqrt() * px_per_cell;
+        let reach_x = sigma_x * REACH;
+        let reach_y = sigma_y * REACH;
+
+        let s2 = (size.x * size.x + size.y * size.y + size.z * size.z) / 3.0;
+        let d2 = rel.dot(rel) + s2;
+        let flux = (b.light as f64) / d2.max(1e-9) * part;
+        let peak_per_px = flux * NORM / (det.sqrt() * px_per_cell * px_per_cell);
+        let exposed_peak = peak_per_px * exp_mult;
+        let screen_frac = ((2.0 * reach_x) / vw).max((2.0 * reach_y) / vh);
+        if screen_frac >= 0.5 {
+            screen_filling += 1;
+        }
+        max_exposed_peak = max_exposed_peak.max(exposed_peak);
+        total_flux += flux;
+
+        if bi % stride != 0 {
+            continue;
+        }
+
+        let corners = box_corners(center, half);
+        let mut proj_bounds: Option<egui::Rect> = None;
+        let mut segs: Vec<(egui::Pos2, egui::Pos2)> = Vec::with_capacity(12);
+        for (a, c_idx) in EDGES {
+            if let Some((pa, pb)) = view.project_segment(corners[a], corners[c_idx]) {
+                let seg_r = egui::Rect::from_two_pos(pa, pb);
+                if seg_r.intersects(rect) {
+                    segs.push((pa, pb));
+                    proj_bounds = Some(match proj_bounds {
+                        Some(r) => r.union(seg_r),
+                        None => seg_r,
+                    });
+                }
+            }
+        }
+        let center_px = view.project(center).map(|(p, _)| p).filter(|p| rect.contains(*p));
+        if segs.is_empty() && center_px.is_none() {
+            continue;
+        }
+        drawn_boxes += 1;
+
+        let (base_col, _) = kind_color(b.kind);
+        let alpha = if screen_frac >= 0.5 { 60 } else { 115 };
+        let col = egui::Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), alpha);
+        for (pa, pb) in segs {
+            painter.line_segment([pa, pb], egui::Stroke::new(1.0_f32, col));
+        }
+        if let Some(cp) = center_px {
+            let tick = if screen_frac >= 0.5 { 3.5 } else { 2.0 };
+            let c_col = egui::Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 185);
+            painter.line_segment(
+                [egui::pos2(cp.x - tick, cp.y), egui::pos2(cp.x + tick, cp.y)],
+                egui::Stroke::new(1.0_f32, c_col),
+            );
+            painter.line_segment(
+                [egui::pos2(cp.x, cp.y - tick), egui::pos2(cp.x, cp.y + tick)],
+                egui::Stroke::new(1.0_f32, c_col),
+            );
+        }
+
+        if let Some(hp) = hover_pos {
+            let dist_c = center_px.map_or(f64::INFINITY, |cp| hp.distance(cp) as f64);
+            let inside = proj_bounds.is_some_and(|r| r.contains(hp));
+            if inside || dist_c < 18.0 {
+                let area = proj_bounds.map_or(1e9, |r| (r.width() as f64 * r.height() as f64).sqrt());
+                let score = if inside {
+                    area + dist_c.min(200.0) * 0.25
+                } else {
+                    1e6 + dist_c
+                };
+                if best_hover.as_ref().is_none_or(|(best, _)| score < *best) {
+                    best_hover = Some((
+                        score,
+                        ProjectedBlob {
+                            blob: b,
+                            center,
+                            half,
+                            center_px,
+                            sigma_px: [sigma_x, sigma_y],
+                            reach_px: [reach_x, reach_y],
+                            dist_pc: rel.norm(),
+                            level,
+                            flux,
+                            exposed_peak,
+                            screen_frac,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    // Highlight hovered blob: thick 3D k-d box + 3 orthogonal 3D 1σ ellipsoid rings + readout box.
+    if let Some((_, p)) = best_hover {
+        let (col, kind_name) = kind_color(p.blob.kind);
+        let corners = box_corners(p.center, p.half);
+        for (a, c_idx) in EDGES {
+            if let Some((pa, pb)) = view.project_segment(corners[a], corners[c_idx]) {
+                painter.line_segment([pa, pb], egui::Stroke::new(2.0_f32, col));
+            }
+        }
+        // 3 orthogonal 1σ ellipsoid rings (XY, XZ, YZ) showing the Gaussian splat volume inside the box.
+        let ring_col = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 170);
+        let sx = p.blob.size[0] as f64;
+        let sy = p.blob.size[1] as f64;
+        let sz = p.blob.size[2] as f64;
+        let axes = [
+            (Vec3::new(sx, 0.0, 0.0), Vec3::new(0.0, sy, 0.0)),
+            (Vec3::new(sx, 0.0, 0.0), Vec3::new(0.0, 0.0, sz)),
+            (Vec3::new(0.0, sy, 0.0), Vec3::new(0.0, 0.0, sz)),
+        ];
+        for (u, v) in axes {
+            let n = 24;
+            let mut prev = p.center.add(u);
+            for i in 1..=n {
+                let a = (i as f64 / n as f64) * 2.0 * PI;
+                let next = p.center.add(u.scale(a.cos())).add(v.scale(a.sin()));
+                if let Some((pa, pb)) = view.project_segment(prev, next) {
+                    painter.line_segment([pa, pb], egui::Stroke::new(1.1_f32, ring_col));
+                }
+                prev = next;
+            }
+        }
+        if let Some(cp) = p.center_px {
+            painter.circle_stroke(cp, 4.0, egui::Stroke::new(1.5_f32, col));
+        }
+        if let Some(hp) = hover_pos {
+            let deg_x = (2.0 * p.sigma_px[0] / view.focal_px).atan().to_degrees();
+            let deg_y = (2.0 * p.sigma_px[1] / view.focal_px).atan().to_degrees();
+            let reach_deg_x = (2.0 * p.reach_px[0] / view.focal_px).atan().to_degrees();
+            let reach_deg_y = (2.0 * p.reach_px[1] / view.focal_px).atan().to_degrees();
+            let text = format!(
+                "{kind_name}  (mip L{})\ndist: {:.1} pc  •  3D box (±√3σ): {:.1} × {:.1} × {:.1} pc  (σ: {:.2} × {:.2} × {:.2})\n1σ: {:.1}° × {:.1}°  •  2.8σ reach: {:.1}° × {:.1}° ({:.0}% of view)\nlight: {:.3e}  •  flux: {:.3e}  •  peak @ {:+.1} EV: {:.4}",
+                p.level,
+                p.dist_pc,
+                2.0 * p.half.x,
+                2.0 * p.half.y,
+                2.0 * p.half.z,
+                p.blob.size[0],
+                p.blob.size[1],
+                p.blob.size[2],
+                deg_x,
+                deg_y,
+                reach_deg_x,
+                reach_deg_y,
+                p.screen_frac * 100.0,
+                p.blob.light,
+                p.flux,
+                state.settings.exposure_ev,
+                p.exposed_peak,
+            );
+            let font = egui::FontId::monospace(10.5);
+            let galley = painter.layout_no_wrap(text, font, egui::Color32::from_rgb(235, 242, 255));
+            let pad = egui::vec2(7.0, 5.0);
+            let mut pos = hp + egui::vec2(14.0, 14.0);
+            if pos.x + galley.size().x + 2.0 * pad.x > rect.right() - 8.0 {
+                pos.x = (hp.x - galley.size().x - 2.0 * pad.x - 14.0).max(rect.left() + 8.0);
+            }
+            if pos.y + galley.size().y + 2.0 * pad.y > rect.bottom() - 8.0 {
+                pos.y = (hp.y - galley.size().y - 2.0 * pad.y - 14.0).max(rect.top() + 8.0);
+            }
+            let bg = egui::Rect::from_min_size(pos, galley.size() + pad * 2.0);
+            painter.rect_filled(bg, 4.0, egui::Color32::from_rgba_unmultiplied(10, 14, 24, 232));
+            painter.rect_stroke(bg, 4.0, egui::Stroke::new(1.0_f32, col), egui::StrokeKind::Inside);
+            painter.galley(pos + pad, galley, egui::Color32::WHITE);
+        }
+    }
+
+    // Compact legend & summary box at bottom-left of the viewport.
+    let hud = format!(
+        "HAZE DEBUG (3D ±√3σ boxes): {} active ({} drawn)  •  tol={:.4}  •  L0={:.0}px\n\
+         Leaf(4★):{}  Below:{}  Chunk:{}  Above:{}  Live(dots):{}\n\
+         Screen-filling (>50% view): {}  •  sampled flux: {:.4}  •  max peak @ {:+.1} EV: {:.4}",
+        snap.total_drawn,
+        drawn_boxes,
+        snap.tolerance,
+        snap.cell_px,
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3],
+        counts[4],
+        screen_filling,
+        total_flux,
+        state.settings.exposure_ev,
+        max_exposed_peak,
+    );
+    let font = egui::FontId::monospace(10.5);
+    let galley = painter.layout_no_wrap(hud, font, egui::Color32::from_rgb(220, 234, 250));
+    let pad = egui::vec2(8.0, 6.0);
+    let anchor = egui::pos2(rect.left() + 12.0, rect.bottom() - galley.size().y - pad.y * 2.0 - 38.0);
+    let bg = egui::Rect::from_min_size(anchor, galley.size() + pad * 2.0);
+    painter.rect_filled(bg, 4.0, egui::Color32::from_rgba_unmultiplied(10, 14, 24, 215));
+    painter.rect_stroke(
+        bg,
+        4.0,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(100, 180, 240, 140)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(anchor + pad, galley, egui::Color32::WHITE);
+}
+
+/// Draws subtle 3D cone outlines from the Sun for partial or patched DR4 catalog regions,
+/// so the user can always see where the data in a partial release is valid.
+#[cfg(not(target_arch = "wasm32"))]
+fn draw_dr4_coverage_bounds(
+    painter: &egui::Painter,
+    view: &View3D,
+    regions: &[CoveredRegion],
+    is_partial: bool,
+) {
+    let sun = Vec3::new(0.0, 0.0, 0.0);
+    let col = if is_partial {
+        egui::Color32::from_rgba_unmultiplied(110, 225, 255, 110)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(255, 200, 110, 110)
+    };
+    let ring_col = if is_partial {
+        egui::Color32::from_rgba_unmultiplied(110, 225, 255, 80)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(255, 200, 110, 80)
+    };
+    let stroke = egui::Stroke::new(1.0_f32, col);
+    let ring_stroke = egui::Stroke::new(1.0_f32, ring_col);
+    let max_dist = 15_000.0;
+    let ring_dists = [500.0, 2_000.0, 8_000.0, max_dist];
+    // Cap rendered cones if someone registered hundreds of regions.
+    for r in regions.iter().take(64) {
+        let (sl, cl) = r.l_deg.to_radians().sin_cos();
+        let (sb, cb) = r.b_deg.to_radians().sin_cos();
+        let axis = Vec3::new(cb * cl, cb * sl, sb);
+        let ref_up = if axis.z.abs() < 0.9 {
+            Vec3::new(0.0, 0.0, 1.0)
+        } else {
+            Vec3::new(1.0, 0.0, 0.0)
+        };
+        let u = axis.cross(ref_up).normalize();
+        let v = axis.cross(u).normalize();
+        let (sr, cr) = r.radius_deg.to_radians().sin_cos();
+        let cone_dir = |angle: f64| {
+            let (sa, ca) = angle.sin_cos();
+            axis.scale(cr).add(u.scale(sr * ca)).add(v.scale(sr * sa))
+        };
+        for k in 0..4 {
+            let edge = cone_dir(k as f64 * (PI * 0.5)).scale(max_dist);
+            if let Some((s0, s1)) = view.project_segment(sun, edge) {
+                painter.line_segment([s0, s1], stroke);
+            }
+        }
+        let segs = 24;
+        for &d in &ring_dists {
+            let mut prev = cone_dir(0.0).scale(d);
+            for i in 1..=segs {
+                let next = cone_dir(i as f64 / segs as f64 * 2.0 * PI).scale(d);
+                if let Some((s0, s1)) = view.project_segment(prev, next) {
+                    painter.line_segment([s0, s1], ring_stroke);
+                }
+                prev = next;
+            }
+        }
     }
 }
 
@@ -6429,6 +7241,94 @@ mod tests {
             }
         });
         assert!(stamp.by_half_px.len() <= 20, "{} sizes", stamp.by_half_px.len());
+    }
+
+    #[test]
+    fn test_dr4_catalog_switches_between_releases() {
+        let mut st = empty_state("dr4 catalog switch", CacheBackend3D::Dr3);
+        let root = st.cache_dir.join("versioned_root");
+        let r1 = root.join("releases").join("v1-before");
+        let r2 = root.join("releases").join("v2-after");
+        let s1 = crate::dr4_packed::write_test_chunks(&r1);
+        let s2 = crate::dr4_packed::write_test_chunks(&r2);
+        let catalog = format!(
+            r#"{{
+  "format": "dr4-catalog-1",
+  "default": "v1-before",
+  "releases": [
+    {{
+      "id": "v1-before",
+      "label": "Before (baseline)",
+      "path": "releases/v1-before",
+      "created": "2026-12-27T00:00:00Z",
+      "stars": {},
+      "recipe": {{ "distvel_mode": "none", "bands": ["seen"] }},
+      "coverage": {{ "kind": "all" }}
+    }},
+    {{
+      "id": "v2-after",
+      "label": "After (gdr4distvel)",
+      "path": "releases/v2-after",
+      "created": "2026-12-29T00:00:00Z",
+      "stars": {},
+      "recipe": {{ "distvel_mode": "replace-weak", "bands": ["seen"] }},
+      "coverage": {{
+        "kind": "regions",
+        "regions": [{{ "order": 6, "ipix": 28711, "l_deg": 356.1, "b_deg": -4.5, "radius_deg": 0.65 }}]
+      }}
+    }}
+  ]
+}}"#,
+            s1.len(),
+            s2.len()
+        );
+        fs::write(root.join("catalog.json"), catalog).unwrap();
+
+        st.set_cache_backend(CacheBackend3D::Dr4);
+        st.set_dr4_source(Dr4Source::Folder(root.clone()));
+        st.wait_for_dr4();
+        assert_eq!(st.dr4.problem(), None);
+        assert_eq!(st.dr4.active_release.as_deref(), Some("v1-before"));
+        assert_eq!(st.dr4.source, Dr4Source::Folder(r1.clone()));
+        assert_eq!(st.dr4.swap_candidate().map(|r| r.id.as_str()), Some("v2-after"));
+
+        st.select_dr4_release("v2-after");
+        st.wait_for_dr4();
+        assert_eq!(st.dr4.problem(), None);
+        assert_eq!(st.dr4.active_release.as_deref(), Some("v2-after"));
+        assert_eq!(st.dr4.source, Dr4Source::Folder(r2.clone()));
+        assert!(st.dr4.active_release_entry().unwrap().coverage.is_partial());
+
+        st.swap_dr4_release();
+        st.wait_for_dr4();
+        assert_eq!(st.dr4.active_release.as_deref(), Some("v1-before"));
+        assert_eq!(st.dr4.source, Dr4Source::Folder(r1));
+        let _ = fs::remove_dir_all(&st.cache_dir);
+    }
+
+    #[test]
+    fn test_frame_perf_harmonic_and_worst_1s() {
+        let mut perf = FramePerf::default();
+        // Alternating 40 ms stutter + 4 ms cached frame => true avg is 22 ms (45.45 fps), NOT (25+250)/2 = 137.5 fps!
+        let mut t = 0.0;
+        for i in 0..20 {
+            let dt = if i % 2 == 0 { 40.0 } else { 4.0 };
+            let cpu = if i % 2 == 0 { 12.0 } else { 1.5 };
+            t += dt as f64 / 1000.0;
+            perf.record(t, Some(dt), cpu);
+        }
+        assert!((perf.avg_ms - 22.0).abs() < 0.2, "avg_ms={}", perf.avg_ms);
+        assert!((perf.avg_fps - 1000.0 / 22.0).abs() < 0.5, "avg_fps={}", perf.avg_fps);
+        assert!((perf.worst_ms - 40.0).abs() < 0.1, "worst_ms={}", perf.worst_ms);
+        assert!((perf.worst_cpu_ms - 12.0).abs() < 0.1, "worst_cpu_ms={}", perf.worst_cpu_ms);
+
+        // After > 1s of clean 8 ms frames, the old 40 ms spike ages out.
+        for _ in 0..140 {
+            t += 0.008;
+            perf.record(t, Some(8.0), 2.0);
+        }
+        assert!((perf.worst_ms - 8.0).abs() < 0.1, "aged worst_ms={}", perf.worst_ms);
+        assert!((perf.avg_fps - 125.0).abs() < 1.0, "aged avg_fps={}", perf.avg_fps);
     }
 
     fn test_viewport() -> egui::Rect {

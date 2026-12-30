@@ -212,8 +212,9 @@ pub fn write_page(units: &[&Unit], levels: usize, pointers: &[u32]) -> Vec<u8> {
             .map(|n| match n.kind {
                 Kind::Chunk(number) => number.to_le_bytes(),
                 Kind::Above { reach, brightest } => {
-                    // Rounded up to five digits.
-                    let reach = (half::f16::from_f32(reach).to_bits() | 31) + 1;
+                    // Rounded up to five digits; clamp safely below f16::MAX (65504) so 100–110 kpc
+                    // outer shells never overflow f16 into Inf/NaN after `(| 31) + 1`.
+                    let reach = (half::f16::from_f32(reach.min(65_000.0)).to_bits() | 31) + 1;
                     let [a, b] = reach.to_le_bytes();
                     let [c, d] = brightest.to_le_bytes();
                     [a, b, c, d]
@@ -366,7 +367,7 @@ fn read(mut data: &[u8], page: u32, next: u32, below_chunks: u32, firsts: Option
 
 /// `Node` in `src/haze/haze.wgsl`.
 fn node(blob: &Blob, extra: u32, last: u32, out: &mut [u8]) {
-    let half = |v: f32| half::f16::from_f32(v).to_bits() as u32;
+    let half = |v: f32| half::f16::from_f32(v.min(65_500.0)).to_bits() as u32;
     let color = blob.color.map(|c| (c * 80.0).round().clamp(0.0, 255.0) as u32);
     let words = [
         blob.center[0].to_bits(),

@@ -3,7 +3,7 @@
 //! is active, and falls back to CPU readback for `--cpu-stars` and `--haze-light`.
 
 use super::files::{HazeFiles, Opened, PagePart};
-use super::gpu::{HazeGpu, HazeView, NextPieces, BOTH_FIT, MOST_BYTES};
+use super::gpu::{DebugHazeSnapshot, HazeGpu, HazeView, NextPieces, BOTH_FIT, MOST_BYTES};
 use super::pieces::Request;
 use super::stars::{make_buffer, palette, Frame, GpuBrick, Old, StarStore};
 use crate::dr4_source::{Dr4Map, Dr4Source};
@@ -377,12 +377,18 @@ enum Files {
     Open(Box<OpenHaze>),
 }
 
-/// The haze for stars with or without dust.
-#[derive(Default)]
+/// The haze for stars with or without dust, for a specific release checksum and distance mode.
 struct Slot {
     /// Of the star files.
     checksum: u64,
+    distances: Dr4Distances,
     files: Files,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self { checksum: 0, distances: Dr4Distances::Spectrum, files: Files::Unknown }
+    }
 }
 
 struct Done {
@@ -430,6 +436,8 @@ pub struct Haze {
     /// Something else has changed since then.
     has_changed: bool,
     is_settled: bool,
+    /// Whether the active `chosen` haze blobs are currently frozen for 3D inspection.
+    frozen_captured: bool,
 }
 
 impl Haze {
@@ -464,6 +472,7 @@ impl Haze {
             last: None,
             has_changed: false,
             is_settled: false,
+            frozen_captured: false,
         }
     }
 
@@ -524,11 +533,21 @@ impl Haze {
     }
 
     /// Open the files of a slot, or see whether that is done.
-    fn open(&mut self, slot: usize, checksum: u64, place: &Dr4Source, cache_dir: &Path, online: &Arc<AtomicBool>) {
+    fn open(
+        &mut self,
+        slot: usize,
+        checksum: u64,
+        distances: Dr4Distances,
+        place: &Dr4Source,
+        cache_dir: &Path,
+        online: &Arc<AtomicBool>,
+    ) {
         let Graphics::Ready(gpu) = &self.graphics else { return };
         let this = &mut self.slots[slot];
-        if this.checksum != checksum {
-            *this = Slot { checksum, files: Files::Unknown };
+        if this.checksum != checksum || this.distances != distances {
+            *this = Slot { checksum, distances, files: Files::Unknown };
+            self.last = None;
+            self.has_changed = true;
         }
         match &this.files {
             Files::Unknown if Instant::now() >= self.retry_at => {
@@ -538,7 +557,7 @@ impl Haze {
                 let number = self.frame;
                 std::thread::spawn(move || {
                     let open = || -> Result<Option<OpenHaze>> {
-                        let Some(opened) = HazeFiles::open(&place, checksum, &cache_dir, online)? else {
+                        let Some(opened) = HazeFiles::open(&place, checksum, distances, &cache_dir, online)? else {
                             return Ok(None);
                         };
                         let Opened { files, header, sizes } = opened;
@@ -555,8 +574,14 @@ impl Haze {
             Files::Opening(rx) => match rx.try_recv() {
                 Err(TryRecvError::Empty) => {}
                 Ok(Ok(open)) => {
+                    let mut open = open;
+                    if let Some(h) = open.as_mut() {
+                        h.gpu.grow();
+                    }
                     this.files = open.map_or(Files::Missing, |open| Files::Open(Box::new(open)));
                     (self.error, self.retry_delay) = (None, RETRY[0]);
+                    self.last = None;
+                    self.has_changed = true;
                 }
                 Ok(Err(e)) => {
                     this.files = Files::Unknown;
@@ -609,7 +634,10 @@ impl Haze {
             // What the last frame needs can wait. The next one says it again.
             return;
         }
-        if haze.gpu.unloaded_pieces().0 == 0 || self.listed_at.elapsed() > LIST_TIME {
+        if haze.gpu.bytes() == 0
+            || haze.gpu.unloaded_pieces().0 == 0
+            || self.listed_at.elapsed() > LIST_TIME
+        {
             self.listed_at = Instant::now();
             let bytes = haze.gpu.bytes();
             self.has_changed |= haze.gpu.take_wanted();
@@ -676,40 +704,108 @@ impl Haze {
         if !self.start() {
             return None;
         }
-        self.receive();
+        let want_freeze = state.settings.freeze_selection;
+        if !want_freeze && self.frozen_captured {
+            self.frozen_captured = false;
+            self.last = None;
+            self.has_changed = true;
+        }
+        if state.settings.continuous_redraw {
+            self.has_changed = true;
+        }
+        if !self.frozen_captured {
+            self.receive();
+        }
 
         let open = state.dr4.open.as_ref()?;
         let Dr4Version::Chunks { checksum, .. } = open.index.version() else { return None };
         let current = open.index.is_dust_free() as usize;
         let is_switching = state.bricks.has_old();
-        if !is_switching && self.shown != current {
-            if quality > BOTH_FIT {
-                self.slots[self.shown].files = Files::Unknown;
-            }
-            self.shown = current;
-        }
-        if std::mem::replace(&mut self.quality, quality) != quality {
-            for slot in &mut self.slots {
-                if let Files::Open(haze) = &mut slot.files {
-                    haze.gpu.forget_what_fits();
+        if !self.frozen_captured {
+            if !is_switching && self.shown != current {
+                if quality > BOTH_FIT {
+                    self.slots[self.shown].files = Files::Unknown;
                 }
+                self.shown = current;
             }
-            self.has_changed = true;
+            if std::mem::replace(&mut self.quality, quality) != quality {
+                for slot in &mut self.slots {
+                    if let Files::Open(haze) = &mut slot.files {
+                        haze.gpu.forget_what_fits();
+                    }
+                }
+                self.has_changed = true;
+            }
         }
         let is_loading_stars = state.disk_loads_pending > 0 || state.active_unloaded_count() > 0;
         self.had_all_stars |= !is_loading_stars;
-        if self.had_all_stars && !is_switching {
-            self.open(current, checksum, &open.place, &state.cache_dir, state.dr4.online());
+        if !self.frozen_captured && self.had_all_stars && !is_switching {
+            self.open(current, checksum, state.dr4.distances, &open.place, &state.cache_dir, state.dr4.online());
             self.launch(is_loading_stars);
         }
 
         let Graphics::Ready(gpu) = &mut self.graphics else { return None };
         gpu.old.clear();
-        gpu.forget_stars(|s| s.brick.strong_count() == 0);
+        if !self.frozen_captured {
+            gpu.forget_stars(|s| s.brick.strong_count() == 0);
+        }
         let Files::Open(haze) = &mut self.slots[self.shown].files else { return None };
         haze.gpu.old.clear();
         if !haze.gpu.is_ready() {
             return None;
+        }
+
+        // Fast path while frozen: re-project the exact frozen blobs from the live flying camera.
+        if self.frozen_captured {
+            let frame = frame_of(view, image, &state.settings);
+            let haze_view = HazeView {
+                eye: [view.eye.x, view.eye.y, view.eye.z].map(|v| v as f32),
+                quality,
+                bricks: Vec::new(),
+                with_dots: Vec::new(),
+            };
+            let is_same = |(slot, f, v, img): &&(usize, Frame, HazeView, Arc<HazeImage>)| {
+                (*slot, f, v) == (self.shown, &frame, &haze_view) && (!want_cpu_copy || img.has_cpu_data())
+            };
+            if let Some((.., same)) = self.last.as_ref().filter(is_same).filter(|_| !self.has_changed) {
+                self.is_settled = true;
+                return Some(same.clone());
+            }
+            self.has_changed = false;
+            let size = image.size.map(|v| v as u32);
+            let cell_px = HazeGpu::cell_px(&frame, quality);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            haze.gpu.draw_frozen(&mut encoder, &frame, size, &haze_view);
+            let made = haze.gpu.image()?;
+            let (width, height) = (made.width(), made.height());
+            let texture_view = Some(made.create_view(&Default::default()));
+            let texture_id = haze.gpu.texture_id();
+            let buffer = want_cpu_copy.then(|| gpu.copy_back(&mut encoder, made));
+            gpu.queue.submit([encoder.finish()]);
+            if let Some(buffer) = &buffer {
+                let has_failed = gpu.has_failed.clone();
+                buffer.slice(..).map_async(wgpu::MapMode::Read, move |mapped| {
+                    if mapped.is_err() {
+                        has_failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+            let made = Arc::new(HazeImage {
+                number: self.frame,
+                size: [width, height],
+                cell_px,
+                exposure: HazeGpu::exposure(&frame),
+                texture_view,
+                texture_id,
+                device: gpu.device.clone(),
+                buffer: Mutex::new(buffer),
+                free: gpu.free.clone(),
+                has_failed: gpu.has_failed.clone(),
+                data: OnceLock::new(),
+            });
+            self.last = Some((self.shown, frame, haze_view, made.clone()));
+            self.is_settled = true;
+            return Some(made);
         }
 
         // Wherever they are, because blobs that reach into the view can be of chunks that do not.
@@ -739,9 +835,13 @@ impl Haze {
                 .filter_map(|(&number, bricks)| Some((number, gpu.brick(bricks[0].id, view.eye, false)?)))
                 .collect(),
         };
+        let want_debug = state.settings.debug_haze_blocks || want_freeze;
+        let need_debug = (state.settings.debug_haze_blocks && haze.gpu.debug_snapshot().is_none()) || want_freeze;
         let frame = frame_of(view, image, &state.settings);
         let is_same = |(slot, f, v, img): &&(usize, Frame, HazeView, Arc<HazeImage>)| {
-            (*slot, f, v) == (self.shown, &frame, &haze_view) && (!want_cpu_copy || img.has_cpu_data())
+            (*slot, f, v) == (self.shown, &frame, &haze_view)
+                && (!want_cpu_copy || img.has_cpu_data())
+                && !need_debug
         };
         if let Some((.., same)) = self.last.as_ref().filter(is_same).filter(|_| !self.has_changed) {
             let is_loading = self.running != [0; 2]
@@ -761,6 +861,7 @@ impl Haze {
         let buffers = [&gpu.palette, &gpu.stars.stars, &gpu.stars.order];
         haze.gpu.draw(&mut encoder, &frame, size, &haze_view, buffers, |_| None);
         let wanted = haze.gpu.copy_wanted(&mut encoder);
+        let debug_buf = want_debug.then(|| haze.gpu.copy_debug(&mut encoder)).flatten();
         let made = haze.gpu.image()?;
         let (width, height) = (made.width(), made.height());
         let texture_view = Some(made.create_view(&Default::default()));
@@ -768,6 +869,10 @@ impl Haze {
         let buffer = want_cpu_copy.then(|| gpu.copy_back(&mut encoder, made));
         gpu.queue.submit([encoder.finish()]);
         haze.gpu.read_wanted(wanted);
+        haze.gpu.read_debug(debug_buf, cell_px, HazeGpu::exposure(&frame), quality);
+        if want_freeze {
+            self.frozen_captured = true;
+        }
         if let Some(buffer) = &buffer {
             let has_failed = gpu.has_failed.clone();
             buffer.slice(..).map_async(wgpu::MapMode::Read, move |mapped| {
@@ -852,19 +957,34 @@ impl Gaia3DState {
         if let Graphics::Failed(e) = &haze.graphics {
             return Some(tf1("Your graphics card cannot draw it: {0}", e));
         }
-        let is_other = self.dr4.open.as_ref().is_some_and(|open| {
-            let Dr4Map::Chunks(index) = &open.index else { return true };
-            // Without the files for them, views without dust use the usual ones, but not their haze.
-            let is_makeshift = self.dr4.is_without_dust() && !index.dust_free && !self.bricks.has_old();
-            let slot = &haze.slots[index.dust_free as usize];
-            is_makeshift || matches!(slot.files, Files::Missing) && slot.checksum == checksum_of(&open.index)
-        });
-        if is_other {
+        let (is_makeshift, is_missing_mode) = self
+            .dr4
+            .open
+            .as_ref()
+            .map_or((false, false), |open| {
+                let Dr4Map::Chunks(index) = &open.index else { return (true, false) };
+                // Without the files for them, views without dust use the usual ones, but not their haze.
+                let makeshift = self.dr4.is_without_dust() && !index.dust_free && !self.bricks.has_old();
+                let slot = &haze.slots[index.dust_free as usize];
+                let missing = matches!(slot.files, Files::Missing)
+                    && slot.checksum == checksum_of(&open.index)
+                    && slot.distances == self.dr4.distances;
+                (makeshift, missing)
+            });
+        if is_makeshift {
             because("There is no haze for these star files")
+        } else if is_missing_mode {
+            match self.dr4.distances {
+                Dr4Distances::Parallax => {
+                    Some("This release has no haze for Parallax-only stars".to_string())
+                }
+                Dr4Distances::All => {
+                    Some("This release has no haze for + Unreliable stars".to_string())
+                }
+                Dr4Distances::Spectrum => because("There is no haze for these star files"),
+            }
         } else if s.use_dist_cutoff || s.use_focus_cutoff || s.plx_err_limit_pct().is_some() {
             because("Not with limits that hide stars, because it is the light of all of them")
-        } else if self.dr4.distances == Dr4Distances::Parallax {
-            because("Not without the stars whose distance is from their spectrum")
         } else {
             None
         }
@@ -897,6 +1017,13 @@ impl Gaia3DState {
             Graphics::Ready(gpu) => Some(&gpu.name),
             _ => None,
         }
+    }
+
+    /// Latest active haze blocks read back from the GPU when `debug_haze_blocks` is enabled.
+    pub fn haze_debug_snapshot(&self) -> Option<DebugHazeSnapshot> {
+        let haze = self.haze.as_ref()?;
+        let Files::Open(open) = &haze.slots[haze.shown].files else { return None };
+        open.gpu.debug_snapshot()
     }
 
     /// `None` while there is no haze.

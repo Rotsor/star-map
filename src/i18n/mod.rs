@@ -238,11 +238,13 @@ pub fn install_fonts(ctx: &egui::Context) {
         "noto_sc_subset".to_owned(),
         Arc::new(egui::FontData::from_static(CJK_FONT_BYTES)),
     );
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .push("noto_sc_subset".to_owned());
+    let prop = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+    // `Hack` is already bundled for Monospace and covers arrows/math/symbols (`⇄`, `→`, `″`, `⁻`, `◇`, `∈`)
+    // missing from `Ubuntu-Light`.
+    if !prop.iter().any(|f| f == "Hack") {
+        prop.push("Hack".to_owned());
+    }
+    prop.push("noto_sc_subset".to_owned());
     fonts
         .families
         .entry(egui::FontFamily::Monospace)

@@ -539,18 +539,23 @@ impl eframe::App for App {
             if let Some(prev) = self.last_frame_time {
                 let dt = now - prev;
                 self.gaia3d.motion_blur_throttle.record_frame(dt, 0.0);
-                if dt > 1e-4 && dt < 1.0 {
-                    let inst_fps = (1.0 / dt) as f32;
-                    self.fps_ema = if self.fps_ema == 0.0 {
-                        inst_fps
-                    } else {
-                        self.fps_ema * 0.85 + inst_fps * 0.15
-                    };
-                    self.gaia3d.measured_fps = self.fps_ema;
-                }
+                let dt_ms = (dt > 1e-4 && dt < 1.0).then_some((dt * 1000.0) as f32);
+                self.gaia3d.frame_perf.record(now, dt_ms, 0.0);
+                self.fps_ema = self.gaia3d.frame_perf.avg_fps;
+                self.gaia3d.measured_fps = self.fps_ema;
             }
         } else {
             self.fps_ema = self.gaia3d.measured_fps;
+        }
+        if self.gaia3d.settings.continuous_redraw {
+            self.gaia3d.gpu.draw_again();
+            let fps_limit = self.gaia3d.settings.fps_limit;
+            if fps_limit > 0.0 {
+                let wait = self.gaia3d.frame_gate_wait(now);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            } else {
+                ctx.request_repaint();
+            }
         }
         self.last_frame_time = Some(now);
         self.follow_address();

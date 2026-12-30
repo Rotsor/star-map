@@ -241,6 +241,8 @@ pub struct Gaia3DState {
     pub motion_blur_throttle: crate::night_sky::MotionBlurThrottle,
     /// Smoothed measured frames per second (updated by the app loop).
     pub measured_fps: f32,
+    /// Rolling 1-second frame timing stats.
+    pub frame_perf: crate::gaia3d::FramePerf,
     pub(super) frame_gate: FrameGate,
     pub(crate) star_sprite: Option<egui::TextureHandle>,
 
@@ -330,6 +332,7 @@ impl Gaia3DState {
             prev_view: None,
             motion_blur_throttle: crate::night_sky::MotionBlurThrottle::default(),
             measured_fps: 0.0,
+            frame_perf: crate::gaia3d::FramePerf::default(),
             frame_gate: FrameGate::default(),
             star_sprite: None,
             gpu,
@@ -417,12 +420,8 @@ impl Gaia3DState {
                 let dt = now - prev;
                 self.motion_blur_throttle.record_frame(dt, fps_limit);
                 if dt > 1e-4 && dt < 2.0 {
-                    let inst = (1.0 / dt) as f32;
-                    self.measured_fps = if self.measured_fps == 0.0 {
-                        inst
-                    } else {
-                        self.measured_fps * 0.85 + inst * 0.15
-                    };
+                    self.frame_perf.record(now, Some((dt * 1000.0) as f32), 0.0);
+                    self.measured_fps = self.frame_perf.avg_fps;
                 }
             }
             self.frame_gate.last_advance = Some(now);

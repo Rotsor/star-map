@@ -120,6 +120,8 @@ pub struct StarMapApp {
     dragging_split: bool,
     /// Frame pacing timestamp for the optional 3D FPS limit.
     last_frame_instant: Option<std::time::Instant>,
+    /// Whether the previous frame requested a continuous repaint (so its full `dt` is real frame time, not idle sleep).
+    was_active_frame: bool,
     /// Smoothed FPS readout for the 3D panel.
     fps_ema: f32,
 }
@@ -234,6 +236,7 @@ impl StarMapApp {
             toast_msg: None,
             dragging_split: false,
             last_frame_instant: None,
+            was_active_frame: false,
             fps_ema: 0.0,
         };
         // A 3D view that was copied leaves out some settings, and means the usual ones.
@@ -610,7 +613,7 @@ impl StarMapApp {
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(t("✦ STAR MAP EXPLORER"))
+                        egui::RichText::new(t("★ STAR MAP EXPLORER"))
                             .size(16.0)
                             .strong()
                             .color(rgb(COLOR_ROMAN)),
@@ -656,7 +659,7 @@ impl StarMapApp {
                     }
 
                     let is_3d = self.view_mode == ViewMode::Gaia3D;
-                    let t3 = egui::RichText::new(t("✦ 3D Gaia Map [V]"))
+                    let t3 = egui::RichText::new(t("★ 3D Gaia Map [V]"))
                         .size(11.5)
                         .strong()
                         .color(if is_3d {
@@ -963,7 +966,7 @@ impl StarMapApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .small_button(if self.esa_login_open { t("✕ Close") } else { t("🔑 ESA Login") })
+                            .small_button(if self.esa_login_open { t("× Close") } else { t("🔑 ESA Login") })
                             .on_hover_text(t("Sign in with a free ESA Cosmos / Gaia Archive account (or set ESA_GAIA_USER & ESA_GAIA_PASS env vars)"))
                             .clicked()
                         {
@@ -1070,10 +1073,10 @@ impl StarMapApp {
             ui.label(small(t("From:").to_string()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let apply = ui.small_button(t("Open")).clicked();
-                let hint = self.gaia3d.dr4.source.to_string();
+                let hint = self.gaia3d.dr4.root_source.to_string();
                 let field = egui::TextEdit::singleline(&mut self.dr4_source_input).hint_text(hint);
                 let field = ui.add(field.desired_width(ui.available_width())).on_hover_text(t(
-                    "A folder with the chunk files or packed files of Gaia DR4, or the address of a web server that has them (https://...). Leave it empty for the default server. Saved for the next start.",
+                    "A folder with the chunk files, packed files, or a versioned catalog.json of Gaia DR4, or the address of a web server that has them (https://...). Leave it empty for the default server. Saved for the next start.",
                 ));
                 let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if apply || entered {
@@ -1084,6 +1087,88 @@ impl StarMapApp {
                 }
             });
         });
+        if let Some(cat) = self.gaia3d.dr4.catalog.clone() {
+            let active_id = self.gaia3d.dr4.active_release.clone().unwrap_or_default();
+            let active_label = cat
+                .release(&active_id)
+                .map(|r| r.label.clone())
+                .unwrap_or_else(|| active_id.clone());
+            let swap_label = self.gaia3d.dr4.swap_candidate().map(|r| r.label.clone());
+            let mut chosen: Option<String> = None;
+            let mut do_swap = false;
+            ui.horizontal(|ui| {
+                ui.label(small("Version:".to_string()));
+                if let Some(target_label) = &swap_label {
+                    if ui
+                        .small_button("⇄")
+                        .on_hover_text(format!("Swap with {target_label}"))
+                        .clicked()
+                    {
+                        do_swap = true;
+                    }
+                }
+                egui::ComboBox::from_id_salt("dr4_catalog_version")
+                    .selected_text(small(active_label))
+                    .width(ui.available_width().max(80.0))
+                    .show_ui(ui, |ui| {
+                        for rel in &cat.releases {
+                            let tag = if rel.coverage.is_partial() { " [partial]" } else { "" };
+                            let text = format!("{}{tag}", rel.label);
+                            let hover = format!(
+                                "{} • {:.2}M stars • distvel={} • {}",
+                                rel.id,
+                                rel.stars as f64 / 1e6,
+                                rel.recipe.distvel_mode,
+                                rel.created
+                            );
+                            if ui
+                                .selectable_label(rel.id == active_id, text)
+                                .on_hover_text(hover)
+                                .clicked()
+                            {
+                                chosen = Some(rel.id.clone());
+                            }
+                        }
+                    });
+            });
+            if do_swap {
+                self.gaia3d.swap_dr4_release();
+            } else if let Some(id) = chosen {
+                self.gaia3d.select_dr4_release(&id);
+            }
+            if let Some(entry) = self.gaia3d.dr4.active_release_entry().cloned() {
+                if let Some(summary) = entry.coverage.summary() {
+                    let mut go_dir = None;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            small(summary)
+                                .color(if entry.coverage.is_partial() {
+                                    egui::Color32::from_rgb(120, 220, 255)
+                                } else {
+                                    egui::Color32::from_rgb(255, 205, 120)
+                                }),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some((l, b, _)) = entry.coverage.target_direction() {
+                                if ui
+                                    .small_button("Go")
+                                    .on_hover_text("Aim / fly the 3D camera toward the valid region")
+                                    .clicked()
+                                {
+                                    go_dir = Some((l, b));
+                                }
+                            }
+                            ui.checkbox(&mut self.gaia3d.dr4.show_coverage_bounds, "")
+                                .on_hover_text("Show 3D cone boundary of valid region(s)");
+                        });
+                    });
+                    if let Some((l, b)) = go_dir {
+                        let now = ui.input(|i| i.time);
+                        self.gaia3d.fly_to_galactic_region(l, b, now);
+                    }
+                }
+            }
+        }
         let dr4 = &self.gaia3d.dr4;
         let text = match (&dr4.open, &dr4.opening, dr4.problem()) {
             (_, Some(_), _) => t("Opening...").to_string(),
@@ -1766,7 +1851,7 @@ impl StarMapApp {
                 DownloadStage::BuildingPyramid => t("Building mip pyramid…").to_string(),
             };
             row_from_right(ui, |ui| {
-                if ui.small_button("✕").on_hover_text(t("Cancel download")).clicked() {
+                if ui.small_button("×").on_hover_text(t("Cancel download")).clicked() {
                     *cancel_dl_req = Some(target.id.to_string());
                 }
                 ui.add(egui::ProgressBar::new(frac).text(label));
@@ -1775,7 +1860,7 @@ impl StarMapApp {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(format!(
-                        "✓ {}×{} ({})",
+                        "✔ {}×{} ({})",
                         meta.width, meta.height, meta.tier_id
                     ))
                     .size(10.0)
@@ -2069,7 +2154,7 @@ impl StarMapApp {
                         do_retry_404 = true;
                     }
                     if !self.roman.active_downloads.is_empty()
-                        && ui.button(t("✕ Cancel JPEG Downloads")).clicked()
+                        && ui.button(t("× Cancel JPEG Downloads")).clicked()
                     {
                         do_cancel_all_dl = true;
                     }
@@ -2177,7 +2262,7 @@ impl StarMapApp {
                                 .monospace()
                                 .size(10.5),
                             );
-                            if ui.small_button(t("✕ Cancel")).clicked() {
+                            if ui.small_button(t("× Cancel")).clicked() {
                                 cancel_dl_id = Some(tid.clone());
                             }
                         });
@@ -2261,17 +2346,13 @@ impl eframe::App for StarMapApp {
         self.frame_idx += 1;
         let now = ctx.input(|i| i.time);
         let frame_now = std::time::Instant::now();
+        let mut recorded_dt_ms: Option<f32> = None;
         if let Some(prev) = self.last_frame_instant {
             let dt = frame_now.duration_since(prev).as_secs_f64();
             self.gaia3d.motion_blur_throttle.record_frame(dt, self.gaia3d.settings.fps_limit);
-            if dt > 1e-4 && dt < 1.0 {
-                let inst_fps = (1.0 / dt) as f32;
-                self.fps_ema = if self.fps_ema == 0.0 {
-                    inst_fps
-                } else {
-                    self.fps_ema * 0.85 + inst_fps * 0.15
-                };
-                self.gaia3d.measured_fps = self.fps_ema;
+            let max_dt = if self.was_active_frame { 5.0 } else { 0.5 };
+            if dt > 1e-4 && dt < max_dt {
+                recorded_dt_ms = Some((dt * 1000.0) as f32);
             }
         }
         self.last_frame_instant = Some(frame_now);
@@ -2323,7 +2404,7 @@ impl eframe::App for StarMapApp {
                     let mode_btn = if self.view_mode == ViewMode::Gaia3D {
                         t("🌌 2D Sky [V]")
                     } else {
-                        t("✦ 3D Gaia [V]")
+                        t("★ 3D Gaia [V]")
                     };
                     if ui
                         .small_button(mode_btn)
@@ -2746,7 +2827,9 @@ impl eframe::App for StarMapApp {
             self.gaia3d.clear_over_menus();
         }
 
-        if animating
+        let continuous_3d = self.view_mode == ViewMode::Gaia3D && self.gaia3d.settings.continuous_redraw;
+        let want_repaint = animating
+            || continuous_3d
             || hips_updated
             || roman_updated
             || gaia3d_updated
@@ -2756,10 +2839,16 @@ impl eframe::App for StarMapApp {
             || self.hips.has_stale_hdr_tiles()
             || self.roman.dzi_in_flight > 0
             || self.roman.active_worker_count > 0
-            || self.roman.queued_count > 0
-        {
+            || self.roman.queued_count > 0;
+        if want_repaint {
             ctx.request_repaint();
         }
+        self.was_active_frame = want_repaint;
+
+        let cpu_ms = frame_now.elapsed().as_secs_f32() * 1000.0;
+        self.gaia3d.frame_perf.record(now, recorded_dt_ms, cpu_ms);
+        self.fps_ema = self.gaia3d.frame_perf.avg_fps;
+        self.gaia3d.measured_fps = self.fps_ema;
 
         // Optional FPS cap for previewing motion blur at low framerates (e.g. 5–30 fps).
         // Sleeping here lets OS pointer/keyboard events accumulate over the full frame interval

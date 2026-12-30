@@ -433,15 +433,55 @@ pub fn view_cards(
                         gaia3d.settings.fps_limit = limit;
                     }
                 }
-                if gaia3d.measured_fps > 0.5 {
-                    ui.label(
-                        egui::RichText::new(format!("{:.1} fps", gaia3d.measured_fps))
-                            .monospace()
-                            .size(9.5)
-                            .color(egui::Color32::from_rgb(125, 210, 175)),
-                    );
+                if ui
+                    .selectable_label(
+                        gaia3d.settings.continuous_redraw,
+                        egui::RichText::new("Always").size(10.0),
+                    )
+                    .on_hover_text("Redraw continuously every frame (bypassing idle & GPU frame caches) to measure real render speed & stutters")
+                    .clicked()
+                {
+                    gaia3d.settings.continuous_redraw = !gaia3d.settings.continuous_redraw;
                 }
             });
+            let perf = &gaia3d.frame_perf;
+            if perf.avg_fps > 0.5 || perf.worst_cpu_ms > 0.05 {
+                let worst_fps = if perf.worst_ms > 0.01 { 1000.0 / perf.worst_ms } else { 0.0 };
+                let col = if perf.worst_ms > 40.0 {
+                    egui::Color32::from_rgb(255, 130, 115)
+                } else if perf.worst_ms > 18.0 {
+                    egui::Color32::from_rgb(255, 200, 105)
+                } else {
+                    egui::Color32::from_rgb(125, 210, 175)
+                };
+                let summary = if perf.worst_ms > 0.01 {
+                    format!(
+                        "{:.1} fps  •  worst {:.1}ms ({:.0} fps)  •  cpu {:.1}ms",
+                        perf.avg_fps, perf.worst_ms, worst_fps, perf.avg_cpu_ms
+                    )
+                } else {
+                    format!("{:.1} fps  •  cpu {:.1}ms", gaia3d.measured_fps, perf.avg_cpu_ms)
+                };
+                let tip = format!(
+                    "Rolling 1s window ({} frames):\n\
+                     • Avg: {:.1} fps  ({:.2} ms/frame)\n\
+                     • p95: {:.2} ms  ({:.1} fps)\n\
+                     • Worst 1s: {:.2} ms  ({:.1} fps)\n\
+                     • CPU update(): avg {:.2} ms, worst {:.2} ms\n\
+                     (High worst ms + low CPU ms = GPU/VSync wait; high CPU ms = CPU/UI work)",
+                    perf.frames_1s,
+                    perf.avg_fps,
+                    perf.avg_ms,
+                    perf.p95_ms,
+                    if perf.p95_ms > 0.01 { 1000.0 / perf.p95_ms } else { 0.0 },
+                    perf.worst_ms,
+                    worst_fps,
+                    perf.avg_cpu_ms,
+                    perf.worst_cpu_ms,
+                );
+                ui.label(egui::RichText::new(summary).monospace().size(9.5).color(col))
+                    .on_hover_text(tip);
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut gaia3d.settings.night_star_colors, t("Colored Glow")).on_hover_text(t(
                     "Show the color of a bright star all over its glow. Otherwise the dim parts are gray, as dim light is for the eye",
@@ -735,21 +775,36 @@ fn projection_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     });
 }
 
-/// Which stars of Gaia DR4 to show.
+/// Which stars of Gaia DR4 to show (2 tiers: Reliable vs + Unreliable).
 pub fn distances_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     let small = |text: &str| egui::RichText::new(text).size(9.5);
     let mut chosen = gaia3d.dr4.distances;
     ui.horizontal(|ui| {
         ui.label(small(t("Distances:")));
-        for (d, help) in Dr4Distances::CHOICES.into_iter().zip([
-            "Only stars whose parallax is known to better than 20%, the same rule as for DR3",
-            "Also stars whose distance Gaia estimated from their spectrum and brightness",
-            "Also stars whose parallax is uncertain, or marked as unreliable by ESA. Their distances are rough guesses! Millions of distant stars are wrongly shown close to the Sun, as a cloud around it that does not exist.",
+        if chosen == Dr4Distances::Parallax {
+            ui.selectable_value(&mut chosen, Dr4Distances::Parallax, small(Dr4Distances::Parallax.ui_label()))
+                .on_hover_text("Legacy Parallax-only view (dr4d=0)");
+        }
+        for (d, help) in Dr4Distances::UI_CHOICES.into_iter().zip([
+            "Stars with reliable Gaia astrometry (gdr4distvel kinegeometric distances on new releases, or parallax + spectrum on baseline releases)",
+            "Also include unreliable astrometry, clamped negative parallaxes (100 kpc shell), and 2-parameter no-distance stars (110 kpc shell) so View from Earth has all of Gaia's light",
         ]) {
-            ui.selectable_value(&mut chosen, d, small(d.label())).on_hover_text(t(help));
+            ui.selectable_value(&mut chosen, d, small(d.ui_label())).on_hover_text(help);
         }
     });
     gaia3d.set_dr4_distances(chosen);
+    #[cfg(not(target_arch = "wasm32"))]
+    if gaia3d.settings.realistic_photometry && gaia3d.settings.night_haze_quality > 0.0 {
+        if let Some(reason) = gaia3d.no_haze_because() {
+            if reason.contains("no haze for") {
+                ui.label(
+                    egui::RichText::new(format!("⚠ {reason}"))
+                        .size(9.5)
+                        .color(egui::Color32::from_rgb(255, 198, 108)),
+                );
+            }
+        }
+    }
 }
 
 const HAZE_HELP: &str = "The light of all stars that are too faint for a dot, which is what makes the Milky Way glow. It is drawn as soft blobs, and each step allows only half their size: sharper, but more to download and to draw. 0 is off";
@@ -757,17 +812,61 @@ const HAZE_HELP: &str = "The light of all stars that are too faint for a dot, wh
 /// How finely to draw the haze of the Milky Way.
 fn haze_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
     let why_not = gaia3d.no_haze_because();
+    let has_haze = why_not.is_none();
     let quality = &mut gaia3d.settings.night_haze_quality;
     let slider = egui::Slider::new(quality, 0.0..=MAX_HAZE_QUALITY)
         .text(t("Haze Quality"))
         .step_by(0.5)
         .custom_formatter(|v, _| if v == 0.0 { t("Off").to_string() } else { format!("{v:.1}") });
-    ui.add_enabled(why_not.is_none(), slider)
+    ui.add_enabled(has_haze, slider)
         .on_hover_text(t(HAZE_HELP))
         .on_disabled_hover_text(why_not.unwrap_or_default());
     // The web version shows these with its other messages.
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let mut help_anchor: Option<egui::Pos2> = None;
+        if has_haze && gaia3d.settings.night_haze_quality > 0.0 {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut gaia3d.settings.debug_haze_blocks, "Debug haze blocks")
+                    .on_hover_text("Draw 3D ±√3σ boxes of the active haze blobs chosen by the GPU, color-coded by tree level, with hover metrics");
+                ui.checkbox(&mut gaia3d.settings.freeze_selection, "Freeze selection")
+                    .on_hover_text("Freeze the currently loaded star chunks and chosen haze blobs so you can fly around and inspect them in 3D");
+                let btn = ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("?").strong().size(10.0))
+                            .selected(gaia3d.settings.show_haze_debug_help)
+                            .min_size(egui::vec2(18.0, 16.0)),
+                    )
+                    .on_hover_text("Open reference card: debug legend, terminology, and haze rendering algorithm");
+                help_anchor = Some(egui::pos2(btn.rect.right() + 18.0, (btn.rect.top() - 40.0).max(24.0)));
+                if btn.clicked() {
+                    gaia3d.settings.show_haze_debug_help = !gaia3d.settings.show_haze_debug_help;
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut gaia3d.settings.freeze_selection, "Freeze loaded stars")
+                    .on_hover_text("Freeze the currently loaded star chunks so you can fly around and inspect them in 3D");
+                let btn = ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("?").strong().size(10.0))
+                            .selected(gaia3d.settings.show_haze_debug_help)
+                            .min_size(egui::vec2(18.0, 16.0)),
+                    )
+                    .on_hover_text("Open reference card: debug legend, terminology, and haze rendering algorithm");
+                help_anchor = Some(egui::pos2(btn.rect.right() + 18.0, (btn.rect.top() - 40.0).max(24.0)));
+                if btn.clicked() {
+                    gaia3d.settings.show_haze_debug_help = !gaia3d.settings.show_haze_debug_help;
+                }
+            });
+        }
+        if gaia3d.settings.show_haze_debug_help {
+            draw_haze_debug_help_window(
+                ui.ctx(),
+                &mut gaia3d.settings.show_haze_debug_help,
+                help_anchor.unwrap_or_else(|| egui::pos2(360.0, 140.0)),
+            );
+        }
         let warn = |ui: &mut egui::Ui, text: String| {
             ui.label(egui::RichText::new(text).size(10.0).color(egui::Color32::from_rgb(255, 198, 108)));
         };
@@ -779,6 +878,163 @@ fn haze_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
             warn(ui, tf1("More haze than fits on the graphics card, so it is shown at quality {0}", format!("{fits:.1}")));
         }
     }
+}
+
+/// Floating help card next to the haze debug controls explaining the color legend,
+/// HUD/hover terminology, and a concise expert reminder of the GPU haze algorithm.
+#[cfg(not(target_arch = "wasm32"))]
+fn draw_haze_debug_help_window(ctx: &egui::Context, open: &mut bool, anchor: egui::Pos2) {
+    let header_col = egui::Color32::from_rgb(130, 215, 255);
+    let muted = egui::Color32::from_rgb(165, 178, 198);
+    let body = egui::Color32::from_rgb(225, 232, 242);
+    let code_col = egui::Color32::from_rgb(255, 224, 150);
+
+    let swatch_row = |ui: &mut egui::Ui, color: egui::Color32, label: &str, desc: &str| {
+        ui.horizontal_wrapped(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 2.0, color);
+            ui.label(egui::RichText::new(label).strong().size(10.5).color(color));
+            ui.label(egui::RichText::new("—").size(10.0).color(muted));
+            ui.label(egui::RichText::new(desc).size(10.0).color(body));
+        });
+    };
+
+    let term_row = |ui: &mut egui::Ui, term: &str, desc: &str| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(term).monospace().strong().size(10.0).color(code_col));
+            ui.label(egui::RichText::new(desc).size(10.0).color(body));
+        });
+    };
+
+    egui::Window::new("Haze Debug & Algorithm Guide")
+        .id(egui::Id::new("haze_debug_help_window"))
+        .open(open)
+        .default_pos(anchor)
+        .default_width(430.0)
+        .max_height(560.0)
+        .resizable(true)
+        .collapsible(true)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                // 1. Color Legend
+                ui.label(egui::RichText::new("OVERLAY LEGEND").strong().size(10.5).color(header_col));
+                ui.add_space(2.0);
+                swatch_row(
+                    ui,
+                    egui::Color32::from_rgb(80, 220, 255),
+                    "4-star leaf  (Leaf 4★)",
+                    "Deepest k-d tree node (≤ 4 faint stars). Cannot subdivide further.",
+                );
+                swatch_row(
+                    ui,
+                    egui::Color32::from_rgb(110, 235, 140),
+                    "Below internal  (Below)",
+                    "Internal k-d node inside a single star chunk, between chunk root and 4-star leaves.",
+                );
+                swatch_row(
+                    ui,
+                    egui::Color32::from_rgb(255, 195, 85),
+                    "Whole chunk  (Chunk)",
+                    "Root blob of one star chunk (already meets tol, or finer pieces are still streaming).",
+                );
+                swatch_row(
+                    ui,
+                    egui::Color32::from_rgb(235, 120, 255),
+                    "Above chunks  (Above)",
+                    "Coarse upper-tree node spanning multiple star chunks (distant Milky Way glow).",
+                );
+                swatch_row(
+                    ui,
+                    egui::Color32::from_rgb(255, 245, 160),
+                    "Live chunk (dots)  (Live)",
+                    "GPU-rebuilt per-chunk tree containing only non-dot stars so dot stars aren't double-counted.",
+                );
+                swatch_row(
+                    ui,
+                    egui::Color32::from_rgb(255, 175, 70),
+                    "FROZEN CAM",
+                    "3D frustum of the camera pose captured when Freeze selection was enabled.",
+                );
+                swatch_row(
+                    ui,
+                    egui::Color32::from_rgb(150, 170, 210),
+                    "Star chunk AABB",
+                    "Exact 3D bounding box of each frozen loaded star chunk (shown when both debug & freeze are on).",
+                );
+                ui.label(
+                    egui::RichText::new("Hover a block: thick 3D box (±√3σ) + 3 orthogonal 1σ ellipsoid rings (XY, XZ, YZ).")
+                        .size(9.5)
+                        .italics()
+                        .color(muted),
+                );
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // 2. Terminology
+                ui.label(egui::RichText::new("TERMINOLOGY (HUD & HOVER)").strong().size(10.5).color(header_col));
+                ui.add_space(2.0);
+                term_row(
+                    ui,
+                    "3D box (±√3σ):",
+                    "Approximate k-d spatial cell reconstructed from GPU Node center & σ. Nodes omit exact min/max corners to stay ~5 B/node; a uniform 3D box has half-width √3·σ ≈ 1.732·σ.",
+                );
+                term_row(
+                    ui,
+                    "tol:",
+                    "Screen blur-error budget set by Haze Quality (each +1.0 step halves allowed blur width; lower tol forces deeper descent).",
+                );
+                term_row(
+                    ui,
+                    "mip L0..L7 / L0=Npx:",
+                    "Pyramid level the blob splats into. L0 is the 1/4-res base grid (e.g. 4 px cells); each level doubles cell size so every splat stays ~1–2 cells wide.",
+                );
+                term_row(
+                    ui,
+                    "1σ / 2.8σ reach:",
+                    "Projected angular width of the Gaussian splat. Truncated smoothly at REACH = 2.8σ and renormalized (NORM) so total light is conserved.",
+                );
+                term_row(
+                    ui,
+                    "Screen-filling (>50%):",
+                    "Blobs whose 2.8σ diameter covers >50% of the view — usually nearby 4-star leaves whose light smears thinly across the screen.",
+                );
+                term_row(
+                    ui,
+                    "flux / peak @ ±EV:",
+                    "Integrated apparent light (light / (r² + s²), attenuated behind camera) and brightest linear pixel after ×2^EV (< 0.004 is < 1/255 sRGB, effectively black).",
+                );
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // 3. Expert Reminder
+                ui.label(egui::RichText::new("EXPERT REMINDER: GPU RENDERING ALGO (haze.wgsl)").strong().size(10.5).color(header_col));
+                ui.add_space(2.0);
+                term_row(
+                    ui,
+                    "1. BFS descent (prepare/descend):",
+                    "Walks k-d tree roots on GPU. Swaps IS_CHUNK nodes to own_nodes (chunk_haze.wgsl) whenever a chunk has loaded dots. Frustum-culls at reach, then evaluates blur = (light/d²)·(s²/d²)·focal_pts² with s² = |σ|²/3, d² = |rel|² + s². Emits to chosen if blur ≤ tol or leaf — except ABOVE_CHUNKS nodes whose brightest star could beat faintest_mag, which force descent to avoid double-counting. Missing sub-pieces log into wanted for async streaming.",
+                );
+                term_row(
+                    ui,
+                    "2. Mip splat (blob/blob_fragment):",
+                    "Widens 3D variance var3 = 1.5·σ² (WIDER = 1.5 closes inter-box seams), projects via perspective Jacobian to 2D covariance cov, picks mip L = floor(0.5·log2(λ_min)), adjusts cov (+0.2 at L0, -0.3 at L>0 to pre-compensate upsample blur), and additively splats a truncated 2.8σ Gaussian across 2×4 = 8 fp16 atlas copies (COPIES) to prevent fp16 rounding loss under heavy overdraw.",
+                );
+                term_row(
+                    ui,
+                    "3. Combine (rest → add_copies → add_levels):",
+                    "Loaded non-dot stars outside live blobs splat bilinearly into L0 (rest). add_copies sums the 8 fp16 copies in fp32; add_levels sums L0 + cubic B-spline upsampled L1..Ln into the HDR Night-Sky buffer before glare & tone mapping.",
+                );
+                term_row(
+                    ui,
+                    "4. Freeze mode (draw_frozen):",
+                    "Freezes loaded star bricks and the chosen blob buffer (skips prepare/descend & streaming) while re-running blob/add_copies/add_levels from the live flying camera.",
+                );
+            });
+        });
 }
 
 const FAINTEST_HELP: &str = "Stars fainter than this are not drawn as dots, and their light joins the haze. At the lower end, no star is a dot, and all light is haze. Every magnitude more loads two to three times as many stars";

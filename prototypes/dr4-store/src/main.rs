@@ -2,6 +2,7 @@
 //! See README.md for the commands and `docs/dr4/` in the repository for the two designs.
 
 mod build;
+mod catalog;
 mod chunks;
 mod frames;
 mod haze;
@@ -15,6 +16,7 @@ mod pack;
 mod simulate;
 mod sky;
 mod source_cdn;
+mod source_distvel;
 mod source_tap;
 #[allow(dead_code)]
 #[path = "../../../src/star_files.rs"]
@@ -34,14 +36,21 @@ use store::{Coverage, Store};
 const USAGE: &str = "\
 dr4-store files   [--sky L,B | --region R]                     list ESA's files, or the ones at a place
 dr4-store fetch   --cache DIR (--all yes | --region R | --sky L,B) [--jobs 4]          keep the needed columns of ESA's files
+dr4-store fetch-distvel (--out DIR | --root DIR) (--all yes | --region R | --sky L,B) [--cache DIR] [--jobs 4]
+                                                               fetch gdr4distvel.main from GAVO TAP into sidecar files
+dr4-store compare-distvel --cache DIR --distvel DIR (--all yes | --region R | --sky L,B)
+                                                               compare Gaia DR4 distances with gdr4distvel on cached regions
+dr4-store register --root DIR --id ID --path REL [--label TEXT] [--all yes | --region R | --sky L,B] [--cache DIR] [--distvel-mode MODE] [--set-default yes]
+                                                               register an existing chunk release folder in <root>/catalog.json
 dr4-store build   --cache DIR --out DIR (--all yes | --region R | --sky L,B) [--jobs 12] [--parts 1024]
                                                                make packed files straight from the cache
-dr4-store chunks  --cache DIR --out DIR (--all yes | --region R | --sky L,B) [--jobs 12] [--bands both|seen|free|middle]
+dr4-store chunks  (--out DIR | --root DIR --id ID [--label TEXT] [--set-default yes]) [--cache DIR] (--all yes | --region R | --sky L,B) [--jobs 12] [--bands both|seen|free|middle] [--distvel DIR] [--distvel-mode replace-weak|geo-only|prefer-kinegeo] [--partial-distvel yes]
                                                                make everything that the app reads, straight from the
                                                                cache: chunk files and their haze, for views with dust
                                                                in the folder `dust`, and for others in `nodust`. With
                                                                other bands than `both`, only one set, without a folder
-dr4-store haze    --chunks DIR [--out DIR] [--stars 4]          only the haze for chunk files that are there: the light
+dr4-store haze    --chunks DIR [--out DIR] [--stars 4] [--distances every|parallax|spectrum|all]
+                                                               only the haze for chunk files that are there: the light
                                                                of all stars as trees of blobs, down to this many stars
 dr4-store perfect-frames --chunks DIR --views FILE --hipparcos FILE --out DIR [--jobs 8]
                                                                add up every star in some views, to compare the web
@@ -107,6 +116,9 @@ fn main() -> Result<()> {
     match cmd.as_str() {
         "files" => files(&a),
         "fetch" => fetch(&a),
+        "fetch-distvel" => fetch_distvel(&a),
+        "compare-distvel" => compare_distvel(&a),
+        "register" => register_release(&a),
         "offline" => offline(&a),
         "lazy" => lazy_fetch(&a),
         "stats" => stats(&Store::open_existing(Path::new(a.need("db")?))?),
@@ -124,8 +136,26 @@ fn main() -> Result<()> {
             Ok(())
         }
         "chunks" => {
-            let all = source_cdn::catalog(&source_cdn::client()?, &cache_dir())?;
-            let (out, jobs) = (Path::new(a.need("out")?), a.num("jobs", 12)?);
+            let root = a.get("root").map(Path::new);
+            let cache_buf = match (a.get("cache"), root) {
+                (Some(c), _) => PathBuf::from(c),
+                (None, Some(r)) => r.join("inputs").join("gaia-columns"),
+                (None, None) => return Err(anyhow!("--cache (or --root) is missing\n{USAGE}")),
+            };
+            let cache = cache_buf.as_path();
+            let all = source_cdn::catalog(&source_cdn::client()?, &catalog_dir_for(Some(cache)))?;
+            let (out_buf, release_id) = match (a.get("out"), root) {
+                (Some(o), None) => (PathBuf::from(o), None),
+                (None, Some(r)) => {
+                    let id = a.need("id")?;
+                    let dir = catalog::ensure_id_unused(r, id)?;
+                    (dir, Some(id.to_string()))
+                }
+                (Some(_), Some(_)) => return Err(anyhow!("pass either --out or --root --id, not both")),
+                (None, None) => return Err(anyhow!("--out or --root --id is missing\n{USAGE}")),
+            };
+            let out = out_buf.as_path();
+            let jobs = a.num("jobs", 12)?;
             let sets = match a.get("bands").unwrap_or("both") {
                 "both" => {
                     chunks::SETS.map(|(bands, folder)| (bands, out.join(folder))).to_vec()
@@ -133,18 +163,83 @@ fn main() -> Result<()> {
                 bands => vec![(chunks::Bands::parse(bands)?, out.to_path_buf())],
             };
             let files = chosen_files(&a, &all)?;
+            let distvel_mode_arg = a.get("distvel-mode").map(model::DistVelMode::parse).transpose()?;
+            let distvel_buf = match (a.get("distvel"), root, distvel_mode_arg) {
+                (Some(d), _, _) => Some(PathBuf::from(d)),
+                (None, Some(r), Some(m)) if m != model::DistVelMode::None => {
+                    Some(r.join("inputs").join("gdr4distvel"))
+                }
+                _ => None,
+            };
+            let distvel = distvel_buf.as_deref();
+            let distvel_mode = match (distvel, distvel_mode_arg) {
+                (_, Some(m)) => m,
+                (Some(_), None) => model::DistVelMode::ReplaceWeak,
+                (None, None) => model::DistVelMode::None,
+            };
+            let partial_distvel = a.get("partial-distvel") == Some("yes");
+            let whole_sky = a.get("all") == Some("yes");
             for (bands, out) in &sets {
                 println!("making {}", out.display());
-                let cache = Path::new(a.need("cache")?);
-                let whole_sky = a.get("all") == Some("yes");
-                chunks::build(&files, &chunks::Options { bands: *bands, cache, out, jobs, whole_sky })?;
-                haze::build(out, out, HAZE_STARS, jobs)?;
+                chunks::build(
+                    &files,
+                    &chunks::Options {
+                        bands: *bands,
+                        cache,
+                        out,
+                        jobs,
+                        whole_sky,
+                        distvel,
+                        distvel_mode,
+                        partial_distvel,
+                    },
+                )?;
+                haze::build_all(out, out, HAZE_STARS, jobs)?;
+            }
+            if let (Some(r), Some(id)) = (root, release_id) {
+                let (stars, bands) = catalog::inspect_release_dir(out)?;
+                let patched = if whole_sky && partial_distvel {
+                    distvel.map(|dv| {
+                        source_distvel::unique_regions(&files)
+                            .into_iter()
+                            .filter(|&(order, ipix)| source_distvel::cached_path(dv, order, ipix).exists())
+                            .collect::<Vec<_>>()
+                    })
+                } else {
+                    None
+                };
+                let entry = catalog::ReleaseEntry {
+                    label: a.get("label").unwrap_or(&id).to_string(),
+                    path: format!("releases/{id}"),
+                    id: id.clone(),
+                    created: catalog::utc_now_iso(),
+                    stars,
+                    recipe: catalog::ReleaseRecipe {
+                        distvel_mode: distvel_mode.name().to_string(),
+                        bands,
+                    },
+                    coverage: catalog::coverage_for(&files, whole_sky, patched.as_deref()),
+                };
+                let set_default = a.get("set-default") == Some("yes");
+                let cat = catalog::append_release(r, entry, set_default)?;
+                println!(
+                    "registered release {id:?} in {}/catalog.json ({} total releases, default={:?})",
+                    r.display(),
+                    cat.releases.len(),
+                    cat.default
+                );
             }
             Ok(())
         }
         "haze" => {
             let chunks = Path::new(a.need("chunks")?);
-            haze::build(chunks, a.get("out").map_or(chunks, Path::new), a.num("stars", HAZE_STARS)?, a.num("jobs", 12)?)
+            let out = a.get("out").map_or(chunks, Path::new);
+            let stars = a.num("stars", HAZE_STARS)?;
+            let jobs = a.num("jobs", 12)?;
+            for dist in haze::HazeDistances::parse(a.get("distances").unwrap_or("every"))? {
+                haze::build_for(chunks, out, stars, jobs, dist)?;
+            }
+            Ok(())
         }
         "perfect-frames" => frames::build(
             Path::new(a.need("chunks")?),
@@ -293,6 +388,454 @@ fn fetch(a: &Args) -> Result<()> {
     });
     let failed = sum.into_inner().unwrap().2.len();
     anyhow::ensure!(failed == 0, "{failed} files failed: run the same command again");
+    Ok(())
+}
+
+fn catalog_dir_for(cache: Option<&Path>) -> PathBuf {
+    if let Some(c) = cache {
+        if c.join("_data_file_sizes.txt").exists() {
+            return c.to_path_buf();
+        }
+    }
+    cache_dir()
+}
+
+/// Fetches `gdr4distvel.main` from GAVO TAP into per-region sidecar files.
+fn fetch_distvel(a: &Args) -> Result<()> {
+    let start = Instant::now();
+    let root = a.get("root").map(Path::new);
+    let out_buf = match (a.get("out"), root) {
+        (Some(o), _) => PathBuf::from(o),
+        (None, Some(r)) => r.join("inputs").join("gdr4distvel"),
+        (None, None) => return Err(anyhow!("--out (or --root) is missing\n{USAGE}")),
+    };
+    let out = out_buf.as_path();
+    std::fs::create_dir_all(out)?;
+    let cdn_client = source_cdn::client()?;
+    let cache_hint = a
+        .get("cache")
+        .map(PathBuf::from)
+        .or_else(|| root.map(|r| r.join("inputs").join("gaia-columns")));
+    let all = source_cdn::catalog(&cdn_client, &catalog_dir_for(cache_hint.as_deref()))?;
+    let files = chosen_files(a, &all)?;
+    anyhow::ensure!(!files.is_empty(), "no such file");
+    let mut todo = source_distvel::unique_regions(&files);
+    let total_regions = todo.len();
+    todo.retain(|&(order, ipix)| !source_distvel::cached_path(out, order, ipix).exists());
+    let pending = todo.len();
+    println!(
+        "{pending} of {total_regions} unique regions to fetch from GAVO gdr4distvel.main ({} GaiaSource files)",
+        files.len()
+    );
+    if pending == 0 {
+        return Ok(());
+    }
+    let client = source_distvel::client()?;
+    let queue = Mutex::new(todo.into_iter());
+    let sum = Mutex::new((0usize, 0u64, 0u64, 0u64, Vec::<String>::new()));
+    let jobs = a.num("jobs", 4)?;
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| loop {
+                let Some((order, ipix)) = queue.lock().unwrap().next() else {
+                    return;
+                };
+                let t0 = Instant::now();
+                let got = source_distvel::fetch_region(&client, out, order, ipix);
+                let mut sum = sum.lock().unwrap();
+                match got {
+                    Ok(st) => {
+                        sum.0 += 1;
+                        sum.1 += st.rows;
+                        sum.2 += st.bytes_on_disk;
+                        sum.3 += st.requests;
+                        let dt = t0.elapsed().as_secs_f64();
+                        println!(
+                            "[{}/{}] order {order} pixel {ipix}: {} rows, {:.2} MB ({:.1} B/star) in {:.1}s",
+                            sum.0,
+                            pending,
+                            st.rows,
+                            st.bytes_on_disk as f64 / 1e6,
+                            st.bytes_on_disk as f64 / st.rows.max(1) as f64,
+                            dt
+                        );
+                    }
+                    Err(e) => {
+                        println!("FAILED order {order} pixel {ipix}: {e:#}");
+                        sum.4.push(format!("o{order}_p{ipix}"));
+                    }
+                }
+            });
+        }
+    });
+    let (done, rows, bytes, reqs, failed) = sum.into_inner().unwrap();
+    let elapsed = start.elapsed().as_secs_f64();
+    println!(
+        "Fetched {done} regions ({reqs} TAP requests): {rows} rows, {:.2} MB ({:.2} B/star) in {:.1}s ({:.0} rows/s)",
+        bytes as f64 / 1e6,
+        bytes as f64 / rows.max(1) as f64,
+        elapsed,
+        rows as f64 / elapsed.max(1e-6)
+    );
+    anyhow::ensure!(
+        failed.is_empty(),
+        "{} regions failed: run the same command again",
+        failed.len()
+    );
+    Ok(())
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Joins cached `gaia-columns` with `gdr4distvel` sidecars and prints quantitative comparisons.
+fn compare_distvel(a: &Args) -> Result<()> {
+    let cache = Path::new(a.need("cache")?);
+    let dv_dir = Path::new(a.need("distvel")?);
+    let client = source_cdn::client()?;
+    let all = source_cdn::catalog(&client, &catalog_dir_for(Some(cache)))?;
+    let files = chosen_files(a, &all)?;
+    anyhow::ensure!(!files.is_empty(), "no such file");
+
+    let mut total_rows = 0u64;
+    let mut matched = 0u64;
+    let mut has_geo = 0u64;
+    let mut has_kine = 0u64;
+    let mut by_orig_kind = [0u64; 4]; // 0=none, 1=parallax, 2=gspphot, 3=weak
+    let mut weak_with_kine = 0u64;
+    let mut weak_with_geo_only = 0u64;
+    let mut unreliable_total = 0u64;
+    let mut unreliable_matched = 0u64;
+    let mut unreliable_with_gsp = 0u64;
+    let mut unreliable_gsp_lt100 = 0u64;
+    let mut unreliable_gsp_lt25 = 0u64;
+    let mut reliable_total = 0u64;
+    let mut reliable_kine_lt100 = 0u64;
+    let mut reliable_kine_lt25 = 0u64;
+    let mut unreliable_near_100_weak = 0u64;
+    let mut unreliable_near_100_geo = 0u64;
+    let mut unreliable_near_100_kine = 0u64;
+    let mut unreliable_near_25_weak = 0u64;
+    let mut unreliable_near_25_kine = 0u64;
+    let mut d_unrel_gsp = Vec::new();
+    let mut d_unrel_kine = Vec::new();
+    let mut d_rel_kine = Vec::new();
+    let mut flags: HashMap<u16, u64> = HashMap::new();
+
+    // Sampled distances (pc) for quantile summaries (every row if <= 2M, otherwise reservoir/stride)
+    let mut d_weak = Vec::new();
+    let mut d_weak_geo = Vec::new();
+    let mut d_weak_kine = Vec::new();
+    let mut d_gsp = Vec::new();
+    let mut d_gsp_kine = Vec::new();
+    let mut d_all_orig = Vec::new();
+    let mut d_all_replace = Vec::new();
+    // High-SNR plausibility checks: r_med_kinegeo / (1000/unbiased_parallax)
+    let mut plx_missing_kine = 0u64;
+    let mut plx_missing_geo = 0u64;
+    let mut ratio_snr20 = Vec::new();
+    let mut ratio_snr10 = Vec::new();
+    let mut ratio_snr5 = Vec::new();
+    let mut ratio_near100 = Vec::new();
+    let mut ratio_m7 = Vec::new();
+    // (abs_log_ratio, source_id, g, snr, d_plx, d_geo, d_kine, flag)
+    let mut worst_outliers: Vec<(f64, u64, f32, f32, f64, f32, f32, u16)> = Vec::new();
+    let mut outliers_1p5 = 0u64;
+    let mut outliers_2p0 = 0u64;
+
+    for f in &files {
+        let table = source_distvel::load_region(dv_dir, f.order, f.ipix)?;
+        source_cdn::read_file(&client, Some(cache), f, &[(0, u64::MAX >> 1)], |mut part| {
+            matched += table.attach(&mut part) as u64;
+            for r in &part {
+                total_rows += 1;
+                if r.r_med_geo > 0.0 {
+                    has_geo += 1;
+                }
+                if r.r_med_kinegeo > 0.0 {
+                    has_kine += 1;
+                }
+                if r.distvel_flag != 0 {
+                    *flags.entry(r.distvel_flag).or_insert(0) += 1;
+                }
+                let orig = r.distance();
+                let repl = r.distance_with(model::DistVelMode::ReplaceWeak);
+                if let Some((d, _)) = orig {
+                    d_all_orig.push(d);
+                }
+                if let Some((d, _)) = repl {
+                    d_all_replace.push(d);
+                }
+                match orig {
+                    None => by_orig_kind[0] += 1,
+                    Some((d_plx, model::DistKind::Parallax)) => {
+                        by_orig_kind[1] += 1;
+                        if r.r_med_kinegeo > 0.0 {
+                            let ratio = r.r_med_kinegeo as f64 / d_plx;
+                            let snr = r.parallax_over_error;
+                            if snr >= 20.0 {
+                                ratio_snr20.push(ratio);
+                            } else if snr >= 10.0 {
+                                ratio_snr10.push(ratio);
+                            } else {
+                                ratio_snr5.push(ratio);
+                            }
+                            if d_plx < 100.0 {
+                                ratio_near100.push(ratio);
+                            }
+                            if (240.0..=310.0).contains(&d_plx) {
+                                ratio_m7.push(ratio);
+                            }
+                            if ratio > 1.5 || ratio < 1.0 / 1.5 {
+                                outliers_1p5 += 1;
+                            }
+                            if ratio > 2.0 || ratio < 0.5 {
+                                outliers_2p0 += 1;
+                            }
+                            let score = ratio.ln().abs();
+                            if worst_outliers.len() < 8
+                                || score > worst_outliers.last().unwrap().0
+                            {
+                                worst_outliers.push((
+                                    score,
+                                    r.source_id,
+                                    r.g,
+                                    snr,
+                                    d_plx,
+                                    r.r_med_geo,
+                                    r.r_med_kinegeo,
+                                    r.distvel_flag,
+                                ));
+                                worst_outliers.sort_by(|a, b| b.0.total_cmp(&a.0));
+                                worst_outliers.truncate(8);
+                            }
+                        } else {
+                            plx_missing_kine += 1;
+                            if !(r.r_med_geo > 0.0) {
+                                plx_missing_geo += 1;
+                            }
+                        }
+                    }
+                    Some((d, model::DistKind::Gspphot)) => {
+                        by_orig_kind[2] += 1;
+                        d_gsp.push(d);
+                        if r.r_med_kinegeo > 0.0 {
+                            d_gsp_kine.push(r.r_med_kinegeo as f64);
+                        }
+                    }
+                    Some((d, model::DistKind::Weak)) => {
+                        by_orig_kind[3] += 1;
+                        d_weak.push(d);
+                        if r.r_med_kinegeo > 0.0 {
+                            weak_with_kine += 1;
+                            d_weak_kine.push(r.r_med_kinegeo as f64);
+                        } else if r.r_med_geo > 0.0 {
+                            weak_with_geo_only += 1;
+                        }
+                        if r.r_med_geo > 0.0 {
+                            d_weak_geo.push(r.r_med_geo as f64);
+                        }
+                    }
+                }
+                if r.unreliable {
+                    unreliable_total += 1;
+                    if r.r_med_geo > 0.0 || r.r_med_kinegeo > 0.0 {
+                        unreliable_matched += 1;
+                    }
+                    if r.distance_gspphot > 0.0 {
+                        unreliable_with_gsp += 1;
+                        d_unrel_gsp.push(r.distance_gspphot as f64);
+                        if r.distance_gspphot < 100.0 {
+                            unreliable_gsp_lt100 += 1;
+                        }
+                        if r.distance_gspphot < 25.0 {
+                            unreliable_gsp_lt25 += 1;
+                        }
+                    }
+                    if let Some((d, model::DistKind::Weak)) = orig {
+                        if d < 100.0 {
+                            unreliable_near_100_weak += 1;
+                        }
+                        if d < 25.0 {
+                            unreliable_near_25_weak += 1;
+                        }
+                    }
+                    if r.r_med_geo > 0.0 && r.r_med_geo < 100.0 {
+                        unreliable_near_100_geo += 1;
+                    }
+                    if r.r_med_kinegeo > 0.0 {
+                        d_unrel_kine.push(r.r_med_kinegeo as f64);
+                        if r.r_med_kinegeo < 100.0 {
+                            unreliable_near_100_kine += 1;
+                        }
+                        if r.r_med_kinegeo < 25.0 {
+                            unreliable_near_25_kine += 1;
+                        }
+                    }
+                } else if r.r_med_kinegeo > 0.0 {
+                    reliable_total += 1;
+                    d_rel_kine.push(r.r_med_kinegeo as f64);
+                    if r.r_med_kinegeo < 100.0 {
+                        reliable_kine_lt100 += 1;
+                    }
+                    if r.r_med_kinegeo < 25.0 {
+                        reliable_kine_lt25 += 1;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+
+    let pct = |n: u64, d: u64| 100.0 * n as f64 / d.max(1) as f64;
+    println!("=== gdr4distvel comparison ({} GaiaSource files) ===", files.len());
+    println!(
+        "Rows: {total_rows} | matched in gdr4distvel: {matched} ({:.1}%) | r_med_geo: {has_geo} ({:.1}%) | r_med_kinegeo: {has_kine} ({:.1}%)",
+        pct(matched, total_rows),
+        pct(has_geo, total_rows),
+        pct(has_kine, total_rows)
+    );
+    println!(
+        "Original kinds: Parallax={} ({:.1}%), Gspphot={} ({:.1}%), Weak={} ({:.1}%), None={} ({:.1}%)",
+        by_orig_kind[1],
+        pct(by_orig_kind[1], total_rows),
+        by_orig_kind[2],
+        pct(by_orig_kind[2], total_rows),
+        by_orig_kind[3],
+        pct(by_orig_kind[3], total_rows),
+        by_orig_kind[0],
+        pct(by_orig_kind[0], total_rows),
+    );
+    println!(
+        "Of {} Weak stars: {:.1}% get r_med_kinegeo, {:.1}% get r_med_geo only, {:.1}% remain fallback",
+        by_orig_kind[3],
+        pct(weak_with_kine, by_orig_kind[3]),
+        pct(weak_with_geo_only, by_orig_kind[3]),
+        pct(by_orig_kind[3] - weak_with_kine - weak_with_geo_only, by_orig_kind[3]),
+    );
+    println!(
+        "Unreliable astrometry: {unreliable_total} total ({unreliable_matched} in gdr4distvel, {unreliable_with_gsp} have gspphot) | <100pc: Weak={unreliable_near_100_weak}, geo={unreliable_near_100_geo}, kinegeo={unreliable_near_100_kine}, gspphot={unreliable_gsp_lt100} | <25pc: Weak={unreliable_near_25_weak}, kinegeo={unreliable_near_25_kine}, gspphot={unreliable_gsp_lt25}"
+    );
+    println!(
+        "Reliable   astrometry: {reliable_total} in gdr4distvel | <100pc: kinegeo={reliable_kine_lt100} | <25pc: kinegeo={reliable_kine_lt25}"
+    );
+
+    let mut flag_list: Vec<(u16, u64)> = flags.into_iter().collect();
+    flag_list.sort_by(|a, b| b.1.cmp(&a.1));
+    print!("Top flags:");
+    for (fl, cnt) in flag_list.iter().take(6) {
+        print!(" {fl}={cnt} ({:.1}%)", pct(*cnt, matched));
+    }
+    println!();
+
+    let show_q = |label: &str, v: &mut Vec<f64>| {
+        v.sort_unstable_by(|a, b| a.total_cmp(b));
+        println!(
+            "  {label:<24} n={:<8} p10={:>7.0}  p25={:>7.0}  p50={:>7.0}  p75={:>7.0}  p90={:>7.0} pc",
+            v.len(),
+            percentile(v, 0.10),
+            percentile(v, 0.25),
+            percentile(v, 0.50),
+            percentile(v, 0.75),
+            percentile(v, 0.90),
+        );
+    };
+    println!("Distance quantiles:");
+    show_q("Weak (current formula)", &mut d_weak);
+    show_q("Weak -> r_med_geo", &mut d_weak_geo);
+    show_q("Weak -> r_med_kinegeo", &mut d_weak_kine);
+    show_q("Gspphot (ESA)", &mut d_gsp);
+    show_q("Gspphot -> r_med_kinegeo", &mut d_gsp_kine);
+    show_q("Unrel -> gspphot", &mut d_unrel_gsp);
+    show_q("Unrel -> r_med_kinegeo", &mut d_unrel_kine);
+    show_q("Rel   -> r_med_kinegeo", &mut d_rel_kine);
+    show_q("All placed (current)", &mut d_all_orig);
+    show_q("All placed (replace-wk)", &mut d_all_replace);
+
+    println!(
+        "High-SNR Parallax plausibility (n={}, missing kinegeo={plx_missing_kine}, missing both={plx_missing_geo}, >1.5x={outliers_1p5}, >2x={outliers_2p0}):",
+        by_orig_kind[1]
+    );
+    let show_r = |label: &str, v: &mut Vec<f64>| {
+        if v.is_empty() {
+            println!("  {label:<24} n=0");
+            return;
+        }
+        v.sort_unstable_by(|a, b| a.total_cmp(b));
+        println!(
+            "  {label:<24} n={:<8} p01={:>6.3}  p10={:>6.3}  p50={:>6.3}  p90={:>6.3}  p99={:>6.3}",
+            v.len(),
+            percentile(v, 0.01),
+            percentile(v, 0.10),
+            percentile(v, 0.50),
+            percentile(v, 0.90),
+            percentile(v, 0.99),
+        );
+    };
+    show_r("kinegeo/plx SNR>=20", &mut ratio_snr20);
+    show_r("kinegeo/plx 10<=SNR<20", &mut ratio_snr10);
+    show_r("kinegeo/plx  5<=SNR<10", &mut ratio_snr5);
+    show_r("kinegeo/plx d<100pc", &mut ratio_near100);
+    show_r("kinegeo/plx 240..310pc", &mut ratio_m7);
+    if !worst_outliers.is_empty() {
+        println!("  Worst high-SNR outliers (r_med_kinegeo vs 1000/w):");
+        for (_, sid, g, snr, d_plx, d_geo, d_kine, fl) in worst_outliers.iter().take(5) {
+            println!(
+                "    id={sid} G={g:.2} SNR={snr:.1} plx={d_plx:.1}pc geo={d_geo:.1}pc kine={d_kine:.1}pc ratio={:.2}x flag={fl}",
+                *d_kine as f64 / d_plx
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Registers an already-built chunk folder into `<root>/catalog.json` without rebuilding it.
+fn register_release(a: &Args) -> Result<()> {
+    let root = Path::new(a.need("root")?);
+    let id = a.need("id")?;
+    catalog::validate_id(id)?;
+    let rel_path = catalog::normalize_rel_path(a.need("path")?)?;
+    let target = root.join(&rel_path);
+    let (stars, bands) = catalog::inspect_release_dir(&target)?;
+
+    let coverage = if a.get("region").is_some() || a.get("sky").is_some() {
+        let cache_hint = a
+            .get("cache")
+            .map(PathBuf::from)
+            .or_else(|| Some(root.join("inputs").join("gaia-columns")));
+        let all = source_cdn::catalog(&source_cdn::client()?, &catalog_dir_for(cache_hint.as_deref()))?;
+        let files = chosen_files(a, &all)?;
+        catalog::coverage_for(&files, false, None)
+    } else {
+        catalog::ReleaseCoverage::All
+    };
+
+    let distvel_mode = a.get("distvel-mode").unwrap_or("none").to_string();
+    let entry = catalog::ReleaseEntry {
+        id: id.to_string(),
+        label: a.get("label").unwrap_or(id).to_string(),
+        path: rel_path,
+        created: catalog::utc_now_iso(),
+        stars,
+        recipe: catalog::ReleaseRecipe {
+            distvel_mode,
+            bands,
+        },
+        coverage,
+    };
+    let set_default = a.get("set-default") == Some("yes");
+    let cat = catalog::append_release(root, entry, set_default)?;
+    println!(
+        "registered release {id:?} ({stars} stars) in {}/catalog.json ({} total releases, default={:?})",
+        root.display(),
+        cat.releases.len(),
+        cat.default
+    );
     Ok(())
 }
 

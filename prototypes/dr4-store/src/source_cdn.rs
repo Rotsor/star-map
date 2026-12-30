@@ -445,6 +445,9 @@ pub fn read_file(
                 ebpminrp: ebp[i],
                 ag: ag[i],
                 unreliable: bad[i],
+                r_med_geo: f32::NAN,
+                r_med_kinegeo: f32::NAN,
+                distvel_flag: 0,
             })
             .collect();
         sink(rows)?;

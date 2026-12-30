@@ -36,9 +36,9 @@ impl LandmarkKind {
     pub fn glyph(self) -> &'static str {
         match self {
             LandmarkKind::BlackHole => "◎",
-            LandmarkKind::StarCluster => "✦",
+            LandmarkKind::StarCluster => "★",
             LandmarkKind::Nebula => "◇",
-            LandmarkKind::Galaxy => "⬭",
+            LandmarkKind::Galaxy => "◎",
             LandmarkKind::Star => "★",
             LandmarkKind::GalaxyCluster => "◈",
         }
