@@ -25,7 +25,21 @@ The server needs:
 - the [files of DR4](dr4/chunks.md) in the folder `gaia-dr4` next to `index.html`, with support for HTTP ranges. `dr4-store chunks` makes all of them in this arrangement: in `dust` the stars and their [haze](dr4/haze.md), and in `nodust` the same for views without dust. The page works without the haze and without `nodust`. On starmapexplorer.com only, the page gets them from [Cloudflare R2](#cloudflare-r2) instead,
 - HTTPS. Browsers offer WebGPU and their cache only to encrypted pages, and to `localhost`.
 
-It needs no other settings: the program is already compressed, and folder names change with their contents. Copy `index.html` last, so that nobody gets a page whose files are not there yet:
+The program is already compressed, and folder names change with their contents. So browsers can keep everything in `program-*` and `names-*` forever, and only have to ask about the page itself. Without these headers, they may show an old page for hours after an update. In Caddy, as on starmapexplorer.com since 2026-12-30:
+
+```
+@page path */ *.html
+header @page Cache-Control no-cache
+
+# Only files that exist, so that nobody keeps an error.
+@versioned {
+	path_regexp /(program|names)-[0-9a-f]{16}/[^/]+$
+	file
+}
+header @versioned Cache-Control "public, max-age=31536000, immutable"
+```
+
+Copy `index.html` last, so that nobody gets a page whose files are not there yet:
 
 ```bash
 rsync -rt --exclude index.html target/web/ <server>:/var/www/starmap/
