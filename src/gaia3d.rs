@@ -169,6 +169,11 @@ impl Star3D {
     /// e.g. `("Sirius (α CMa • HIP 32349)", "Sirius (HIP 32349)")` or `("Gaia DR3 4039...", "Gaia DR3 4039...")`.
     pub fn identity_and_copy_text(&self) -> (String, String) {
         let cat = self.catalog_designation();
+        if let Some(crate::star_names::Known { name, others }) = crate::star_names::known(self) {
+            let all: Vec<&str> = others.iter().map(String::as_str).chain([&cat[..]]).collect();
+            return (format!("{name} ({})", all.join(" • ")), format!("{name} ({cat})"));
+        }
+        // Until the names are loaded, and for DR3.
         if let Some((name, bayer)) = lookup_star_common_name(self) {
             let disp = if bayer.is_empty() {
                 format!("{} ({})", name, cat)
@@ -256,9 +261,13 @@ pub fn bp_rp_to_rgb(bp_rp: f32) -> [u8; 3] {
 pub enum Landmark3DKind {
     SolarSystem,
     OpenCluster,
+    GlobularCluster,
     Nebula,
     Star,
     GalacticCenter,
+    /// Galaxies and constellations are spots in the sky, see [`Self::is_in_sky`].
+    Galaxy,
+    Constellation,
 }
 
 impl Landmark3DKind {
@@ -266,7 +275,10 @@ impl Landmark3DKind {
         match self {
             Landmark3DKind::SolarSystem => egui::Color32::from_rgb(255, 214, 92),
             Landmark3DKind::OpenCluster => egui::Color32::from_rgb(105, 224, 255),
+            Landmark3DKind::GlobularCluster => egui::Color32::from_rgb(255, 196, 120),
             Landmark3DKind::Nebula => egui::Color32::from_rgb(255, 148, 212),
+            Landmark3DKind::Galaxy => egui::Color32::from_rgb(196, 170, 255),
+            Landmark3DKind::Constellation => egui::Color32::from_rgb(135, 182, 242),
             Landmark3DKind::Star => egui::Color32::from_rgb(235, 232, 198),
             Landmark3DKind::GalacticCenter => egui::Color32::from_rgb(255, 130, 115),
         }
@@ -276,12 +288,23 @@ impl Landmark3DKind {
         match self {
             Landmark3DKind::SolarSystem => "☀",
             Landmark3DKind::OpenCluster => "★",
-            Landmark3DKind::Nebula => "◇",
+            Landmark3DKind::GlobularCluster => "✱",
+            Landmark3DKind::Nebula => "☁",
+            Landmark3DKind::Galaxy => "🌀",
+            Landmark3DKind::Constellation => "☆",
             Landmark3DKind::Star => "★",
             Landmark3DKind::GalacticCenter => "◎",
         }
     }
+
+    /// Whether it only is a direction for this map: going there means looking there from Earth.
+    pub fn is_in_sky(self) -> bool {
+        matches!(self, Landmark3DKind::Galaxy | Landmark3DKind::Constellation)
+    }
 }
+
+/// How far the camera is from the Sun in the view from Earth.
+pub const EARTH_VIEW_PC: f64 = 0.02;
 
 #[derive(Debug, Clone)]
 pub struct Landmark3D {
@@ -311,10 +334,11 @@ impl Landmark3D {
     pub fn ideal_cam_distance(&self) -> f64 {
         match self.kind {
             Landmark3DKind::SolarSystem => 180.0,
-            Landmark3DKind::OpenCluster => (self.radius_pc * 5.2).clamp(25.0, 140.0),
+            Landmark3DKind::OpenCluster | Landmark3DKind::GlobularCluster => (self.radius_pc * 5.2).clamp(25.0, 140.0),
             Landmark3DKind::Nebula => (self.radius_pc * 5.5).clamp(35.0, 220.0),
             Landmark3DKind::Star => (self.dist_pc * 0.35).clamp(12.0, 90.0),
             Landmark3DKind::GalacticCenter => 1800.0,
+            Landmark3DKind::Galaxy | Landmark3DKind::Constellation => EARTH_VIEW_PC,
         }
     }
 }
@@ -328,6 +352,13 @@ impl Landmark3D {
 ///   Hipparcos saw them, as on the map.
 /// - The Galactic Center is too far for a parallax. Its distance follows from the orbits of stars around it.
 pub fn all_3d_landmarks() -> Vec<Landmark3D> {
+    let mut all = chosen_landmarks();
+    all.extend(crate::places::landmarks());
+    all
+}
+
+/// Those that the panel lists.
+fn chosen_landmarks() -> Vec<Landmark3D> {
     vec![
         Landmark3D {
             id: "solar_system",
@@ -728,120 +759,122 @@ pub fn all_3d_landmarks() -> Vec<Landmark3D> {
     ]
 }
 
+/// Bright stars: `(ra_deg, dec_deg, max_mag, name, bayer)`. These name stars of DR3, and those of DR4 until
+/// [`crate::star_names`] is loaded, which has many more.
+pub const NAMED: &[(f64, f64, f32, &str, &str)] = &[
+    (101.287, -16.716, 1.5, "Sirius", "α CMa"),
+    (95.988, -52.696, 1.5, "Canopus", "α Car"),
+    (219.902, -60.834, 2.0, "Alpha Centauri", "α Cen"),
+    (213.915, 19.182, 1.5, "Arcturus", "α Boo"),
+    (279.235, 38.784, 1.5, "Vega", "α Lyr"),
+    (79.172, 45.998, 1.5, "Capella", "α Aur"),
+    (78.634, -8.202, 1.5, "Rigel", "β Ori"),
+    (114.825, 5.225, 2.0, "Procyon", "α CMi"),
+    (24.429, -57.237, 2.0, "Achernar", "α Eri"),
+    (88.793, 7.407, 2.0, "Betelgeuse", "α Ori"),
+    (210.956, -60.373, 2.0, "Hadar", "β Cen"),
+    (297.696, 8.868, 2.0, "Altair", "α Aql"),
+    (186.650, -63.099, 2.5, "Acrux", "α Cru"),
+    (68.980, 16.509, 2.5, "Aldebaran", "α Tau"),
+    (247.352, -26.432, 2.5, "Antares", "α Sco"),
+    (201.298, -11.161, 2.5, "Spica", "α Vir"),
+    (116.329, 28.026, 2.5, "Pollux", "β Gem"),
+    (344.413, -29.622, 2.5, "Fomalhaut", "α PsA"),
+    (310.358, 45.280, 2.5, "Deneb", "α Cyg"),
+    (191.930, -59.689, 2.5, "Mimosa", "β Cru"),
+    (152.093, 11.967, 2.5, "Regulus", "α Leo"),
+    (104.656, -28.972, 3.0, "Adhara", "ε CMa"),
+    (113.649, 31.888, 3.0, "Castor", "α Gem"),
+    (187.791, -57.113, 3.0, "Gacrux", "γ Cru"),
+    (263.402, -37.104, 3.0, "Shaula", "λ Sco"),
+    (81.283, 6.350, 3.0, "Bellatrix", "γ Ori"),
+    (81.573, 28.607, 3.0, "Elnath", "β Tau"),
+    (138.300, -69.717, 3.0, "Miaplacidus", "β Car"),
+    (84.053, -1.202, 3.0, "Alnilam", "ε Ori"),
+    (332.058, -46.961, 3.0, "Alnair", "α Gru"),
+    (85.190, -1.943, 3.0, "Alnitak", "ζ Ori"),
+    (193.507, 55.960, 3.0, "Alioth", "ε UMa"),
+    (165.932, 61.751, 3.0, "Dubhe", "α UMa"),
+    (51.081, 49.861, 3.0, "Mirfak", "α Per"),
+    (107.098, -26.393, 3.0, "Wezen", "δ CMa"),
+    (264.330, -42.998, 3.0, "Sargas", "θ Sco"),
+    (276.043, -34.385, 3.0, "Kaus Australis", "ε Sgr"),
+    (125.629, -59.510, 3.0, "Avior", "ε Car"),
+    (206.885, 49.313, 3.0, "Alkaid", "η UMa"),
+    (89.882, 44.947, 3.0, "Menkalinan", "β Aur"),
+    (252.166, -69.028, 3.0, "Atria", "α TrA"),
+    (99.428, 16.399, 3.0, "Alhena", "γ Gem"),
+    (306.412, -56.735, 3.0, "Peacock", "α Pav"),
+    (131.176, -54.709, 3.0, "Alsephina", "δ Vel"),
+    (95.675, -17.956, 3.2, "Mirzam", "β CMa"),
+    (141.897, -8.659, 3.2, "Alphard", "α Hya"),
+    (37.954, 89.264, 3.2, "Polaris", "α UMi"),
+    (31.793, 23.462, 3.2, "Hamal", "α Ari"),
+    (154.993, 19.841, 3.2, "Algieba", "γ Leo"),
+    (10.897, -17.987, 3.2, "Diphda", "β Cet"),
+    (283.816, -26.297, 3.2, "Nunki", "σ Sgr"),
+    (211.671, -36.370, 3.2, "Menkent", "θ Cen"),
+    (17.433, 35.621, 3.2, "Mirach", "β And"),
+    (2.097, 29.091, 3.2, "Alpheratz", "α And"),
+    (86.939, -9.670, 3.2, "Saiph", "κ Ori"),
+    (222.676, 74.156, 3.2, "Kochab", "β UMi"),
+    (263.734, 12.560, 3.2, "Rasalhague", "α Oph"),
+    (47.042, 40.956, 3.5, "Algol", "β Per"),
+    (30.975, 42.330, 3.5, "Almach", "γ And"),
+    (177.265, 14.572, 3.5, "Denebola", "β Leo"),
+    (10.127, 56.537, 3.5, "Schedar", "α Cas"),
+    (2.295, 59.150, 3.5, "Caph", "β Cas"),
+    (14.177, 60.717, 3.5, "Tsih (Gamma Cas)", "γ Cas"),
+    (21.454, 60.235, 3.8, "Ruchbah", "δ Cas"),
+    (28.599, 63.670, 4.5, "Segin", "ε Cas"),
+    (165.460, 56.382, 3.5, "Merak", "β UMa"),
+    (178.458, 53.695, 3.5, "Phecda", "γ UMa"),
+    (183.857, 57.033, 4.5, "Megrez", "δ UMa"),
+    (200.981, 54.925, 3.5, "Mizar", "ζ UMa"),
+    (83.002, -0.299, 3.5, "Mintaka", "δ Ori"),
+    (83.784, 9.934, 4.5, "Meissa", "λ Ori"),
+    (305.557, 40.257, 3.5, "Sadr", "γ Cyg"),
+    (292.680, 27.960, 4.2, "Albireo", "β Cyg"),
+    (311.553, 33.970, 3.8, "Gienah Cygni", "ε Cyg"),
+    (296.244, 45.131, 4.0, "Fawaris", "δ Cyg"),
+    (241.359, -19.805, 3.8, "Acrab (Graffias)", "β Sco"),
+    (240.083, -22.622, 3.5, "Dschubba", "δ Sco"),
+    (262.691, -37.296, 3.8, "Lesath", "υ Sco"),
+    (252.541, -34.293, 3.5, "Larawag", "ε Sco"),
+    (275.249, -29.828, 3.8, "Kaus Media", "δ Sgr"),
+    (276.993, -25.422, 3.8, "Kaus Borealis", "λ Sgr"),
+    (271.452, -30.424, 4.0, "Alnasl", "γ Sgr"),
+    (285.653, -29.880, 3.8, "Ascella", "ζ Sgr"),
+    (346.190, 15.205, 3.8, "Markab", "α Peg"),
+    (345.944, 28.083, 3.8, "Scheat", "β Peg"),
+    (3.309, 15.184, 3.8, "Algenib", "γ Peg"),
+    (326.046, 9.875, 3.8, "Enif", "ε Peg"),
+    (168.527, 20.524, 3.8, "Zosma", "δ Leo"),
+    (168.560, 15.430, 4.5, "Chertan", "θ Leo"),
+    (296.565, 10.613, 4.0, "Tarazed", "γ Aql"),
+    (298.828, 6.407, 4.8, "Alshain", "β Aql"),
+    (282.520, 33.363, 4.5, "Sheliak", "β Lyr"),
+    (284.736, 32.690, 4.5, "Sulafat", "γ Lyr"),
+    (110.031, 21.982, 4.5, "Wasat", "δ Gem"),
+    (100.983, 25.131, 4.2, "Mebsuta", "ε Gem"),
+    (95.740, 22.514, 4.2, "Tejat", "μ Gem"),
+    (183.786, -58.749, 4.0, "Imai", "δ Cru"),
+    (139.273, -59.275, 3.5, "Aspidiske", "ι Car"),
+    (190.379, -48.960, 3.5, "Muhlifain", "γ Cen"),
+    (230.182, 71.834, 4.2, "Pherkad", "γ UMi"),
+    (263.054, 86.586, 5.2, "Yildun", "δ UMi"),
+    (111.024, -29.303, 3.8, "Aludra", "η CMa"),
+    (84.411, 21.143, 4.0, "Tianguan", "ζ Tau"),
+    (67.154, 19.180, 4.5, "Ain", "ε Tau"),
+    (64.948, 15.628, 4.8, "Prima Hyadum", "γ Tau"),
+    (56.871, 24.105, 4.0, "Alcyone (Pleiades)", "η Tau"),
+    // It moves by 10 arcseconds a year. This is its place in Gaia DR4.
+    (269.448, 4.744, 10.5, "Barnard's Star", ""),
+];
+
 /// Match bright / famous stars against an embedded IAU Proper Name + Bayer designation table
 /// (works seamlessly for both Hipparcos and Gaia stars via J2000 ICRS direction).
 pub fn lookup_star_common_name(star: &Star3D) -> Option<(&'static str, &'static str)> {
-    // (ra_deg, dec_deg, max_mag, name, bayer)
-    const NAMED: &[(f64, f64, f32, &str, &str)] = &[
-        (101.287, -16.716, 1.5, "Sirius", "α CMa"),
-        (95.988, -52.696, 1.5, "Canopus", "α Car"),
-        (219.902, -60.834, 2.0, "Alpha Centauri", "α Cen"),
-        (213.915, 19.182, 1.5, "Arcturus", "α Boo"),
-        (279.235, 38.784, 1.5, "Vega", "α Lyr"),
-        (79.172, 45.998, 1.5, "Capella", "α Aur"),
-        (78.634, -8.202, 1.5, "Rigel", "β Ori"),
-        (114.825, 5.225, 2.0, "Procyon", "α CMi"),
-        (24.429, -57.237, 2.0, "Achernar", "α Eri"),
-        (88.793, 7.407, 2.0, "Betelgeuse", "α Ori"),
-        (210.956, -60.373, 2.0, "Hadar", "β Cen"),
-        (297.696, 8.868, 2.0, "Altair", "α Aql"),
-        (186.650, -63.099, 2.5, "Acrux", "α Cru"),
-        (68.980, 16.509, 2.5, "Aldebaran", "α Tau"),
-        (247.352, -26.432, 2.5, "Antares", "α Sco"),
-        (201.298, -11.161, 2.5, "Spica", "α Vir"),
-        (116.329, 28.026, 2.5, "Pollux", "β Gem"),
-        (344.413, -29.622, 2.5, "Fomalhaut", "α PsA"),
-        (310.358, 45.280, 2.5, "Deneb", "α Cyg"),
-        (191.930, -59.689, 2.5, "Mimosa", "β Cru"),
-        (152.093, 11.967, 2.5, "Regulus", "α Leo"),
-        (104.656, -28.972, 3.0, "Adhara", "ε CMa"),
-        (113.649, 31.888, 3.0, "Castor", "α Gem"),
-        (187.791, -57.113, 3.0, "Gacrux", "γ Cru"),
-        (263.402, -37.104, 3.0, "Shaula", "λ Sco"),
-        (81.283, 6.350, 3.0, "Bellatrix", "γ Ori"),
-        (81.573, 28.607, 3.0, "Elnath", "β Tau"),
-        (138.300, -69.717, 3.0, "Miaplacidus", "β Car"),
-        (84.053, -1.202, 3.0, "Alnilam", "ε Ori"),
-        (332.058, -46.961, 3.0, "Alnair", "α Gru"),
-        (85.190, -1.943, 3.0, "Alnitak", "ζ Ori"),
-        (193.507, 55.960, 3.0, "Alioth", "ε UMa"),
-        (165.932, 61.751, 3.0, "Dubhe", "α UMa"),
-        (51.081, 49.861, 3.0, "Mirfak", "α Per"),
-        (107.098, -26.393, 3.0, "Wezen", "δ CMa"),
-        (264.330, -42.998, 3.0, "Sargas", "θ Sco"),
-        (276.043, -34.385, 3.0, "Kaus Australis", "ε Sgr"),
-        (125.629, -59.510, 3.0, "Avior", "ε Car"),
-        (206.885, 49.313, 3.0, "Alkaid", "η UMa"),
-        (89.882, 44.947, 3.0, "Menkalinan", "β Aur"),
-        (252.166, -69.028, 3.0, "Atria", "α TrA"),
-        (99.428, 16.399, 3.0, "Alhena", "γ Gem"),
-        (306.412, -56.735, 3.0, "Peacock", "α Pav"),
-        (131.176, -54.709, 3.0, "Alsephina", "δ Vel"),
-        (95.675, -17.956, 3.2, "Mirzam", "β CMa"),
-        (141.897, -8.659, 3.2, "Alphard", "α Hya"),
-        (37.954, 89.264, 3.2, "Polaris", "α UMi"),
-        (31.793, 23.462, 3.2, "Hamal", "α Ari"),
-        (154.993, 19.841, 3.2, "Algieba", "γ Leo"),
-        (10.897, -17.987, 3.2, "Diphda", "β Cet"),
-        (283.816, -26.297, 3.2, "Nunki", "σ Sgr"),
-        (211.671, -36.370, 3.2, "Menkent", "θ Cen"),
-        (17.433, 35.621, 3.2, "Mirach", "β And"),
-        (2.097, 29.091, 3.2, "Alpheratz", "α And"),
-        (86.939, -9.670, 3.2, "Saiph", "κ Ori"),
-        (222.676, 74.156, 3.2, "Kochab", "β UMi"),
-        (263.734, 12.560, 3.2, "Rasalhague", "α Oph"),
-        (47.042, 40.956, 3.5, "Algol", "β Per"),
-        (30.975, 42.330, 3.5, "Almach", "γ And"),
-        (177.265, 14.572, 3.5, "Denebola", "β Leo"),
-        (10.127, 56.537, 3.5, "Schedar", "α Cas"),
-        (2.295, 59.150, 3.5, "Caph", "β Cas"),
-        (14.177, 60.717, 3.5, "Tsih (Gamma Cas)", "γ Cas"),
-        (21.454, 60.235, 3.8, "Ruchbah", "δ Cas"),
-        (28.599, 63.670, 4.5, "Segin", "ε Cas"),
-        (165.460, 56.382, 3.5, "Merak", "β UMa"),
-        (178.458, 53.695, 3.5, "Phecda", "γ UMa"),
-        (183.857, 57.033, 4.5, "Megrez", "δ UMa"),
-        (200.981, 54.925, 3.5, "Mizar", "ζ UMa"),
-        (83.002, -0.299, 3.5, "Mintaka", "δ Ori"),
-        (83.784, 9.934, 4.5, "Meissa", "λ Ori"),
-        (305.557, 40.257, 3.5, "Sadr", "γ Cyg"),
-        (292.680, 27.960, 4.2, "Albireo", "β Cyg"),
-        (311.553, 33.970, 3.8, "Gienah Cygni", "ε Cyg"),
-        (296.244, 45.131, 4.0, "Fawaris", "δ Cyg"),
-        (241.359, -19.805, 3.8, "Acrab (Graffias)", "β Sco"),
-        (240.083, -22.622, 3.5, "Dschubba", "δ Sco"),
-        (262.691, -37.296, 3.8, "Lesath", "υ Sco"),
-        (252.541, -34.293, 3.5, "Larawag", "ε Sco"),
-        (275.249, -29.828, 3.8, "Kaus Media", "δ Sgr"),
-        (276.993, -25.422, 3.8, "Kaus Borealis", "λ Sgr"),
-        (271.452, -30.424, 4.0, "Alnasl", "γ Sgr"),
-        (285.653, -29.880, 3.8, "Ascella", "ζ Sgr"),
-        (346.190, 15.205, 3.8, "Markab", "α Peg"),
-        (345.944, 28.083, 3.8, "Scheat", "β Peg"),
-        (3.309, 15.184, 3.8, "Algenib", "γ Peg"),
-        (326.046, 9.875, 3.8, "Enif", "ε Peg"),
-        (168.527, 20.524, 3.8, "Zosma", "δ Leo"),
-        (168.560, 15.430, 4.5, "Chertan", "θ Leo"),
-        (296.565, 10.613, 4.0, "Tarazed", "γ Aql"),
-        (298.828, 6.407, 4.8, "Alshain", "β Aql"),
-        (282.520, 33.363, 4.5, "Sheliak", "β Lyr"),
-        (284.736, 32.690, 4.5, "Sulafat", "γ Lyr"),
-        (110.031, 21.982, 4.5, "Wasat", "δ Gem"),
-        (100.983, 25.131, 4.2, "Mebsuta", "ε Gem"),
-        (95.740, 22.514, 4.2, "Tejat", "μ Gem"),
-        (183.786, -58.749, 4.0, "Imai", "δ Cru"),
-        (139.273, -59.275, 3.5, "Aspidiske", "ι Car"),
-        (190.379, -48.960, 3.5, "Muhlifain", "γ Cen"),
-        (230.182, 71.834, 4.2, "Pherkad", "γ UMi"),
-        (263.054, 86.586, 5.2, "Yildun", "δ UMi"),
-        (111.024, -29.303, 3.8, "Aludra", "η CMa"),
-        (84.411, 21.143, 4.0, "Tianguan", "ζ Tau"),
-        (67.154, 19.180, 4.5, "Ain", "ε Tau"),
-        (64.948, 15.628, 4.8, "Prima Hyadum", "γ Tau"),
-        (56.871, 24.105, 4.0, "Alcyone (Pleiades)", "η Tau"),
-        // It moves by 10 arcseconds a year. This is its place in Gaia DR4.
-        (269.448, 4.744, 10.5, "Barnard's Star", ""),
-    ];
     if star.dist_pc <= 0.05 {
         return None;
     }
@@ -1632,6 +1665,11 @@ impl Camera3D {
         self.pitch = self.pitch.clamp(-lim, lim);
     }
 
+    /// Where the camera is, in parsecs from the Sun.
+    pub fn eye(&self) -> Vec3 {
+        self.basis().0
+    }
+
     /// Forward unit vector from camera toward `target`.
     pub fn basis(&self) -> (Vec3, Vec3, Vec3, Vec3) {
         let cp = self.pitch.cos();
@@ -2290,6 +2328,8 @@ pub struct Gaia3DFrameStats {
     pub unloaded_blocks_visible: usize,
     pub hovered_star: Option<Star3D>,
     pub clickable_landmarks: Vec<(usize, egui::Rect)>,
+    /// Stars with a label.
+    pub clickable_stars: Vec<(Star3D, egui::Rect)>,
 }
 
 /// Where the stars of the 3D map come from. The panel switches between them live.
@@ -2479,6 +2519,7 @@ pub struct Gaia3DState {
     pub selected_landmark: Option<usize>,
     /// Star pinned by clicking in 3D view (for easy inspection & clipboard copy).
     pub selected_star: Option<Star3D>,
+    pub search: crate::star_search::Search,
     pub controls: Controls,
 
     /// Base catalogs keyed by dataset ID (`"curated"`, `"hipparcos"`, `"allsky"`).
@@ -2572,6 +2613,7 @@ impl Gaia3DState {
             constellations,
             selected_landmark: sun_idx,
             selected_star: None,
+            search: Default::default(),
             controls: Controls::default(),
             datasets,
             stars: Arc::new(StarBrick::new(Vec::new())),
@@ -3587,6 +3629,12 @@ impl Gaia3DState {
         if let Some(lm) = self.landmarks.get(idx).cloned() {
             self.selected_landmark = Some(idx);
             let pos = lm.pos_pc();
+            if lm.kind.is_in_sky() {
+                let eye = self.camera.eye();
+                let is_right = crate::places::is_seen_right(&lm, &crate::places::facts()[idx], eye);
+                self.look_from(if is_right { eye } else { Vec3::new(0.0, 0.0, 0.0) }, pos.normalize(), now);
+                return;
+            }
             let dist = lm.ideal_cam_distance();
             // Choose a graceful angled 3/4 view looking slightly down on the Galactic plane
             let yaw = if lm.id == "solar_system" {
@@ -3606,6 +3654,19 @@ impl Gaia3DState {
                 1.05,
             ));
         }
+    }
+
+    /// Look in a direction, from Earth or a place elsewhere.
+    pub fn look_from(&mut self, eye: Vec3, direction: Vec3, now: f64) {
+        // In the Solar System, the camera keeps turning around the Sun.
+        let (target, distance) = if eye.norm() < 1.0 {
+            let distance = if self.camera.distance < 1.0 { self.camera.distance } else { EARTH_VIEW_PC };
+            (Vec3::new(0.0, 0.0, 0.0), distance)
+        } else {
+            (eye.add(direction.scale(self.camera.distance)), self.camera.distance)
+        };
+        let (yaw, pitch) = (direction.y.atan2(direction.x), -direction.z.clamp(-1.0, 1.0).asin());
+        self.animation = Some(Camera3DAnimation::new(&self.camera, target, distance, yaw, pitch, now, 1.05));
     }
 
     /// Preset 1: Just M7 (Ptolemy's Cluster) — isolated 3D cluster ball, no constellations,
@@ -3865,7 +3926,14 @@ pub fn render_gaia_3d_viewport(
     }
     // 1b. Optional 3D Constellation Stick Figures (respects distance cutoff; stretches into true 3D depth!)
     if state.settings.show_constellations && !state.settings.use_focus_cutoff {
-        draw_3d_constellations(&cp, &view, &state.constellations, &state.settings);
+        // The labels of landmarks name them too.
+        draw_3d_constellations(&cp, &view, &state.constellations, &state.settings, !state.settings.show_landmarks);
+    } else if let Some(landmark) = state.selected_landmark.map(|i| &state.landmarks[i]) {
+        // The figure of the one that somebody went to.
+        let is_it = |c: &&Constellation| landmark.kind == Landmark3DKind::Constellation && c.name == landmark.name;
+        if let Some(c) = state.constellations.iter().find(is_it).filter(|_| state.settings.show_hud) {
+            draw_3d_constellations(&cp, &view, std::slice::from_ref(c), &state.settings, false);
+        }
     }
 
     // 2. Subtle Sun -> M7 guide sightline & M7 3D cluster halo
@@ -3893,17 +3961,10 @@ pub fn render_gaia_3d_viewport(
     stats.data_end_marks = crate::data_end::draw(&cp, &view, state);
 
     // 4. Clean, non-noisy 3D landmarks (Solar System, M7, major nearby clusters)
-    if state.settings.show_landmarks {
-        draw_3d_landmarks(
-            &cp,
-            &view,
-            &state.landmarks,
-            &state.settings,
-            pivot,
-            state.selected_landmark,
-            hover_pos,
-            &mut stats,
-        );
+    // Without them, only the one that somebody went to.
+    let is_selected = state.selected_landmark.is_some_and(|i| state.landmarks[i].kind != Landmark3DKind::SolarSystem);
+    if state.settings.show_landmarks || (is_selected && state.settings.show_hud) {
+        draw_3d_landmarks(&cp, &view, state, hover_pos, &mut stats);
     }
 
     // 5. Highlight pinned star (gold reticle) & hovered star (cyan reticle + radial error bar)
@@ -3992,6 +4053,7 @@ fn draw_3d_constellations(
     view: &View3D,
     constellations: &[Constellation],
     settings: &Gaia3DSettings,
+    with_names: bool,
 ) {
     let line_stroke = egui::Stroke::new(
         0.95_f32,
@@ -4019,7 +4081,7 @@ fn draw_3d_constellations(
                 edges_drawn += 1;
             }
         }
-        if edges_drawn > 0 && placed_labels.len() < 12 {
+        if with_names && edges_drawn > 0 && placed_labels.len() < 12 {
             if let Some((pt, _)) = view.project(c.galactic_centroid_pc()) {
                 if view.rect.shrink(18.0).contains(pt) {
                     let galley = painter.layout_no_wrap(
@@ -5185,173 +5247,193 @@ fn draw_m7_guide(painter: &egui::Painter, view: &View3D, m7: &Landmark3D) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A landmark or a star that may get a label.
+struct Label {
+    /// Less comes first, see [`crate::places::prominence`].
+    score: f32,
+    at: egui::Pos2,
+    /// The radius on screen, or 0 for stars.
+    size: f32,
+    of: LabelOf,
+}
+
+enum LabelOf {
+    Landmark(usize),
+    Star(String, Box<Star3D>),
+}
+
+/// Name what can be seen well from here: near or bright stars, and clusters, nebulae, galaxies and constellations that
+/// are large and bright enough.
 fn draw_3d_landmarks(
     painter: &egui::Painter,
     view: &View3D,
-    landmarks: &[Landmark3D],
-    settings: &Gaia3DSettings,
-    pivot: Vec3,
-    selected_landmark: Option<usize>,
+    state: &Gaia3DState,
     hover_pos: Option<egui::Pos2>,
     stats: &mut Gaia3DFrameStats,
 ) {
-    // Filter landmarks cleanly by active distance cutoff & priority to keep view serene & uncluttered!
-    const MAX_LABELS_ON_SCREEN: usize = 9;
-    let mut candidates: Vec<(usize, &Landmark3D, egui::Pos2, f64, bool)> = Vec::new();
+    use crate::places;
+    const MOST_LABELS: usize = 18;
+    let (settings, pivot) = (&state.settings, state.camera.target);
+    let only_selected = !settings.show_landmarks;
+    let height = view.rect.height() as f64;
+    let star_names = crate::star_names::for_labels();
+    let area = view.rect.shrink(6.0);
+    let in_focus = |p: Vec3| {
+        !settings.use_focus_cutoff || p.sub(pivot).norm() <= settings.focus_radius_pc as f64 * 1.25
+    };
+    let in_slice = |distance: f64| {
+        let distance = distance as f32;
+        !settings.use_dist_cutoff || (distance >= settings.min_dist_pc && distance <= settings.max_dist_pc)
+    };
 
-    for (idx, lm) in landmarks.iter().enumerate() {
-        let is_sun = lm.id == "solar_system";
-        let is_m7 = lm.id == "m7";
-        let is_selected = selected_landmark == Some(idx);
-
-        if settings.minimal_landmarks && !is_sun && !is_m7 && !is_selected {
+    let mut labels: Vec<Label> = Vec::new();
+    for (idx, (lm, facts)) in state.landmarks.iter().zip(places::facts()).enumerate() {
+        let (is_sun, is_m7) = (lm.id == "solar_system", lm.id == "m7");
+        let is_selected = state.selected_landmark == Some(idx);
+        if !is_selected && (only_selected || (settings.minimal_landmarks && !is_sun && !is_m7)) {
             continue;
         }
-
-        // Respect distance slice when enabled (Solar System, M7 guide, and selected landmark always shown)
-        let in_heliocentric = !settings.use_dist_cutoff
-            || (lm.dist_pc as f32 >= settings.min_dist_pc
-                && lm.dist_pc as f32 <= settings.max_dist_pc)
+        let size = places::size_on_screen(lm, facts, view.eye, view.focal_px);
+        // Around the camera, it is no place on the screen. The status line says where the camera is.
+        if !is_sun && size.is_none() {
+            continue;
+        }
+        let is_right = !lm.kind.is_in_sky() || places::is_seen_right(lm, facts, view.eye);
+        let score = if is_selected && is_right {
+            -50.0
+        } else if lm.kind == Landmark3DKind::Star && star_names.is_some() {
+            continue;
+        } else if let Some(score) = places::prominence(lm, facts, view.eye, view.focal_px, height) {
+            score
+        } else {
+            continue;
+        };
+        let pos = facts.position;
+        let is_center = lm.kind == Landmark3DKind::GalacticCenter;
+        // The slice and the focus are for places. The Galactic Center is a direction marker when they are not too tight.
+        let is_kept = is_selected
+            || (in_slice(lm.dist_pc) && !(lm.kind.is_in_sky() && settings.use_dist_cutoff))
             || (is_sun && settings.always_show_sun)
             || (is_m7 && settings.show_m7_guide)
-            || is_selected;
-
-        if !in_heliocentric {
-            // Allow Galactic Center directional marker only when max_dist >= 400 pc
-            if !(lm.kind == Landmark3DKind::GalacticCenter && settings.max_dist_pc >= 400.0) {
-                continue;
-            }
-        }
-
-        let pos = lm.pos_pc();
-        let in_focus = if settings.use_focus_cutoff && !is_sun && !is_m7 && !is_selected {
-            pos.sub(pivot).norm() <= settings.focus_radius_pc as f64 * 1.25
-        } else {
-            true
-        };
-        if !in_focus {
+            || (is_center && settings.max_dist_pc >= 400.0);
+        if !is_kept || !(is_selected || is_sun || is_m7 || in_focus(pos)) {
             continue;
         }
-
-        // Clamp Galactic Center marker direction only when sliced closer than 4,000 pc
-        let draw_pos = if lm.kind == Landmark3DKind::GalacticCenter
-            && settings.use_dist_cutoff
-            && settings.max_dist_pc < 4000.0
-        {
+        let draw_pos = if lm.kind == Landmark3DKind::Constellation {
+            view.eye.add(pos.scale(1000.0))
+        } else if is_center && settings.use_dist_cutoff && settings.max_dist_pc < 4000.0 {
             pos.normalize().scale((settings.max_dist_pc as f64 * 1.05).max(320.0))
         } else {
             pos
         };
-
-        let Some((pt, depth)) = view.project(draw_pos) else {
-            continue;
-        };
-        if !view.rect.shrink(6.0).contains(pt) {
-            continue;
+        if let Some((at, _)) = view.project(draw_pos).filter(|(at, _)| area.contains(*at)) {
+            labels.push(Label { score, at, size: size.unwrap_or(0.0) as f32, of: LabelOf::Landmark(idx) });
         }
-        candidates.push((idx, lm, pt, depth, is_selected));
     }
-
-    // Sort by priority (highest first), then closer to camera
-    candidates.sort_by(|a, b| {
-        b.4.cmp(&a.4)
-            .then_with(|| b.1.priority.cmp(&a.1.priority))
-            .then_with(|| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
-    });
-
-    let mut placed_rects: Vec<egui::Rect> = Vec::new();
-    let mut drawn = 0usize;
-
-    for (idx, lm, pt, _depth, is_selected) in candidates {
-        let is_sun = lm.id == "solar_system";
-        let is_m7 = lm.id == "m7";
-        let col = lm.kind.color();
-
-        // Always draw subtle marker dot/crosshair for Solar System & M7; cap full text labels to avoid clutter
-        if is_sun {
-            painter.circle_filled(pt, 3.6, col);
-            painter.circle_stroke(
-                pt,
-                8.5,
-                egui::Stroke::new(1.2_f32, col.gamma_multiply(0.8)),
-            );
-            // Delicate cardinal rays
-            let r1 = 10.5;
-            let r2 = 14.0;
-            for &(dx, dy) in &[(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-                painter.line_segment(
-                    [
-                        pt + egui::vec2(dx * r1, dy * r1),
-                        pt + egui::vec2(dx * r2, dy * r2),
-                    ],
-                    egui::Stroke::new(1.0_f32, col.gamma_multiply(0.65)),
-                );
+    // Stars with a name. From Earth, these are the brightest ones, and elsewhere those that are bright there.
+    if let Some(names) = star_names.filter(|_| !only_selected && !settings.minimal_landmarks) {
+        let faintest = 2.6 + places::magnified(view.focal_px);
+        let mut stars: Vec<(f32, egui::Pos2, &crate::star_names::Notable)> = Vec::new();
+        for star in names.notable() {
+            let away = star.position.sub(view.eye);
+            let squared = away.dot(away).max(1e-6);
+            let score = star.abs_mag + 2.5 * (squared as f32).log10() - 5.0 + if star.is_official { 0.0 } else { 0.8 };
+            if score > faintest || !in_slice(star.position.norm()) || !in_focus(star.position) {
+                continue;
             }
-        } else if is_m7 {
-            painter.circle_stroke(pt, 6.5, egui::Stroke::new(1.5_f32, col));
-            painter.circle_filled(pt, 2.3, col);
-        } else {
-            painter.circle_stroke(pt, 3.8, egui::Stroke::new(1.0_f32, col.gamma_multiply(0.8)));
+            if let Some((at, _)) = view.project(star.position).filter(|(at, _)| area.contains(*at)) {
+                stars.push((score, at, star));
+            }
         }
-
-        if drawn >= MAX_LABELS_ON_SCREEN && !is_sun && !is_m7 && !is_selected {
-            continue;
+        stars.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (score, at, star) in stars.into_iter().take(2 * MOST_LABELS) {
+            let (name, star) = names.name_and_star(star, state.dr4.is_without_dust());
+            labels.push(Label { score, at, size: 0.0, of: LabelOf::Star(name, Box::new(star)) });
         }
-
-        let label = if is_sun {
-            crate::i18n::t("☀ Solar System").to_string()
-        } else {
-            format!(
-                "{} {}  {}",
-                lm.kind.glyph(),
-                crate::i18n::t(lm.short_name),
-                settings.format_dist(lm.dist_pc)
-            )
-        };
-        let font = if is_sun || is_m7 || is_selected {
-            egui::FontId::proportional(11.5)
-        } else {
-            egui::FontId::proportional(10.5)
-        };
-        let galley = painter.layout_no_wrap(label, font, col);
-        let pad_x = 5.0;
-        let pad_y = 2.0;
-        let offset = if is_sun {
-            egui::vec2(14.0, -10.0)
-        } else {
-            egui::vec2(9.0, -8.0)
-        };
-        let pill_min = pt + offset;
-        let pill_rect = egui::Rect::from_min_size(
-            pill_min,
-            galley.size() + egui::vec2(pad_x * 2.0, pad_y * 2.0),
-        );
-
-        // Collision check against already placed labels (+14px breathing room!)
-        let padded = pill_rect.expand2(egui::vec2(10.0, 8.0));
-        if !is_sun && !is_m7 && placed_rects.iter().any(|r| r.intersects(padded)) {
-            continue;
-        }
-
-        let hovered = hover_pos.map_or(false, |hp| pill_rect.expand(4.0).contains(hp));
-        painter.rect_filled(pill_rect, 4.0, LABEL_BACKGROUND);
-        if is_sun || is_m7 || is_selected || hovered {
-            painter.rect_stroke(
-                pill_rect,
-                4.0,
-                egui::Stroke::new(
-                    if is_m7 || hovered { 1.1_f32 } else { 0.85_f32 },
-                    col.gamma_multiply(if hovered { 0.95 } else { 0.65 }),
-                ),
-                egui::StrokeKind::Inside,
-            );
-        }
-        painter.galley(pill_min + egui::vec2(pad_x, pad_y), galley, col);
-        placed_rects.push(pill_rect);
-        stats.clickable_landmarks.push((idx, pill_rect.expand(4.0)));
-        drawn += 1;
     }
-    stats.landmarks_drawn = drawn;
+    labels.sort_by(|a, b| a.score.total_cmp(&b.score));
+
+    let mut placed: Vec<egui::Rect> = Vec::new();
+    for Label { at, size, of, .. } in labels {
+        if placed.len() >= MOST_LABELS {
+            break;
+        }
+        let landmark = match &of {
+            LabelOf::Landmark(idx) => Some(&state.landmarks[*idx]),
+            LabelOf::Star(..) => None,
+        };
+        let kind = landmark.map_or(Landmark3DKind::Star, |l| l.kind);
+        let is_sun = kind == Landmark3DKind::SolarSystem;
+        let is_m7 = landmark.is_some_and(|l| l.id == "m7");
+        let is_selected = matches!(of, LabelOf::Landmark(idx) if state.selected_landmark == Some(idx));
+        let is_strong = is_sun || is_m7 || is_selected;
+        let col = kind.color();
+        let text = match (&of, landmark) {
+            (_, Some(_)) if is_sun => crate::i18n::t("☀ Solar System").to_string(),
+            (_, Some(l)) if kind == Landmark3DKind::Constellation => crate::i18n::t(l.name).to_uppercase(),
+            (_, Some(l)) if kind == Landmark3DKind::Galaxy => format!("{} {}", kind.glyph(), crate::i18n::t(l.short_name)),
+            (_, Some(l)) => {
+                // From here, because the size and brightness that count are those from here.
+                let away = l.pos_pc().sub(view.eye).norm();
+                format!("{} {}  {}", kind.glyph(), crate::i18n::t(l.short_name), settings.format_dist(away))
+            }
+            (LabelOf::Star(name, _), _) => crate::i18n::name(name).to_string(),
+            _ => continue,
+        };
+        let font = egui::FontId::proportional(if is_strong { 11.5 } else { 10.5 });
+        let galley = painter.layout_no_wrap(text, font, col);
+        let pad = egui::vec2(5.0, 2.0);
+        let pill_size = galley.size() + pad * 2.0;
+        // The name of a constellation is in its middle, and other ones are next to their marker.
+        let pill_min = if kind == Landmark3DKind::Constellation {
+            at - pill_size * 0.5
+        } else {
+            at + if is_sun { egui::vec2(14.0, -10.0) } else { egui::vec2(9.0, -8.0) }
+        };
+        let pill = egui::Rect::from_min_size(pill_min, pill_size);
+        let around = pill.expand2(egui::vec2(10.0, 8.0));
+        if !is_strong && placed.iter().any(|r| r.intersects(around)) {
+            continue;
+        }
+        let hovered = hover_pos.is_some_and(|p| pill.expand(4.0).contains(p));
+
+        match kind {
+            Landmark3DKind::SolarSystem => {
+                painter.circle_filled(at, 3.6, col);
+                painter.circle_stroke(at, 8.5, egui::Stroke::new(1.2_f32, col.gamma_multiply(0.8)));
+                for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    let ray = egui::vec2(dx, dy);
+                    painter.line_segment([at + ray * 10.5, at + ray * 14.0], egui::Stroke::new(1.0_f32, col.gamma_multiply(0.65)));
+                }
+            }
+            Landmark3DKind::Constellation => {}
+            _ if is_m7 => {
+                painter.circle_stroke(at, 6.5, egui::Stroke::new(1.5_f32, col));
+                painter.circle_filled(at, 2.3, col);
+            }
+            _ => {
+                // As large as it is there, unless it would be too small to see or go around everything.
+                let radius = if size < 0.4 * height as f32 { size.max(3.8) } else { 3.8 };
+                let strength = if hovered || is_selected { 0.9 } else if radius > 12.0 { 0.35 } else { 0.8 };
+                painter.circle_stroke(at, radius, egui::Stroke::new(1.0_f32, col.gamma_multiply(strength)));
+            }
+        }
+        painter.rect_filled(pill, 4.0, LABEL_BACKGROUND);
+        if is_strong || hovered {
+            let stroke = egui::Stroke::new(
+                if is_m7 || hovered { 1.1_f32 } else { 0.85 },
+                col.gamma_multiply(if hovered { 0.95 } else { 0.65 }),
+            );
+            painter.rect_stroke(pill, 4.0, stroke, egui::StrokeKind::Inside);
+        }
+        painter.galley(pill_min + pad, galley, col);
+        placed.push(pill);
+        match of {
+            LabelOf::Landmark(idx) => stats.clickable_landmarks.push((idx, pill.expand(4.0))),
+            LabelOf::Star(_, star) => stats.clickable_stars.push((*star, pill.expand(4.0))),
+        }
+    }
+    stats.landmarks_drawn = placed.len();
 }
 
 fn draw_3d_hud(
@@ -5395,6 +5477,20 @@ fn draw_3d_hud(
         )
     };
     lines.push((cutoff_str, egui::Color32::from_rgb(135, 220, 255)));
+
+    // Where the camera is, unless that is at home.
+    let eye = state.camera.eye();
+    let whereabouts = match crate::places::around(&state.landmarks, eye) {
+        _ if eye.norm() < 1.0 => None,
+        Some(l) => {
+            let from_center = state.settings.format_dist(l.pos_pc().sub(eye).norm());
+            Some(tf2("Inside {0}, {1} from its center", t(l.name), from_center))
+        }
+        None => Some(tf1("{0} from the Sun", state.settings.format_dist(eye.norm()))),
+    };
+    if let Some(text) = whereabouts {
+        lines.push((text, egui::Color32::from_rgb(200, 214, 236)));
+    }
 
     if state.cache_backend == CacheBackend3D::Dr4 {
         let warn = egui::Color32::from_rgb(255, 206, 115);

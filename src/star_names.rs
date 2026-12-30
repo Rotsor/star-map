@@ -1,0 +1,810 @@
+//! Names of stars, and the search for them. `docs/star-names.md` says where they are from.
+//!
+//! There are two files in `web`: `star-names.bin` has all stars with a name in words or letters, and
+//! `star-numbers.bin` those that only have numbers in the catalogs HD, HIP or HR. Each star comes with all that the
+//! map knows about it, so that the search can go there and mark it before its surroundings are loaded.
+//!
+//! A file is a u32 with the unpacked size and one zstd frame: [`MAGIC`], a u32 with the number of stars, their
+//! records of [`RECORD`] bytes by columns, sorted by ID, and the names of all stars. Those of a star are divided by
+//! `|` and end with a line break. Each begins with a letter for its [`Rank`].
+
+use crate::dr4_chunks::{decompress, ChunkStar};
+use crate::dr4_store::star_at;
+use crate::gaia3d::{bp_rp_to_rgb, Star3D, LAYER_CURATED, LAYER_DR4, LAYER_DR4_NEARBY};
+use crate::wcs::Vec3;
+use anyhow::{ensure, Context, Result};
+use std::sync::{Arc, RwLock};
+
+const MAGIC: &[u8] = b"STARNAM1";
+/// ID, position, render record without its position, parallax error, `G`, and the numbers in HD, HIP and HR.
+const RECORD: usize = 8 + 12 + 6 + 4 + 10;
+/// The first file is needed to name stars, the second one only for the search and for less known stars.
+pub const FILES: [&str; 2] = ["star-names.bin", "star-numbers.bin"];
+
+/// What kind of name it is, the best known ones first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rank {
+    /// Chosen by the International Astronomical Union.
+    Official,
+    /// A letter and a constellation.
+    Bayer,
+    /// A number and a constellation.
+    Flamsteed,
+    /// A name in words that is not official.
+    Common,
+    Variable,
+    Catalog,
+    /// Other names in SIMBAD, often of a survey.
+    Other,
+}
+
+const RANKS: [Rank; 7] =
+    [Rank::Official, Rank::Bayer, Rank::Flamsteed, Rank::Common, Rank::Variable, Rank::Catalog, Rank::Other];
+
+/// Abbreviation, name and genitive of the constellations.
+const CONSTELLATIONS: [(&str, &str, &str); 88] = [
+    ("And", "Andromeda", "Andromedae"), ("Ant", "Antlia", "Antliae"), ("Aps", "Apus", "Apodis"),
+    ("Aql", "Aquila", "Aquilae"), ("Aqr", "Aquarius", "Aquarii"), ("Ara", "Ara", "Arae"),
+    ("Ari", "Aries", "Arietis"), ("Aur", "Auriga", "Aurigae"), ("Boo", "Bootes", "Bootis"),
+    ("CMa", "Canis Major", "Canis Majoris"), ("CMi", "Canis Minor", "Canis Minoris"),
+    ("CVn", "Canes Venatici", "Canum Venaticorum"), ("Cae", "Caelum", "Caeli"),
+    ("Cam", "Camelopardalis", "Camelopardalis"), ("Cap", "Capricornus", "Capricorni"),
+    ("Car", "Carina", "Carinae"), ("Cas", "Cassiopeia", "Cassiopeiae"), ("Cen", "Centaurus", "Centauri"),
+    ("Cep", "Cepheus", "Cephei"), ("Cet", "Cetus", "Ceti"), ("Cha", "Chamaeleon", "Chamaeleontis"),
+    ("Cir", "Circinus", "Circini"), ("Cnc", "Cancer", "Cancri"), ("Col", "Columba", "Columbae"),
+    ("Com", "Coma Berenices", "Comae Berenices"), ("CrA", "Corona Australis", "Coronae Australis"),
+    ("CrB", "Corona Borealis", "Coronae Borealis"), ("Crt", "Crater", "Crateris"), ("Cru", "Crux", "Crucis"),
+    ("Crv", "Corvus", "Corvi"), ("Cyg", "Cygnus", "Cygni"), ("Del", "Delphinus", "Delphini"),
+    ("Dor", "Dorado", "Doradus"), ("Dra", "Draco", "Draconis"), ("Equ", "Equuleus", "Equulei"),
+    ("Eri", "Eridanus", "Eridani"), ("For", "Fornax", "Fornacis"), ("Gem", "Gemini", "Geminorum"),
+    ("Gru", "Grus", "Gruis"), ("Her", "Hercules", "Herculis"), ("Hor", "Horologium", "Horologii"),
+    ("Hya", "Hydra", "Hydrae"), ("Hyi", "Hydrus", "Hydri"), ("Ind", "Indus", "Indi"),
+    ("LMi", "Leo Minor", "Leonis Minoris"), ("Lac", "Lacerta", "Lacertae"), ("Leo", "Leo", "Leonis"),
+    ("Lep", "Lepus", "Leporis"), ("Lib", "Libra", "Librae"), ("Lup", "Lupus", "Lupi"), ("Lyn", "Lynx", "Lyncis"),
+    ("Lyr", "Lyra", "Lyrae"), ("Men", "Mensa", "Mensae"), ("Mic", "Microscopium", "Microscopii"),
+    ("Mon", "Monoceros", "Monocerotis"), ("Mus", "Musca", "Muscae"), ("Nor", "Norma", "Normae"),
+    ("Oct", "Octans", "Octantis"), ("Oph", "Ophiuchus", "Ophiuchi"), ("Ori", "Orion", "Orionis"),
+    ("Pav", "Pavo", "Pavonis"), ("Peg", "Pegasus", "Pegasi"), ("Per", "Perseus", "Persei"),
+    ("Phe", "Phoenix", "Phoenicis"), ("Pic", "Pictor", "Pictoris"),
+    ("PsA", "Piscis Austrinus", "Piscis Austrini"), ("Psc", "Pisces", "Piscium"), ("Pup", "Puppis", "Puppis"),
+    ("Pyx", "Pyxis", "Pyxidis"), ("Ret", "Reticulum", "Reticuli"), ("Scl", "Sculptor", "Sculptoris"),
+    ("Sco", "Scorpius", "Scorpii"), ("Sct", "Scutum", "Scuti"), ("Ser", "Serpens", "Serpentis"),
+    ("Sex", "Sextans", "Sextantis"), ("Sge", "Sagitta", "Sagittae"), ("Sgr", "Sagittarius", "Sagittarii"),
+    ("Tau", "Taurus", "Tauri"), ("Tel", "Telescopium", "Telescopii"),
+    ("TrA", "Triangulum Australe", "Trianguli Australis"), ("Tri", "Triangulum", "Trianguli"),
+    ("Tuc", "Tucana", "Tucanae"), ("UMa", "Ursa Major", "Ursae Majoris"), ("UMi", "Ursa Minor", "Ursae Minoris"),
+    ("Vel", "Vela", "Velorum"), ("Vir", "Virgo", "Virginis"), ("Vol", "Volans", "Volantis"),
+    ("Vul", "Vulpecula", "Vulpeculae"),
+];
+
+/// Greek letters, their names, and their other spellings in catalogs.
+const GREEK: [(char, &str, &str); 24] = [
+    ('α', "alpha", "alf"), ('β', "beta", "bet"), ('γ', "gamma", "gam"), ('δ', "delta", "del"),
+    ('ε', "epsilon", "eps"), ('ζ', "zeta", "zet"), ('η', "eta", "eta"), ('θ', "theta", "tet"),
+    ('ι', "iota", "iot"), ('κ', "kappa", "kap"), ('λ', "lambda", "lam"), ('μ', "mu", "mu"), ('ν', "nu", "nu"),
+    ('ξ', "xi", "ksi"), ('ο', "omicron", "omi"), ('π', "pi", "pi"), ('ρ', "rho", "rho"), ('σ', "sigma", "sig"),
+    ('τ', "tau", "tau"), ('υ', "upsilon", "ups"), ('φ', "phi", "phi"), ('χ', "chi", "chi"), ('ψ', "psi", "psi"),
+    ('ω', "omega", "ome"),
+];
+
+/// `δ Cephei` for `δ Cep`.
+fn in_full(name: &str) -> String {
+    let word = |w: &str| CONSTELLATIONS.iter().find(|c| c.0 == w).map_or(w.to_string(), |c| c.2.to_string());
+    // The first word is a letter or a number, even if it looks like a constellation.
+    let words = name.split(' ').enumerate().map(|(i, w)| if i == 0 { w.to_string() } else { word(w) });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// The words of each abbreviation, name and genitive in [`CONSTELLATIONS`], in small letters.
+fn constellation_words() -> &'static [[Vec<String>; 3]] {
+    static WORDS: std::sync::OnceLock<Vec<[Vec<String>; 3]>> = std::sync::OnceLock::new();
+    let split = |text: &str| text.to_lowercase().split(' ').map(str::to_string).collect();
+    WORDS.get_or_init(|| CONSTELLATIONS.iter().map(|c| [split(c.0), split(c.1), split(c.2)]).collect())
+}
+
+/// The words of a name or of what somebody typed, so that all ways to write a name give the same ones.
+pub fn words(text: &str) -> Vec<String> {
+    let mut plain = String::with_capacity(text.len() + 8);
+    let mut before = ' ';
+    for c in text.chars().flat_map(char::to_lowercase) {
+        let superscript = "⁰¹²³⁴⁵⁶⁷⁸⁹".chars().position(|s| s == c);
+        let greek = GREEK.iter().find(|g| g.0 == c || (g.0 == 'σ' && c == 'ς') || (g.0 == 'μ' && c == 'µ'));
+        let latin = "àáâãäåçèéêëìíîïñòóôõöùúûüýāēīōūšž".chars().position(|a| a == c);
+        match c {
+            _ if greek.is_some() => plain.push_str(greek.unwrap().1),
+            _ if superscript.is_some() => plain.push((b'0' + superscript.unwrap() as u8) as char),
+            _ if latin.is_some() => plain.push(b"aaaaaaceeeeiiiinooooouuuuyaeiousz"[latin.unwrap()] as char),
+            '\'' | '’' | '‘' | 'ʻ' | '`' => {}
+            _ if c.is_alphanumeric() || c == '+' || (c == '.' && before.is_ascii_digit()) => plain.push(c),
+            _ => plain.push(' '),
+        }
+        before = c;
+    }
+    let mut words: Vec<String> = plain.split_whitespace().map(|w| w.trim_end_matches('.').to_string()).collect();
+    // `alf02` is `alpha2`.
+    if let Some(first) = words.first_mut() {
+        let letters = first.trim_end_matches(|c: char| c.is_ascii_digit());
+        if let Some(g) = GREEK.iter().find(|g| g.2 == letters || g.1 == letters) {
+            *first = format!("{}{}", g.1, first[letters.len()..].trim_start_matches('0'));
+        }
+    }
+    // The genitive for the name and the abbreviation of a constellation.
+    let mut i = 1;
+    while i < words.len() {
+        for [short, name, genitive] in constellation_words() {
+            let is_name = words[i..].len() >= name.len() && words[i..].iter().zip(name).all(|(a, b)| a == b);
+            let length = if words[i] == short[0] { 1 } else if is_name { name.len() } else { continue };
+            let more = genitive.len();
+            words.splice(i..i + length, genitive.iter().cloned());
+            i += more - 1;
+            break;
+        }
+        i += 1;
+    }
+    // `HD213306` and `HIP 1`.
+    if let Some(first) = words.first().cloned() {
+        for catalog in ["hd", "hip", "hr", "gj"] {
+            let number = first.strip_prefix(catalog).unwrap_or_default();
+            if number.starts_with(|c: char| c.is_ascii_digit()) {
+                words.splice(..1, [catalog.to_string(), number.to_string()]);
+                break;
+            }
+        }
+    }
+    words
+}
+
+/// A file with names.
+pub struct Names {
+    records: Vec<[u8; RECORD]>,
+    /// Where the names of each star end in `text`.
+    ends: Vec<u32>,
+    text: String,
+    /// Stars by their number in the Hipparcos catalog.
+    by_hip: Vec<(u32, u32)>,
+    /// The words of all names, each with its star and rank. The search needs them.
+    words: std::sync::OnceLock<Vec<(String, u32, Rank)>>,
+    notable: std::sync::OnceLock<Vec<Notable>>,
+}
+
+impl Names {
+    pub fn read(file: &[u8]) -> Result<Self> {
+        let (bytes, data) = file.split_first_chunk().context("the file with names is empty")?;
+        let bytes = u32::from_le_bytes(*bytes) as usize;
+        ensure!(bytes <= 1 << 27, "the file with names is damaged");
+        let data = decompress(data, bytes)?;
+        let data = data.strip_prefix(MAGIC).context("the file with names has an unknown format")?;
+        let (stars, data) = data.split_first_chunk().context("the file with names is damaged")?;
+        let stars = u32::from_le_bytes(*stars) as usize;
+        let size = stars.checked_mul(RECORD).context("the file with names is damaged")?;
+        let (columns, text) = data.split_at_checked(size).context("the file with names is damaged")?;
+        let records: Vec<[u8; RECORD]> =
+            (0..stars).map(|i| std::array::from_fn(|b| columns[b * stars + i])).collect();
+        let text = String::from_utf8(text.to_vec())?;
+        let ends: Vec<u32> = text.match_indices('\n').map(|(i, _)| i as u32).collect();
+        ensure!(ends.len() == stars, "the file with names is damaged");
+        ensure!(records.windows(2).all(|w| id_of(&w[0]) < id_of(&w[1])), "the file with names is not in order");
+        let hips = records.iter().enumerate().map(|(i, r)| (u32_at(r, 34), i as u32));
+        let mut by_hip: Vec<(u32, u32)> = hips.filter(|(hip, _)| *hip > 0).collect();
+        by_hip.sort_unstable();
+        Ok(Self { records, ends, text, by_hip, words: Default::default(), notable: Default::default() })
+    }
+
+    fn names(&self, star: usize) -> impl Iterator<Item = (Rank, &str)> {
+        let start = if star == 0 { 0 } else { self.ends[star - 1] as usize + 1 };
+        let names = self.text[start..self.ends[star] as usize].split('|').filter(|n| n.len() > 1);
+        names.map(|n| (RANKS[(n.as_bytes()[0].wrapping_sub(b'a') as usize).min(RANKS.len() - 1)], &n[1..]))
+    }
+
+    /// The numbers in HD, HIP and HR, each 0 if there is none.
+    fn numbers(&self, star: usize) -> [u32; 3] {
+        let r = &self.records[star];
+        [u32_at(r, 30), u32_at(r, 34), u16_at(r, 38) as u32]
+    }
+
+    fn find(&self, star: &Star3D) -> Option<usize> {
+        match star.layer {
+            _ if star.catalog_id == 0 => None,
+            // The number in the Hipparcos catalog also finds stars that Gaia has.
+            LAYER_CURATED => {
+                let i = self.by_hip.partition_point(|h| (h.0 as u64) < star.catalog_id);
+                self.by_hip.get(i).filter(|h| h.0 as u64 == star.catalog_id).map(|h| h.1 as usize)
+            }
+            LAYER_DR4 | LAYER_DR4_NEARBY => self.records.binary_search_by_key(&star.catalog_id, id_of).ok(),
+            // IDs of DR3 can mean other stars.
+            _ => None,
+        }
+    }
+
+    fn star(&self, i: usize, without_dust: bool) -> Star3D {
+        let r = &self.records[i];
+        let [x, y, z] = [8, 12, 16].map(|at| f32::from_bits(u32_at(r, at)) as f64);
+        let look = ChunkStar { steps: [0; 3], mag: u16_at(r, 20), color: r[22], quality: r[23], dust: [r[24], r[25]] };
+        let look = if without_dust { look.without_dust() } else { look };
+        let mut detail = [0; 12];
+        detail[..8].copy_from_slice(&r[..8]);
+        detail[8..].copy_from_slice(&r[26..30]);
+        let mut star = star_at(Vec3::new(x, y, z), look.mag, look.color, look.quality, &detail);
+        if star.catalog_id < FIRST_GAIA {
+            // The map adds these from another file, see `web/hipparcos.rs`.
+            (star.layer, star.plx_err_mas) = (LAYER_CURATED, u16_at(r, 26) as f32 / 1000.0);
+            star.g_mag = u16_at(r, 28) as f32 / 1000.0 - BRIGHTEST;
+            star.color_rgb = bp_rp_to_rgb(star.bp_rp);
+        }
+        star
+    }
+}
+
+/// Smaller IDs are numbers of the Hipparcos catalog. Those of Gaia have the place in the sky in their upper bits,
+/// and none is that small.
+const FIRST_GAIA: u64 = 1 << 20;
+/// Magnitudes of Hipparcos stars are counted from here, because the brightest are below 0.
+const BRIGHTEST: f32 = 5.0;
+
+fn id_of(record: &[u8; RECORD]) -> u64 {
+    u64::from_le_bytes(record[..8].try_into().unwrap())
+}
+
+fn u16_at(b: &[u8], i: usize) -> u16 {
+    u16::from_le_bytes([b[i], b[i + 1]])
+}
+
+fn u32_at(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+}
+
+/// The files that are loaded. The names of a star are needed in many places, all of which only know the star.
+static LOADED: RwLock<[Option<Arc<Names>>; 2]> = RwLock::new([None, None]);
+
+fn loaded() -> [Option<Arc<Names>>; 2] {
+    LOADED.read().unwrap().clone()
+}
+
+/// Take in one of [`FILES`].
+pub fn take_in(file: usize, data: &[u8]) -> Result<()> {
+    let names = Arc::new(Names::read(data)?);
+    LOADED.write().unwrap()[file] = Some(names);
+    Ok(())
+}
+
+/// How many of [`FILES`] are there.
+pub fn num_loaded() -> usize {
+    loaded().iter().flatten().count()
+}
+
+static PROBLEM: RwLock<Option<String>> = RwLock::new(None);
+
+/// Why names are missing, if something went wrong.
+pub fn problem() -> Option<String> {
+    PROBLEM.read().unwrap().clone()
+}
+
+pub fn set_problem(problem: Option<String>) {
+    *PROBLEM.write().unwrap() = problem;
+}
+
+/// A star from the search as it looks with or without dust.
+#[cfg(target_arch = "wasm32")]
+pub fn as_it_looks(star: &Star3D, without_dust: bool) -> Option<Star3D> {
+    let files = loaded();
+    files.iter().flatten().find_map(|names| Some(names.star(names.find(star)?, without_dust)))
+}
+
+/// The app has its names built in. Tests may ask for them more than once.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_built_in() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let files: [&[u8]; 2] = [include_bytes!("../web/star-names.bin"), include_bytes!("../web/star-numbers.bin")];
+        for (i, file) in files.into_iter().enumerate() {
+            if let Err(e) = take_in(i, file) {
+                set_problem(Some(format!("{}: {e:#}", FILES[i])));
+            }
+        }
+    });
+}
+
+/// The best known name of a star, and up to two others, without the catalog number that it has on the map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Known {
+    pub name: String,
+    pub others: Vec<String>,
+}
+
+pub fn known(star: &Star3D) -> Option<Known> {
+    let files = loaded();
+    let (names, i) = files.iter().flatten().find_map(|names| Some((names, names.find(star)?)))?;
+    Some(names.known(i))
+}
+
+impl Names {
+    fn known(&self, i: usize) -> Known {
+        let is_hipparcos = id_of(&self.records[i]) < FIRST_GAIA;
+        let mut all: Vec<(Rank, String)> = self.names(i).map(|(rank, name)| (rank, name.to_string())).collect();
+        let numbers = self.numbers(i);
+        for (catalog, number) in [("HR", numbers[2]), ("HD", numbers[0]), ("HIP", numbers[1])] {
+            if number > 0 && !(is_hipparcos && catalog == "HIP") {
+                all.push((Rank::Catalog, format!("{catalog} {number}")));
+            }
+        }
+        all.sort_by_key(|(rank, _)| *rank);
+        let mut all = all.into_iter();
+        let Some((rank, name)) = all.next() else { return Known { name: String::new(), others: Vec::new() } };
+        let name = if matches!(rank, Rank::Bayer | Rank::Flamsteed | Rank::Variable) { in_full(&name) } else { name };
+        // One of each kind says more than three catalogs.
+        let mut others: Vec<(Rank, String)> = Vec::new();
+        for (other, text) in all {
+            if other != rank && others.len() < 2 && others.iter().all(|o| o.0 != other) && other != Rank::Other {
+                others.push((other, text));
+            }
+        }
+        Known { name, others: others.into_iter().map(|o| o.1).collect() }
+    }
+
+    fn all_words(&self) -> &[(String, u32, Rank)] {
+        self.words.get_or_init(|| {
+            let of = |i: usize| self.names(i).map(move |(rank, name)| (words(name).join(" "), i as u32, rank));
+            (0..self.records.len()).flat_map(of).collect()
+        })
+    }
+}
+
+/// A star with a name that people know, for labels on the map.
+pub struct Notable {
+    pub position: Vec3,
+    pub abs_mag: f32,
+    pub is_official: bool,
+    star: usize,
+}
+
+/// The first file, for labels. Its stars are the ones that have names.
+pub fn for_labels() -> Option<Arc<Names>> {
+    loaded()[0].clone()
+}
+
+impl Names {
+    pub fn notable(&self) -> &[Notable] {
+        self.notable.get_or_init(|| {
+            let of = |i: usize| {
+                let best = self.names(i).map(|n| n.0).min().filter(|rank| *rank <= Rank::Flamsteed)?;
+                let star = self.star(i, false);
+                Some(Notable { position: star.pos(), abs_mag: star.abs_mag, is_official: best == Rank::Official, star: i })
+            };
+            (0..self.records.len()).filter_map(of).collect()
+        })
+    }
+
+    pub fn name_and_star(&self, notable: &Notable, without_dust: bool) -> (String, Star3D) {
+        (self.known(notable.star).name, self.star(notable.star, without_dust))
+    }
+}
+
+/// A star that the search has found.
+#[derive(Debug, Clone)]
+pub struct Match {
+    pub star: Star3D,
+    pub known: Known,
+    /// The name that fits what was typed, if it is another one.
+    pub found_as: Option<String>,
+    /// Whether all of a name was typed.
+    pub is_whole: bool,
+}
+
+/// How well what was typed fits a name. Less is better.
+pub fn fit(typed: &[String], name: &str) -> Option<u8> {
+    let mut name = name.split(' ');
+    let (mut is_whole, mut skipped) = (true, false);
+    for (i, t) in typed.iter().enumerate() {
+        // Only the last word can be incomplete, but `alpha` also stands for `alpha1`, and constellations may be cut.
+        let word = loop {
+            let word = name.next()?;
+            if word.starts_with(t.as_str()) {
+                break word;
+            }
+            if i > 0 {
+                return None;
+            }
+            skipped = true;
+        };
+        // A number has to end where the typed one does, unless more may follow.
+        let is_cut = word.len() > t.len();
+        if is_cut && i + 1 < typed.len() && t.ends_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        is_whole &= !is_cut;
+    }
+    let is_whole = is_whole && name.next().is_none();
+    Some(if skipped { 2 } else if is_whole { 0 } else { 1 })
+}
+
+/// The star of a planet: `TRAPPIST-1` for `TRAPPIST-1 e` or `trappist-1e`.
+fn host(typed: &str) -> Option<&str> {
+    let typed = typed.trim_end();
+    let (star, letter) = typed.split_at(typed.char_indices().next_back()?.0);
+    let is_planet = matches!(letter.as_bytes(), [b'b'..=b'j']) && star.ends_with(|c: char| c == ' ' || c.is_ascii_digit());
+    (is_planet && !star.trim().is_empty()).then(|| star.trim_end())
+}
+
+/// Stars by any of their names or numbers, or by a planet, the best ones first.
+pub fn search(typed: &str, most: usize, without_dust: bool) -> Vec<Match> {
+    let found = search_stars(typed, most, without_dust);
+    // `61 Cyg B` is a star, but nothing is called `51 Peg b`.
+    match host(typed).filter(|_| !found.iter().any(|m| m.is_whole)) {
+        Some(star) => {
+            let hosts = search_stars(star, most, without_dust).into_iter().filter(|m| m.is_whole);
+            hosts.chain(found).take(most).collect()
+        }
+        None => found,
+    }
+}
+
+fn search_stars(typed: &str, most: usize, without_dust: bool) -> Vec<Match> {
+    let files = loaded();
+    let typed_words = words(typed);
+    if typed_words.is_empty() {
+        return Vec::new();
+    }
+    let digits = |w: &String| w.parse::<u64>().ok();
+    let number = typed_words.last().and_then(digits);
+    let catalog = match typed_words.first().map(String::as_str) {
+        Some("hd") => Some(0),
+        Some("hip") => Some(1),
+        Some("hr") => Some(2),
+        _ => None,
+    };
+    // How well it fits, the rank of the name, and `G`.
+    let mut found: Vec<((u8, Rank, i32), usize, usize, Option<String>)> = Vec::new();
+    for (f, names) in files.iter().enumerate().filter_map(|(f, n)| Some((f, n.as_ref()?))) {
+        let mag = |i: usize| (names.star(i, false).g_mag * 1000.0) as i32;
+        for (name, i, rank) in names.all_words() {
+            if let Some(fit) = fit(&typed_words, name) {
+                found.push(((fit, *rank, mag(*i as usize)), f, *i as usize, None));
+            }
+        }
+        let Some(number) = number.filter(|_| typed_words.len() <= 3) else { continue };
+        if number >= FIRST_GAIA {
+            // Also after `Gaia DR4`, but not if it is of another release.
+            let is_dr4 = typed_words.len() == 1 || typed_words[..typed_words.len() - 1] == ["gaia", "dr4"];
+            if let Some(i) = names.records.binary_search_by_key(&number, id_of).ok().filter(|_| is_dr4) {
+                found.push(((0, Rank::Official, mag(i)), f, i, None));
+            }
+        } else if number > 0 && typed_words.len() == 1 + catalog.is_some() as usize {
+            for i in 0..names.records.len() {
+                let is_it = |c: &usize| names.numbers(i)[*c] as u64 == number;
+                if let Some(c) = (0..3).filter(|c| catalog.is_none_or(|only| only == *c)).find(is_it) {
+                    let name = format!("{} {number}", ["HD", "HIP", "HR"][c]);
+                    found.push(((0, Rank::Catalog, mag(i)), f, i, Some(name)));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|(_, f, i, _)| seen.insert((*f, *i)));
+    let to_match = |((fit_of_name, rank, _), f, i, number): ((u8, Rank, i32), usize, usize, Option<String>)| {
+        let names = files[f].as_ref().unwrap();
+        let known = names.known(i);
+        let found_as = number.or_else(|| {
+            let fits = |(r, n): &(Rank, &str)| *r == rank && fit(&typed_words, &words(n).join(" ")).is_some();
+            names.names(i).find(fits).map(|(_, n)| n.to_string())
+        });
+        let is_shown = |n: &String| *n == known.name || in_full(n) == known.name || known.others.contains(n);
+        Match { star: names.star(i, without_dust), found_as: found_as.filter(|n| !is_shown(n)), known, is_whole: fit_of_name == 0 }
+    };
+    found.into_iter().take(most).map(to_match).collect()
+}
+
+desktop! {
+use crate::dr4_packed::{Folder, Packed};
+use crate::dr4_source::Dr4Source;
+use crate::web::hipparcos::HipparcosStar;
+use crate::wcs::{icrs_to_galactic, radec_deg_to_vec};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+/// Years from the places in SIMBAD to those in Gaia DR4.
+const YEARS: f64 = 17.5;
+/// Stars as bright as this can be found by their place. It is a bit more than `build.py` asks for.
+const BRIGHT: f32 = 11.5;
+/// How far they may be from it, and how different their magnitudes, because those in SIMBAD are not `G`. Stars up to
+/// magnitude 7 may be farther away, because Gaia can lack the brighter one of a pair, and no others are near.
+const NEAR_ARCSEC: [f64; 2] = [6.0, 3.0];
+const MAX_DIFFERENCE: f32 = 1.5;
+
+/// Names and numbers of a star while the files are made.
+#[derive(Default)]
+struct Entry {
+    names: BTreeMap<String, char>,
+    numbers: [u32; 3],
+}
+
+impl Entry {
+    fn add(&mut self, names: &str, numbers: [u32; 3]) {
+        for name in names.split('|').filter(|n| n.len() > 1) {
+            let (rank, name) = name.split_at(1);
+            let rank = rank.chars().next().unwrap();
+            let known = self.names.entry(name.to_string()).or_insert(rank);
+            *known = rank.min(*known);
+        }
+        for (mine, new) in self.numbers.iter_mut().zip(numbers) {
+            if *mine == 0 {
+                *mine = new;
+            }
+        }
+    }
+}
+
+struct Place {
+    direction: Vec3,
+    mag: f32,
+    line: usize,
+}
+
+type Record = [u8; RECORD];
+
+/// Write both of [`FILES`] to `out`, for the names that `tools/star-names/build.py` has collected in `list`.
+pub fn export(dir: &Path, list: &Path, out: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(list).with_context(|| format!("cannot read {}", list.display()))?;
+    let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
+    ensure!(lines.iter().all(|l| l.len() == 5), "{} is damaged", list.display());
+    let (mut entries, mut places): (HashMap<u64, Entry>, Vec<Place>) = Default::default();
+    let numbers = |line: &[&str]| -> [u32; 3] { std::array::from_fn(|i| line[2 + i].parse().unwrap_or(0)) };
+    for (i, line) in lines.iter().enumerate() {
+        let (kind, key) = line[0].split_at(1);
+        if kind == "P" {
+            let v: Vec<f64> = key.split(' ').map(str::parse).collect::<std::result::Result<_, _>>()?;
+            let &[ra, dec, pmra, pmdec, mag] = &v[..] else { anyhow::bail!("{} is damaged", list.display()) };
+            let year = YEARS / 3.6e6;
+            let (ra, dec) = (ra + pmra * year / dec.to_radians().cos().max(1e-6), dec + pmdec * year);
+            places.push(Place { direction: icrs_to_galactic(radec_deg_to_vec(ra, dec)), mag: mag as f32, line: i });
+        } else {
+            entries.entry(key.parse()?).or_default().add(line[1], numbers(line));
+        }
+    }
+
+    let source = Dr4Source::Folder(dir.to_path_buf());
+    let folder = source.folder_for(false).context("no folder")?;
+    let (folder, contents, Some(index)) = Folder::open(&folder)? else {
+        anyhow::bail!("{} has no chunk files", folder.display());
+    };
+    let (packed, start) = (Packed::new(Arc::new(contents), Box::new(folder)), std::time::Instant::now());
+    let (mut records, mut bright) = scan(&packed, index.num_chunks(), &entries)?;
+    println!("looked at all stars in {:.0} s, found {} of {} by their ID", start.elapsed().as_secs_f64(), records.len(), entries.len());
+
+    // Those that only Hipparcos has can be found by their place too.
+    let stars: Vec<HipparcosStar> = serde_json::from_str(include_str!("../web/hipparcos.json"))?;
+    for s in &stars {
+        let record = record_of(s);
+        let [x, y, z] = s.position.map(|v| v as f64);
+        bright.push((Vec3::new(x, y, z).normalize(), s.g_mag, record));
+        records.insert(s.hip, record);
+    }
+    // In rings of this height, because most of the sky can be left out then.
+    let ring = |p: Vec3| ((p.z + 1.0) * 5_000.0) as i32;
+    let mut rings: HashMap<i32, Vec<usize>> = HashMap::new();
+    bright.iter().enumerate().for_each(|(i, b)| rings.entry(ring(b.0)).or_default().push(i));
+    let mut placed = 0;
+    for place in &places {
+        let near = (-1..=1).filter_map(|d| rings.get(&(ring(place.direction) + d))).flatten();
+        let arcsec = |i: usize| bright[i].0.sub(place.direction).norm().to_degrees() * 3600.0;
+        let fits = near.copied().filter(|&i| {
+            arcsec(i) < NEAR_ARCSEC[(place.mag > 7.0) as usize] && (bright[i].1 - place.mag).abs() < MAX_DIFFERENCE
+        });
+        let badness = |i: usize| arcsec(i) + (bright[i].1 - place.mag).abs() as f64;
+        if let Some(i) = fits.min_by(|&a, &b| badness(a).total_cmp(&badness(b))) {
+            let (record, line) = (bright[i].2, &lines[place.line]);
+            entries.entry(id_of(&record)).or_default().add(line[1], numbers(line));
+            records.insert(id_of(&record), record);
+            placed += 1;
+        } else if place.mag < 6.0 {
+            println!("not on the map: {}", lines[place.line].join(" "));
+        }
+    }
+    println!("found {placed} of {} by their place", places.len());
+
+    let mut files: [Vec<(Record, String)>; 2] = Default::default();
+    for (id, mut record) in records {
+        let Some(entry) = entries.remove(&id) else { continue };
+        let mut names: Vec<(char, String)> = entry.names.into_iter().map(|(name, rank)| (rank, name)).collect();
+        names.sort_by_key(|(rank, name)| (*rank, name.chars().count(), name.clone()));
+        let [hd, hip, hr] = entry.numbers;
+        record[30..34].copy_from_slice(&hd.to_le_bytes());
+        record[34..38].copy_from_slice(&hip.to_le_bytes());
+        record[38..40].copy_from_slice(&(hr as u16).to_le_bytes());
+        let names: Vec<String> = names.into_iter().map(|(rank, name)| format!("{rank}{name}")).collect();
+        files[names.is_empty() as usize].push((record, names.join("|")));
+    }
+    for (name, mut stars) in FILES.iter().zip(files) {
+        stars.sort_by_key(|s| id_of(&s.0));
+        let packed = write(&stars)?;
+        println!("{name}: {} stars, {} KB", stars.len(), packed.len() / 1000);
+        std::fs::write(out.join(name), packed)?;
+    }
+    Ok(())
+}
+
+fn write(stars: &[(Record, String)]) -> Result<Vec<u8>> {
+    let mut data = MAGIC.to_vec();
+    data.extend((stars.len() as u32).to_le_bytes());
+    (0..RECORD).for_each(|b| data.extend(stars.iter().map(|s| s.0[b])));
+    stars.iter().for_each(|s| data.extend(format!("{}\n", s.1).bytes()));
+    let mut out = (data.len() as u32).to_le_bytes().to_vec();
+    out.extend(zstd::bulk::compress(&data, 19)?);
+    Ok(out)
+}
+
+fn record_of(s: &HipparcosStar) -> Record {
+    let mut r = [0; RECORD];
+    r[..8].copy_from_slice(&s.hip.to_le_bytes());
+    (0..3).for_each(|i| r[8 + 4 * i..12 + 4 * i].copy_from_slice(&s.position[i].to_le_bytes()));
+    let distance = s.position.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
+    let mag = s.g_mag as f64 - 5.0 * distance.max(0.01).log10() + 5.0;
+    r[20..22].copy_from_slice(&(((mag + 20.0) * 1000.0).round() as u16).to_le_bytes());
+    // The color, a distance from a parallax, and no estimate of the dust.
+    r[22..26].copy_from_slice(&[((s.bp_rp + 1.0) * 36.0).round().clamp(1.0, 255.0) as u8, 1 << 6, 255, 255]);
+    r[26..28].copy_from_slice(&((s.plx_err_mas * 1000.0).round() as u16).to_le_bytes());
+    r[28..30].copy_from_slice(&(((s.g_mag + BRIGHTEST) * 1000.0).round() as u16).to_le_bytes());
+    r
+}
+
+type Found = (HashMap<u64, Record>, Vec<(Vec3, f32, Record)>);
+
+/// The records of the stars with an entry, and of all bright ones with their direction and `G`.
+fn scan(packed: &Packed, chunks: usize, entries: &HashMap<u64, Entry>) -> Result<Found> {
+    use rayon::prelude::*;
+    const AT_ONCE: usize = 256;
+    let starts: Vec<usize> = (0..chunks).step_by(AT_ONCE).collect();
+    let look = |&start: &usize| -> Result<Found> {
+        let (mut found, mut bright): Found = Default::default();
+        let is_wanted = |detail: &[u8; 12]| {
+            u16_at(detail, 10) as f32 <= BRIGHT * 1000.0 || entries.contains_key(&u64::from_le_bytes(detail[..8].try_into().unwrap()))
+        };
+        let has_any = |details: &[u8], stars: usize| {
+            (0..stars).any(|i| is_wanted(&crate::dr4_chunks::detail_of(details, stars, i)))
+        };
+        packed.each_chunk_with_details(start..(start + AT_ONCE).min(chunks), has_any, |stars, details| {
+            stars.each(|i, s| {
+                let detail = crate::dr4_chunks::detail_of(details, stars.stars, i);
+                let id = u64::from_le_bytes(detail[..8].try_into().unwrap());
+                let g = u16_at(&detail, 10) as f32 / 1000.0;
+                let is_named = entries.contains_key(&id);
+                if !is_named && g > BRIGHT {
+                    return;
+                }
+                let p = stars.position(&s);
+                let mut r = [0; RECORD];
+                r[..8].copy_from_slice(&detail[..8]);
+                for (to, v) in r[8..20].chunks_exact_mut(4).zip([p.x, p.y, p.z]) {
+                    to.copy_from_slice(&(v as f32).to_le_bytes());
+                }
+                r[20..22].copy_from_slice(&s.mag.to_le_bytes());
+                r[22..26].copy_from_slice(&[s.color, s.quality, s.dust[0], s.dust[1]]);
+                r[26..30].copy_from_slice(&detail[8..]);
+                if is_named {
+                    found.insert(id, r);
+                }
+                if g <= BRIGHT {
+                    bright.push((p.normalize(), g, r));
+                }
+            });
+        })?;
+        Ok((found, bright))
+    };
+    // Half of the processor, so that the computer stays usable.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
+    pool.install(|| {
+        starts.par_iter().map(look).try_reduce(Default::default, |mut a, b| {
+            a.0.extend(b.0);
+            a.1.extend(b.1);
+            Ok(a)
+        })
+    })
+}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gaia3d::NAMED;
+    use crate::wcs::icrs_to_galactic;
+
+    fn first(typed: &str) -> Match {
+        load_built_in();
+        assert_eq!(problem(), None);
+        search(typed, 8, false).into_iter().next().unwrap_or_else(|| panic!("{typed} was not found"))
+    }
+
+    #[test]
+    fn test_a_star_is_found_by_all_ways_to_write_its_names() {
+        const DELTA_CEPHEI: u64 = 2200153454733285248;
+        for typed in [
+            "δ Cephei", "δ Cep", "delta cephei", "Delta Cep", "del Cep", "DELTA CEPHEUS", "delta ceph", "27 Cep", "HD 213306",
+            "hd213306", "213306", "HIP 110991", "HR 8571", "Gaia DR4 2200153454733285248", "2200153454733285248",
+        ] {
+            let found = first(typed);
+            assert_eq!(found.star.catalog_id, DELTA_CEPHEI, "{typed}: {found:?}");
+            assert_eq!(found.known.name, "δ Cephei");
+        }
+        let star = first("δ Cephei").star;
+        assert!((star.g_mag - 3.768).abs() < 0.01 && (250.0..320.0).contains(&star.dist_pc), "{star:?}");
+        assert_eq!(
+            star.identity_and_copy_text(),
+            (
+                "δ Cephei (27 Cep • HR 8571 • Gaia DR4 2200153454733285248)".to_string(),
+                "δ Cephei (Gaia DR4 2200153454733285248)".to_string(),
+            )
+        );
+        // The same number means nothing in another release.
+        assert!(search("Gaia DR3 2200153454733285248", 8, false).is_empty());
+    }
+
+    #[test]
+    fn test_famous_stars_come_first() {
+        for (typed, name) in [
+            ("vega", "Vega"), ("sirius", "Sirius"), ("betelg", "Betelgeuse"), ("alpha uma", "Dubhe"), ("α Ursae Majoris", "Dubhe"),
+            ("barnard's star", "Barnard's Star"), ("barnards", "Barnard's Star"), ("proxima", "Proxima Centauri"),
+            ("alpha canis majoris", "Sirius"), ("trappist-1", "TRAPPIST-1"), ("wasp-19", "Wattle"), ("61 cyg", "61 Cygni A"),
+        ] {
+            let found = first(typed);
+            assert_eq!(found.known.name, name, "{typed}: {found:?}");
+        }
+        assert!(search("", 8, false).is_empty() && search("  ", 8, false).is_empty());
+        assert!(search("no such star", 8, false).is_empty());
+    }
+
+    #[test]
+    fn test_planets_lead_to_their_stars() {
+        for (typed, star) in [
+            ("51 Peg b", "51 Peg"), ("trappist-1e", "TRAPPIST-1"), ("TRAPPIST-1 e", "TRAPPIST-1"), ("HD 209458 b", "HD 209458"),
+            ("Kepler-22b", "Kepler-22"), ("CoRoT-1 b", "CoRoT-1"), ("TrES-2", "TrES-2"), ("KELT-9b", "KELT-9"), ("HATS-10", "HATS-10"),
+            ("XO-1b", "XO-1"), ("Qatar-1b", "Qatar-1"), ("NGTS-1", "NGTS-1"), ("proxima cen b", "Proxima Cen"), ("55 cnc e", "55 Cnc"),
+        ] {
+            assert_eq!(first(typed).star.catalog_id, first(star).star.catalog_id, "{typed}");
+            assert!(first(star).is_whole, "{star}: {:?}", first(star));
+        }
+        // The letters of double stars still mean stars.
+        assert_ne!(first("61 Cyg B").star.catalog_id, first("61 Cyg A").star.catalog_id);
+    }
+
+    #[test]
+    fn test_all_stars_of_the_older_table_have_names_at_their_places() {
+        load_built_in();
+        let mut wrong = Vec::new();
+        for &(ra, dec, max_mag, name, bayer) in NAMED {
+            let place = icrs_to_galactic(radec_deg_to_vec(ra, dec));
+            let typed = if bayer.is_empty() { name } else { bayer };
+            // Components of double stars are listed one by one. Gaia only has the fainter one of Algieba, of 3.29 mag.
+            let is_there = |m: &Match| m.star.pos().normalize().sub(place).norm().to_degrees() < 0.05 && m.star.g_mag <= max_mag + 0.1;
+            let found = search(typed, 8, false);
+            if !found.iter().any(is_there) {
+                let found: Vec<_> = found.iter().take(3).map(|m| (&m.known.name, m.star.g_mag)).collect();
+                wrong.push(format!("{name} ({typed}): {found:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} are missing:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn test_stars_that_only_hipparcos_has_are_named_and_equal_those_on_the_map() {
+        load_built_in();
+        let stars: Vec<HipparcosStar> = serde_json::from_str(include_str!("../web/hipparcos.json")).unwrap();
+        for s in stars {
+            let found = first(&format!("HIP {}", s.hip)).star;
+            assert_eq!((found.catalog_id, [found.x, found.y, found.z]), (s.hip, s.position));
+            assert!((found.g_mag - s.g_mag).abs() < 1e-3 && (found.plx_err_mas - s.plx_err_mas).abs() < 1e-3, "{found:?} {s:?}");
+            assert_eq!(found.layer, LAYER_CURATED);
+            let known = known(&found).unwrap();
+            assert!(!known.name.is_empty() && !known.others.iter().any(|o| o.starts_with("HIP")), "{known:?}");
+        }
+    }
+
+    #[test]
+    fn test_damaged_files_are_refused() {
+        let file = write(&[([0; RECORD], "aVega".to_string())]).unwrap();
+        assert!(Names::read(&file).is_ok());
+        assert!(Names::read(&[]).is_err() && Names::read(&file[..file.len() - 3]).is_err());
+        // One star, but two lines.
+        assert!(Names::read(&write(&[([0; RECORD], "aVega\n".to_string())]).unwrap()).is_err());
+    }
+}

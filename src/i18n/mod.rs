@@ -149,6 +149,14 @@ fn lookup_map() -> &'static HashMap<&'static str, &'static [&'static str; 7]> {
 
 /// Translate an English string into the currently selected language.
 #[inline]
+/// A name that is not in the code. Only some of them are translated.
+pub fn name(en: &str) -> &str {
+    match lang() {
+        Lang::En => en,
+        other => lookup_map().get(en).map_or(en, |row| row[other as usize - 1]),
+    }
+}
+
 pub fn t(en: &'static str) -> &'static str {
     t_in(lang(), en)
 }
@@ -226,28 +234,24 @@ pub fn tf5(
         .replace("{4}", &a4.to_string())
 }
 
-/// Subsetted SIL OFL Noto Sans SC font covering all Chinese glyphs used in the UI.
-const CJK_FONT_BYTES: &[u8] = include_bytes!("../../assets/fonts/cjk_subset.ttf");
+/// Subsets of Noto Sans SC (SIL OFL) with all Chinese glyphs used in the UI. The second one has those that only the
+/// names of constellations need.
+const CJK_FONTS: [(&str, &[u8]); 2] = [
+    ("noto_sc_subset", include_bytes!("../../assets/fonts/cjk_subset.ttf")),
+    ("noto_sc_constellations", include_bytes!("../../assets/fonts/cjk_subset_constellations.ttf")),
+];
 
 /// Register the bundled CJK fallback font so Chinese renders identically on desktop and web.
 /// egui's default Ubuntu-Light and Hack-Regular fonts already cover Latin, Spanish, French,
 /// Portuguese, Russian, Ukrainian, and Kyrgyz.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "noto_sc_subset".to_owned(),
-        Arc::new(egui::FontData::from_static(CJK_FONT_BYTES)),
-    );
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .push("noto_sc_subset".to_owned());
-    fonts
-        .families
-        .entry(egui::FontFamily::Monospace)
-        .or_default()
-        .push("noto_sc_subset".to_owned());
+    for (name, bytes) in CJK_FONTS {
+        fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_static(bytes)));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push(name.to_owned());
+        }
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -438,7 +442,7 @@ mod tests {
                 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF
             )
         };
-        let covered = parse_ttf_cmap(CJK_FONT_BYTES);
+        let covered: HashSet<u32> = CJK_FONTS.iter().flat_map(|f| parse_ttf_cmap(f.1)).collect();
         let mut missing = Vec::new();
         for l in Lang::ALL {
             for ch in l.short_label().chars().chain(l.native_name().chars()) {

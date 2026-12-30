@@ -443,6 +443,15 @@ impl App {
                 let license = "https://creativecommons.org/licenses/by-nc/3.0/igo/";
                 ui.hyperlink_to(RichText::new("CC BY-NC 3.0 IGO").size(9.5), license);
                 ui.label(small(t(". Rearranged for this map, with some distances estimated.")));
+                ui.label(small(t("Names of stars:")));
+                ui.hyperlink_to(RichText::new("SIMBAD, CDS").size(9.5), "https://simbad.cds.unistra.fr/");
+                ui.hyperlink_to(RichText::new("(ODbL)").size(9.5), "https://opendatacommons.org/licenses/odbl/1-0/");
+                ui.hyperlink_to(RichText::new("IAU WGSN").size(9.5), "https://exopla.net/star-names/modern-iau-star-names/");
+                ui.label(small(t("Clusters and constellations:")));
+                ui.hyperlink_to(RichText::new("Hunt & Reffert 2024").size(9.5), "https://doi.org/10.1051/0004-6361/202348662");
+                ui.hyperlink_to(RichText::new("H. Baumgardt").size(9.5), "https://people.smp.uq.edu.au/HolgerBaumgardt/globular/");
+                let license = "https://github.com/ofrohn/d3-celestial/blob/master/LICENSE";
+                ui.hyperlink_to(RichText::new("d3-celestial, © O. Frohn").size(9.5), license);
             });
         });
     }

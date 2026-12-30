@@ -163,6 +163,7 @@ impl StarMapApp {
         let source = &gaia3d.dr4.source;
         let is_default = *source == Dr4Source::default();
         let dr4_source_input = if is_default { String::new() } else { source.to_string() };
+        std::thread::spawn(crate::star_names::load_built_in);
         gaia3d.enable_gpu_stars(cc);
         gaia3d.enable_haze(&cc.egui_ctx);
         // Pre-load Hipparcos + Gaia DR3 bright-star dedup patch so 2D Gaia maps patch saturated stars immediately

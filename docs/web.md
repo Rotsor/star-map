@@ -15,6 +15,8 @@ cargo xtask web
 
 [web/hipparcos.json](../web/hipparcos.json) has the 67 bright stars that Gaia lacks. If the DR4 files get other stars, make it again: `cargo run --release -- --export-hipparcos <folder with DR4 files> web/hipparcos.json`.
 
+[star-names.md](star-names.md) does the same for `web/star-names.bin` and `web/star-numbers.bin`, the names of stars.
+
 ## Put it on a web server
 
 The server needs:
@@ -42,6 +44,14 @@ Since 2026-12-28, the live page and the desktop app read the stars from R2, Clou
 rclone copy <folder> r2:star-map/gaia-dr4 --exclude "*.json" --transfers 4 --s3-chunk-size 32M --header-upload "Cache-Control: public, max-age=31536000, immutable" --progress
 rclone copy <folder> r2:star-map/gaia-dr4 --include "*.json" --header-upload "Cache-Control: no-cache"
 ```
+
+The names of stars are in a folder of their own, `names-<checksum>` in `target/web`. It only changes when [the names](star-names.md) do. Upload it before a page that needs it:
+
+```powershell
+rclone copy target/web r2:star-map/gaia-dr4 --include "/names-*/*.bin" --header-upload "Cache-Control: public, max-age=31536000, immutable" --progress
+```
+
+Without it, the page takes its own copy.
 
 1. **An address of its own** for the bucket (Settings → Custom Domains). The address `r2.dev` is for tests only and has no cache.
 2. **A cache rule** for this address (Caching → Cache Rules) and all files that end in `.bin`: eligible for cache, and [Origin Range Requests](https://developers.cloudflare.com/cache/reference/range-requests/) on. Without the latter, the first visitor of a place waits until Cloudflare has all 256 MB of a file.

@@ -32,6 +32,8 @@ pub fn view_cards(
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut jump_2d_coords: Option<(f64, f64, f64)> = None;
 
+    crate::star_search::card(ui, gaia3d, now);
+
     // 1. Curated 3D View Presets Card
     layer_card(ui, true, CYAN, |ui| {
         ui.horizontal(|ui| {
@@ -651,7 +653,8 @@ pub fn view_cards(
             .color(GREEN);
         // Closed at first, because the list is longer than the rest of the panel.
         egui::CollapsingHeader::new(title).id_salt("landmarks_3d").show(ui, |ui| {
-            for (idx, lm) in gaia3d.landmarks.iter().enumerate() {
+            // The search finds the thousands of other ones.
+            for (idx, lm) in gaia3d.landmarks.iter().enumerate().filter(|(_, l)| l.priority > 0) {
                 let is_sel = gaia3d.selected_landmark == Some(idx);
 
                 ui.horizontal(|ui| {
@@ -1100,6 +1103,10 @@ pub fn hotkeys(
         if i.key_pressed(egui::Key::Tab) {
             *sidebar_open = !*sidebar_open;
         }
+        if i.key_pressed(egui::Key::Slash) && !i.modifiers.shift {
+            *sidebar_open = true;
+            gaia3d.search.open();
+        }
         if i.key_pressed(egui::Key::L) {
             gaia3d.settings.show_landmarks = !gaia3d.settings.show_landmarks;
         }
@@ -1136,6 +1143,7 @@ pub fn hotkeys(
         }
         if i.key_pressed(egui::Key::Escape) && !std::mem::take(&mut gaia3d.controls.show_list) {
             gaia3d.selected_star = None;
+            gaia3d.selected_landmark = None;
         }
         // In browsers, F1 opens the browser's own help.
         let is_f1 = cfg!(not(target_arch = "wasm32")) && i.key_pressed(egui::Key::F1);
@@ -1155,6 +1163,10 @@ pub fn hotkeys(
             ));
         }
     });
+    if gaia3d.search.is_opening() {
+        // The key should not be typed into the field.
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
+    }
     let (copy_c, shift_held) = ctx.input(|i| {
         (
             i.key_pressed(egui::Key::C) && !i.modifiers.ctrl && !i.modifiers.command,
@@ -1417,9 +1429,14 @@ pub fn map(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState, now: f64) {
                     break;
                 }
             }
+            if let Some((star, _)) = stats3d.clickable_stars.iter().find(|(_, r)| !hit_landmark && r.contains(cp)) {
+                crate::star_search::show_star(gaia3d, *star, false, now);
+                hit_landmark = true;
+            }
             if !hit_landmark {
                 // Click a star to pin it (for easy Copy [C]); click empty space to unpin
                 gaia3d.selected_star = stats3d.hovered_star;
+                gaia3d.selected_landmark = None;
             }
         }
     }

@@ -554,6 +554,32 @@ impl Packed {
         Ok(())
     }
 
+    /// The same with their unpacked details, see [`dr4_chunks::detail_of`], but only of those chunks whose details
+    /// and number of stars are `wanted`. The others take much less time.
+    pub fn each_chunk_with_details(
+        &self,
+        chunks: Range<usize>,
+        wanted: impl Fn(&[u8], usize) -> bool,
+        mut found: impl FnMut(&dr4_chunks::ChunkStars, &[u8]),
+    ) -> Result<()> {
+        let data = self.source.read(&self.contents, Part::Detail, chunks.clone())?;
+        let mut left = &data[..];
+        let mut chosen = Vec::new();
+        for (chunk, block) in chunks.clone().zip(&self.contents.blocks[chunks]) {
+            let (this, rest) = left.split_at(block.bytes[1] as usize);
+            left = rest;
+            let details = dr4_chunks::unpack_details(this, block.stars as usize)?;
+            if wanted(&details, block.stars as usize) {
+                chosen.push((chunk, details));
+            }
+        }
+        for run in chosen.chunk_by(|a, b| a.0 + 1 == b.0) {
+            let mut details = run.iter().map(|(_, details)| details);
+            self.each_chunk(run[0].0..run[run.len() - 1].0 + 1, |stars| found(stars, details.next().unwrap()))?;
+        }
+        Ok(())
+    }
+
     /// Look at every star once, to choose later which cubes to load. `progress` counts the stars.
     pub fn make_index(&self, progress: &AtomicU64) -> Result<Dr4Index> {
         /// Blocks to read at once.

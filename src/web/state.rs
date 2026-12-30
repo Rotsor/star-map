@@ -16,6 +16,7 @@ use crate::gaia3d::{
 };
 use crate::haze::gpu::{HazeGpu, HazeHeader, NextPieces, BOTH_FIT};
 use crate::haze::pieces::Request;
+use crate::star_names;
 use crate::wcs::Vec3;
 use anyhow::{ensure, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -231,6 +232,9 @@ pub struct Gaia3DState {
     pub constellations: Vec<Constellation>,
     pub selected_landmark: Option<usize>,
     pub selected_star: Option<Star3D>,
+    pub search: crate::star_search::Search,
+    /// Which of [`star_names::FILES`] were asked for.
+    asked_for_names: [bool; 2],
     pub controls: Controls,
     pub loading_keys: HashSet<String>,
     pub offline_mode: bool,
@@ -323,6 +327,8 @@ impl Gaia3DState {
             constellations: all_constellations(),
             selected_landmark: None,
             selected_star: None,
+            search: Default::default(),
+            asked_for_names: [false; 2],
             controls: Controls::default(),
             loading_keys: HashSet::new(),
             offline_mode: false,
@@ -700,6 +706,13 @@ impl Gaia3DState {
                 self.haze_files[kind] = header.filter(HazeHeader::is_known).map_or(HazeFile::Missing, HazeFile::Known);
                 continue;
             }
+            if let Some(kind) = star_names::FILES.iter().position(|&n| n == name) {
+                let taken = file.map_err(|e| anyhow::anyhow!("{}", e.text)).and_then(|f| star_names::take_in(kind, &f));
+                if let Err(e) = taken {
+                    star_names::set_problem(Some(format!("{name}: {e:#}")));
+                }
+                continue;
+            }
             if name.starts_with(SETS[1]) {
                 self.take_in_dust_free(name, file, now);
                 continue;
@@ -909,11 +922,24 @@ impl Gaia3DState {
             self.planned = self.frame;
         }
         self.finish_switch(now);
+        self.load_names(online);
         if online && now < self.retry_at {
             self.repaint_after(self.retry_at - now);
         } else {
             self.launch(needs_errors, online);
             self.launch_haze(online);
+        }
+    }
+
+    /// Get the names of stars once the first view is complete, or as soon as somebody searches. The names of less
+    /// known stars are only for those who search or pin a star.
+    fn load_names(&mut self, online: bool) {
+        let is_complete = self.missing.is_empty() && self.missing_pages.is_empty();
+        let is_asked = self.search.is_used || self.selected_star.is_some();
+        for (i, wanted) in [is_complete || is_asked, is_asked].into_iter().enumerate() {
+            if online && wanted && !std::mem::replace(&mut self.asked_for_names[i], true) {
+                self.loader.fetch(star_names::FILES[i]);
+            }
         }
     }
 
@@ -1205,6 +1231,9 @@ impl Gaia3DState {
         }
         if let (Some(picked), Some(pinned)) = (&self.selected, &mut self.selected_star) {
             *pinned = picked.identified(&self.identities, self.dr4.without_dust);
+        } else if let Some(pinned) = &mut self.selected_star {
+            // From the search.
+            *pinned = star_names::as_it_looks(pinned, self.dr4.without_dust).unwrap_or(*pinned);
         }
         let mut wait = None;
         let hovered = self.hovered.as_ref().and_then(|(star, since)| {

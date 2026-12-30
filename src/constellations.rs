@@ -298,7 +298,7 @@ const CARINA_EDGES: &[(usize, usize)] = &[
 ];
 
 pub fn all_constellations() -> Vec<Constellation> {
-    vec![
+    let mut all = vec![
         Constellation { name: "Orion", abbr: "Ori", stars: ORION_STARS, edges: ORION_EDGES },
         Constellation { name: "Scorpius", abbr: "Sco", stars: SCORPIUS_STARS, edges: SCORPIUS_EDGES },
         Constellation { name: "Ursa Major", abbr: "UMa", stars: URSA_MAJOR_STARS, edges: URSA_MAJOR_EDGES },
@@ -317,7 +317,10 @@ pub fn all_constellations() -> Vec<Constellation> {
         Constellation { name: "Pegasus", abbr: "Peg", stars: PEGASUS_STARS, edges: PEGASUS_EDGES },
         Constellation { name: "Perseus", abbr: "Per", stars: PERSEUS_STARS, edges: PERSEUS_EDGES },
         Constellation { name: "Carina", abbr: "Car", stars: CARINA_STARS, edges: CARINA_EDGES },
-    ]
+    ];
+    // The rest, from `tools/star-names/places.py`.
+    all.extend_from_slice(crate::places::more_constellations());
+    all
 }
 
 #[cfg(test)]
@@ -327,7 +330,7 @@ mod tests {
     #[test]
     fn test_constellations_edges_valid_and_nonzero_3d() {
         let all = all_constellations();
-        assert_eq!(all.len(), 18);
+        assert_eq!(all.len(), 88);
         for c in &all {
             assert!(!c.stars.is_empty());
             assert!(!c.edges.is_empty());
