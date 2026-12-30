@@ -9,14 +9,14 @@ This was made after a wrong blue blob as large as half of the screen got through
 Compute the frames once, and again after the star files or the list of views change. That takes under two minutes and 130 MB for 12 views:
 
 ```powershell
-dr4-store perfect-frames --chunks D:/dr4-cache/r2/gaia-dr4 --views prototypes/dr4-store/perfect-frames.json --hipparcos web/hipparcos.json --out D:/dr4-cache/perfect-frames
+dr4-store perfect-frames --chunks D:/dr4-cache/r2/gaia-dr4 --views prototypes/dr4-store/perfect-frames.json --hipparcos web/hipparcos.json --out D:/dr4-cache/perfect-frames-current
 ```
 
 Then compare the page with them, after every change of the haze or the dots. It takes one to two minutes, and needs Chrome and Node 24:
 
 ```powershell
 cargo xtask web
-node tools/compare-frames.mjs target/web D:/dr4-cache/r2/gaia-dr4 D:/dr4-cache/perfect-frames
+node tools/compare-frames.mjs target/web D:/dr4-cache/r2/gaia-dr4 D:/dr4-cache/perfect-frames-current
 ```
 
 - `--set "nlim=4&haze=2"` tries other settings. `nlim` (`Faintest Star`) has to be a multiple of 0.5.
@@ -33,7 +33,7 @@ With the program of the desktop app instead of the page, the same script tests t
 
 ```powershell
 cargo build --release
-node tools/compare-frames.mjs target/release/roman-star-map.exe D:/dr4-cache/r2/gaia-dr4 D:/dr4-cache/perfect-frames
+node tools/compare-frames.mjs target/release/roman-star-map.exe D:/dr4-cache/r2/gaia-dr4 D:/dr4-cache/perfect-frames-current
 ```
 
 It uses `--haze-light` of the app, which opens no window and goes to all views one after the other. So this also tests what is loaded and replaced on the way. The catalog of Hipparcos has to be in the data folder, where the app puts it when it starts (`--data` for another one).
@@ -69,7 +69,7 @@ The desktop app can save any view with the light of every star. `Perfect View` i
 
 ```powershell
 roman-star-map --dr4-source D:/dr4-cache/r2/gaia-dr4 --perfect-view "<text of Copy View, or a link>" view.jpg
-roman-star-map --dr4-source D:/dr4-cache/r2/gaia-dr4 --perfect-views prototypes/dr4-store/perfect-frames.json D:/dr4-cache/perfect-views --against D:/dr4-cache/perfect-frames
+roman-star-map --dr4-source D:/dr4-cache/r2/gaia-dr4 --perfect-views prototypes/dr4-store/perfect-frames.json D:/dr4-cache/perfect-views --against D:/dr4-cache/perfect-frames-current
 ```
 
 It takes 5 seconds for two views with 45 million stars each, and 1.5 minutes for seven with up to 400 million. The first time, the button offers to download all stars ([all_stars.rs](../../src/all_stars.rs)). These are the files that are needed to draw, 18.5 GB, without the 14.7 GB of IDs and parallax errors. The download can be paused, goes on after a restart, and checks every chunk. The command line uses these stars too if `--dr4-source` is no folder. The map reads its stars from there too, and only downloads their IDs and parallax errors. For views without dust, it still downloads all it shows, because it uses the other set for them.

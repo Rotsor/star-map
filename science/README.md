@@ -36,6 +36,19 @@ From the main folder. The downloads need 130 GB, and take about half a day.
    cargo run --release -p science -- ingest --gaia data/gaia-columns --distances data/gdr4distvel --members data/members --all yes
    ```
 
+   This is the result, from 2026-12-30. The checksum only depends on which stars there are and where, not on their order:
+
+   | | Current distances (`none`) | New distances (`prefer-kinegeo`) | Clusters and Clouds in place (`kinegeo-members`) |
+   |---|---:|---:|---:|
+   | Stars | 1,856,279,490 | 2,000,033,276 | 2,000,033,276 |
+   | Good parallax | 243,990,785 | 229,042,890 | 228,983,122 |
+   | Other plausible ones | 755,133,176 | 1,105,893,724 | 1,107,298,327 |
+   | Unreliable | 857,155,529 | 665,096,662 | 663,751,827 |
+   | Left out | 143,753,786 | 0 | 0 |
+   | Of these stars: without a distance | 0 | 143,748,140 | 143,748,140 |
+   | Of these stars: members | 0 | 0 | 16,988,797 |
+   | Checksum | `39eb321da37b9792` | `8e4e0c038fb2f6ff` | `1cb9550fae92819a` |
+
 To try it with a small part of the sky, use `--sky 309.1,14.97` instead of `--all yes` in steps 1 and 4. That is Omega Centauri.
 
 `dr4-store chunks` makes the files for the app. It reads and decides with the same code, so it gets the same stars.

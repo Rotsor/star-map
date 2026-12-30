@@ -125,32 +125,33 @@ DR3, which the desktop app can show for comparison, only has stars with a parall
 
 ## Measured
 
-On 2026-12-30, with `science measure`.
+On 2026-12-30, with `science measure`: in every 28th file (`--every 28`, 67 million stars), and in the two files toward M7 (`--sky 355.86,-4.5`) and the Large Cloud (`--sky 280.47,-32.89`).
 
 **Good for the Milky Way itself:**
 
-- Where the parallax is at least ten times its error, 98% of the new distances are between 10% smaller and 6% larger than those from the parallax alone.
-- Toward M7 and the bulge behind it, stars whose distance is from their spectrum have a median of 2.8 kpc now, and 7.4 kpc in gdr4distvel, where the bulge is.
-- Of the stars that ESA marks, far fewer are wrongly close to the Sun: 284 instead of 7,667 within 100 pc in one region away from the disk (`100`), and about half as many toward M7.
+- Where the parallax is at least ten times its error, 98% of the new distances are within 4% of those from the parallax alone.
+- Toward M7 and the bulge behind it, stars whose distance is from their spectrum have a median of 2.8 kpc in version 1, and 7.4 kpc in gdr4distvel, where the bulge is.
+- Of the stars that ESA marks, far fewer are wrongly close to the Sun: 103,459 instead of 315,405 within 100 pc in every 28th file, and about half as many toward M7.
 
-**Bad for everything outside of its model.** The catalogue assumes that each source is a star of our Galaxy and says so. Medians in pc of the stars in the middle of each object, without guesses:
+**Bad for everything outside of its model.** The catalogue assumes that each source is a star of our Galaxy and says so. Medians in pc of the plausible stars in the middle of each object:
 
 | Object | True distance | Version 1 | Version 2 |
 |---|---:|---:|---:|
-| M67 (open cluster) | 839 | 841 | 854 |
-| M5 | 7,480 | 5,123 | 2,446 |
-| M13 | 7,420 | 5,328 | 3,679 |
-| M92 | 8,500 | 5,830 | 3,131 |
-| M3 | 10,180 | 5,786 | 3,272 |
-| M15 | 10,710 | 5,246 | 4,393 |
-| M2 | 11,690 | 5,315 | 2,972 |
-| Large Magellanic Cloud | 49,600 | 5,816 | 2,140 |
+| M67 (open cluster) | 839 | 841 | 864 |
+| M5 | 7,480 | 5,123 | 2,402 |
+| M13 | 7,420 | 5,328 | 3,565 |
+| M92 | 8,500 | 5,830 | 3,039 |
+| M3 | 10,180 | 5,786 | 3,176 |
+| M15 | 10,710 | 5,246 | 4,304 |
+| M2 | 11,690 | 5,315 | 2,887 |
+| Large Magellanic Cloud | 49,600 | 5,816 | 4,104 |
+| Small Magellanic Cloud | 62,400 | 9,404 | 3,693 |
 
-From Earth, all of this looks the same. From elsewhere, the Magellanic Cloud becomes a swarm of 0.9 million dim stars about 2 kpc from the Sun in this one field, up from 0.35 million at 6 kpc.
+From Earth, all of this looks the same. From elsewhere, the Clouds become swarms of dim stars a few thousand parsecs from the Sun. That was so in version 1 too, but they are closer now.
 
-**The plausible distances are often just the model.** ESA's mark is about the quality of the measurement, not about the size of the error. Where the parallax is less than twice its error, the distance is mostly what the model expects. That is 34 to 43% of the plausible stars away from the disk, 67% toward M7, and 92% toward the Large Magellanic Cloud.
+**The plausible distances are often just the model.** ESA's mark is about the quality of the measurement, not about the size of the error. Where the parallax is less than twice its error, the distance is mostly what the model expects. That is 61% of the plausible stars in every 28th file, 68% toward M7, and 90% toward the Large Magellanic Cloud.
 
-**ESA marks many good stars in crowded places.** Toward M7 it marks 59% of the stars with a parallax. Their distances are spread like those of the others, and only 2.5% are within 100 pc. Without them, the plausible group has a fifth fewer stars there than now.
+**ESA marks many good stars in crowded places.** Toward M7 it marks 59% of the stars with a parallax. Their distances are spread like those of the others, and only 2.5% are within 100 pc. Without them, the plausible group has a third fewer stars there than in version 1.
 
 **Version 3 puts most of the listed stars right.** Stars in the middle of each object that are within 20% of its true distance:
 
