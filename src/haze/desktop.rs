@@ -13,7 +13,9 @@ use crate::night_sky::{NightImage, FLUX_ONE_MAG};
 use crate::star_bricks::{StarBrick, MAX_STARS_IN_RAM};
 use crate::star_render::min_distance;
 use crate::web::decode::{load_haze, pack, space_order, BrickHeader, HazeJob, PlacedStar};
+use crate::strain::GpuTimes;
 use crate::wcs::Vec3;
+use crate::web::timers::{self, Timers};
 use anyhow::{anyhow, Context, Result};
 use bytemuck::Zeroable;
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TryRecvError};
@@ -155,6 +157,7 @@ struct Gpu {
     has_failed: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
     free: Arc<Mutex<Vec<wgpu::Buffer>>>,
+    timers: Option<Timers>,
 }
 
 /// The stars of a chunk in video memory.
@@ -178,6 +181,7 @@ impl Gpu {
             has_failed: Arc::new(AtomicBool::new(false)),
             failure: Arc::new(Mutex::new(None)),
             free: Arc::default(),
+            timers: Timers::new(&device, &queue),
             device,
             queue,
         }
@@ -243,6 +247,7 @@ impl Gpu {
             has_failed,
             failure,
             free: Arc::default(),
+            timers: Timers::new(&device, &queue),
             device,
             queue,
         })
@@ -864,7 +869,9 @@ impl Haze {
         let cell_px = HazeGpu::cell_px(&frame, quality);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let buffers = [&gpu.palette, &gpu.stars.stars, &gpu.stars.order];
-        haze.gpu.draw(&mut encoder, &frame, size, &haze_view, buffers, |_| None);
+        let timers = gpu.timers.as_ref();
+        let is_drawn = haze.gpu.draw(&mut encoder, &frame, size, &haze_view, buffers, |step| timers.map(|t| t.of(step)));
+        let times = timers.filter(|_| is_drawn).and_then(|t| t.finish(&mut encoder, timers::HAZE, Some(haze.gpu.state())));
         let wanted = haze.gpu.copy_wanted(&mut encoder);
         let debug_buf = want_debug.then(|| haze.gpu.copy_debug(&mut encoder)).flatten();
         let made = haze.gpu.image()?;
@@ -873,6 +880,9 @@ impl Haze {
         let texture_id = haze.gpu.texture_id();
         let buffer = want_cpu_copy.then(|| gpu.copy_back(&mut encoder, made));
         gpu.queue.submit([encoder.finish()]);
+        if let Some(timers) = &gpu.timers {
+            timers.read(times);
+        }
         haze.gpu.read_wanted(wanted);
         haze.gpu.read_debug(debug_buf, cell_px, HazeGpu::exposure(&frame), quality);
         if want_freeze {
@@ -1009,6 +1019,15 @@ impl Gaia3DState {
     /// What has gone wrong while loading it, until it works again.
     pub fn haze_error(&self) -> Option<&str> {
         self.haze.as_ref()?.error.as_deref()
+    }
+
+    /// How long the graphics card takes for a frame.
+    pub fn gpu_times(&self) -> GpuTimes {
+        let haze = match self.haze.as_ref().map(|haze| &haze.graphics) {
+            Some(Graphics::Ready(gpu)) => gpu.timers.as_ref().and_then(|t| t.times().recent.haze),
+            _ => None,
+        };
+        GpuTimes { haze, stars: self.star_gpu.as_ref().and_then(|gpu| gpu.star_time()) }
     }
 
     /// What draws it, for checks.

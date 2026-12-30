@@ -9,7 +9,7 @@ use super::decode::GPU_STAR;
 use crate::haze::gpu::{HazeGpu, HazeView, MOST_BYTES};
 use crate::haze::stars::{make_buffer, stars_shader, Frame, GpuBrick, Image, Old, StarStore, CHUNK};
 use super::interface::{Drawing, Interface};
-use super::timers::Timers;
+use super::timers::{self, Timers};
 use crate::eye_pattern::{self, EyePattern};
 use crate::gaia3d::star_sprite_image;
 use crate::night_sky::{
@@ -873,7 +873,7 @@ impl StarGpu {
         let prof_cull = self.pass_profile.as_ref().filter(|_| !counting).map(|p| (&p.set, 0u32, 1u32));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("choose stars"),
-            timestamp_writes: times.or(prof_cull).map(|(query_set, a, b)| wgpu::ComputePassTimestampWrites {
+            timestamp_writes: prof_cull.or(times).map(|(query_set, a, b)| wgpu::ComputePassTimestampWrites {
                 query_set,
                 beginning_of_pass_write_index: Some(a),
                 end_of_pass_write_index: Some(b),
@@ -1128,7 +1128,7 @@ impl StarGpu {
                 }
             }
         }
-        let (mut times, mut wanted) = (None, None);
+        let (mut has_haze, mut wanted) = (false, None);
         if let (Some((view, (image, _))), Some(gpu), false) = (haze, &mut self.hazes[self.haze_in_use], is_same) {
             let timers = self.timers.as_ref();
             let buffers = [&self.palette, &self.stars.stars, &self.stars.order];
@@ -1137,10 +1137,15 @@ impl StarGpu {
                 gpu.draw(&mut again, &frame, image.size, view, buffers, |_| None);
                 self.queue.submit([again.finish()]);
             }
-            gpu.draw(&mut encoder, &frame, image.size, view, buffers, |step| timers.map(|t| t.of(step)));
-            times = timers.and_then(|t| t.finish(&mut encoder, gpu.state()));
+            has_haze = gpu.draw(&mut encoder, &frame, image.size, view, buffers, |step| timers.map(|t| t.of(step)));
             wanted = gpu.copy_wanted(&mut encoder);
         }
+        let has_stars = night.is_some() && !is_same && self.light.is_some() && self.pass_profile.is_none();
+        let times = self.timers.as_ref().filter(|_| has_stars).and_then(|timers| {
+            let state = if has_haze { self.haze().map(|gpu| gpu.state()) } else { None };
+            let first = if state.is_some() { timers::HAZE.start } else { timers::STARS.start };
+            timers.finish(&mut encoder, first..timers::STARS.end, state)
+        });
         if spill_changed {
             // It needs the haze.
             spill_over(&mut encoder, &self.spill_steps, &self.spill_order);

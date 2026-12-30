@@ -44,13 +44,13 @@ struct Case {
 /// Realistic Night-Sky mode at this exposure.
 fn night(s: &mut Gaia3DSettings, exposure_ev: f32, limit: Option<f32>, glow: StarGlow) {
     s.realistic_photometry = true;
-    (s.exposure_ev, s.night_mag_limit, s.night_glow) = (exposure_ev, limit, glow);
+    (s.exposure_ev, s.night_mag_limit, s.night_glow) = (exposure_ev, limit.into(), glow);
 }
 
 /// Labels cover light that spills over menus, which only the GPU takes into account.
 fn without_labels(s: &mut Gaia3DSettings) {
-    (s.show_landmarks, s.show_constellations, s.always_show_sun) = (false, false, false);
-    (s.show_galactic_grid, s.show_cutoff_rings, s.show_m7_guide) = (false, false, false);
+    (s.show_landmarks, s.show_constellations) = (false, false);
+    (s.show_galactic_grid, s.show_cutoff_rings) = (false, false);
     (s.show_data_end, s.missing_viz_mode) = (false, MissingDataVizMode::Off);
 }
 

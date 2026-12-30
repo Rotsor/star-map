@@ -12,6 +12,7 @@
 //! `--bench-populate` measures the other half: how long the live archive takes to fill an empty cache
 //! for three views.
 
+use crate::strain::GpuTimes;
 use crate::dr4_packed::{Block, Part};
 use crate::dr4_source::Dr4Reader;
 use crate::dr4_store::Dr4Distances;
@@ -124,7 +125,7 @@ impl Stage {
         (self.looks)(s);
         state.settings.realistic_photometry = self.exposure_ev.is_some();
         state.settings.exposure_ev = self.exposure_ev.unwrap_or(0.0);
-        state.settings.night_mag_limit = self.night_mag_limit;
+        state.settings.night_mag_limit = self.night_mag_limit.into();
         state.settings.viz_mag_limit = self.mag_limit;
     }
 }
@@ -150,6 +151,8 @@ fn quantile(values: &mut [f64], q: f64) -> f64 {
 }
 
 struct Tour {
+    /// Text of Copy View to measure instead of the stages.
+    view: Option<String>,
     ctx: egui::Context,
     state: Gaia3DState,
     stages: Vec<Stage>,
@@ -182,6 +185,13 @@ impl Tour {
                 args.get(i + 1).and_then(|v| v.parse().ok()).context("--haze needs a quality from 0 to 5")?;
             state.enable_haze(&ctx);
         }
+        if let Some(i) = args.iter().position(|a| a == "--resolution") {
+            state.settings.night_resolution =
+                args.get(i + 1).and_then(|v| v.parse().ok()).context("--resolution needs a number from 0.25 to 1")?;
+        }
+        let view = args.iter().position(|a| a == "--view").and_then(|i| args.get(i + 1)).cloned();
+        // Only stages with this in their names.
+        let only = args.iter().position(|a| a == "--stages").and_then(|i| args.get(i + 1));
         println!(
             "Startup: {:.0} ms with {} files",
             start.elapsed().as_secs_f64() * 1e3,
@@ -194,10 +204,13 @@ impl Tour {
             "all p50", "all p95", "all max"
         );
         Ok(Self {
+            view: view.clone(),
             ctx,
             state,
             stages: stages()
                 .into_iter()
+                .take(if view.is_some() { 1 } else { usize::MAX })
+                .filter(|s| only.is_none_or(|only| s.label.contains(only.as_str())))
                 .map(|s| Stage { preload: s.preload || args.iter().any(|a| a == "--preload"), ..s })
                 .collect(),
             frame: 0,
@@ -217,6 +230,9 @@ impl Tour {
         let state = &mut self.state;
         state.prev_view = None;
         st.aim(state);
+        if let Some(view) = &self.view {
+            crate::gaia3d_ui::apply_view(state, view);
+        }
         if st.preload {
             let yaw = state.camera.yaw;
             let start = Instant::now();
@@ -273,7 +289,7 @@ impl Tour {
             return;
         }
         println!(
-            "{:<20} {:>9} {:>8} | {:>8.2} {:>8.2} | {:>8.2} {:>8.2} | {:>8.2} {:>8.2} {:>8.2}",
+            "{:<20} {:>9} {:>8} | {:>8.2} {:>8.2} | {:>8.2} {:>8.2} | {:>8.2} {:>8.2} {:>8.2}{}",
             label,
             self.state.last_stats.stars_total,
             self.state.star_counter.count_now().unwrap_or(self.state.last_stats.stars_drawn),
@@ -283,7 +299,13 @@ impl Tour {
             quantile(&mut self.draw_ms, 1.0),
             quantile(&mut self.all_ms, 0.5),
             quantile(&mut self.all_ms, 0.95),
-            quantile(&mut self.all_ms, 1.0)
+            quantile(&mut self.all_ms, 1.0),
+            match self.state.gpu_times() {
+                GpuTimes { haze, stars: Some(stars) } => {
+                    format!(" | GPU: stars {stars:.2}, haze {:.2}", haze.unwrap_or(0.0))
+                }
+                _ => String::new(),
+            }
         );
         for v in [&mut self.upd_ms, &mut self.draw_ms, &mut self.all_ms] {
             v.clear();
@@ -348,6 +370,10 @@ pub fn run_in_window(data_root: &Path, backend: &str) -> Result<()> {
         Box::new(move |cc| {
             let mut tour = Tour::new(&data_root, &backend, Some(cc.egui_ctx.clone()))?;
             tour.state.enable_gpu_stars(cc);
+            if tour.state.haze.is_some() {
+                // On the same device as the stars, like in the app.
+                tour.state.enable_haze(&cc.egui_ctx);
+            }
             tour.state.settings.project_stars_on_gpu = !crate::cpu_stars_requested();
             match tour.state.cpu_projection_reason() {
                 None => println!(

@@ -320,7 +320,6 @@ pub struct Landmark3D {
     pub radius_pc: f64,
     /// Higher priority wins when labels compete for screen space.
     pub priority: u8,
-    pub note: &'static str,
 }
 
 impl Landmark3D {
@@ -371,7 +370,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 0.0,
             radius_pc: 0.5,
             priority: 100,
-            note: "Origin (0, 0, 0) of our heliocentric Galactic 3D map.",
         },
         Landmark3D {
             id: "m7",
@@ -383,7 +381,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 276.2,
             radius_pc: 11.0,
             priority: 99,
-            note: "Brilliant ~220-Myr open cluster in Scorpius (~276 pc / 901 ly), sitting right in front of the Milky Way bulge.",
         },
         Landmark3D {
             id: "pleiades",
@@ -395,7 +392,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 135.3,
             radius_pc: 6.5,
             priority: 90,
-            note: "Iconic Seven Sisters open cluster of hot blue B-type stars (~135 pc / 441 ly).",
         },
         Landmark3D {
             id: "hyades",
@@ -407,7 +403,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 46.4,
             radius_pc: 5.5,
             priority: 87,
-            note: "Nearest open star cluster to the Solar System (~46 pc / 151 ly) in Taurus.",
         },
         Landmark3D {
             id: "m6",
@@ -419,7 +414,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 450.6,
             radius_pc: 7.0,
             priority: 86,
-            note: "M7's sky neighbor in Scorpius — looks right beside M7 in 2D, yet lies ~174 pc farther behind it in 3D!",
         },
         Landmark3D {
             id: "orion_m42",
@@ -431,7 +425,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 390.2,
             radius_pc: 12.0,
             priority: 88,
-            note: "Nearest massive star-forming complex (~390 pc / 1,270 ly) in the Orion Arm.",
         },
         Landmark3D {
             id: "beehive_m44",
@@ -443,7 +436,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 184.0,
             radius_pc: 5.5,
             priority: 82,
-            note: "Rich nearby open cluster in Cancer (~184 pc / 600 ly).",
         },
         Landmark3D {
             id: "antares",
@@ -455,7 +447,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 170.0,
             radius_pc: 3.0,
             priority: 76,
-            note: "Red supergiant heart of Scorpius (~170 pc / 554 ly), part of the Scorpius-Centaurus OB association on the way toward M7.",
         },
         Landmark3D {
             id: "sirius",
@@ -467,7 +458,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 2.64,
             radius_pc: 0.4,
             priority: 74,
-            note: "Brightest star in Earth's night sky (~2.64 pc / 8.6 ly).",
         },
         Landmark3D {
             id: "alpha_cen",
@@ -479,7 +469,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 1.34,
             radius_pc: 0.3,
             priority: 72,
-            note: "Closest star system to the Solar System (~1.34 pc / 4.37 ly).",
         },
         Landmark3D {
             id: "vega",
@@ -491,7 +480,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 7.68,
             radius_pc: 0.5,
             priority: 66,
-            note: "Bright A0V standard star (~7.68 pc / 25.0 ly) in Lyra.",
         },
         Landmark3D {
             id: "arcturus",
@@ -503,7 +491,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 11.26,
             radius_pc: 0.6,
             priority: 64,
-            note: "Brightest orange giant in the northern celestial hemisphere (~11.3 pc / 36.7 ly).",
         },
         Landmark3D {
             id: "betelgeuse",
@@ -515,7 +502,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 168.0,
             radius_pc: 3.0,
             priority: 69,
-            note: "Red supergiant shoulder of Orion (~168 pc / 548 ly).",
         },
         Landmark3D {
             id: "rigel",
@@ -527,7 +513,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 264.0,
             radius_pc: 3.0,
             priority: 65,
-            note: "Blue supergiant illuminating the Witch Head Nebula (~264 pc / 860 ly).",
         },
         Landmark3D {
             id: "lagoon_m8",
@@ -539,7 +524,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 1238.0,
             radius_pc: 25.0,
             priority: 77,
-            note: "Giant emission nebula in the Sagittarius Arm (~1,240 pc / 4,040 ly).",
         },
         Landmark3D {
             id: "carina_ngc3372",
@@ -551,7 +535,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 2387.0,
             radius_pc: 35.0,
             priority: 75,
-            note: "Colossal star-forming complex in the Carina-Sagittarius Arm (~2,390 pc / 7,790 ly).",
         },
         Landmark3D {
             id: "coma_mel111",
@@ -563,7 +546,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 85.5,
             radius_pc: 6.5,
             priority: 81,
-            note: "Second-nearest naked-eye open cluster (~86 pc / 279 ly) high above the Galactic plane.",
         },
         Landmark3D {
             id: "ic2602",
@@ -575,7 +557,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 150.7,
             radius_pc: 6.0,
             priority: 80,
-            note: "Bright young open cluster in Carina (~151 pc / 492 ly) around Theta Carinae.",
         },
         Landmark3D {
             id: "alpha_persei",
@@ -587,7 +568,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 174.3,
             radius_pc: 8.5,
             priority: 79,
-            note: "Young moving open cluster surrounding supergiant Mirfak (~174 pc / 568 ly).",
         },
         Landmark3D {
             id: "ngc2516",
@@ -599,7 +579,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 408.4,
             radius_pc: 8.0,
             priority: 76,
-            note: "Rich southern open cluster (~408 pc / 1,332 ly) in Carina, often called the Diamond Cluster.",
         },
         Landmark3D {
             id: "double_cluster",
@@ -611,7 +590,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 2258.0,
             radius_pc: 22.0,
             priority: 74,
-            note: "Famous twin supergiant-rich open clusters (~2,260 pc / 7,360 ly) in the Perseus Arm.",
         },
         Landmark3D {
             id: "helix_nebula",
@@ -623,7 +601,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 199.6,
             radius_pc: 1.5,
             priority: 73,
-            note: "Nearest bright planetary nebula (~200 pc / 650 ly) — the 'Eye of God' in Aquarius.",
         },
         Landmark3D {
             id: "ring_nebula",
@@ -635,7 +612,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 787.5,
             radius_pc: 2.0,
             priority: 70,
-            note: "Iconic glowing planetary nebula shell (~787 pc / 2,567 ly) in Lyra.",
         },
         Landmark3D {
             id: "north_america_neb",
@@ -647,7 +623,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 796.5,
             radius_pc: 22.0,
             priority: 72,
-            note: "Vast glowing H II star-forming complex (~797 pc / 2,600 ly) next to Deneb in Cygnus.",
         },
         Landmark3D {
             id: "rosette_nebula",
@@ -659,7 +634,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 1419.0,
             radius_pc: 20.0,
             priority: 71,
-            note: "Sculpted emission nebula & young star cluster (~1,420 pc / 4,630 ly) in Monoceros.",
         },
         Landmark3D {
             id: "barnards_star",
@@ -671,7 +645,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 1.828,
             radius_pc: 0.25,
             priority: 62,
-            note: "Second-closest star system to Earth (~1.83 pc / 5.96 ly) — fastest proper-motion star in the sky.",
         },
         Landmark3D {
             id: "procyon",
@@ -683,7 +656,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 3.51,
             radius_pc: 0.4,
             priority: 61,
-            note: "Nearby bright F5 star + white dwarf binary (~3.51 pc / 11.4 ly).",
         },
         Landmark3D {
             id: "altair",
@@ -695,7 +667,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 5.13,
             radius_pc: 0.4,
             priority: 60,
-            note: "Rapidly spinning bright vertex of the Summer Triangle (~5.13 pc / 16.7 ly).",
         },
         Landmark3D {
             id: "aldebaran",
@@ -707,7 +678,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 20.4,
             radius_pc: 0.8,
             priority: 63,
-            note: "Orange giant (~20.4 pc / 66.5 ly) sitting halfway in front of the Hyades cluster.",
         },
         Landmark3D {
             id: "canopus",
@@ -719,7 +689,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 95.0,
             radius_pc: 2.0,
             priority: 67,
-            note: "Second-brightest star in Earth's night sky (~95 pc / 310 ly), a luminous A9 bright giant.",
         },
         Landmark3D {
             id: "polaris",
@@ -731,7 +700,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 108.8,
             radius_pc: 2.5,
             priority: 68,
-            note: "North Star & nearest Cepheid variable supergiant (~109 pc / 355 ly in Gaia DR4, but 133 pc in Hipparcos: it is almost too bright for Gaia).",
         },
         Landmark3D {
             id: "deneb",
@@ -743,7 +711,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 802.0,
             radius_pc: 6.0,
             priority: 66,
-            note: "Extraordinarily luminous blue-white supergiant (~802 pc / 2,615 ly) crowning Cygnus.",
         },
         Landmark3D {
             id: "galactic_center",
@@ -755,7 +722,6 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             dist_pc: 8178.0,
             radius_pc: 120.0,
             priority: 83,
-            note: "Dynamical center of the Milky Way (~8,178 pc / 26,670 ly along Galactic +X).",
         },
     ]
 }
@@ -1937,6 +1903,8 @@ pub struct Camera3DAnimation {
     pub end_pitch: f64,
     pub start_time: f64,
     pub duration: f64,
+    /// How much farther away the camera is halfway, as a logarithm.
+    rise: f64,
 }
 
 impl Camera3DAnimation {
@@ -1966,7 +1934,17 @@ impl Camera3DAnimation {
             end_pitch,
             start_time: now,
             duration: duration.max(0.1),
+            rise: 0.0,
         }
+    }
+
+    /// Like [`Self::new`], but pull back on the way until both ends are in view, and take the time for that.
+    pub fn with_context(cam: &Camera3D, end_target: Vec3, end_dist: f64, end_yaw: f64, end_pitch: f64, now: f64) -> Self {
+        let mut flight = Self::new(cam, end_target, end_dist, end_yaw, end_pitch, now, 1.05);
+        let apart = end_target.sub(cam.target).norm().clamp(0.1, 0.8 * Camera3D::MAX_DIST_PC);
+        flight.rise = (apart.ln() - 0.5 * (flight.start_log_dist + flight.end_log_dist)).max(0.0);
+        flight.duration = (1.05 + 0.6 * flight.rise).min(4.0);
+        flight
     }
 
     pub fn apply(&self, cam: &mut Camera3D, now: f64) -> bool {
@@ -1977,12 +1955,16 @@ impl Camera3DAnimation {
         } else {
             1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
         };
-        cam.target = Vec3::new(
-            self.start_target.x + (self.end_target.x - self.start_target.x) * e,
-            self.start_target.y + (self.end_target.y - self.start_target.y) * e,
-            self.start_target.z + (self.end_target.z - self.start_target.z) * e,
-        );
-        cam.distance = (self.start_log_dist + (self.end_log_dist - self.start_log_dist) * e).exp();
+        // Go there mostly while the camera is far away. Otherwise, neither end would be in view.
+        let there = if self.rise > 0.0 {
+            let u = ((e - 0.2) / 0.6).clamp(0.0, 1.0);
+            e + (u * u * (3.0 - 2.0 * u) - e) * (self.rise / 1.5).min(1.0)
+        } else {
+            e
+        };
+        cam.target = self.start_target.add(self.end_target.sub(self.start_target).scale(there));
+        let rise = self.rise * 4.0 * e * (1.0 - e);
+        cam.distance = (self.start_log_dist + (self.end_log_dist - self.start_log_dist) * e + rise).exp();
         cam.yaw = self.start_yaw + self.delta_yaw * e;
         cam.pitch = self.start_pitch + (self.end_pitch - self.start_pitch) * e;
         cam.clamp();
@@ -2067,6 +2049,54 @@ impl MissingDataVizMode {
     }
 }
 
+/// Bounds for the magnitude of the faintest dots, which follows the exposure between them.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MagLimit {
+    /// Never go beyond this, for speed. It wins over `least`.
+    pub most: Option<f32>,
+    /// Go at least this far, also at a low exposure.
+    pub least: Option<f32>,
+}
+
+/// The same at every exposure, or without bounds.
+impl From<Option<f32>> for MagLimit {
+    fn from(limit: Option<f32>) -> Self {
+        Self { most: limit, least: limit }
+    }
+}
+
+/// As in links: `auto`, `9.0` for the same at every exposure, `..9.0`, `7.0..` or `7.0..9.0`.
+impl std::fmt::Display for MagLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.least, self.most) {
+            (None, None) => write!(f, "auto"),
+            (Some(least), Some(most)) if least == most => write!(f, "{most:.1}"),
+            (least, most) => {
+                let text = |m: Option<f32>| m.map_or(String::new(), |m| format!("{m:.1}"));
+                write!(f, "{}..{}", text(least), text(most))
+            }
+        }
+    }
+}
+
+impl MagLimit {
+    /// The opposite of [`Self::to_string`]. What is no number is no bound.
+    pub fn parse(text: &str) -> Self {
+        let bound = |text: &str| {
+            let limit = text.parse::<f32>().ok().filter(|m| m.is_finite())?;
+            Some(limit.clamp(NO_DOTS, NIGHT_MAG_LIMITS.1))
+        };
+        match text.split_once("..") {
+            Some((least, most)) => Self { most: bound(most), least: bound(least) },
+            None => bound(text).into(),
+        }
+    }
+
+    pub fn apply(&self, auto: f32) -> f32 {
+        auto.max(self.least.unwrap_or(f32::NEG_INFINITY)).min(self.most.unwrap_or(f32::INFINITY))
+    }
+}
+
 /// Range of [`Gaia3DSettings::night_mag_limit`]. Beyond the upper end, a view of the whole sky would need
 /// more stars than fit into memory.
 pub const NIGHT_MAG_LIMITS: (f32, f32) = (2.0, 14.7);
@@ -2112,9 +2142,9 @@ pub struct Gaia3DSettings {
     pub realistic_photometry: bool,
     /// True photographic exposure in EV stops for Realistic Night-Sky mode (`0.0 EV` ≈ dark-sky naked eye `m_lim = 6.5`).
     pub exposure_ev: f32,
-    /// Limiting magnitude of Realistic Night-Sky mode, or `None` to follow the exposure. The light
-    /// of all others is in the haze, see [`Self::night_haze_quality`].
-    pub night_mag_limit: Option<f32>,
+    /// Bounds for the limiting magnitude of Realistic Night-Sky mode. The light of all fainter stars is in the haze,
+    /// see [`Self::night_haze_quality`].
+    pub night_mag_limit: MagLimit,
     /// What very bright stars show around them in Realistic Night-Sky mode.
     pub night_glow: StarGlow,
     /// Which eye [`StarGlow::Eye`] is about. Each number has another pattern.
@@ -2134,6 +2164,8 @@ pub struct Gaia3DSettings {
     pub fps_limit: f32,
     /// Redraw continuously every frame even when idle (bypassing idle & GPU frame caches) to measure real frame times.
     pub continuous_redraw: bool,
+    /// Lower what takes the most time while the map is slow, see [`crate::strain`].
+    pub tunes_itself: bool,
     /// Show the color of a star all over its glow. Otherwise the dim parts are gray, like all dim light.
     pub night_star_colors: bool,
     /// How the finished image of the night sky gets its shades on the screen.
@@ -2158,17 +2190,12 @@ pub struct Gaia3DSettings {
     /// Apparent magnitude visibility cutoff from the 3D camera in Data Viz mode (drives both rendering & 3D cell streaming).
     pub viz_mag_limit: f32,
     pub show_landmarks: bool,
-    /// When true, only Solar System + M7 (and any explicitly selected landmark) are labeled (zero clutter).
-    pub minimal_landmarks: bool,
     pub show_constellations: bool,
-    pub always_show_sun: bool,
     pub show_galactic_grid: bool,
+    /// Where the limits by distance are, while there are any.
     pub show_cutoff_rings: bool,
-    pub show_m7_guide: bool,
     /// The text in the top left corner. Only films go without it.
     pub show_hud: bool,
-    /// Download the stars that are visible from the camera, and keep them on disk.
-    pub stream_visible_cells: bool,
     /// Visual style for marking places whose stars are not loaded yet.
     pub missing_viz_mode: MissingDataVizMode,
     /// Opacity multiplier for the missing-data visualization overlay (`0.2..=2.0`, default `1.0`).
@@ -2190,16 +2217,17 @@ impl Default for Gaia3DSettings {
             use_focus_cutoff: false,
             focus_radius_pc: 40.0,
             max_plx_rel_err_pct: 20.0,
-            error_bar_mode: ErrorBarMode::HoverOnly,
+            error_bar_mode: ErrorBarMode::Off,
             error_bar_sigma: 1.0,
             show_data_end: true,
             transverse_jitter_experiment: false,
             transverse_jitter_scale: 1.0,
             transverse_jitter_seed: 1,
-            use_light_years: false,
+            // More people know them.
+            use_light_years: true,
             realistic_photometry: false,
             exposure_ev: 0.0,
-            night_mag_limit: None,
+            night_mag_limit: MagLimit::default(),
             night_glow: StarGlow::Eye,
             night_eye_seed: 1,
             night_glow_strength: 1.0,
@@ -2208,6 +2236,7 @@ impl Default for Gaia3DSettings {
             night_motion_blur: 0.0,
             fps_limit: 0.0,
             continuous_redraw: false,
+            tunes_itself: false,
             night_star_colors: true,
             night_tone: crate::night_sky::Tone::USUAL,
             night_lights_menus: true,
@@ -2220,14 +2249,10 @@ impl Default for Gaia3DSettings {
             project_stars_on_gpu: true,
             viz_mag_limit: 11.0,
             show_landmarks: true,
-            minimal_landmarks: false,
             show_constellations: false,
-            always_show_sun: true,
             show_galactic_grid: true,
             show_cutoff_rings: true,
-            show_m7_guide: true,
             show_hud: true,
-            stream_visible_cells: true,
             missing_viz_mode: MissingDataVizMode::VisiblePartsQuestionMarks,
             missing_viz_opacity: 1.0,
             debug_haze_blocks: false,
@@ -2281,7 +2306,7 @@ impl Gaia3DSettings {
     /// the current exposure (`+1 EV` = `+0.753 mag`).
     #[inline]
     pub fn limiting_mag(&self) -> f32 {
-        self.night_mag_limit.unwrap_or(6.5 + self.exposure_ev * 0.752575)
+        self.night_mag_limit.apply(6.5 + self.exposure_ev * 0.752575)
     }
 
     /// Where no star is visible any more in Realistic Night-Sky mode.
@@ -2302,7 +2327,7 @@ impl Gaia3DSettings {
     }
 
     pub fn has_no_dots(&self) -> bool {
-        self.night_mag_limit.is_some_and(|m| m < NIGHT_MAG_LIMITS.0)
+        self.night_mag_limit.most.is_some_and(|m| m < NIGHT_MAG_LIMITS.0)
     }
 
     /// Faintest apparent magnitude streamed for the current mode. Deliberately more generous than the
@@ -2347,7 +2372,6 @@ pub struct Gaia3DFrameStats {
     /// Marks where Gaia's data ends.
     pub data_end_marks: usize,
     pub stars_total: usize,
-    pub stars_in_cutoff: usize,
     pub stars_drawn: usize,
     pub landmarks_drawn: usize,
     pub unloaded_blocks_visible: usize,
@@ -2361,20 +2385,49 @@ pub struct Gaia3DFrameStats {
 /// worst frame spike, 95th-percentile frame time, and CPU `update()` time.
 #[derive(Debug, Clone, Default)]
 pub struct FramePerf {
-    /// `(timestamp_s, dt_ms, cpu_ms)` samples within the last 1.0 s window (`dt_ms == 0` for idle wakeup).
-    samples: std::collections::VecDeque<(f64, f32, f32)>,
+    /// `(timestamp_s, dt_ms, cpu_ms, map_ms)` samples within the last 1.0 s window (`dt_ms == 0` for idle wakeup).
+    samples: std::collections::VecDeque<(f64, f32, f32, f32)>,
     pub avg_fps: f32,
     pub avg_ms: f32,
     pub worst_ms: f32,
     pub p95_ms: f32,
     pub avg_cpu_ms: f32,
     pub worst_cpu_ms: f32,
+    /// The part of `cpu_ms` that the 3D map takes itself, without the panels around it. Set before [`Self::record`].
+    pub map_ms: f32,
+    pub avg_map_ms: f32,
+    pub worst_map_ms: f32,
+    /// When whole frames were done, and their milliseconds.
+    whole: std::collections::VecDeque<(f64, crate::whole_frame::Whole)>,
+    pub avg_whole_ms: f32,
+    pub worst_whole_ms: f32,
+    pub avg_waited_ms: f32,
     pub frames_1s: usize,
 }
 
 impl FramePerf {
+    /// The last frame that was no pause: when it was recorded, and how many milliseconds it took.
+    pub fn last(&self) -> Option<(f64, f32)> {
+        self.samples.back().map(|s| (s.0, s.1)).filter(|s| s.1 > 0.0)
+    }
+
+    /// Times of whole frames, see [`crate::whole_frame`]. Returns the slowest one that has a pause after it, if it is
+    /// slow: no time between frames tells about it. Fast ones say nothing about frames per second.
+    /// The wait for earlier frames does not count, because those were fast enough or are counted themselves.
+    pub fn note_whole(&mut self, now_s: f64, frames: &[crate::whole_frame::Whole]) -> Option<f32> {
+        self.whole.extend(frames.iter().map(|f| (now_s, *f)));
+        while self.whole.len() > 1 && now_s - self.whole[0].0 > 1.0 {
+            self.whole.pop_front();
+        }
+        let average = |of: fn(&crate::whole_frame::Whole) -> f32| self.whole.iter().map(|w| of(&w.1)).sum::<f32>() / self.whole.len().max(1) as f32;
+        (self.avg_whole_ms, self.avg_waited_ms) = (average(|w| w.ms), average(|w| w.waited_ms));
+        self.worst_whole_ms = self.whole.iter().map(|w| w.1.ms).fold(0.0, f32::max);
+        let own = frames.iter().filter(|f| f.is_alone).map(|f| f.ms - f.waited_ms);
+        own.filter(|ms| *ms > crate::strain::JERKY_MS).max_by(f32::total_cmp)
+    }
+
     pub fn record(&mut self, now_s: f64, dt_ms: Option<f32>, cpu_ms: f32) {
-        self.samples.push_back((now_s, dt_ms.unwrap_or(0.0), cpu_ms.max(0.0)));
+        self.samples.push_back((now_s, dt_ms.unwrap_or(0.0), cpu_ms.max(0.0), std::mem::take(&mut self.map_ms)));
         while self.samples.len() > 1 && now_s - self.samples[0].0 > 1.0 {
             self.samples.pop_front();
         }
@@ -2383,11 +2436,13 @@ impl FramePerf {
             self.samples.pop_front();
         }
 
-        let mut dts: Vec<f32> = self.samples.iter().filter_map(|&(_, dt, _)| (dt > 0.0).then_some(dt)).collect();
+        let mut dts: Vec<f32> = self.samples.iter().filter_map(|&(_, dt, ..)| (dt > 0.0).then_some(dt)).collect();
         self.frames_1s = self.samples.len();
-        let cpu_sum: f32 = self.samples.iter().map(|&(_, _, c)| c).sum();
+        let cpu_sum: f32 = self.samples.iter().map(|s| s.2).sum();
+        self.avg_map_ms = self.samples.iter().map(|s| s.3).sum::<f32>() / self.samples.len().max(1) as f32;
+        self.worst_map_ms = self.samples.iter().map(|s| s.3).fold(0.0, f32::max);
         self.avg_cpu_ms = if self.samples.is_empty() { 0.0 } else { cpu_sum / self.samples.len() as f32 };
-        self.worst_cpu_ms = self.samples.iter().map(|&(_, _, c)| c).fold(0.0_f32, f32::max);
+        self.worst_cpu_ms = self.samples.iter().map(|s| s.2).fold(0.0_f32, f32::max);
 
         if !dts.is_empty() {
             let sum: f32 = dts.iter().sum();
@@ -2633,6 +2688,8 @@ pub struct Gaia3DState {
     pub landmarks: Vec<Landmark3D>,
     pub constellations: Vec<Constellation>,
     pub selected_landmark: Option<usize>,
+    /// The place that is shown with its story.
+    pub visit: Option<crate::visits::Visit>,
     /// Star pinned by clicking in 3D view (for easy inspection & clipboard copy).
     pub selected_star: Option<Star3D>,
     pub search: crate::star_search::Search,
@@ -2685,6 +2742,7 @@ pub struct Gaia3DState {
     pub measured_fps: f32,
     /// Rolling 1-second frame timing stats (harmonic FPS, worst frame, p95, CPU update time).
     pub frame_perf: FramePerf,
+    pub strain: crate::strain::Strain,
 
     star_sprite: Option<egui::TextureHandle>,
     /// Shared `wgpu` star renderer (DX12 / Vulkan / Metal) using the same WGSL pipeline as web.
@@ -2732,6 +2790,7 @@ impl Gaia3DState {
             landmarks,
             constellations,
             selected_landmark: sun_idx,
+            visit: None,
             selected_star: None,
             search: Default::default(),
             controls: Controls::default(),
@@ -2763,6 +2822,7 @@ impl Gaia3DState {
             motion_blur_throttle: crate::night_sky::MotionBlurThrottle::default(),
             measured_fps: 0.0,
             frame_perf: FramePerf::default(),
+            strain: Default::default(),
             star_sprite: None,
             star_gpu: None,
             star_counter: StarCounter::default(),
@@ -3204,7 +3264,7 @@ impl Gaia3DState {
     }
 
     /// Loaded stars that pass the user's cutoff settings, recounted only when either changes.
-    fn count_stars_in_cutoff(&mut self) -> usize {
+    pub fn count_stars_in_cutoff(&mut self) -> usize {
         let settings = &self.settings;
         let pivot = self.camera.target;
         let sig = CutoffSignature {
@@ -3288,7 +3348,7 @@ impl Gaia3DState {
 
     /// Whether the current settings allow to download stars.
     fn is_online(&self) -> bool {
-        !self.offline_mode && self.settings.stream_visible_cells
+        !self.offline_mode
     }
 
     /// Desktop enforces `fps_limit` via frame pacing in `src/app.rs`, so no viewport hold is needed.
@@ -3959,16 +4019,7 @@ impl Gaia3DState {
                 // Position camera slightly sunward & to the side so you see depth + Solar System direction
                 pos.y.atan2(pos.x) - 0.55
             };
-            let pitch = if lm.id == "m7" { 0.32 } else { 0.38 };
-            self.animation = Some(Camera3DAnimation::new(
-                &self.camera,
-                pos,
-                dist,
-                yaw,
-                pitch,
-                now,
-                1.05,
-            ));
+            self.animation = Some(Camera3DAnimation::with_context(&self.camera, pos, dist, yaw, 0.38, now));
         }
     }
 
@@ -3985,38 +4036,7 @@ impl Gaia3DState {
         self.animation = Some(Camera3DAnimation::new(&self.camera, target, distance, yaw, pitch, now, 1.05));
     }
 
-    /// Preset 1: Just M7 (Ptolemy's Cluster) — isolated 3D cluster ball, no constellations,
-    /// minimal landmarks (only Solar System + M7 + Sun sightline), Data Viz mode so all cluster members shine.
-    pub fn apply_preset_just_m7(&mut self, now: f64) {
-        if let Some(idx) = self.landmarks.iter().position(|l| l.id == "m7") {
-            self.selected_landmark = Some(idx);
-            let pos = self.landmarks[idx].pos_pc();
-            // Frame M7 cleanly at ~65 pc with an angled view showing its 3D depth & Sunward sightline
-            let yaw = pos.y.atan2(pos.x) - 0.85;
-            self.animation = Some(Camera3DAnimation::new(
-                &self.camera,
-                pos,
-                65.0,
-                yaw,
-                0.28,
-                now,
-                1.0,
-            ));
-            self.settings.realistic_photometry = false;
-            self.settings.show_constellations = false;
-            self.settings.show_galactic_grid = false;
-            self.settings.show_cutoff_rings = true;
-            self.settings.show_m7_guide = true;
-            self.settings.show_landmarks = true;
-            self.settings.minimal_landmarks = true;
-            self.settings.always_show_sun = true;
-            self.settings.use_dist_cutoff = false;
-            self.settings.use_focus_cutoff = true;
-            self.settings.focus_radius_pc = 38.0;
-        }
-    }
-
-    /// Preset 2: Solar System & Local Neighborhood — full Data Viz 3D star map centered on the Sun (no hard distance wall).
+    /// Solar System & Local Neighborhood — full Data Viz 3D star map centered on the Sun (no hard distance wall).
     pub fn apply_preset_solar_neighborhood(&mut self, now: f64) {
         if let Some(sun_idx) = self.landmarks.iter().position(|l| l.id == "solar_system") {
             self.selected_landmark = Some(sun_idx);
@@ -4033,18 +4053,14 @@ impl Gaia3DState {
         self.settings.realistic_photometry = false;
         self.settings.show_constellations = false;
         self.settings.show_galactic_grid = true;
-        self.settings.show_cutoff_rings = true;
-        self.settings.show_m7_guide = true;
         self.settings.show_landmarks = true;
-        self.settings.minimal_landmarks = false;
-        self.settings.always_show_sun = true;
         self.settings.use_dist_cutoff = false;
         self.settings.min_dist_pc = 0.0;
         self.settings.max_dist_pc = 500.0;
         self.settings.use_focus_cutoff = false;
     }
 
-    /// Preset 3: View from Earth — placed at the Solar System (0.02 pc) with Realistic Night-Sky
+    /// View from Earth — placed at the Solar System (0.02 pc) with Realistic Night-Sky
     /// linear HDR photometry (+3 EV) and a clean unobstructed sky (toggle constellations with `[K]`).
     pub fn apply_preset_view_from_earth(&mut self, now: f64) {
         self.selected_landmark = None;
@@ -4062,10 +4078,7 @@ impl Gaia3DState {
         self.settings.night_glow_strength = 1.0;
         self.settings.show_constellations = false;
         self.settings.show_galactic_grid = false;
-        self.settings.show_cutoff_rings = false;
-        self.settings.show_m7_guide = false;
         self.settings.show_landmarks = false;
-        self.settings.minimal_landmarks = false;
         self.settings.use_dist_cutoff = false;
         self.settings.min_dist_pc = 0.0;
         self.settings.max_dist_pc = 5000.0;
@@ -4080,23 +4093,20 @@ impl Gaia3DState {
         }
     }
 
-    /// One-click preset: fly straight to M7 (Ptolemy's Cluster) and set a clean distance shell around it.
-    pub fn focus_and_isolate_m7(&mut self, now: f64, isolate_sphere: bool) {
-        if let Some(idx) = self.landmarks.iter().position(|l| l.id == "m7") {
-            self.fly_to_landmark(idx, now);
-            self.settings.show_m7_guide = true;
-            if isolate_sphere {
-                self.settings.use_dist_cutoff = false;
-                self.settings.use_focus_cutoff = true;
-                self.settings.focus_radius_pc = 36.0;
-            } else {
-                // Heliocentric shell around M7 (245–315 pc) strips Milky Way bulge & foreground!
-                self.settings.use_dist_cutoff = true;
-                self.settings.min_dist_pc = 245.0;
-                self.settings.max_dist_pc = 315.0;
-                self.settings.use_focus_cutoff = false;
-            }
+    /// Hide everything but the surroundings of the place in the middle of the view, or show it again.
+    pub fn toggle_isolation(&mut self) {
+        let s = &mut self.settings;
+        s.use_focus_cutoff = !s.use_focus_cutoff;
+        if !s.use_focus_cutoff {
+            return;
         }
+        s.use_dist_cutoff = false;
+        let place = self.selected_landmark.map(|i| &self.landmarks[i]).filter(|l| {
+            !l.kind.is_in_sky() && l.pos_pc().sub(self.camera.target).norm() < l.radius_pc.max(1.0)
+        });
+        // Clusters have stars far from their middle too.
+        let radius = place.map_or(0.0, |l| 3.3 * l.radius_pc).max(0.3 * self.camera.distance);
+        s.focus_radius_pc = (radius as f32).clamp(5.0, 600.0);
     }
 
     /// Build a crisp procedural 64x64 radial star PSF sprite texture once (shared by 3D & 2D bright patch).
@@ -4212,7 +4222,6 @@ pub fn render_gaia_3d_viewport(
 ) -> Gaia3DFrameStats {
     let mut stats = Gaia3DFrameStats {
         stars_total: state.loaded_star_count(),
-        stars_in_cutoff: state.count_stars_in_cutoff(),
         ..Default::default()
     };
 
@@ -4252,10 +4261,10 @@ pub fn render_gaia_3d_viewport(
         }
     }
 
-    // 2. Subtle Sun -> M7 guide sightline & M7 3D cluster halo
-    if state.settings.show_m7_guide {
-        if let Some(m7) = state.landmarks.iter().find(|l| l.id == "m7") {
-            draw_m7_guide(&cp, &view, m7);
+    // 2. How the place that somebody went to lies to the Sun. From Earth, that line has no length.
+    if let Some(place) = state.selected_landmark.map(|i| &state.landmarks[i]).filter(|_| state.settings.show_hud) {
+        if !place.kind.is_in_sky() && view.eye.norm() > 0.05 * place.dist_pc && place.dist_pc > 0.0 {
+            draw_line_from_sun(&cp, &view, place.pos_pc(), place.kind.color());
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -4296,7 +4305,7 @@ pub fn render_gaia_3d_viewport(
     // 4. Clean, non-noisy 3D landmarks (Solar System, M7, major nearby clusters)
     // Without them, only the one that somebody went to.
     let is_selected = state.selected_landmark.is_some_and(|i| state.landmarks[i].kind != Landmark3DKind::SolarSystem);
-    if state.settings.show_landmarks || (is_selected && state.settings.show_hud) {
+    if state.settings.show_landmarks || state.visit.is_some() || (is_selected && state.settings.show_hud) {
         draw_3d_landmarks(&cp, &view, state, hover_pos, &mut stats);
     }
 
@@ -6033,56 +6042,23 @@ fn draw_dr4_coverage_bounds(
     }
 }
 
-fn draw_m7_guide(painter: &egui::Painter, view: &View3D, m7: &Landmark3D) {
-    let sun = Vec3::new(0.0, 0.0, 0.0);
-    let pos = m7.pos_pc();
-    let plane_foot = Vec3::new(pos.x, pos.y, 0.0);
-
-    // Subtle dashed sightline from Solar System -> M7 (near-plane clipped so it stays visible even when Sun is off-screen!)
-    let steps = 36;
-    let line_col = egui::Color32::from_rgba_unmultiplied(105, 224, 255, 85);
-    for i in (0..steps).step_by(2) {
-        let t0 = i as f64 / steps as f64;
-        let t1 = (i + 1) as f64 / steps as f64;
-        let p0 = sun.add(pos.sub(sun).scale(t0));
-        let p1 = sun.add(pos.sub(sun).scale(t1));
-        if let Some((s0, s1)) = view.project_segment(p0, p1) {
-            painter.line_segment([s0, s1], egui::Stroke::new(1.0_f32, line_col));
+/// A dashed line from the Sun to a place, and one from there straight to the plane of the Milky Way.
+fn draw_line_from_sun(painter: &egui::Painter, view: &View3D, place: Vec3, color: egui::Color32) {
+    const DASHES: usize = 18;
+    let stroke = egui::Stroke::new(1.0_f32, color.gamma_multiply(0.35));
+    for i in 0..DASHES {
+        let at = |part: f64| place.scale((i as f64 + part) / DASHES as f64);
+        if let Some((a, b)) = view.project_segment(at(0.0), at(0.5)) {
+            painter.line_segment([a, b], stroke);
         }
     }
-
-    // Vertical drop-line from M7 down/up to the Galactic plane Z=0 (M7 sits ~22 pc south of the plane!)
-    if let (Some((pm, _)), Some((pf, _))) = (view.project(pos), view.project(plane_foot)) {
-        painter.line_segment(
-            [pm, pf],
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(105, 224, 255, 110)),
-        );
-        painter.circle_filled(
-            pf,
-            2.4,
-            egui::Color32::from_rgba_unmultiplied(105, 224, 255, 120),
-        );
+    let foot = Vec3::new(place.x, place.y, 0.0);
+    if let Some((a, b)) = view.project_segment(place, foot) {
+        painter.line_segment([a, b], stroke);
     }
-
-    // Delicate 3D wireframe halo (~12 pc tidal core) around M7
-    draw_3d_ring(
-        painter,
-        view,
-        pos,
-        m7.radius_pc,
-        48,
-        egui::Stroke::new(1.15_f32, egui::Color32::from_rgba_unmultiplied(105, 228, 255, 145)),
-        false,
-    );
-    draw_3d_ring(
-        painter,
-        view,
-        pos,
-        m7.radius_pc,
-        48,
-        egui::Stroke::new(0.9_f32, egui::Color32::from_rgba_unmultiplied(105, 228, 255, 90)),
-        true,
-    );
+    if let Some((at, _)) = view.project(foot) {
+        painter.circle_filled(at, 2.0, stroke.color);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6113,7 +6089,7 @@ fn draw_3d_landmarks(
     use crate::places;
     const MOST_LABELS: usize = 18;
     let (settings, pivot) = (&state.settings, state.camera.target);
-    let only_selected = !settings.show_landmarks;
+    let only_selected = !settings.show_landmarks && state.visit.is_none();
     let height = view.rect.height() as f64;
     let star_names = crate::star_names::for_labels();
     let area = view.rect.shrink(6.0);
@@ -6127,9 +6103,9 @@ fn draw_3d_landmarks(
 
     let mut labels: Vec<Label> = Vec::new();
     for (idx, (lm, facts)) in state.landmarks.iter().zip(places::facts()).enumerate() {
-        let (is_sun, is_m7) = (lm.id == "solar_system", lm.id == "m7");
+        let is_sun = lm.id == "solar_system";
         let is_selected = state.selected_landmark == Some(idx);
-        if !is_selected && (only_selected || (settings.minimal_landmarks && !is_sun && !is_m7)) {
+        if !is_selected && only_selected {
             continue;
         }
         let size = places::size_on_screen(lm, facts, view.eye, view.focal_px);
@@ -6152,10 +6128,9 @@ fn draw_3d_landmarks(
         // The slice and the focus are for places. The Galactic Center is a direction marker when they are not too tight.
         let is_kept = is_selected
             || (in_slice(lm.dist_pc) && !(lm.kind.is_in_sky() && settings.use_dist_cutoff))
-            || (is_sun && settings.always_show_sun)
-            || (is_m7 && settings.show_m7_guide)
+            || is_sun
             || (is_center && settings.max_dist_pc >= 400.0);
-        if !is_kept || !(is_selected || is_sun || is_m7 || in_focus(pos)) {
+        if !is_kept || !(is_selected || is_sun || in_focus(pos)) {
             continue;
         }
         let draw_pos = if lm.kind == Landmark3DKind::Constellation {
@@ -6170,7 +6145,7 @@ fn draw_3d_landmarks(
         }
     }
     // Stars with a name. From Earth, these are the brightest ones, and elsewhere those that are bright there.
-    if let Some(names) = star_names.filter(|_| !only_selected && !settings.minimal_landmarks) {
+    if let Some(names) = star_names.filter(|_| !only_selected) {
         let faintest = 2.6 + places::magnified(view.focal_px);
         let mut stars: Vec<(f32, egui::Pos2, &crate::star_names::Notable)> = Vec::new();
         for star in names.notable() {
@@ -6203,9 +6178,8 @@ fn draw_3d_landmarks(
         };
         let kind = landmark.map_or(Landmark3DKind::Star, |l| l.kind);
         let is_sun = kind == Landmark3DKind::SolarSystem;
-        let is_m7 = landmark.is_some_and(|l| l.id == "m7");
         let is_selected = matches!(of, LabelOf::Landmark(idx) if state.selected_landmark == Some(idx));
-        let is_strong = is_sun || is_m7 || is_selected;
+        let is_strong = is_sun || is_selected;
         let col = kind.color();
         let text = match (&of, landmark) {
             (_, Some(_)) if is_sun => crate::i18n::t("☀ Solar System").to_string(),
@@ -6246,10 +6220,6 @@ fn draw_3d_landmarks(
                 }
             }
             Landmark3DKind::Constellation => {}
-            _ if is_m7 => {
-                painter.circle_stroke(at, 6.5, egui::Stroke::new(1.5_f32, col));
-                painter.circle_filled(at, 2.3, col);
-            }
             _ => {
                 // As large as it is there, unless it would be too small to see or go around everything.
                 let radius = if size < 0.4 * height as f32 { size.max(3.8) } else { 3.8 };
@@ -6260,7 +6230,7 @@ fn draw_3d_landmarks(
         painter.rect_filled(pill, 4.0, LABEL_BACKGROUND);
         if is_strong || hovered {
             let stroke = egui::Stroke::new(
-                if is_m7 || hovered { 1.1_f32 } else { 0.85 },
+                if hovered { 1.1_f32 } else { 0.85 },
                 col.gamma_multiply(if hovered { 0.95 } else { 0.65 }),
             );
             painter.rect_stroke(pill, 4.0, stroke, egui::StrokeKind::Inside);
@@ -6281,39 +6251,32 @@ fn draw_3d_hud(
     state: &Gaia3DState,
     stats: &Gaia3DFrameStats,
 ) {
-    use crate::i18n::{t, tf1, tf2, tf3, tf4, tf5};
+    use crate::i18n::{t, tf1, tf2, tf3, tf4};
     let mut lines = Vec::new();
     let release = if state.cache_backend == CacheBackend3D::Dr4 { "DR4" } else { "DR3" };
     let cutoff_str = if state.settings.use_focus_cutoff && state.settings.use_dist_cutoff {
-        tf5(
-            "3D GAIA {0}  •  Slice {1}–{2}  •  Focus ≤ {3}  •  {4} stars",
+        tf4(
+            "3D GAIA {0}  •  Slice {1}–{2}  •  Focus ≤ {3}",
             release,
             state.settings.format_dist(state.settings.min_dist_pc as f64),
             state.settings.format_dist(state.settings.max_dist_pc as f64),
             state.settings.format_dist(state.settings.focus_radius_pc as f64),
-            stats.stars_in_cutoff,
         )
     } else if state.settings.use_focus_cutoff {
-        tf3(
-            "3D GAIA {0}  •  Focus ≤ {1}  •  {2} stars",
+        tf2(
+            "3D GAIA {0}  •  Focus ≤ {1}",
             release,
             state.settings.format_dist(state.settings.focus_radius_pc as f64),
-            stats.stars_in_cutoff,
         )
     } else if state.settings.use_dist_cutoff {
-        tf4(
-            "3D GAIA {0}  •  Slice {1}–{2}  •  {3} stars",
+        tf3(
+            "3D GAIA {0}  •  Slice {1}–{2}",
             release,
             state.settings.format_dist(state.settings.min_dist_pc as f64),
             state.settings.format_dist(state.settings.max_dist_pc as f64),
-            stats.stars_in_cutoff,
         )
     } else {
-        tf2(
-            "3D GAIA {0}  •  No distance limit  •  {1} stars",
-            release,
-            stats.stars_in_cutoff,
-        )
+        format!("3D GAIA {release}")
     };
     lines.push((cutoff_str, egui::Color32::from_rgb(135, 220, 255)));
 
@@ -7276,13 +7239,7 @@ mod tests {
         let limit = st.settings.streaming_mag_limit() + NEARBY_EXTRA_MAG as f64;
         assert!(boxes.iter().all(|b| b.brightest_app_mag < limit));
 
-        // The switch for live streaming pauses as well.
         st.set_offline_mode(false);
-        st.settings.stream_visible_cells = false;
-        st.update_visible_cell_streaming(rect, 1.0);
-        std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(server.requests(), 4);
-        st.settings.stream_visible_cells = true;
         load_everything_on_disk(&mut st, rect);
         assert!(server.requests() > 4 && st.active_unloaded_count() == 0);
         assert!(st.loaded_stars().count() > 1_000);
@@ -7430,6 +7387,20 @@ mod tests {
     }
 
     #[test]
+    fn test_slow_frames_count_even_if_no_other_follows() {
+        let mut perf = FramePerf::default();
+        // The next frame counts the first one.
+        let frame = |ms, waited_ms, is_alone| crate::whole_frame::Whole { ms, waited_ms, is_alone };
+        assert_eq!(perf.note_whole(1.0, &[frame(200.0, 0.0, false), frame(2.0, 0.0, true)]), None);
+        assert_eq!((perf.avg_whole_ms, perf.worst_whole_ms), (101.0, 200.0));
+        assert_eq!(perf.note_whole(1.5, &[frame(80.0, 0.0, true), frame(310.0, 10.0, true), frame(400.0, 0.0, false)]), Some(300.0));
+        // Behind other ones.
+        assert_eq!(perf.note_whole(2.0, &[frame(47.0, 31.0, true)]), None);
+        assert_eq!(perf.note_whole(9.0, &[frame(5.0, 0.0, true)]), None);
+        assert_eq!(perf.worst_whole_ms, 5.0);
+    }
+
+    #[test]
     fn test_frame_perf_harmonic_and_worst_1s() {
         let mut perf = FramePerf::default();
         // Alternating 40 ms stutter + 4 ms cached frame => true avg is 22 ms (45.45 fps), NOT (25+250)/2 = 137.5 fps!
@@ -7438,11 +7409,13 @@ mod tests {
             let dt = if i % 2 == 0 { 40.0 } else { 4.0 };
             let cpu = if i % 2 == 0 { 12.0 } else { 1.5 };
             t += dt as f64 / 1000.0;
+            perf.map_ms = 0.25 * cpu;
             perf.record(t, Some(dt), cpu);
         }
         assert!((perf.avg_ms - 22.0).abs() < 0.2, "avg_ms={}", perf.avg_ms);
         assert!((perf.avg_fps - 1000.0 / 22.0).abs() < 0.5, "avg_fps={}", perf.avg_fps);
         assert!((perf.worst_ms - 40.0).abs() < 0.1, "worst_ms={}", perf.worst_ms);
+        assert!((perf.worst_map_ms - 3.0).abs() < 0.1 && (perf.avg_map_ms - 0.25 * perf.avg_cpu_ms).abs() < 0.01);
         assert!((perf.worst_cpu_ms - 12.0).abs() < 0.1, "worst_cpu_ms={}", perf.worst_cpu_ms);
 
         // After > 1s of clean 8 ms frames, the old 40 ms spike ages out.

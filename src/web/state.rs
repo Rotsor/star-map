@@ -231,6 +231,7 @@ pub struct Gaia3DState {
     pub landmarks: Vec<Landmark3D>,
     pub constellations: Vec<Constellation>,
     pub selected_landmark: Option<usize>,
+    pub visit: Option<crate::visits::Visit>,
     pub selected_star: Option<Star3D>,
     pub search: crate::star_search::Search,
     /// Which of [`star_names::FILES`] were asked for.
@@ -247,6 +248,7 @@ pub struct Gaia3DState {
     pub measured_fps: f32,
     /// Rolling 1-second frame timing stats.
     pub frame_perf: crate::gaia3d::FramePerf,
+    pub strain: crate::strain::Strain,
     pub(super) frame_gate: FrameGate,
     pub(super) ticks: Ticks,
     pub(crate) star_sprite: Option<egui::TextureHandle>,
@@ -329,6 +331,7 @@ impl Gaia3DState {
             landmarks: all_3d_landmarks(),
             constellations: all_constellations(),
             selected_landmark: None,
+            visit: None,
             selected_star: None,
             search: Default::default(),
             asked_for_names: [false; 2],
@@ -340,6 +343,7 @@ impl Gaia3DState {
             motion_blur_throttle: crate::night_sky::MotionBlurThrottle::default(),
             measured_fps: 0.0,
             frame_perf: crate::gaia3d::FramePerf::default(),
+            strain: Default::default(),
             frame_gate: FrameGate::default(),
             ticks: Ticks::listen(),
             star_sprite: None,
@@ -611,7 +615,7 @@ impl Gaia3DState {
     }
 
     fn is_online(&self) -> bool {
-        !self.offline_mode && self.settings.stream_visible_cells
+        !self.offline_mode
     }
 
     // ------------------------------------------------------------------ Numbers for the panel
@@ -935,6 +939,11 @@ impl Gaia3DState {
                 self.loader.fetch(star_names::FILES[i]);
             }
         }
+    }
+
+    /// How long the graphics card takes for a frame.
+    pub fn gpu_times(&self) -> crate::strain::GpuTimes {
+        self.gpu.timers.as_ref().map(|t| t.times().recent).unwrap_or_default()
     }
 
     /// Why there is no haze, whatever its quality.

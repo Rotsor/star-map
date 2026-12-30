@@ -19,7 +19,7 @@ cargo xtask web
 node tools/compare-frames.mjs target/web D:/dr4-cache/r2/gaia-dr4 D:/dr4-cache/perfect-frames
 ```
 
-- `--set "nlim=4&haze=2"` tries other settings. `nlim` (`Faintest Star`) has to be a multiple of 0.5.
+- `--set "nlim=4&haze=2"` tries other settings. `nlim` (`Faintest Star`, the same at every exposure) has to be a multiple of 0.5.
 - `--views earth,pleiades` picks views.
 - `--out <folder>` writes pictures: the haze of the page, the perfect one, and four times the difference.
 

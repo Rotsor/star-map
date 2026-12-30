@@ -4,6 +4,10 @@
 use super::Entry;
 
 pub const ENTRIES: &[Entry] = &[
+    // Panel
+    ("The picture of the whole sky below all others", ["位于所有图像之下的全天底图", "La imagen de todo el cielo debajo de las demás", "L'image du ciel entier sous toutes les autres", "A imagem do céu inteiro abaixo das outras", "Снимок всего неба под всеми остальными", "Знімок усього неба під усіма іншими", "Калгандарынын астындагы бүт асмандын сүрөтү"]),
+    ("Projection & Base Map", ["投影与底图", "Proyección y mapa base", "Projection et fond de carte", "Projeção e mapa base", "Проекция и основа", "Проєкція та основа", "Проекция жана негизги карта"]),
+
     // Mode Switcher & Desktop Header
     ("Full Sky [0]", ["全天视图 [0]", "Cielo completo [0]", "Ciel entier [0]", "Céu completo [0]", "Всё небо [0]", "Усе небо [0]", "Бүт асман [0]"]),
     ("🌌 2D Sky Map", ["🌌 2D 星空图", "🌌 Mapa celeste 2D", "🌌 Carte du ciel 2D", "🌌 Mapa celeste 2D", "🌌 2D-карта неба", "🌌 2D-карта неба", "🌌 2D асман картасы"]),
@@ -53,7 +57,6 @@ pub const ENTRIES: &[Entry] = &[
 
     // 2D Sidebar Top Controls & Tabs
     ("Base:", ["底图:", "Base:", "Fond :", "Base:", "Основа:", "Основа:", "Негиз:"]),
-    ("Alpha", ["不透明度", "Opacidad", "Opacité", "Opacidade", "Непрозр.", "Непрозор.", "Тыгыздык"]),
     ("Split [S]", ["分屏 [S]", "Dividir [S]", "Scinder [S]", "Dividir [S]", "Шторка [S]", "Шторка [S]", "Бөлүү [S]"]),
     ("Swipe split-screen compare between overlays and base survey", [
         "拖动分屏对比叠加层与底图巡天",
@@ -64,15 +67,12 @@ pub const ENTRIES: &[Entry] = &[
         "Порівняння зі шторкою між накладаннями та базовим оглядом",
         "Катмарлар менен негизги картаны бөлүп салыштыруу",
     ]),
-    ("Const [K]", ["星座 [K]", "Const [K]", "Const [K]", "Const [K]", "Созв. [K]", "Сузір. [K]", "Топ ж. [K]"]),
     ("Frames [F]", ["视场框 [F]", "Marcos [F]", "Cadres [F]", "Quadros [F]", "Рамки [F]", "Рамки [F]", "Алкак [F]"]),
-    ("Labels [L]", ["标注 [L]", "Etiquetas [L]", "Noms [L]", "Rótulos [L]", "Подписи [L]", "Підписи [L]", "Аталыш [L]"]),
     ("Layers", ["图层", "Capas", "Calques", "Camadas", "Слои", "Шари", "Катмарлар"]),
     ("Roman ({0})", ["罗曼 ({0})", "Roman ({0})", "Roman ({0})", "Roman ({0})", "Роман ({0})", "Роман ({0})", "Роман ({0})"]),
     ("Explore", ["探索", "Explorar", "Explorer", "Explorar", "Обзор", "Огляд", "Изилдөө"]),
 
     // Desktop 3D Gaia Catalogs Card
-    ("GAIA 3D CATALOGS", ["GAIA 3D 星表", "CATÁLOGOS GAIA 3D", "CATALOGUES GAIA 3D", "CATÁLOGOS GAIA 3D", "3D-КАТАЛОГИ GAIA", "3D-КАТАЛОГИ GAIA", "GAIA 3D КАТАЛОГДОРУ"]),
     ("↻ Retry", ["↻ 重试", "↻ Reintentar", "↻ Réessayer", "↻ Tentar novamente", "↻ Повторить", "↻ Повторити", "↻ Кайталоо"]),
     ("Source:", ["数据源:", "Fuente:", "Source :", "Fonte:", "Источник:", "Джерело:", "Булак:"]),
     ("star server", ["恒星服务器", "servidor de estrellas", "serveur d'étoiles", "servidor de estrelas", "сервер звёзд", "сервер зір", "жылдыз сервери"]),
@@ -236,7 +236,6 @@ pub const ENTRIES: &[Entry] = &[
     ("100% Gigapixel DZI", ["100% 十亿像素 DZI", "DZI gigapíxel 100%", "DZI gigapixel 100 %", "DZI gigapixel 100%", "100% гигапиксель DZI", "100% гігапіксель DZI", "100% гигапиксел DZI"]),
     ("Border mask", ["边界遮罩", "Máscara de borde", "Masque de bord", "Máscara de borda", "Маска границ", "Маска меж", "Чет маскасы"]),
     ("Hubble & JWST Pictures [H]", ["哈勃与韦伯高分辨率图像 [H]", "Imágenes Hubble y JWST [H]", "Images Hubble et JWST [H]", "Imagens Hubble e JWST [H]", "Снимки Хаббла и Уэбба [H]", "Знімки Габбла і Вебба [H]", "Хаббл жана Уэбб сүрөттөрү [H]"]),
-    ("Gaia DR3 alignment fix", ["Gaia DR3 天体测量对齐修正", "Corrección astrométrica Gaia DR3", "Correction astrométrique Gaia DR3", "Correção astrométrica Gaia DR3", "Поправка астрометрии Gaia DR3", "Поправка астрометрії Gaia DR3", "Gaia DR3 астрометрия түзөтүүсү"]),
     ("Pillars [9]", ["创生之柱 [9]", "Pilares [9]", "Piliers [9]", "Pilares [9]", "Столпы [9]", "Стовпи [9]", "Түркүктөр [9]"]),
     ("Vera C. Rubin First Look [U]", ["薇拉·鲁宾天文台首批图像 [U]", "Vera C. Rubin First Look [U]", "Vera C. Rubin First Look [U]", "Vera C. Rubin First Look [U]", "Обсерватория В. Рубин [U]", "Обсерваторія В. Рубін [U]", "Вера Рубин обсерваториясы [U]"]),
     ("ESA Euclid ERO (Optical + NIR)", ["欧空局欧几里得望远镜 ERO（光学+近红外）", "ESA Euclid ERO (Óptico + NIR)", "ESA Euclid ERO (Optique + NIR)", "ESA Euclid ERO (Óptico + NIR)", "ESA Евклид ERO (оптика + БИК)", "ESA Евклід ERO (оптика + БІЧ)", "ESA Евклид ERO (оптика + NIR)"]),

@@ -29,13 +29,17 @@ mod i18n;
 mod haze_tree;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod night_sky;
+mod panel;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod star_files;
 mod places;
 mod star_names;
 mod star_search;
+mod strain;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod visits;
 mod wcs;
+mod whole_frame;
 mod web;
 
 #[cfg(target_arch = "wasm32")]
@@ -58,6 +62,7 @@ mod gaia_boxes;
 mod gaia_hpx;
 mod hips;
 mod landmarks;
+mod pace;
 mod perfect_view;
 mod renderer;
 mod roman_tiles;
@@ -249,7 +254,7 @@ fn main() -> Result<()> {
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([860.0, 560.0]),
         dithering: false,
-        wgpu_options: wgpu_options(true),
+        wgpu_options: wgpu_options(pace::DRIVER_WAITS),
         ..Default::default()
     };
 
@@ -323,7 +328,8 @@ USAGE:
     roman-star-map --bench-3d [dr3|dr4]          Headless 3D frame-time benchmark over the local cache (zero network)
     roman-star-map --bench-3d-window [dr3|dr4]   The same benchmark in a real window, including the GPU. Add --preload to wait
                                                   for all stars before each stage, and --dr4-distances <0|1|2> to choose DR4 stars. Without
-                                                  --haze <0 to 5>, there is no haze
+                                                  --haze <0 to 5>, there is no haze. --resolution <0.25 to 1> and --stages <part of
+                                                  a name> measure less
     roman-star-map --bench-3d-switch              Frame times while switching between DR3 and DR4
     roman-star-map --verify-gpu-stars [dr3|dr4]  Check that stars look the same projected on the GPU and on the CPU
     roman-star-map --probe-esa <file>             Time ESA queries for patches of sky (format: src/tap_probe.rs)

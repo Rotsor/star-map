@@ -1233,7 +1233,7 @@ impl HazeGpu {
         view: &HazeView,
         [palette, stars, order]: [&wgpu::Buffer; 3],
         times: impl Fn(u32) -> Option<(&'a wgpu::QuerySet, u32, u32)>,
-    ) {
+    ) -> bool {
         self.place_arrivals(encoder);
         let cell_px = Self::cell_px(frame, view.quality);
         let first_chunk = self.header.above();
@@ -1264,7 +1264,7 @@ impl HazeGpu {
         };
         let (rest_group, draw_group, rest_size) = self.prepare_rest(frame, &view.bricks, palette, stars);
         let own = self.prepare_own(&view.with_dots, [palette, stars, order]);
-        let Some(pool) = &self.pool else { return };
+        let Some(pool) = &self.pool else { return false };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         // The pairs at the top of the trees, which are in the first page.
         let tops = self.header.tops.iter().map(|&t| 2 * t);
@@ -1345,6 +1345,7 @@ impl HazeGpu {
                 }
             }
         }
+        true
     }
 
     /// Re-render the exact frozen `chosen` blobs from a new camera viewpoint without running `descend`,

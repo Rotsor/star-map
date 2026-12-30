@@ -30,7 +30,7 @@ pub struct Facts {
     /// What the search looks through. It is made when somebody searches.
     words: OnceLock<Vec<String>>,
     /// The ends of the lines of a constellation.
-    figure: Vec<Vec3>,
+    pub figure: Vec<Vec3>,
 }
 
 impl Facts {
@@ -105,7 +105,7 @@ pub fn landmarks() -> Vec<Landmark3D> {
         };
         let [ra_deg, dec_deg, dist_pc, radius_pc, _] = line.numbers;
         let (id, name) = (line.name, line.name);
-        Some(Landmark3D { id, name, short_name: name, kind, ra_deg, dec_deg, dist_pc, radius_pc, priority: 0, note: "" })
+        Some(Landmark3D { id, name, short_name: name, kind, ra_deg, dec_deg, dist_pc, radius_pc, priority: 0 })
     };
     let mut all: Vec<Landmark3D> = lines().filter_map(place).collect();
     all.extend(crate::constellations::all_constellations().iter().map(|c| {
@@ -114,7 +114,7 @@ pub fn landmarks() -> Vec<Landmark3D> {
         // At a distance of 1, so that its position is its direction.
         Landmark3D {
             id: c.abbr, name: c.name, short_name: c.name, kind: Kind::Constellation,
-            ra_deg, dec_deg, dist_pc: 1.0, radius_pc: radius, priority: 0, note: "",
+            ra_deg, dec_deg, dist_pc: 1.0, radius_pc: radius, priority: 0,
         }
     }));
     all

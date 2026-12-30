@@ -1,7 +1,7 @@
 //! The panel's search for stars and other places by name. [`crate::star_names`] and [`crate::places`] know the names.
 
 use crate::gaia3d::{Camera3DAnimation, Gaia3DState, Landmark3DKind, Star3D, DISTANCE_GUESSED};
-use crate::gaia3d_ui::{layer_card, row_from_right};
+use crate::panel::row_from_right;
 use crate::i18n::{lang, t, tf1, Lang};
 use crate::places;
 use crate::star_names::{self, Match};
@@ -80,13 +80,14 @@ pub fn show_star(state: &mut Gaia3DState, star: Star3D, flies: bool, now: f64) {
     // Like landmarks: from the side of the Sun, a bit from above.
     let distance = (star.dist_pc as f64 * 0.35).clamp(12.0, 90.0);
     let yaw = place.y.atan2(place.x) - 0.55;
-    state.animation = Some(Camera3DAnimation::new(&state.camera, place, distance, yaw, 0.38, now, 1.05));
+    state.animation = Some(Camera3DAnimation::with_context(&state.camera, place, distance, yaw, 0.38, now));
 }
 
-pub fn card(ui: &mut egui::Ui, state: &mut Gaia3DState, now: f64) {
+/// The field to type in, and what it has found.
+pub fn show(ui: &mut egui::Ui, state: &mut Gaia3DState, now: f64) {
     // Taken out, so that results can change the rest of the state.
     let mut search = std::mem::take(&mut state.search);
-    layer_card(ui, true, ACCENT, |ui| contents(ui, state, &mut search, now));
+    contents(ui, state, &mut search, now);
     state.search = search;
 }
 
@@ -97,7 +98,7 @@ fn contents(ui: &mut egui::Ui, state: &mut Gaia3DState, search: &mut Search, now
             search.typed.clear();
         }
         let hint = t("Find a star or a place: δ Cephei, M13, Orion... [/]");
-        let edit = egui::TextEdit::singleline(&mut search.typed).hint_text(hint).desired_width(f32::INFINITY);
+        let edit = egui::TextEdit::singleline(&mut search.typed).hint_text(hint).desired_width(f32::INFINITY).margin(egui::vec2(6.0, 5.0));
         // Before the field takes them, because they would move its cursor.
         let id = ui.make_persistent_id("star_search");
         if ui.memory(|m| m.has_focus(id)) {

@@ -1291,7 +1291,7 @@ mod tests {
     fn test_stars_beyond_the_limiting_magnitude_are_dark() {
         for ev in [0.0, 3.0, 6.0] {
             for night_mag_limit in [None, Some(5.0), Some(13.5)] {
-                let s = Gaia3DSettings { night_mag_limit, night_fade: true, ..settings(ev) };
+                let s = Gaia3DSettings { night_mag_limit: night_mag_limit.into(), night_fade: true, ..settings(ev) };
                 assert_eq!(exposed_flux(s.faintest_night_mag(), &s), 0.0);
                 assert!(exposed_flux(s.limiting_mag(), &s) > 0.0);
                 // Without the fade, they have all of their light up to the limit.
@@ -1305,8 +1305,27 @@ mod tests {
     }
 
     #[test]
+    fn test_the_limit_follows_the_exposure_between_its_bounds() {
+        use crate::gaia3d::MagLimit;
+        let limit = |text: &str, ev| {
+            let night_mag_limit = MagLimit::parse(text);
+            assert_eq!(night_mag_limit.to_string(), text);
+            (Gaia3DSettings { night_mag_limit, ..settings(ev) }.limiting_mag() * 100.0).round() / 100.0
+        };
+        // A cap for speed never adds stars, and fewer are left at a lower exposure.
+        assert_eq!([0.0, 2.0, 4.0, 8.0].map(|ev| limit("..9.0", ev)), [6.5, 8.01, 9.0, 9.0]);
+        assert_eq!([0.0, 2.0, 4.0].map(|ev| limit("7.0..", ev)), [7.0, 8.01, 9.51]);
+        assert_eq!([0.0, 2.0, 4.0].map(|ev| limit("7.0..9.0", ev)), [7.0, 8.01, 9.0]);
+        assert_eq!([0.0, 8.0].map(|ev| limit("9.0", ev)), [9.0, 9.0]);
+        assert_eq!(limit("auto", 0.0), 6.5);
+        // Speed wins.
+        assert_eq!(limit("9.0..8.0", 0.0), 8.0);
+        assert_eq!(MagLimit::parse("nonsense"), MagLimit::default());
+    }
+
+    #[test]
     fn test_exposure_only_multiplies_light_at_a_fixed_limit() {
-        let fixed = |ev| Gaia3DSettings { night_mag_limit: Some(13.0), ..settings(ev) };
+        let fixed = |ev| Gaia3DSettings { night_mag_limit: Some(13.0).into(), ..settings(ev) };
         for mag in [-1.0, 6.5, 9.0, 12.9, 13.2, 13.6] {
             let (dark, bright) = (exposed_flux(mag, &fixed(1.0)), exposed_flux(mag, &fixed(4.0)));
             assert!((bright - 8.0 * dark).abs() <= 1e-5 * bright, "magnitude {}", mag);

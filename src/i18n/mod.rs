@@ -426,7 +426,7 @@ mod tests {
     #[test]
     fn test_keybindings_never_translated() {
         const KEY_TOKENS: &[&str] = &[
-            "[0]", "[M]", "[N]", "[X]", "[K]", "[L]", "[G]", "[P]", "[J]", "[C]",
+            "[0]", "[I]", "[N]", "[X]", "[K]", "[L]", "[G]", "[P]", "[J]", "[C]",
             "[Shift+C]", "[Esc]", "[Tab]", "[V]", "[?]", "[Space]", "[U]", "[H]",
             "[F]", "[S]", "[R]", "[9]", "W A S D", "W  S", "A  D", "E  Q",
             "Shift + C", "F1",

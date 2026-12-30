@@ -43,8 +43,8 @@ const FLY: Rows = &[
 ];
 const KEYS: Rows = &[
     ("0", "Overview from outside"),
-    ("M", "Fly to the star cluster M7 and hide everything around it"),
-    ("N", "Switch between Realistic Night-Sky and Data Viz"),
+    ("I", "Show only the stars around the middle of the view, or all again"),
+    ("N", "Switch between Night Sky and Data Viz"),
     ("X", "Take away the dust in front of the stars, or bring it back"),
     ("K", "Constellations"),
     ("L", "Landmarks"),
