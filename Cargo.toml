@@ -57,14 +57,23 @@ web-sys = { version = "0.3", features = [
     "MediaQueryList", "MessageEvent", "Navigator", "Storage", "Window", "Worker",
 ] }
 
+# For work on the app, so it has to build quickly. LTO would optimize all dependencies again after every change, which took two thirds
+# of the time to build the app.
 [profile.release]
 opt-level = 3
+incremental = true
+
+# For the downloads, see .github/workflows/build.yml: slower to compile.
+[profile.dist]
+inherits = "release"
 lto = "thin"
+incremental = false
 
 # For `cargo xtask web`: slower to compile, but a smaller download.
 [profile.web]
 inherits = "release"
 lto = "fat"
+incremental = false
 codegen-units = 1
 panic = "abort"
 
