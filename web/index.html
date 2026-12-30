@@ -201,6 +201,11 @@
   }
   async function getStarFile(name) {
     if (name === "hipparcos.json") return fetchFile("PROGRAM/hipparcos.json", "default");
+    if (name === "star-names.bin" || name === "star-numbers.bin") {
+      // They are next to the page too, in case they were not uploaded to the server with the stars.
+      const file = `STAR_NAMES/${name}`;
+      return fetchFile(STARS + file, "default").catch(() => fetchFile(file, "default"));
+    }
     const [set, file] = name.split("/");
     if (file === "manifest.json") return getManifest(set);
     const manifest = JSON.parse(new TextDecoder().decode(await (manifests.get(set) ?? getManifest(set))));

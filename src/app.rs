@@ -8,8 +8,9 @@ use crate::catalog::{
     COLOR_RUBIN,
 };
 use crate::constellations::{all_constellations, Constellation};
-use crate::gaia3d_ui::{self, is_3d_view_config, layer_card, row_from_right};
-use crate::gaia3d::{CacheBackend3D, Camera3D, Camera3DAnimation, Gaia3DState};
+use crate::gaia3d_ui::{self, is_3d_view_config};
+use crate::panel::{self, choice, layer_card, notice, row_from_right, Section};
+use crate::gaia3d::{CacheBackend3D, Gaia3DState};
 use crate::gaia_boxes::NUM_BOX_TIERS;
 use crate::hips::{HdrColormap, HdrToneSettings, HipsManager};
 use crate::i18n::{self, t, tf1, tf2, tf3, tf4, tf5};
@@ -121,7 +122,12 @@ pub struct StarMapApp {
     /// Frame pacing timestamp for the optional 3D FPS limit.
     last_frame_instant: Option<std::time::Instant>,
     /// Whether the previous frame requested a continuous repaint (so its full `dt` is real frame time, not idle sleep).
-    was_active_frame: bool,
+    /// Whether the last frame asked for this one right away. Otherwise, the time between them was a pause.
+    asked_for_frame: bool,
+    whole_frames: Option<crate::whole_frame::WholeFrames>,
+    /// Whether the last frame is to be measured now, and whether it is only there to measure the one before.
+    was_sent: bool,
+    is_for_measuring: bool,
     /// Smoothed FPS readout for the 3D panel.
     fps_ema: f32,
 }
@@ -165,6 +171,7 @@ impl StarMapApp {
         let source = &gaia3d.dr4.source;
         let is_default = *source == Dr4Source::default();
         let dr4_source_input = if is_default { String::new() } else { source.to_string() };
+        std::thread::spawn(crate::star_names::load_built_in);
         // With this flag, not even the shaders for it are compiled, which can already crash a bad driver. The haze then
         // has a device of its own.
         if !crate::cpu_stars_requested() {
@@ -240,7 +247,10 @@ impl StarMapApp {
             toast_msg: None,
             dragging_split: false,
             last_frame_instant: None,
-            was_active_frame: false,
+            asked_for_frame: false,
+            whole_frames: cc.wgpu_render_state.as_ref().map(|r| crate::whole_frame::WholeFrames::new(&r.device, &r.queue)),
+            was_sent: false,
+            is_for_measuring: false,
             fps_ema: 0.0,
         };
         // A 3D view that was copied leaves out some settings, and means the usual ones.
@@ -627,17 +637,6 @@ impl StarMapApp {
                             if ui.small_button(t("Full Sky [0]")).clicked() {
                                 self.fly_to_full_sky(now);
                             }
-                        } else if ui.small_button(t("Overview [0]")).clicked() {
-                            let def = Camera3D::default();
-                            self.gaia3d.animation = Some(Camera3DAnimation::new(
-                                &self.gaia3d.camera,
-                                def.target,
-                                def.distance,
-                                def.yaw,
-                                def.pitch,
-                                now,
-                                0.9,
-                            ));
                         }
                     });
                 });
@@ -682,26 +681,15 @@ impl StarMapApp {
 
                 if self.view_mode == ViewMode::Gaia3D {
                     ui.separator();
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add_space(4.0);
-                            self.draw_3d_sidebar_body(ui, now);
-                            ui.add_space(8.0);
-                        });
+                    panel::scroll_above_notices(ui, self, Self::notices_3d, |app, ui| app.draw_3d_sidebar_body(ui, now));
                     return;
                 }
 
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(t("Base:"))
-                            .size(11.0)
-                            .strong()
-                            .color(egui::Color32::from_rgb(200, 210, 228)),
-                    );
+                panel::row(ui, "Base:", "The picture of the whole sky below all others", |ui| {
                     egui::ComboBox::from_id_salt("survey_selector")
                         .width(ui.available_width() - 4.0)
+                        .truncate()
                         .selected_text(t(self.surveys[self.active_survey].name))
                         .show_ui(ui, |ui| {
                             for (i, s) in self.surveys.iter().enumerate() {
@@ -721,32 +709,28 @@ impl StarMapApp {
                 );
 
                 ui.add_space(3.0);
-                // Compact Opacity + Swipe + View Flags row
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(t("Alpha")).size(10.5));
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut self.settings.roman_opacity, 0.0..=1.0)
-                                .show_value(false),
-                        )
-                        .changed()
-                    {
-                        self.settings.rubin_opacity = self.settings.roman_opacity;
-                        self.settings.hubble_opacity = self.settings.roman_opacity;
-                    }
-                    ui.toggle_value(&mut self.settings.split_compare, t("Split [S]"))
-                        .on_hover_text(t("Swipe split-screen compare between overlays and base survey"));
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.toggle_value(&mut self.settings.show_grid, t("Grid [G]"));
-                    ui.toggle_value(&mut self.settings.show_constellations, t("Const [K]"));
-                    ui.toggle_value(&mut self.settings.show_footprints, t("Frames [F]"));
-                    ui.toggle_value(&mut self.settings.show_landmarks, t("Labels [L]"));
-                    ui.label(
-                        egui::RichText::new(format!("{:.0}%", self.settings.roman_opacity * 100.0))
-                            .monospace()
-                            .size(10.0)
-                            .color(egui::Color32::from_rgb(150, 165, 190)),
+                let settings = &mut self.settings;
+                if self.surveys[self.active_survey].hdr_mode().is_some() {
+                    let exposure = egui::Slider::new(&mut settings.hdr.exposure_ev, -3.0..=3.5).fixed_decimals(1);
+                    panel::slider(ui, "Exposure (EV)", "", exposure);
+                }
+                let opacity = egui::Slider::new(&mut settings.roman_opacity, 0.0..=1.0)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                    .custom_parser(|text| Some(text.trim().trim_end_matches('%').parse::<f64>().ok()? / 100.0));
+                if panel::slider(ui, "Overlay Opacity", "", opacity).changed() {
+                    settings.rubin_opacity = settings.roman_opacity;
+                    settings.hubble_opacity = settings.roman_opacity;
+                }
+                ui.columns(2, |columns| {
+                    panel::checkbox(&mut columns[0], &mut settings.show_constellations, "Constellations [K]", "");
+                    panel::checkbox(&mut columns[1], &mut settings.show_landmarks, "Landmarks [L]", "");
+                    panel::checkbox(&mut columns[0], &mut settings.show_grid, "Grid [G]", "");
+                    panel::checkbox(&mut columns[1], &mut settings.show_footprints, "Frames [F]", "");
+                    panel::checkbox(
+                        &mut columns[0],
+                        &mut settings.split_compare,
+                        "Split [S]",
+                        "Swipe split-screen compare between overlays and base survey",
                     );
                 });
 
@@ -754,12 +738,11 @@ impl StarMapApp {
 
                 // --- 4 SEGMENTED TABS ---
                 let roman_count = self.targets.iter().filter(|t| t.observatory == "Roman").count();
-                let hw_count = self.targets.len() - roman_count;
                 ui.columns(4, |cols| {
                     let tabs = [
                         (SidebarTab::Layers, t("Layers").to_string(), egui::Color32::from_rgb(200, 225, 255)),
                         (SidebarTab::Roman, tf1("Roman ({0})", roman_count), rgb(COLOR_ROMAN)),
-                        (SidebarTab::HubbleWebb, format!("HST/JWST ({})", hw_count), rgb(COLOR_JWST)),
+                        (SidebarTab::HubbleWebb, "HST/JWST".to_string(), rgb(COLOR_JWST)),
                         (SidebarTab::Explore, t("Explore").to_string(), egui::Color32::from_rgb(200, 215, 235)),
                     ];
                     for (col_idx, (tab, label, col)) in tabs.into_iter().enumerate() {
@@ -798,50 +781,32 @@ impl StarMapApp {
             });
     }
 
-    fn draw_3d_sidebar_body(&mut self, ui: &mut egui::Ui, now: f64) {
-        let jump_2d_coords = gaia3d_ui::view_cards(ui, &mut self.gaia3d, now);
+    /// Trouble that the user should see even if all sections are closed.
+    fn notices_3d(&mut self, ui: &mut egui::Ui) {
+        gaia3d_ui::notices(ui, &mut self.gaia3d);
+        for msg in self.gaia3d.failed_messages.values() {
+            notice(ui, msg, panel::BAD);
+        }
+        if !self.gaia3d.failed_messages.is_empty() && ui.small_button(t("↻ Retry")).clicked() {
+            self.gaia3d.retry_failed();
+        }
+        if let Some(problem) = self.gaia3d.dr4.problem().filter(|_| self.gaia3d.cache_backend == CacheBackend3D::Dr4) {
+            notice(ui, format!("⚠ {problem}"), panel::BAD);
+        }
+        gaia3d_ui::trouble_notice(ui, &mut self.gaia3d);
+    }
 
-        // 5. Data source and download status card
-        layer_card(ui, false, egui::Color32::from_rgb(130, 160, 200), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(t("GAIA 3D CATALOGS"))
-                        .strong()
-                        .size(10.5)
-                        .color(egui::Color32::from_rgb(165, 185, 215)),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.gaia3d.failed_messages.is_empty() && ui.small_button(t("↻ Retry")).clicked()
-                    {
-                        self.gaia3d.retry_failed();
-                    }
-                    let pause_lbl = if self.offline_mode {
-                        t("▶ Resume Net")
-                    } else {
-                        t("⏸ Pause All")
-                    };
-                    if ui
-                        .small_button(
-                            egui::RichText::new(pause_lbl).color(if self.offline_mode {
-                                egui::Color32::from_rgb(255, 198, 102)
-                            } else {
-                                egui::Color32::from_rgb(190, 210, 235)
-                            }),
-                        )
-                        .on_hover_text(t("Pause or resume ALL network downloads across 2D & 3D (offline test mode — disk cache still loads)"))
-                        .clicked()
-                    {
-                        self.set_offline_mode(!self.offline_mode, now);
-                    }
-                });
-            });
+    fn draw_3d_sidebar_body(&mut self, ui: &mut egui::Ui, now: f64) {
+        gaia3d_ui::basics(ui, &mut self.gaia3d, now);
+        let jump_2d_coords = gaia3d_ui::sections(ui, &mut self.gaia3d, now);
+
+        // Data source and download status
+        gaia3d_ui::data_section(&self.gaia3d, self.offline_mode).show(ui, |ui| {
+            if gaia3d_ui::pause_button(ui, self.offline_mode) {
+                self.set_offline_mode(!self.offline_mode, now);
+            }
             let cur_backend = self.gaia3d.cache_backend;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(t("Source:"))
-                        .size(10.0)
-                        .color(egui::Color32::from_rgb(155, 175, 200)),
-                );
+            panel::row(ui, "Source:", "", |ui| {
                 let dr4_place = match self.gaia3d.dr4.source {
                     Dr4Source::Server(_) => t("star server"),
                     Dr4Source::Folder(_) | Dr4Source::Sqlite(_) => t("local files"),
@@ -858,15 +823,16 @@ impl StarMapApp {
                         "Gaia's release from 2022: all stars that are bright enough from the camera and have good distances. It is downloaded piece by piece from ESA's public archive, which is slower",
                     ),
                 ] {
-                    let text = egui::RichText::new(label).size(10.0);
-                    if ui.selectable_label(cur_backend == backend, text).on_hover_text(t(tip)).clicked() {
+                    if ui.selectable_label(cur_backend == backend, choice(&label)).on_hover_text(t(tip)).clicked() {
                         self.gaia3d.set_cache_backend(backend);
                     }
                 }
             });
             if cur_backend == CacheBackend3D::Dr4 {
-                self.dr4_card(ui);
+                self.dr4_rows(ui);
             }
+            gaia3d_ui::missing_rows(ui, &mut self.gaia3d.settings);
+            ui.add_space(4.0);
             let n_all = self.gaia3d.datasets.get("allsky").map(|v| v.len()).unwrap_or(0);
             let n_hip = self.gaia3d.hipparcos_patched_count;
             let gaia = match cur_backend {
@@ -946,104 +912,16 @@ impl StarMapApp {
                         .color(egui::Color32::from_rgb(125, 210, 225)),
                 );
             }
-            // Optional ESA Gaia Archive Account sign-in (dedicated 5-slot async queue, 120m timeout)
-            ui.horizontal(|ui| {
-                if let Some(user) = crate::gaia3d::esa_signed_in_user() {
-                    ui.label(
-                        egui::RichText::new(format!("🔑 ESA: {} (5 async)", user))
-                            .monospace()
-                            .size(9.5)
-                            .color(egui::Color32::from_rgb(130, 225, 165)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button(t("Sign Out")).clicked() {
-                            crate::gaia3d::esa_logout(&self.gaia3d.cache_dir);
-                            self.esa_auth_status = Some((t("Signed out of ESA").to_string(), false));
-                        }
-                    });
-                } else {
-                    ui.label(
-                        egui::RichText::new(t("ESA: Anonymous (4 async)"))
-                            .monospace()
-                            .size(9.5)
-                            .color(egui::Color32::from_rgb(150, 168, 192)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button(if self.esa_login_open { t("× Close") } else { t("🔑 ESA Login") })
-                            .on_hover_text(t("Sign in with a free ESA Cosmos / Gaia Archive account (or set ESA_GAIA_USER & ESA_GAIA_PASS env vars)"))
-                            .clicked()
-                        {
-                            self.esa_login_open = !self.esa_login_open;
-                        }
-                    });
-                }
-            });
-            if self.esa_login_open && crate::gaia3d::esa_signed_in_user().is_none() {
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(t("User:")).size(9.5));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.esa_user_input)
-                                .hint_text(t("ESA Cosmos username"))
-                                .desired_width(ui.available_width()),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(t("Pass:")).size(9.5));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.esa_pass_input)
-                                .password(true)
-                                .hint_text(t("password"))
-                                .desired_width(ui.available_width()),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.esa_remember, egui::RichText::new(t("Remember locally")).size(9.5))
-                            .on_hover_text("Saves to gitignored data/gaia3d/esa_credentials.json");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button(t("Sign In")).clicked() {
-                                match crate::gaia3d::esa_login_and_save(
-                                    &self.gaia3d.cache_dir,
-                                    &self.esa_user_input,
-                                    &self.esa_pass_input,
-                                    self.esa_remember,
-                                ) {
-                                    Ok(u) => {
-                                        self.esa_pass_input.clear();
-                                        self.esa_login_open = false;
-                                        self.esa_auth_status =
-                                            Some((tf1("Signed in as {0}", u), false));
-                                        self.gaia3d.retry_failed();
-                                    }
-                                    Err(e) => {
-                                        self.esa_auth_status = Some((e.to_string(), true));
-                                    }
-                                }
-                            }
-                        });
-                    });
-                });
+            // Only DR3 comes from there.
+            if cur_backend == CacheBackend3D::Dr3 {
+                self.esa_login_rows(ui);
             }
-            if let Some((ref msg, is_err)) = self.esa_auth_status {
-                ui.label(
-                    egui::RichText::new(msg)
-                        .size(9.0)
-                        .color(if is_err {
-                            egui::Color32::from_rgb(255, 145, 125)
-                        } else {
-                            egui::Color32::from_rgb(130, 220, 165)
-                        }),
-                );
+        });
+
+        Section::new("Share This View").show(ui, |ui| {
+            if ui.button(t("Copy this view")).clicked() {
+                self.copy_viewport_to_clipboard(ui.ctx(), now);
             }
-            for msg in self.gaia3d.failed_messages.values() {
-                ui.label(
-                    egui::RichText::new(msg)
-                        .size(9.5)
-                        .color(egui::Color32::from_rgb(255, 145, 125)),
-                );
-            }
-            ui.add_space(4.0);
             row_from_right(ui, |ui| {
                 let apply = ui.small_button(t("Apply")).clicked();
                 ui.add(
@@ -1068,11 +946,104 @@ impl StarMapApp {
         }
     }
 
+    /// Signing in to the Gaia Archive of ESA, which then answers more questions at a time.
+    fn esa_login_rows(&mut self, ui: &mut egui::Ui) {
+        // Optional ESA Gaia Archive Account sign-in (dedicated 5-slot async queue, 120m timeout)
+        ui.horizontal(|ui| {
+            if let Some(user) = crate::gaia3d::esa_signed_in_user() {
+                ui.label(
+                    egui::RichText::new(format!("🔑 ESA: {} (5 async)", user))
+                        .monospace()
+                        .size(9.5)
+                        .color(egui::Color32::from_rgb(130, 225, 165)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(t("Sign Out")).clicked() {
+                        crate::gaia3d::esa_logout(&self.gaia3d.cache_dir);
+                        self.esa_auth_status = Some((t("Signed out of ESA").to_string(), false));
+                    }
+                });
+            } else {
+                ui.label(
+                    egui::RichText::new(t("ESA: Anonymous (4 async)"))
+                        .monospace()
+                        .size(9.5)
+                        .color(egui::Color32::from_rgb(150, 168, 192)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(if self.esa_login_open { t("× Close") } else { t("🔑 ESA Login") })
+                        .on_hover_text(t("Sign in with a free ESA Cosmos / Gaia Archive account (or set ESA_GAIA_USER & ESA_GAIA_PASS env vars)"))
+                        .clicked()
+                    {
+                        self.esa_login_open = !self.esa_login_open;
+                    }
+                });
+            }
+        });
+        if self.esa_login_open && crate::gaia3d::esa_signed_in_user().is_none() {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(t("User:")).size(9.5));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.esa_user_input)
+                            .hint_text(t("ESA Cosmos username"))
+                            .desired_width(ui.available_width()),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(t("Pass:")).size(9.5));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.esa_pass_input)
+                            .password(true)
+                            .hint_text(t("password"))
+                            .desired_width(ui.available_width()),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.esa_remember, egui::RichText::new(t("Remember locally")).size(9.5))
+                        .on_hover_text("Saves to gitignored data/gaia3d/esa_credentials.json");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(t("Sign In")).clicked() {
+                            match crate::gaia3d::esa_login_and_save(
+                                &self.gaia3d.cache_dir,
+                                &self.esa_user_input,
+                                &self.esa_pass_input,
+                                self.esa_remember,
+                            ) {
+                                Ok(u) => {
+                                    self.esa_pass_input.clear();
+                                    self.esa_login_open = false;
+                                    self.esa_auth_status =
+                                        Some((tf1("Signed in as {0}", u), false));
+                                    self.gaia3d.retry_failed();
+                                }
+                                Err(e) => {
+                                    self.esa_auth_status = Some((e.to_string(), true));
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        }
+        if let Some((ref msg, is_err)) = self.esa_auth_status {
+            ui.label(
+                egui::RichText::new(msg)
+                    .size(9.0)
+                    .color(if is_err {
+                        egui::Color32::from_rgb(255, 145, 125)
+                    } else {
+                        egui::Color32::from_rgb(130, 220, 165)
+                    }),
+            );
+        }
+    }
+
     /// Where to read Gaia DR4 from, and which of its stars to show.
-    fn dr4_card(&mut self, ui: &mut egui::Ui) {
-        let small = |text: String| egui::RichText::new(text).size(9.5);
+    fn dr4_rows(&mut self, ui: &mut egui::Ui) {
+        let small = |text: String| egui::RichText::new(text).size(11.0);
         gaia3d_ui::distances_row(ui, &mut self.gaia3d);
-        gaia3d_ui::dust_row(ui, &mut self.gaia3d);
         ui.horizontal(|ui| {
             ui.label(small(t("From:").to_string()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1188,7 +1159,8 @@ impl StarMapApp {
         let dr4 = &self.gaia3d.dr4;
         let text = match (&dr4.open, &dr4.opening, dr4.problem()) {
             (_, Some(_), _) => t("Opening...").to_string(),
-            (_, _, Some(e)) => format!("⚠ {e}"),
+            // This is among the notices.
+            (_, _, Some(_)) => String::new(),
             (Some(open), ..) => {
                 let stars = open.index.num_stars(dr4.distances) as f64 / 1e6;
                 match open.index.version() {
@@ -1213,87 +1185,6 @@ impl StarMapApp {
         let mut fly_showcase: Option<ObservatoryShowcase> = None;
         let mut fly_coords: Option<(f64, f64, f64)> = None;
 
-        // 0. Live 32-bit FITS HDR Tone-Mapping Card (appears automatically when a float HDR base layer is active!)
-        if let Some(hdr_mode) = self.surveys[self.active_survey].hdr_mode() {
-            layer_card(ui, true, egui::Color32::from_rgb(255, 196, 108), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(t("32-BIT FLOAT HDR TONE-MAPPING"))
-                            .strong()
-                            .size(11.0)
-                            .color(egui::Color32::from_rgb(255, 206, 120)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button(t("Reset")).clicked() {
-                            self.settings.hdr = HdrToneSettings::default();
-                        }
-                    });
-                });
-                ui.add(
-                    egui::Slider::new(&mut self.settings.hdr.exposure_ev, -3.0..=3.5)
-                        .text(t("Exposure (EV)"))
-                        .fixed_decimals(2),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.settings.hdr.asinh_q, 1.0..=40.0)
-                        .text(t("Asinh Stretch (Q)"))
-                        .fixed_decimals(1),
-                )
-                .on_hover_text(t("Higher Q lifts faint Milky Way streams while keeping bright star cores colorful (Lupton RGB)"));
-                ui.add(
-                    egui::Slider::new(&mut self.settings.hdr.zoom_boost_ev, -1.5..=1.5)
-                        .text(t("Zoom Gain (EV/lvl)"))
-                        .fixed_decimals(2),
-                )
-                .on_hover_text("Optional per-order exposure slope on sparse high orders (Norder 4..7); 0.0 preserves exact physical sr⁻¹ units");
-                ui.add(
-                    egui::Slider::new(&mut self.settings.hdr.star_bloom, 0.0..=1.0)
-                        .text(t("Linear PSF Soften"))
-                        .fixed_decimals(2),
-                )
-                .on_hover_text("Energy-conserving linear-light Gaussian PSF softening on sparse high-order stars before tonemapping");
-                ui.add(
-                    egui::Slider::new(&mut self.settings.hdr.gamma, 0.5..=2.0)
-                        .text(t("Gamma"))
-                        .fixed_decimals(2),
-                );
-                if matches!(hdr_mode, HdrSurveyMode::ScalarFits) {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(t("Colormap:")).size(10.5));
-                        for cmap in HdrColormap::ALL {
-                            ui.selectable_value(
-                                &mut self.settings.hdr.colormap,
-                                cmap,
-                                cmap.label(),
-                            );
-                        }
-                    });
-                }
-            });
-        }
-
-        // 0b. Hipparcos Bright-Star Patch control when viewing 2D Gaia Color / HDR Color base maps
-        if matches!(
-            self.surveys[self.active_survey].id,
-            "gaia_dr3_color" | "gaia_dr3_hdr_rgb"
-        ) {
-            layer_card(
-                ui,
-                self.settings.patch_gaia_bright_stars,
-                egui::Color32::from_rgb(165, 215, 255),
-                |ui| {
-                    let lbl = tf1(
-                        "Patch Gaia-saturated bright stars (Hipparcos +{0})",
-                        self.gaia3d.hipparcos_patched_count,
-                    );
-                    ui.checkbox(&mut self.settings.patch_gaia_bright_stars, lbl)
-                        .on_hover_text(
-                            "Fills in the bright naked-eye stars (Sirius, Canopus, α Cen, Vega, Betelgeuse, Rigel, Antares, Orion's Belt, etc.) that saturate Gaia's CCDs, strictly deduplicated against Gaia DR3",
-                        );
-                },
-            );
-        }
-
         // 1. Roman Space Telescope (Cyan)
         layer_card(ui, self.settings.show_roman, rgb(COLOR_ROMAN), |ui| {
             ui.horizontal(|ui| {
@@ -1309,15 +1200,6 @@ impl StarMapApp {
                         self.active_tab = SidebarTab::Roman;
                     }
                 });
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.settings.enable_gigapixel_dzi, t("100% Gigapixel DZI"))
-                    .on_hover_text("Auto-stream STScI full-resolution DZI tiles (up to 10.5 GP) on deep zoom");
-                let prev = self.settings.mask_dzi_black_border;
-                ui.checkbox(&mut self.settings.mask_dzi_black_border, t("Border mask"));
-                if prev != self.settings.mask_dzi_black_border {
-                    self.roman.invalidate_dzi_gpu_cache();
-                }
             });
         });
 
@@ -1338,8 +1220,6 @@ impl StarMapApp {
                 });
             });
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.settings.apply_gaia_astrometry_fix, t("Gaia DR3 alignment fix"))
-                    .on_hover_text("Corrects ~4.5″ pre-Gaia offset on 2014 Hubble Pillars AVM headers so HST & JWST lock within ~0.2″");
                 if ui.small_button(t("Pillars [9]")).clicked() {
                     fly_target_id = Some("hst_pillars_vis");
                 }
@@ -1364,8 +1244,8 @@ impl StarMapApp {
                     );
                 });
             });
-            ui.horizontal_wrapped(|ui| {
-                for (idx, field) in self.rubin_fields.iter().enumerate() {
+            for (idx, field) in self.rubin_fields.iter().enumerate() {
+                ui.horizontal(|ui| {
                     ui.checkbox(&mut self.settings.rubin_visible[idx], "");
                     let tag = if let Some(hk) = field.hotkey {
                         format!("[{}] {}", hk, field.name)
@@ -1377,8 +1257,8 @@ impl StarMapApp {
                         self.settings.rubin_visible[idx] = true;
                         fly_showcase = Some(field.clone());
                     }
-                }
-            });
+                });
+            }
         });
 
         // 4. ESA Euclid Space Telescope ERO (Cobalt Blue)
@@ -1495,26 +1375,7 @@ impl StarMapApp {
             }
         });
 
-        // Projection & mip transition controls
-        ui.add_space(2.0);
-        ui.checkbox(
-            &mut self.settings.hdr.mip_crossfade,
-            t("Smooth mip-level cross-fade (no step pop)"),
-        )
-        .on_hover_text(
-            "Smoothly fades finer HiPS tiles over coarser parents across zoom transitions instead of snapping abruptly",
-        );
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(t("Projection:")).size(11.0));
-            egui::ComboBox::from_id_salt("proj_selector")
-                .width(ui.available_width() - 4.0)
-                .selected_text(self.camera.projection.label())
-                .show_ui(ui, |ui| {
-                    for p in Projection::ALL {
-                        ui.selectable_value(&mut self.camera.projection, p, p.label());
-                    }
-                });
-        });
+        self.base_map_section(ui);
 
         if let Some(tid) = fly_target_id {
             if let Some(idx) = self.targets.iter().position(|t| t.id == tid) {
@@ -1526,6 +1387,59 @@ impl StarMapApp {
         }
         if let Some((ra, dec, fov)) = fly_coords {
             self.animation = Some(CameraAnimation::new(&self.camera, ra, dec, fov, now, 1.1));
+        }
+    }
+
+    /// How the picture of the whole sky is shown.
+    fn base_map_section(&mut self, ui: &mut egui::Ui) {
+        let hdr_mode = self.surveys[self.active_survey].hdr_mode();
+        let hdr = &mut self.settings.hdr;
+        let usual = HdrToneSettings { exposure_ev: hdr.exposure_ev, mip_crossfade: hdr.mip_crossfade, ..Default::default() };
+        let is_changed = hdr_mode.is_some() && *hdr != usual;
+        let resets = Section::new("Projection & Base Map").settings(self.camera.projection.label(), is_changed).show(ui, |ui| {
+            panel::row(ui, "Projection:", "", |ui| {
+                egui::ComboBox::from_id_salt("proj_selector")
+                    .width(ui.available_width() - 4.0)
+                    .truncate()
+                    .selected_text(self.camera.projection.label())
+                    .show_ui(ui, |ui| {
+                        for p in Projection::ALL {
+                            ui.selectable_value(&mut self.camera.projection, p, p.label());
+                        }
+                    });
+            });
+            panel::checkbox(ui, &mut hdr.mip_crossfade, "Smooth mip-level cross-fade (no step pop)", "")
+                .on_hover_text("Smoothly fades finer HiPS tiles over coarser parents across zoom transitions instead of snapping abruptly");
+            // Only these lack the brightest stars.
+            if matches!(self.surveys[self.active_survey].id, "gaia_dr3_color" | "gaia_dr3_hdr_rgb") {
+                let text = tf1("Patch Gaia-saturated bright stars (Hipparcos +{0})", self.gaia3d.hipparcos_patched_count);
+                ui.checkbox(&mut self.settings.patch_gaia_bright_stars, egui::RichText::new(text).size(12.0)).on_hover_text(
+                    "Fills in the bright naked-eye stars (Sirius, Canopus, α Cen, Vega, Betelgeuse, Rigel, Antares, Orion's Belt, etc.) that saturate Gaia's CCDs, strictly deduplicated against Gaia DR3",
+                );
+            }
+            let Some(hdr_mode) = hdr_mode else { return };
+            panel::heading(ui, "32-BIT FLOAT HDR TONE-MAPPING");
+            panel::slider(
+                ui,
+                "Asinh Stretch (Q)",
+                "Higher Q lifts faint Milky Way streams while keeping bright star cores colorful (Lupton RGB)",
+                egui::Slider::new(&mut hdr.asinh_q, 1.0..=40.0).fixed_decimals(1),
+            );
+            panel::slider(ui, "Gamma", "", egui::Slider::new(&mut hdr.gamma, 0.5..=2.0).fixed_decimals(2));
+            panel::slider(ui, "Zoom Gain (EV/lvl)", "", egui::Slider::new(&mut hdr.zoom_boost_ev, -1.5..=1.5).fixed_decimals(2))
+                .on_hover_text("Optional per-order exposure slope on sparse high orders (Norder 4..7); 0.0 preserves exact physical sr⁻¹ units");
+            panel::slider(ui, "Linear PSF Soften", "", egui::Slider::new(&mut hdr.star_bloom, 0.0..=1.0).fixed_decimals(2))
+                .on_hover_text("Energy-conserving linear-light Gaussian PSF softening on sparse high-order stars before tonemapping");
+            if matches!(hdr_mode, HdrSurveyMode::ScalarFits) {
+                panel::row(ui, "Colormap:", "", |ui| {
+                    for cmap in HdrColormap::ALL {
+                        ui.selectable_value(&mut hdr.colormap, cmap, choice(cmap.label()));
+                    }
+                });
+            }
+        });
+        if resets {
+            self.settings.hdr = usual;
         }
     }
 
@@ -1552,6 +1466,14 @@ impl StarMapApp {
                     }
                 }
             });
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.settings.enable_gigapixel_dzi, t("100% Gigapixel DZI"))
+                .on_hover_text("Auto-stream STScI full-resolution DZI tiles (up to 10.5 GP) on deep zoom");
+            if ui.checkbox(&mut self.settings.mask_dzi_black_border, t("Border mask")).changed() {
+                self.roman.invalidate_dzi_gpu_cache();
+            }
         });
 
         if let Some(err) = &self.roman.last_error {
@@ -1966,28 +1888,31 @@ impl StarMapApp {
             ui.colored_label(egui::Color32::from_rgb(255, 130, 130), err);
         }
 
-        ui.add_space(4.0);
-        row_from_right(ui, |ui| {
-            let apply = ui.button(t("Apply")).clicked();
-            ui.add(
-                egui::TextEdit::singleline(&mut self.paste_view_str)
-                    .hint_text(t("Paste viewport string (ra=... fov=...)"))
-                    .desired_width(f32::INFINITY),
-            );
-            if apply {
-                let s = self.paste_view_str.clone();
-                if self.apply_viewport_config(&s) {
-                    self.goto_error = None;
-                    self.toast_msg = Some((t("Applied viewport config").to_string(), now + 2.0));
-                } else {
-                    self.goto_error = Some(t("No valid ra/dec/fov keys found").to_string());
-                }
-            }
-        });
-
         ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(4.0);
+
+        Section::new("Share This View").show(ui, |ui| {
+            if ui.button(t("Copy this view")).clicked() {
+                self.copy_viewport_to_clipboard(ui.ctx(), now);
+            }
+            row_from_right(ui, |ui| {
+                let apply = ui.button(t("Apply")).clicked();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.paste_view_str)
+                        .hint_text(t("Paste viewport string (ra=... fov=...)"))
+                        .desired_width(f32::INFINITY),
+                );
+                if apply {
+                    let s = self.paste_view_str.clone();
+                    if self.apply_viewport_config(&s) {
+                        self.goto_error = None;
+                        self.toast_msg = Some((t("Applied viewport config").to_string(), now + 2.0));
+                    } else {
+                        self.goto_error = Some(t("No valid ra/dec/fov keys found").to_string());
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
 
         // --- Landmarks Search & Jump List ---
         ui.horizontal(|ui| {
@@ -2361,17 +2286,29 @@ impl eframe::App for StarMapApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_idx += 1;
         let now = ctx.input(|i| i.time);
+        let mut lone_ms = None;
+        if let Some(frames) = &mut self.whole_frames {
+            if std::mem::take(&mut self.was_sent) {
+                frames.sent();
+            }
+            lone_ms = self.gaia3d.frame_perf.note_whole(now, &frames.take());
+        }
+        crate::pace::wait(self.last_frame_instant);
+        if let Some(frames) = &mut self.whole_frames {
+            frames.begin();
+        }
         let frame_now = std::time::Instant::now();
         let mut recorded_dt_ms: Option<f32> = None;
         if let Some(prev) = self.last_frame_instant {
             let dt = frame_now.duration_since(prev).as_secs_f64();
             self.gaia3d.motion_blur_throttle.record_frame(dt, self.gaia3d.settings.fps_cap());
-            let max_dt = if self.was_active_frame { 5.0 } else { 0.5 };
-            if dt > 1e-4 && dt < max_dt {
+            if self.asked_for_frame && dt > 1e-4 && dt < 5.0 {
                 recorded_dt_ms = Some((dt * 1000.0) as f32);
             }
         }
         self.last_frame_instant = Some(frame_now);
+        let place = |c: &crate::gaia3d::Camera3D| [c.target.x, c.target.y, c.target.z, c.distance, c.yaw, c.pitch];
+        let place_before = place(&self.gaia3d.camera);
 
         // Sync live HDR tone-mapping parameters & poll background HiPS & Roman tile uploads
         self.hips.set_hdr_settings(self.settings.hdr);
@@ -2422,7 +2359,8 @@ impl eframe::App for StarMapApp {
                     } else {
                         t("★ 3D Gaia [V]")
                     };
-                    if ui
+                    // The panel has large buttons for this.
+                    if !self.sidebar_open && ui
                         .small_button(mode_btn)
                         .on_hover_text(t("Toggle between 2D Sky Map and 3D Gaia Star Map [V]"))
                         .clicked()
@@ -2859,10 +2797,14 @@ impl eframe::App for StarMapApp {
         if want_repaint {
             ctx.request_repaint();
         }
-        self.was_active_frame = want_repaint;
+        // egui draws again after any input, and whatever moves the camera without one asks for that.
+        let has_input = ctx.input(|i| i.wants_repaint_after()) == Some(std::time::Duration::ZERO);
+        self.asked_for_frame = want_repaint || has_input || place(&self.gaia3d.camera) != place_before;
 
         let cpu_ms = frame_now.elapsed().as_secs_f32() * 1000.0;
-        self.gaia3d.frame_perf.record(now, recorded_dt_ms, cpu_ms);
+        // None is less than any time.
+        let dt_ms = if lone_ms > recorded_dt_ms { lone_ms } else { recorded_dt_ms };
+        self.gaia3d.frame_perf.record(now, dt_ms, cpu_ms);
         self.fps_ema = self.gaia3d.frame_perf.avg_fps;
         self.gaia3d.measured_fps = self.fps_ema;
 
@@ -2875,6 +2817,18 @@ impl eframe::App for StarMapApp {
             let elapsed = frame_now.elapsed();
             if elapsed < target {
                 std::thread::sleep((target - elapsed).min(std::time::Duration::from_millis(250)));
+            }
+        }
+        // That is not known before the next frame. If nothing asks for one, a single one that changes nothing follows.
+        let is_measured = self.asked_for_frame || !self.is_for_measuring;
+        self.is_for_measuring = !self.asked_for_frame && is_measured;
+        // Waiting on purpose is not slow.
+        self.was_sent = is_measured && fps_cap <= 0.0;
+        if self.is_for_measuring {
+            if let Some(frames) = &mut self.whole_frames {
+                frames.is_alone();
+                // Without a delay, egui would draw two, and the second one would ask again, forever.
+                ctx.request_repaint_after(std::time::Duration::from_millis(1));
             }
         }
     }

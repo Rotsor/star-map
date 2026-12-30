@@ -339,7 +339,7 @@ struct Saved {
 /// Show stars as the film does. Limits that hide stars, or lines and labels for exploring, would spoil it.
 fn film_look(s: &mut Gaia3DSettings) {
     s.realistic_photometry = true;
-    s.night_mag_limit = None;
+    s.night_mag_limit = Default::default();
     s.night_fade = false;
     s.night_glow = StarGlow::Round;
     s.night_glow_strength = 0.6;
@@ -355,7 +355,6 @@ fn film_look(s: &mut Gaia3DSettings) {
     s.show_constellations = false;
     s.show_galactic_grid = false;
     s.show_cutoff_rings = false;
-    s.show_m7_guide = false;
     s.show_hud = false;
 }
 
@@ -370,7 +369,7 @@ fn undo_film_look(s: &mut Gaia3DSettings, before: &Gaia3DSettings) {
     give_back!(
         realistic_photometry, night_mag_limit, night_fade, night_glow, night_glow_strength, missing_viz_mode,
         error_bar_mode, use_dist_cutoff, use_focus_cutoff, max_plx_rel_err_pct, transverse_jitter_experiment,
-        show_data_end, show_landmarks, show_constellations, show_galactic_grid, show_cutoff_rings, show_m7_guide,
+        show_data_end, show_landmarks, show_constellations, show_galactic_grid, show_cutoff_rings,
         show_hud
     );
 }
@@ -955,15 +954,15 @@ mod tests {
 
     #[test]
     fn test_the_film_look_is_undone_but_not_what_the_user_did() {
-        let mut before = Gaia3DSettings { use_focus_cutoff: true, night_mag_limit: Some(9.0), ..Default::default() };
+        let mut before = Gaia3DSettings { use_focus_cutoff: true, night_mag_limit: Some(9.0).into(), ..Default::default() };
         before.night_glow = StarGlow::Webb;
         let mut now = before.clone();
         film_look(&mut now);
-        assert!(!now.use_focus_cutoff && now.night_mag_limit.is_none());
+        assert!(!now.use_focus_cutoff && now.night_mag_limit == Default::default());
         now.night_glow = StarGlow::Hubble;
         undo_film_look(&mut now, &before);
         assert!(now.use_focus_cutoff && now.show_cutoff_rings == before.show_cutoff_rings);
-        assert_eq!((now.night_mag_limit, now.night_glow), (Some(9.0), StarGlow::Hubble));
+        assert_eq!((now.night_mag_limit, now.night_glow), (Some(9.0).into(), StarGlow::Hubble));
     }
 
     #[test]

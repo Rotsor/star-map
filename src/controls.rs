@@ -43,8 +43,8 @@ const FLY: Rows = &[
 ];
 const KEYS: Rows = &[
     ("0", "Overview from outside"),
-    ("M", "Fly to the star cluster M7 and hide everything around it"),
-    ("N", "Switch between Realistic Night-Sky and Data Viz"),
+    ("I", "Show only the stars around the middle of the view, or all again"),
+    ("N", "Switch between Night Sky and Data Viz"),
     ("X", "Take away the dust in front of the stars, or bring it back"),
     ("K", "Constellations"),
     ("L", "Landmarks"),
@@ -55,6 +55,7 @@ const KEYS: Rows = &[
     ("Shift + C", if WEB { "Copy a link to this view" } else { "Copy this view" }),
     ("Esc", "Close this list, or unpin the star"),
     ("Tab", "Show or hide the panel"),
+    ("/", "Search for a star or a landmark by name"),
     #[cfg(not(target_arch = "wasm32"))]
     ("V", "Switch to the 2D sky map"),
     (if WEB { "?  or  H" } else { "?  or  H  or  F1" }, "Show or hide this list"),
@@ -458,6 +459,7 @@ mod tests {
             match &rest[..end] {
                 "Escape" => "Esc",
                 "Questionmark" => "?",
+                "Slash" => "/",
                 "Num0" => "0",
                 name => name,
             }

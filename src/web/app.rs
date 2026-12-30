@@ -6,8 +6,9 @@ use super::keys::Keys;
 use super::state::Gaia3DState;
 use super::timers::{Timers, STEPS};
 use super::tour::{self, TourPlayer};
-use crate::gaia3d::{Camera3D, Camera3DAnimation};
-use crate::gaia3d_ui::{self, layer_card, row_from_right};
+use crate::gaia3d::Camera3D;
+use crate::gaia3d_ui;
+use crate::panel::{self, choice, notice, row_from_right, Section, BAD, DIM, WARN};
 use crate::haze::stars::palette;
 use crate::i18n::{self, t, tf1, tf2};
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
@@ -24,9 +25,6 @@ const NARROW: f32 = 760.0;
 /// or report errors if there are too many, such as 200 in 30 s.
 const ADDRESS_PACE_S: f64 = 0.5;
 const GITHUB: &str = "https://github.com/Rotsor/star-map";
-const WARN: Color32 = Color32::from_rgb(255, 196, 102);
-const BAD: Color32 = Color32::from_rgb(255, 145, 125);
-const DIM: Color32 = Color32::from_rgb(155, 175, 200);
 
 /// Say on the page itself that something is wrong, since the map cannot be drawn any more. `index.html` does
 /// the same for trouble with the graphics card.
@@ -99,6 +97,7 @@ struct App {
     /// Interactive `#tour` film player with chapter navigation.
     tour: TourPlayer,
     last_frame_time: Option<f64>,
+    whole_frames: crate::whole_frame::WholeFrames,
     fps_ema: f32,
     custom_cursor: bool,
 }
@@ -174,10 +173,8 @@ impl App {
         // For tests: draw the haze this often in each frame, to measure it on a busy graphics card.
         let repeats = search.trim_start_matches('?').split('&').find_map(|o| o.strip_prefix("haze-repeats="));
         gaia3d.gpu.haze_repeats = repeats.and_then(|r| r.parse().ok()).unwrap_or(1);
-        if search.contains("stats") {
-            let (device, queue) = gaia3d.gpu.device();
-            gaia3d.gpu.timers = Timers::new(device, queue);
-        }
+        let (device, queue) = gaia3d.gpu.device();
+        gaia3d.gpu.timers = Timers::new(device, queue);
         Ok(Self {
             gaia3d,
             sidebar_open: width.is_none_or(|w| w as f32 >= NARROW),
@@ -192,6 +189,7 @@ impl App {
             film_prev_camera: None,
             tour: TourPlayer::default(),
             last_frame_time: None,
+            whole_frames: crate::whole_frame::WholeFrames::new(&render_state.device, &render_state.queue),
             fps_ema: 0.0,
             custom_cursor: false,
         })
@@ -336,9 +334,6 @@ impl App {
                 let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(area));
                 ui.add_space(5.0);
                 row_from_right(ui, |ui| {
-                    if ui.small_button(t("Overview [0]")).clicked() {
-                        self.fly_to_overview(now);
-                    }
                     let label = RichText::new("GitHub").size(11.0);
                     ui.add(egui::Hyperlink::from_label_and_url(label, GITHUB).open_in_new_tab(true))
                         .on_hover_text(t("The source code of this map, and its desktop version, on GitHub"));
@@ -348,76 +343,63 @@ impl App {
                     });
                 });
                 ui.separator();
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add_space(4.0);
-                    gaia3d_ui::view_cards(ui, &mut self.gaia3d, now);
-                    self.data_card(ui, now);
-                    ui.add_space(8.0);
+                panel::scroll_above_notices(ui, self, Self::notices, |app, ui| {
+                    gaia3d_ui::basics(ui, &mut app.gaia3d, now);
+                    gaia3d_ui::sections(ui, &mut app.gaia3d, now);
+                    app.data_section(ui);
+                    app.share_section(ui, now);
+                    credits(ui);
                 });
             });
     }
 
-    fn fly_to_overview(&mut self, now: f64) {
-        let to = Camera3D::default();
-        let camera = &self.gaia3d.camera;
-        let flight =
-            Camera3DAnimation::new(camera, to.target, to.distance, to.yaw, to.pitch, now, 0.9);
-        self.gaia3d.animation = Some(flight);
+    /// Trouble that the user should see even if all sections are closed.
+    fn notices(&mut self, ui: &mut egui::Ui) {
+        let g = &self.gaia3d;
+        let quality = g.settings.night_haze_quality;
+        if let Some(fits) = g.gpu.haze().filter(|_| g.shows_haze()).and_then(|h| h.quality_that_fits(quality)) {
+            let text = tf2(
+                "This view needs more haze than fits on the graphics card. Shown at quality {0} instead of {1}",
+                format!("{fits:.1}"),
+                format!("{quality:.1}"),
+            );
+            notice(ui, text, WARN);
+        }
+        if g.is_full {
+            notice(ui, t("This view has more stars than fit on the graphics card. Zoom in, or show fewer"), BAD);
+        }
+        if let Some(problem) = g.dr4.problem() {
+            notice(ui, problem, BAD);
+        }
+        gaia3d_ui::trouble_notice(ui, &mut self.gaia3d);
     }
 
     /// Where the stars are from, and how far loading them is.
-    fn data_card(&mut self, ui: &mut egui::Ui, now: f64) {
-        layer_card(ui, false, Color32::from_rgb(130, 160, 200), |ui| {
-            row_from_right(ui, |ui| {
-                let offline = self.gaia3d.offline_mode;
-                let (label, color) = if offline {
-                    (t("▶ Resume Net"), WARN)
-                } else {
-                    (t("⏸ Pause All"), Color32::from_rgb(190, 210, 235))
-                };
-                let help = t("Pause or resume all downloads. Stars that this browser has kept still load");
-                if ui.small_button(RichText::new(label).color(color)).on_hover_text(help).clicked() {
-                    self.gaia3d.set_offline_mode(!offline);
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let title = RichText::new("GAIA DR4").strong().size(10.5);
-                    ui.label(title.color(Color32::from_rgb(165, 185, 215)));
-                });
-            });
-            ui.horizontal(|ui| {
-                let small = |text: &str| RichText::new(text).size(9.5);
-                ui.label(small(t("Catalog:")));
-                let _ = ui
-                    .selectable_label(true, small("DR4 baseline"))
-                    .on_hover_text(t(gaia3d_ui::BASELINE_HELP));
-                let upcoming = small(t("gdr4distvel (upcoming)"));
+    fn data_section(&mut self, ui: &mut egui::Ui) {
+        let offline = self.gaia3d.offline_mode;
+        gaia3d_ui::data_section(&self.gaia3d, offline).show(ui, |ui| {
+            if gaia3d_ui::pause_button(ui, offline) {
+                self.gaia3d.set_offline_mode(!offline);
+            }
+            panel::row(ui, "Catalog:", "", |ui| {
+                let _ = ui.selectable_label(true, choice("DR4 baseline")).on_hover_text(t(gaia3d_ui::BASELINE_HELP));
+                let upcoming = choice(t("gdr4distvel (upcoming)"));
                 ui.add_enabled(false, egui::SelectableLabel::new(false, upcoming))
                     .on_disabled_hover_text(t(gaia3d_ui::UPCOMING_HELP));
             });
             gaia3d_ui::distances_row(ui, &mut self.gaia3d);
-            gaia3d_ui::dust_row(ui, &mut self.gaia3d);
+            gaia3d_ui::missing_rows(ui, &mut self.gaia3d.settings);
 
+            ui.add_space(4.0);
             let g = &self.gaia3d;
-            let (jobs, missing) = (g.active_tiered_jobs_count(), g.active_unloaded_count());
-            let (text, color) = if g.offline_mode {
-                (tf1("⏸ OFFLINE • {0} missing ('?')", missing), WARN)
-            } else if jobs > 0 {
-                (tf1("⏳ {0} cubes rem", g.active_queue_len()), Color32::from_rgb(120, 225, 255))
-            } else if missing > 0 {
-                (tf1("⚠ {0} missing ('?')", missing), WARN)
-            } else {
-                (t("✔ Complete for this view").to_string(), Color32::from_rgb(135, 195, 165))
-            };
-            let mono = |text: String, color| RichText::new(text).monospace().size(9.5).color(color);
-            ui.label(mono(text, color));
+            let fact = |text: String| RichText::new(text).size(11.0).color(DIM);
             let millions = g.loaded_star_count() as f64 / 1e6;
             let megabytes = g.downloaded as f64 / 1e6;
-            let numbers = tf2(
+            ui.label(fact(tf2(
                 "{0} M stars loaded • {1} MB downloaded",
                 format!("{millions:.2}"),
                 format!("{megabytes:.0}"),
-            );
-            ui.label(mono(numbers, DIM));
+            )));
             let haze: u64 = g.gpu.hazes.iter().flatten().map(|h| h.bytes()).sum();
             let [stars, haze] = [g.gpu.star_bytes(), haze].map(|b| b as f64 / 1e6);
             let mut memory = tf1("GPU memory: {0} MB stars", format!("{stars:.0}"));
@@ -425,24 +407,16 @@ impl App {
                 let used = 100.0 * shown.need().min(1.0);
                 memory += &tf2(" • {0} MB haze, {1}% in use", format!("{haze:.0}"), format!("{used:.0}"));
             }
-            ui.label(mono(memory, DIM)).on_hover_text(t(MEMORY_HELP));
-            let quality = g.settings.night_haze_quality;
-            if let Some(fits) = g.gpu.haze().filter(|_| g.shows_haze()).and_then(|h| h.quality_that_fits(quality)) {
-                let text = tf2(
-                    "This view needs more haze than fits on the graphics card. Shown at quality {0} instead of {1}",
-                    format!("{fits:.1}"),
-                    format!("{quality:.1}"),
-                );
-                ui.label(RichText::new(text).size(9.5).color(WARN));
+            ui.label(fact(memory)).on_hover_text(t(MEMORY_HELP));
+        });
+    }
+
+    /// Links to views.
+    fn share_section(&mut self, ui: &mut egui::Ui, now: f64) {
+        Section::new("Share This View").show(ui, |ui| {
+            if ui.button(t("Copy a link to this view")).clicked() {
+                self.copy_view(ui.ctx(), now);
             }
-            if g.is_full {
-                let text = t("This view has more stars than fit on the graphics card. Zoom in, or show fewer");
-                ui.label(RichText::new(text).size(9.5).color(BAD));
-            }
-            if let Some(problem) = g.dr4.problem() {
-                ui.label(RichText::new(problem).size(9.5).color(BAD));
-            }
-            ui.add_space(4.0);
             row_from_right(ui, |ui| {
                 let apply = ui.small_button(t("Apply")).clicked();
                 let edit = egui::TextEdit::singleline(&mut self.pasted);
@@ -452,18 +426,6 @@ impl App {
                     let applied = self.apply(&text);
                     self.toast(t(if applied { "Applied the pasted view!" } else { "That is no 3D view" }), now);
                 }
-            });
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let small = |text| RichText::new(text).size(9.5).color(DIM);
-                ui.label(small(t("Star data:")));
-                let gaia = "https://www.cosmos.esa.int/web/gaia";
-                ui.hyperlink_to(RichText::new("ESA/Gaia/DPAC").size(9.5), gaia);
-                ui.label(small(t("and Hipparcos,")));
-                let license = "https://creativecommons.org/licenses/by-nc/3.0/igo/";
-                ui.hyperlink_to(RichText::new("CC BY-NC 3.0 IGO").size(9.5), license);
-                ui.label(small(t(". Rearranged for this map, with some distances estimated.")));
             });
         });
     }
@@ -513,7 +475,6 @@ impl App {
             "shows_dust_free": g.shows_dust_free,
             "dust_free_files": g.dr4.open.as_ref().is_some_and(|open| open.dust_free),
             "drawn": g.last_stats.stars_drawn,
-            "in_cutoff": g.last_stats.stars_in_cutoff,
             "loaded": g.loaded_star_count(),
             "cubes": g.disk_cached_cells_count(),
             "index_pages": g.loaded_pages(),
@@ -522,6 +483,8 @@ impl App {
             "missing": g.active_unloaded_count(),
             "downloaded": g.downloaded,
             "frames": g.gpu.frames,
+            "fps": g.frame_perf.avg_fps,
+            "worst_frame_ms": g.frame_perf.worst_ms,
             "film_views": self.film_views,
             "star_bytes": g.gpu.star_bytes(),
             "viewport": [self.viewport.x, self.viewport.y],
@@ -533,6 +496,31 @@ impl App {
             let _ = js_sys::Reflect::set(&window, &"starMapStats".into(), &stats.to_string().into());
         }
     }
+}
+
+/// Whose data the map shows. Their licenses ask for this, so it is never hidden in a section.
+fn credits(ui: &mut egui::Ui) {
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let small = |text| RichText::new(text).size(9.5).color(DIM);
+        ui.label(small(t("Star data:")));
+        let gaia = "https://www.cosmos.esa.int/web/gaia";
+        ui.hyperlink_to(RichText::new("ESA/Gaia/DPAC").size(9.5), gaia);
+        ui.label(small(t("and Hipparcos,")));
+        let license = "https://creativecommons.org/licenses/by-nc/3.0/igo/";
+        ui.hyperlink_to(RichText::new("CC BY-NC 3.0 IGO").size(9.5), license);
+        ui.label(small(t(". Rearranged for this map, with some distances estimated.")));
+        ui.label(small(t("Names of stars:")));
+        ui.hyperlink_to(RichText::new("SIMBAD, CDS").size(9.5), "https://simbad.cds.unistra.fr/");
+        ui.hyperlink_to(RichText::new("(ODbL)").size(9.5), "https://opendatacommons.org/licenses/odbl/1-0/");
+        ui.hyperlink_to(RichText::new("IAU WGSN").size(9.5), "https://exopla.net/star-names/modern-iau-star-names/");
+        ui.label(small(t("Clusters and constellations:")));
+        ui.hyperlink_to(RichText::new("Hunt & Reffert 2024").size(9.5), "https://doi.org/10.1051/0004-6361/202348662");
+        ui.hyperlink_to(RichText::new("H. Baumgardt").size(9.5), "https://people.smp.uq.edu.au/HolgerBaumgardt/globular/");
+        let license = "https://github.com/ofrohn/d3-celestial/blob/master/LICENSE";
+        ui.hyperlink_to(RichText::new("d3-celestial, © O. Frohn").size(9.5), license);
+    });
 }
 
 impl eframe::App for App {
@@ -560,7 +548,16 @@ impl eframe::App for App {
             if let Some(prev) = self.last_frame_time {
                 let dt = now - prev;
                 self.gaia3d.motion_blur_throttle.record_frame(dt, 0.0);
-                let dt_ms = (dt > 1e-4 && dt < 1.0).then_some((dt * 1000.0) as f32);
+                // Pauses in which nothing had to be drawn are not slow frames. They end when the address follows the
+                // view, for example, or when stars arrive.
+                let is_frame = !self.gaia3d.ticks.was_idle_since(prev) && dt > 1e-4 && dt < 1.0;
+                let dt_ms = is_frame.then_some((dt * 1000.0) as f32);
+                if !is_frame {
+                    self.whole_frames.is_alone();
+                }
+                let lone_ms = self.gaia3d.frame_perf.note_whole(now, &self.whole_frames.take());
+                // None is less than any time.
+                let dt_ms = if lone_ms > dt_ms { lone_ms } else { dt_ms };
                 self.gaia3d.frame_perf.record(now, dt_ms, 0.0);
                 self.fps_ema = self.gaia3d.frame_perf.avg_fps;
                 self.gaia3d.measured_fps = self.fps_ema;
@@ -579,6 +576,10 @@ impl eframe::App for App {
             }
         }
         self.last_frame_time = Some(now);
+        if self.gaia3d.settings.fps_cap() <= 0.0 {
+            self.whole_frames.begin();
+            self.whole_frames.sent();
+        }
         self.follow_address();
         if let Some(flight) = self.gaia3d.animation.take() {
             if flight.apply(&mut self.gaia3d.camera, now) {

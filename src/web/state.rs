@@ -4,6 +4,7 @@ use super::decode::{BrickHeader, ChunksJob, HazeJob, Identity, IdentifyJob, GPU_
 use super::gpu::{StarGpu, MODE_COUNT};
 use super::hipparcos::HipparcosStar;
 use super::loader::{Failure, FileError, Loader, Output, Part};
+use super::ticks::Ticks;
 use super::view::{passes_cutoffs, Frames, PickedStar};
 use crate::constellations::{all_constellations, Constellation};
 use crate::controls::Controls;
@@ -16,6 +17,7 @@ use crate::gaia3d::{
 };
 use crate::haze::gpu::{HazeGpu, HazeHeader, NextPieces, BOTH_FIT};
 use crate::haze::pieces::Request;
+use crate::star_names;
 use crate::wcs::Vec3;
 use anyhow::{ensure, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -229,7 +231,11 @@ pub struct Gaia3DState {
     pub landmarks: Vec<Landmark3D>,
     pub constellations: Vec<Constellation>,
     pub selected_landmark: Option<usize>,
+    pub visit: Option<crate::visits::Visit>,
     pub selected_star: Option<Star3D>,
+    pub search: crate::star_search::Search,
+    /// Which of [`star_names::FILES`] were asked for.
+    asked_for_names: [bool; 2],
     pub controls: Controls,
     pub loading_keys: HashSet<String>,
     pub offline_mode: bool,
@@ -242,7 +248,9 @@ pub struct Gaia3DState {
     pub measured_fps: f32,
     /// Rolling 1-second frame timing stats.
     pub frame_perf: crate::gaia3d::FramePerf,
+    pub strain: crate::strain::Strain,
     pub(super) frame_gate: FrameGate,
+    pub(super) ticks: Ticks,
     pub(crate) star_sprite: Option<egui::TextureHandle>,
 
     ctx: egui::Context,
@@ -323,7 +331,10 @@ impl Gaia3DState {
             landmarks: all_3d_landmarks(),
             constellations: all_constellations(),
             selected_landmark: None,
+            visit: None,
             selected_star: None,
+            search: Default::default(),
+            asked_for_names: [false; 2],
             controls: Controls::default(),
             loading_keys: HashSet::new(),
             offline_mode: false,
@@ -332,7 +343,9 @@ impl Gaia3DState {
             motion_blur_throttle: crate::night_sky::MotionBlurThrottle::default(),
             measured_fps: 0.0,
             frame_perf: crate::gaia3d::FramePerf::default(),
+            strain: Default::default(),
             frame_gate: FrameGate::default(),
+            ticks: Ticks::listen(),
             star_sprite: None,
             gpu,
             frames: Frames::default(),
@@ -404,6 +417,8 @@ impl Gaia3DState {
                 self.measured_fps = 0.0;
                 self.frame_gate.last_advance = None;
             }
+            // Pauses in which nothing had to be drawn are not slow frames.
+            let was_idle = self.ticks.was_idle_since(self.frame_gate.next_due);
             self.frame_gate.holding = false;
             self.frame_gate.last_fps_limit = fps_limit;
             self.frame_gate.next_due = if self.frame_gate.next_due > 0.0
@@ -417,7 +432,7 @@ impl Gaia3DState {
             if let Some(prev) = self.frame_gate.last_advance {
                 let dt = now - prev;
                 self.motion_blur_throttle.record_frame(dt, fps_limit);
-                if dt > 1e-4 && dt < 2.0 {
+                if !was_idle && dt > 1e-4 && dt < 2.0 {
                     self.frame_perf.record(now, Some((dt * 1000.0) as f32), 0.0);
                     self.measured_fps = self.frame_perf.avg_fps;
                 }
@@ -600,7 +615,7 @@ impl Gaia3DState {
     }
 
     fn is_online(&self) -> bool {
-        !self.offline_mode && self.settings.stream_visible_cells
+        !self.offline_mode
     }
 
     // ------------------------------------------------------------------ Numbers for the panel
@@ -687,6 +702,13 @@ impl Gaia3DState {
             if let Some(kind) = HAZE_FILES.iter().position(|&n| n == name) {
                 let header = file.ok().and_then(|file| serde_json::from_slice::<HazeHeader>(&file).ok());
                 self.haze_files[kind] = header.filter(HazeHeader::is_known).map_or(HazeFile::Missing, HazeFile::Known);
+                continue;
+            }
+            if let Some(kind) = star_names::FILES.iter().position(|&n| n == name) {
+                let taken = file.map_err(|e| anyhow::anyhow!("{}", e.text)).and_then(|f| star_names::take_in(kind, &f));
+                if let Err(e) = taken {
+                    star_names::set_problem(Some(format!("{name}: {e:#}")));
+                }
                 continue;
             }
             if name.starts_with(SETS[1]) {
@@ -898,12 +920,30 @@ impl Gaia3DState {
             self.planned = self.frame;
         }
         self.finish_switch(now);
+        self.load_names(online);
         if online && now < self.retry_at {
             self.repaint_after(self.retry_at - now);
         } else {
             self.launch(needs_errors, online);
             self.launch_haze(online);
         }
+    }
+
+    /// Get the names of stars once the first view is complete, or as soon as somebody searches. The names of less
+    /// known stars are only for those who search or pin a star.
+    fn load_names(&mut self, online: bool) {
+        let is_complete = self.missing.is_empty() && self.missing_pages.is_empty();
+        let is_asked = self.search.is_used || self.selected_star.is_some();
+        for (i, wanted) in [is_complete || is_asked, is_asked].into_iter().enumerate() {
+            if online && wanted && !std::mem::replace(&mut self.asked_for_names[i], true) {
+                self.loader.fetch(star_names::FILES[i]);
+            }
+        }
+    }
+
+    /// How long the graphics card takes for a frame.
+    pub fn gpu_times(&self) -> crate::strain::GpuTimes {
+        self.gpu.timers.as_ref().map(|t| t.times().recent).unwrap_or_default()
     }
 
     /// Why there is no haze, whatever its quality.
@@ -1194,6 +1234,9 @@ impl Gaia3DState {
         }
         if let (Some(picked), Some(pinned)) = (&self.selected, &mut self.selected_star) {
             *pinned = picked.identified(&self.identities, self.dr4.without_dust);
+        } else if let Some(pinned) = &mut self.selected_star {
+            // From the search.
+            *pinned = star_names::as_it_looks(pinned, self.dr4.without_dust).unwrap_or(*pinned);
         }
         let mut wait = None;
         let hovered = self.hovered.as_ref().and_then(|(star, since)| {

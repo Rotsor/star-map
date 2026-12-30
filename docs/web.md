@@ -15,6 +15,8 @@ cargo xtask web
 
 [web/hipparcos.json](../web/hipparcos.json) has the 65 bright stars that Gaia lacks. If the DR4 files get other stars, make it again: `cargo run --release -- --export-hipparcos <folder with DR4 files> web/hipparcos.json`.
 
+[star-names.md](star-names.md) does the same for `web/star-names.bin` and `web/star-numbers.bin`, the names of stars.
+
 ## Put it on a web server
 
 The server needs:
@@ -23,7 +25,21 @@ The server needs:
 - the [files of DR4](dr4/chunks.md) in the folder `gaia-dr4` next to `index.html`, with support for HTTP ranges. `dr4-store chunks` makes all of them in this arrangement: in `dust` the stars and their [haze](dr4/haze.md), and in `nodust` the same for views without dust. The page works without the haze and without `nodust`. On starmapexplorer.com only, the page gets them from [Cloudflare R2](#cloudflare-r2) instead,
 - HTTPS. Browsers offer WebGPU and their cache only to encrypted pages, and to `localhost`.
 
-It needs no other settings: the program is already compressed, and folder names change with their contents. Copy `index.html` last, so that nobody gets a page whose files are not there yet:
+The program is already compressed, and folder names change with their contents. So browsers can keep everything in `program-*` and `names-*` forever, and only have to ask about the page itself. Without these headers, they may show an old page for hours after an update. In Caddy, as on starmapexplorer.com since 2026-12-30:
+
+```
+@page path */ *.html
+header @page Cache-Control no-cache
+
+# Only files that exist, so that nobody keeps an error.
+@versioned {
+	path_regexp /(program|names)-[0-9a-f]{16}/[^/]+$
+	file
+}
+header @versioned Cache-Control "public, max-age=31536000, immutable"
+```
+
+Copy `index.html` last, so that nobody gets a page whose files are not there yet:
 
 ```bash
 rsync -rt --exclude index.html target/web/ <server>:/var/www/starmap/
@@ -42,6 +58,14 @@ Since 2026-12-28, the live page and the desktop app read the stars from R2, Clou
 rclone copy <folder> r2:star-map/gaia-dr4 --exclude "*.json" --transfers 4 --s3-chunk-size 32M --header-upload "Cache-Control: public, max-age=31536000, immutable" --progress
 rclone copy <folder> r2:star-map/gaia-dr4 --include "*.json" --header-upload "Cache-Control: no-cache"
 ```
+
+The names of stars are in a folder of their own, `names-<checksum>` in `target/web`. It only changes when [the names](star-names.md) do. Upload it before a page that needs it:
+
+```powershell
+rclone copy target/web r2:star-map/gaia-dr4 --include "/names-*/*.bin" --header-upload "Cache-Control: public, max-age=31536000, immutable" --progress
+```
+
+Without it, the page takes its own copy.
 
 1. **An address of its own** for the bucket (Settings → Custom Domains). The address `r2.dev` is for tests only and has no cache.
 2. **A cache rule** for this address (Caching → Cache Rules) and all files that end in `.bin`: eligible for cache, and [Origin Range Requests](https://developers.cloudflare.com/cache/reference/range-requests/) on. Without the latter, the first visitor of a place waits until Cloudflare has all 256 MB of a file.
@@ -114,7 +138,7 @@ The same flight as a video in 4K comes from `node tools/film/film-4k.mjs`, which
 
 ## Languages
 
-The page takes the first of these that it knows: `?lang=ru` in the address, the last choice, the languages of the browser. The texts are in [src/i18n](../src/i18n), with English as the key. The font has only the Chinese characters that the texts use. A test finds missing ones.
+The page takes the first of these that it knows: `?lang=ru` in the address, the last choice, the languages of the browser. The texts are in [src/i18n](../src/i18n), with English as the key. Names of stars and places are in [names.tsv](star-names.md#other-languages). The fonts have only the Chinese characters that the texts use. A test finds missing ones.
 
 ## Test it
 

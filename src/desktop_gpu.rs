@@ -20,6 +20,7 @@ use crate::web::gpu::{
     ExternalHaze, Layer, NightImage as GpuNightImage, PassProfile, PassTimings, StarGpu,
     MODE_NIGHT, MODE_SPRITES,
 };
+use crate::web::timers::Timers;
 use bytemuck::Zeroable;
 use eframe::egui_wgpu::RenderState;
 use rayon::prelude::*;
@@ -70,6 +71,12 @@ fn needs_close_split(brick: &StarBrick, eye: Vec3) -> bool {
     })
 }
 
+fn star_gpu(state: &RenderState, ctx: &egui::Context) -> StarGpu {
+    let mut gpu = StarGpu::new(state, ctx.clone(), u32::MAX, &palette());
+    gpu.timers = Timers::new(&state.device, &state.queue);
+    gpu
+}
+
 /// Shared `wgpu` star renderer for the desktop app.
 pub struct DesktopStarGpu {
     gpu: StarGpu,
@@ -102,7 +109,7 @@ impl DesktopStarGpu {
             eprintln!("wgpu error in star renderer: {msg}");
             on_err.lock().unwrap().get_or_insert(msg);
         }));
-        let gpu = StarGpu::new(&render_state, cc.egui_ctx.clone(), u32::MAX, &palette());
+        let gpu = star_gpu(&render_state, &cc.egui_ctx);
         Some(Self {
             gpu,
             render_state,
@@ -136,6 +143,11 @@ impl DesktopStarGpu {
         self.gpu.pass_profile.as_ref().map(|p| p.take_timings()).unwrap_or_default()
     }
 
+    /// How long the graphics card takes for the stars of a frame, in milliseconds.
+    pub fn star_time(&self) -> Option<f32> {
+        self.gpu.timers.as_ref()?.times().recent.stars
+    }
+
     pub fn last_counts(&self) -> [usize; 2] {
         self.last_counts
     }
@@ -151,7 +163,7 @@ impl DesktopStarGpu {
     /// Start again after a failure. Nothing from before is used any more, because a buffer or texture that could not
     /// be made stays broken.
     pub fn retry(&mut self) {
-        self.gpu = StarGpu::new(&self.render_state, self.ctx.clone(), u32::MAX, &palette());
+        self.gpu = star_gpu(&self.render_state, &self.ctx);
         self.resident.clear();
         self.no_room.clear();
         self.uploads_pending = false;

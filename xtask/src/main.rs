@@ -58,12 +58,20 @@ fn build_web(root: &Path, dev: bool) -> Result<()> {
         fs::copy(root.join("web").join(file), program.join(file))?;
     }
 
+    // Not with the program, because they rarely change and the public page gets them from another server.
+    let names = out.join("names");
+    fs::create_dir_all(&names)?;
+    for file in ["star-names.bin", "star-numbers.bin"] {
+        fs::copy(root.join("web").join(file), names.join(file))?;
+    }
+
     let mut page = fs::read_to_string(root.join("web").join("index.html"))?;
     // The comment at the top is about the source of the page.
     if let (Some(start), Some(end)) = (page.find("<!-- "), page.find("-->\n")) {
         page.replace_range(start..end + 4, "");
     }
     page = page.replace("PROGRAM", &rename_by_contents(&program)?);
+    page = page.replace("STAR_NAMES", &rename_by_contents(&names)?);
     fs::write(out.join("index.html"), page)?;
     println!("Wrote {}", out.display());
     Ok(())

@@ -3,6 +3,7 @@
 //! Supported languages: English (default), Chinese (Simplified), Spanish, French, Portuguese,
 //! Russian, Ukrainian, and Kyrgyz. Keybindings are intentionally never translated.
 
+pub mod names;
 mod table_2d;
 mod table_3d;
 mod table_astro;
@@ -153,16 +154,10 @@ pub fn t(en: &'static str) -> &'static str {
     t_in(lang(), en)
 }
 
-/// Translate an English string into a specific language.
+/// Translate an English string into a specific language. Names of places can lack a translation.
 #[inline]
 pub fn t_in(l: Lang, en: &'static str) -> &'static str {
-    if l == Lang::En {
-        return en;
-    }
-    match lookup_map().get(en) {
-        Some(row) => row[(l as usize) - 1],
-        None => en,
-    }
+    names::translated(l, en).unwrap_or(en)
 }
 
 /// Format a translated template containing `{0}`.
@@ -210,6 +205,7 @@ pub fn tf4(
 }
 
 /// Format a translated template containing `{0}`..=`{4}`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn tf5(
     en: &'static str,
     a0: impl std::fmt::Display,
@@ -256,29 +252,26 @@ fn number_in(l: Lang, value: f64, decimals: usize) -> String {
     out
 }
 
-/// Subsetted SIL OFL Noto Sans SC font covering all Chinese glyphs used in the UI.
-const CJK_FONT_BYTES: &[u8] = include_bytes!("../../assets/fonts/cjk_subset.ttf");
+/// Subsets of Noto Sans SC (SIL OFL) with all Chinese glyphs used in the UI. The second one has those that only
+/// names of stars and places need. `tools/star-names/font.py` makes it.
+const CJK_FONTS: [(&str, &[u8]); 2] = [
+    ("noto_sc_subset", include_bytes!("../../assets/fonts/cjk_subset.ttf")),
+    ("noto_sc_names", include_bytes!("../../assets/fonts/cjk_subset_names.ttf")),
+];
 
 /// Register the bundled CJK fallback font so Chinese renders identically on desktop and web.
 /// egui's default Ubuntu-Light and Hack-Regular fonts already cover Latin, Spanish, French,
 /// Portuguese, Russian, Ukrainian, and Kyrgyz.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "noto_sc_subset".to_owned(),
-        Arc::new(egui::FontData::from_static(CJK_FONT_BYTES)),
-    );
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        // Hack has arrows and other signs that egui's usual font lacks.
-        .extend(["noto_sc_subset".to_owned(), "Hack".to_owned()]);
-    fonts
-        .families
-        .entry(egui::FontFamily::Monospace)
-        .or_default()
-        .push("noto_sc_subset".to_owned());
+    for (name, bytes) in CJK_FONTS {
+        fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_static(bytes)));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push(name.to_owned());
+        }
+    }
+    // Hack has arrows and other signs that egui's usual font lacks.
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().push("Hack".to_owned());
     ctx.set_fonts(fonts);
 }
 
@@ -434,7 +427,7 @@ mod tests {
     #[test]
     fn test_keybindings_never_translated() {
         const KEY_TOKENS: &[&str] = &[
-            "[0]", "[M]", "[N]", "[X]", "[K]", "[L]", "[G]", "[P]", "[J]", "[C]",
+            "[0]", "[I]", "[N]", "[X]", "[K]", "[L]", "[G]", "[P]", "[J]", "[C]",
             "[Shift+C]", "[Esc]", "[Tab]", "[V]", "[?]", "[Space]", "[U]", "[H]",
             "[F]", "[S]", "[R]", "[9]", "W A S D", "W  S", "A  D", "E  Q",
             "Shift + C", "F1",
@@ -498,7 +491,7 @@ mod tests {
                 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF
             )
         };
-        let covered = parse_ttf_cmap(CJK_FONT_BYTES);
+        let covered: HashSet<u32> = CJK_FONTS.iter().flat_map(|f| parse_ttf_cmap(f.1)).collect();
         let mut missing = Vec::new();
         for l in Lang::ALL {
             for ch in l.short_label().chars().chain(l.native_name().chars()) {
@@ -518,6 +511,7 @@ mod tests {
                 }
             }
         }
+        missing.extend(names::LIST.chars().filter(|c| is_cjk(*c as u32) && !covered.contains(&(*c as u32))));
         missing.sort();
         missing.dedup();
         assert!(
