@@ -56,6 +56,8 @@ What the app downloads is in `%LOCALAPPDATA%\Star Map Explorer`, `~/Library/Appl
 cargo run --release
 ```
 
+`--release` is set up to build quickly after a change. The downloads are built with `--profile dist` instead, which takes longer but makes the app a little faster. Use that for benchmarks too.
+
 The app opens in the 3D night sky. To open the **2D sky map** instead (`V` switches between them):
 ```bash
 cargo run --release -- --2d
@@ -94,9 +96,9 @@ cargo test
 ### Check & Benchmark the 3D Star Cache
 ```bash
 # Frame times along a fixed camera tour over the local cache (no network). Sources: dr3, dr4
-cargo run --release -- --bench-3d dr3
+cargo run --profile dist -- --bench-3d dr3
 # The same tour in a real window, including the GPU. Add --cpu-stars to compare with projection on the CPU
-cargo run --release -- --bench-3d-window dr3
+cargo run --profile dist -- --bench-3d-window dr3
 # Check that Data Viz and Night-Sky look the same drawn on the GPU and on the CPU
 cargo run --release -- --verify-gpu-stars
 

@@ -81,25 +81,25 @@ jobs:
         env:
           # Windows then needs no Visual C++ runtime. The others ignore it.
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
-        run: for target in $TARGETS; do cargo build --release --locked --target "$target"; done
+        run: for target in $TARGETS; do cargo build --profile dist --locked --target "$target"; done
       - name: Pack for Windows
         if: runner.os == 'Windows'
         run: |
           mkdir out
-          cp "target/$TARGETS/release/roman-star-map.exe" "out/Star Map Explorer.exe"
+          cp "target/$TARGETS/dist/roman-star-map.exe" "out/Star Map Explorer.exe"
           cd out && 7z a "$FILE.zip" "Star Map Explorer.exe"
       - name: Pack for Linux
         if: runner.os == 'Linux'
         run: |
           mkdir -p out star-map-explorer
-          cp "target/$TARGETS/release/roman-star-map" star-map-explorer/star-map-explorer
+          cp "target/$TARGETS/dist/roman-star-map" star-map-explorer/star-map-explorer
           tar -czf "out/$FILE.tar.gz" star-map-explorer
       - name: Pack for Mac
         if: runner.os == 'macOS'
         run: |
           app="out/Star Map Explorer.app/Contents"
           mkdir -p "$app/MacOS"
-          lipo -create -output "$app/MacOS/star-map-explorer" target/*-apple-darwin/release/roman-star-map
+          lipo -create -output "$app/MacOS/star-map-explorer" target/*-apple-darwin/dist/roman-star-map
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           sed "s/VERSION/$version/" .github/Info.plist > "$app/Info.plist"
           plutil -lint "$app/Info.plist"
