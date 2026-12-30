@@ -134,11 +134,18 @@ impl Dr4Map {
         }
     }
 
-    /// Stars as bright as those in the Hipparcos catalog.
-    pub fn bright(&self) -> &[BrightStar] {
+    /// Stars as bright as those in the Hipparcos catalog that are shown. The octree does not know which are.
+    pub fn bright(&self, distances: Dr4Distances) -> &[BrightStar] {
         match self {
             Self::Octree(index) => &index.bright,
-            Self::Chunks(index) => &index.bright,
+            Self::Chunks(index) => index.bright(distances),
+        }
+    }
+
+    pub fn hidden_bright(&self, distances: Dr4Distances) -> &[BrightStar] {
+        match self {
+            Self::Octree(_) => &[],
+            Self::Chunks(index) => index.hidden_bright(distances),
         }
     }
 
@@ -363,7 +370,7 @@ pub fn run_check(source: &Dr4Source, against: Option<&Dr4Source>, cache_dir: &Pa
         let online = Arc::new(AtomicBool::new(true));
         let open = OpenDr4::open(source, cache_dir, &AtomicU64::new(0), online, None)?;
         println!("{source:?}\n  index ready after {:.1} s", start.elapsed().as_secs_f64());
-        println!("  {:?}, {} bright stars", open.index.version(), open.index.bright().len());
+        println!("  {:?}, {} bright stars", open.index.version(), open.index.bright(Dr4Distances::All).len());
         for d in Dr4Distances::CHOICES {
             println!("  {}: {} stars", d.label(), open.index.num_stars(d));
         }

@@ -24,6 +24,7 @@
 | Which stars are in globular clusters | the list of [Hunt et al. 2026](https://arxiv.org/abs/2612.39517) ([files](https://zenodo.org/records/25562149)), with a probability above 0.5, which they use too |
 | Distances and sizes of globular clusters | the [table](https://people.smp.uq.edu.au/HolgerBaumgardt/globular/parameter.html) of Baumgardt et al., for 157 of the 174 in the list. The others are mostly candidates, and stay where gdr4distvel has them |
 | Depth in globular clusters | a Plummer sphere with the projected half-light radius of that table |
+| Bright stars that ESA marks | the distance from [Hipparcos](https://www.cosmos.esa.int/web/hipparcos), if its parallax is known to better than 20%, the same rule as for the stars of DR3. The others are only in *+ Unreliable* |
 
 **Our own choices** are only about what is shown:
 

@@ -63,7 +63,7 @@ dr4-store haze    --chunks DIR [--out DIR] [--stars 4] [--distances every|parall
 dr4-store perfect-frames --chunks DIR --views FILE --hipparcos FILE --out DIR [--jobs 8]
                                                                add up every star in some views, to compare the web
                                                                version with, see docs/dr4/perfect-frames.md
-dr4-store verify-chunks --out DIR [--against DIR]               read both sets and their haze back, compare with packed
+dr4-store verify-chunks --out DIR [--against DIR] [--mark yes]               read both sets and their haze back, compare with packed
                                                                files
 dr4-store layout-sample --packed DIR --out F                    take 1 star in 16 from packed files ...
 dr4-store layouts --packed DIR --sample F [--size 4096]         ... to compare ways to cut them into chunks
@@ -290,7 +290,7 @@ fn main() -> Result<()> {
             }
             for out in &sets {
                 println!("reading {}", out.display());
-                chunks::verify(out, a.get("against").map(Path::new), a.num("jobs", 12)?)?;
+                chunks::verify(out, a.get("against").map(Path::new), a.get("mark") == Some("yes"), a.num("jobs", 12)?)?;
                 haze::verify(out)?;
             }
             Ok(())

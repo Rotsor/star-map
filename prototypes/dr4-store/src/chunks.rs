@@ -440,12 +440,18 @@ fn write_root(pages: &[Entry], bright: &[[f32; 4]]) -> Result<Vec<u8>> {
     Ok(file)
 }
 
-pub fn read_root(file: &[u8]) -> Result<Vec<Entry>> {
+/// Also the stars that are bright from Earth, in the order of the pages: where they are, and how bright.
+pub fn read_root(file: &[u8]) -> Result<(Vec<Entry>, Vec<[f32; 4]>)> {
     let (bytes, data) = file.split_first_chunk().context("root.bin is empty")?;
     let data = zstd::bulk::decompress(data, u32::from_le_bytes(*bytes) as usize)?;
     let data = data.strip_prefix(ROOT_MAGIC).context("root.bin has an unknown format")?;
     let pages = u32::from_le_bytes(data[..4].try_into()?) as usize;
-    Ok(unshuffle::<PAGE_ENTRY>(&data[8..8 + PAGE_ENTRY * pages])
+    let (pages, bright) = data[8..].split_at_checked(PAGE_ENTRY * pages).context("root.bin is cut off")?;
+    let bright = unshuffle::<16>(bright)
+        .into_iter()
+        .map(|b| std::array::from_fn(|i| f32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap())))
+        .collect();
+    let pages = unshuffle::<PAGE_ENTRY>(pages)
         .into_iter()
         .map(|e| {
             let u32_at = |i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
@@ -461,7 +467,8 @@ pub fn read_root(file: &[u8]) -> Result<Vec<Entry>> {
                 bytes: [u32_at(35), u32_at(39), u32_at(43)],
             }
         })
-        .collect())
+        .collect();
+    Ok((pages, bright))
 }
 
 /// Writes a list of bytes to files of about the same size. Pages are never divided.
@@ -519,6 +526,8 @@ fn rename(from: &Path, to: &Path) -> Result<()> {
 pub struct ChunkFiles {
     pub manifest: serde_json::Value,
     pub pages: Vec<Entry>,
+    /// Stars that are bright from Earth, in the order of the pages.
+    pub bright: Vec<[f32; 4]>,
     /// Where each page starts in the index, the render and the detail files, and the end of the last one.
     pub offsets: Vec<[u64; 3]>,
     lists: [(StarFiles, Vec<File>); 3],
@@ -530,7 +539,7 @@ impl ChunkFiles {
         ensure!(manifest["format"] == FORMAT, "unknown format {}", manifest["format"]);
         let checksum = manifest["checksum"].as_str().and_then(|s| u64::from_str_radix(s, 16).ok());
         let folder = star_files::folder(checksum.context("manifest.json has no checksum")?);
-        let pages = read_root(&std::fs::read(dir.join(&folder).join("root.bin"))?)?;
+        let (pages, bright) = read_root(&std::fs::read(dir.join(&folder).join("root.bin"))?)?;
         let mut offsets = vec![[0u64; 3]];
         for p in &pages {
             let last = offsets.last().unwrap();
@@ -551,7 +560,7 @@ impl ChunkFiles {
             Ok((list, files))
         };
         let lists = [open(index)?, open(cut("render", 1)?)?, open(cut("detail", 2)?)?];
-        Ok(Self { manifest, pages, offsets, lists })
+        Ok(Self { manifest, pages, bright, offsets, lists })
     }
 
     /// What the index (0), the render (1) or the detail files (2) have about a page.
@@ -717,6 +726,7 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     let [mut rf, mut df] = ["render", "detail"].map(|list| Cutter::new(&folder, list, MAX_FILE));
     let mut xf = BufWriter::new(File::create(folder.join("index.bin"))?);
     let (mut pages, mut bright, mut sum, mut layout) = (Vec::<Entry>::new(), Vec::new(), 0u64, 0u64);
+    let mut bright_of_kind = [0u64; 3];
     let worker = || {
         Ok(|i: usize| {
             let mut stars = read_temp(&std::fs::read(path(i))?)?;
@@ -746,6 +756,7 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
             xf.write_all(&index)?;
             layout = mix_bytes(layout, &index);
             sum = sum.wrapping_add(p.identities);
+            bright_of_kind[(p.group >> 4) as usize] += p.bright.len() as u64;
             bright.extend(p.bright);
             pages.push(Entry {
                 group: p.group,
@@ -781,6 +792,7 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
         "stars": stars, "chunks": chunks, "pages": pages.len(),
         "checksum": format!("{checksum:016x}"),
         "stars_checksum": format!("{sum:016x}"),
+        "bright": bright_of_kind,
         "index_bytes": bytes[0], "render_bytes": bytes[1], "detail_bytes": bytes[2],
         // The first page of each file.
         "files": {"render": rf.firsts, "detail": df.firsts},
@@ -806,19 +818,40 @@ fn is_picked(id: u64) -> bool {
 
 /// Reads chunk files back from disk: checks each star against the index and all of them against the
 /// manifest. With packed files in `against`, both must have the same stars, in the same places.
-pub fn verify(dir: &Path, against: Option<&Path>, jobs: usize) -> Result<()> {
+/// How many of the bright stars are of each kind. `found` has those of the pages, a bit more than needed. Fails if one
+/// of the list is not in its page.
+fn count_bright(list: &[[f32; 4]], pages: &[Entry], found: &[Vec<[f64; 4]>]) -> Result<[u64; 3]> {
+    let mut counts = [0; 3];
+    let mut rest = list.iter().peekable();
+    for (page, found) in pages.iter().zip(found) {
+        // The order in a page is another one.
+        let is_here = |s: &&[f32; 4]| {
+            let at = s.map(|v| v as f64);
+            found.iter().any(|f| (0..3).all(|i| (f[i] - at[i]).abs() < 0.01 + at[i].abs() * 1e-5) && (f[3] - at[3]).abs() < 0.01)
+        };
+        while rest.next_if(is_here).is_some() {
+            counts[(page.group >> 4) as usize] += 1;
+        }
+    }
+    ensure!(rest.next().is_none(), "root.bin lists bright stars that are not in the files");
+    Ok(counts)
+}
+
+/// With `mark`, finished files from before the manifest had the numbers of bright stars get them.
+pub fn verify(dir: &Path, against: Option<&Path>, mark: bool, jobs: usize) -> Result<()> {
     let start = Instant::now();
     let files = ChunkFiles::open(dir)?;
     let (manifest, pages) = (&files.manifest, &files.pages);
     let bands = Bands::parse(manifest["bands"].as_str().unwrap_or("middle"))?;
     let total = Mutex::new((0u64, 0u64, Picked::new()));
+    let bright = Mutex::new(vec![Vec::new(); pages.len()]);
     parallel(pages.len(), jobs, |n| {
         let page = &pages[n];
         let (index, render, detail) = (files.read(n, 0)?, files.read(n, 1)?, files.read(n, 2)?);
         let index = unshuffle::<CHUNK_ENTRY>(&zstd::bulk::decompress(&index, CHUNK_ENTRY * page.chunks as usize)?);
         ensure!(index.len() == page.chunks as usize, "a page has the wrong size");
         let (mut render, mut detail) = (&render[..], &detail[..]);
-        let (mut count, mut sum, mut picked) = (0, 0u64, Vec::new());
+        let (mut count, mut sum, mut picked, mut bright_here) = (0, 0u64, Vec::new(), Vec::new());
         for e in index {
             let [brightest, brightest_free, stars, rb, db]: [u16; 5] =
                 std::array::from_fn(|i| u16::from_le_bytes([e[12 + 2 * i], e[13 + 2 * i]]));
@@ -844,6 +877,11 @@ pub fn verify(dir: &Path, against: Option<&Path>, jobs: usize) -> Result<()> {
             count += stars as u64;
             for (s, p) in found.iter().zip(positions) {
                 sum = sum.wrapping_add(Star::identity(s.mag, s.look, &s.detail));
+                let d = p.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let g = s.mag as f64 / 1000.0 - 20.0 + 5.0 * d.max(0.01).log10() - 5.0;
+                if g < BRIGHT_G + 0.02 {
+                    bright_here.push([p[0], p[1], p[2], g]);
+                }
                 if is_picked(s.id()) {
                     picked.push((s.id(), p, s.mag));
                 }
@@ -854,8 +892,10 @@ pub fn verify(dir: &Path, against: Option<&Path>, jobs: usize) -> Result<()> {
         total.0 += count;
         total.1 = total.1.wrapping_add(sum);
         total.2.extend(picked);
+        bright.lock().unwrap()[n] = bright_here;
         Ok(())
     })?;
+    let bright = count_bright(&files.bright, pages, &bright.into_inner().unwrap())?;
     let (count, sum, mut picked) = total.into_inner().unwrap();
     let sum = format!("{sum:016x}");
     ensure!(
@@ -863,6 +903,19 @@ pub fn verify(dir: &Path, against: Option<&Path>, jobs: usize) -> Result<()> {
         "found {count} stars with the checksum {sum}, unlike the manifest"
     );
     println!("{count} stars are as the index and the manifest say: {:.0} s", start.elapsed().as_secs_f64());
+    println!("bright from Earth: {} with a good distance, {} others, and {} unreliable ones", bright[0], bright[1], bright[2]);
+    match manifest.get("bright") {
+        Some(b) => ensure!(*b == serde_json::json!(bright), "the manifest has other numbers of bright stars"),
+        None if mark => {
+            let mut manifest = manifest.clone();
+            manifest["bright"] = serde_json::json!(bright);
+            let new = dir.join("manifest.new");
+            std::fs::write(&new, serde_json::to_string_pretty(&manifest)?)?;
+            std::fs::rename(&new, dir.join("manifest.json"))?;
+            println!("wrote these numbers to the manifest");
+        }
+        None => println!("the manifest lacks these numbers, which --mark yes adds"),
+    }
     let Some(against) = against else { return Ok(()) };
     let (others, other_sum, mut other_picked) = crate::pack::scan(against, jobs, is_picked)?;
     ensure!((others, format!("{other_sum:016x}")) == (count, sum), "the packed files have other stars");

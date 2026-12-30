@@ -23,6 +23,8 @@ node tools/compare-frames.mjs target/web D:/dr4-cache/r2/gaia-dr4 D:/dr4-cache/p
 - `--views earth,pleiades` picks views.
 - `--out <folder>` writes pictures: the haze of the page, the perfect one, and four times the difference.
 
+For another version of the star files, first write its own list of added stars with `roman-star-map --export-hipparcos <folder> <file>`, and use that as `--hipparcos`.
+
 To add a view, copy its link into [perfect-frames.json](../../prototypes/dr4-store/perfect-frames.json) and compute the frames again. A name that ends in `-nodust` belongs to a view without dust. Views that were wrong once should stay in the list.
 
 ### The desktop app

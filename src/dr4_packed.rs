@@ -85,6 +85,8 @@ pub struct Manifest {
     chunk_files: Option<[u64; 3]>,
     /// The first page of each render file, and of each detail file. `None` if each is a single file.
     firsts: Option<[Vec<u32>; 2]>,
+    /// How many of the stars that are bright from Earth are of each kind. Older chunk files do not say it.
+    pub bright: Option<[u64; 3]>,
 }
 
 impl Manifest {
@@ -107,7 +109,11 @@ impl Manifest {
                 ["stars", "chunks", "index_bytes", "render_bytes", "detail_bytes"].map(|n| number(&manifest[n]));
             let (blocks, chunk_files) = (blocks?, Some([index?, render?, detail?]));
             ensure!(blocks < 1 << 26, "manifest.json has too many chunks");
-            return Ok(Self { checksum, stars: stars?, blocks, chunk_files, firsts });
+            let bright = match manifest.get("bright") {
+                Some(list) => Some(serde_json::from_value(list.clone()).context("manifest.json is damaged")?),
+                None => None,
+            };
+            return Ok(Self { checksum, stars: stars?, blocks, chunk_files, firsts, bright });
         }
         for (record, bytes) in [("render_record", RENDER), ("detail_record", DETAIL)] {
             let found = number(&manifest[record]["bytes"])?;
@@ -115,7 +121,7 @@ impl Manifest {
         }
         let (stars, blocks) = (number(&manifest["stars"])?, number(&manifest["blocks"])?);
         ensure!(blocks < 1 << 26, "manifest.json has too many blocks");
-        Ok(Self { checksum, stars, blocks, chunk_files: None, firsts: None })
+        Ok(Self { checksum, stars, blocks, chunk_files: None, firsts: None, bright: None })
     }
 
     /// Path of one of the files that belong to it.
