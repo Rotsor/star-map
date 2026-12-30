@@ -41,6 +41,7 @@ dr4-store fetch-distvel (--out DIR | --root DIR) (--all yes | --region R | --sky
                                                                fetch gdr4distvel.main from GAVO TAP into sidecar files
 dr4-store fetch-members --out DIR [--cache DIR]                 fetch ESA's list of the stars of the Magellanic Clouds.
                                                                With --cache, compare the tilt of the LMC with ESA's
+dr4-store marked-distances --cache DIR --distvel DIR [--every 28]    compare both for stars that ESA marks as unreliable
 dr4-store check-distvel --cache DIR --distvel DIR [--jobs 10]     compare the stars of a finished download with ESA's
 dr4-store compare-distvel --cache DIR --distvel DIR (--all yes | --region R | --sky L,B)
                                                                compare Gaia DR4 distances with gdr4distvel on cached regions
@@ -143,6 +144,7 @@ fn main() -> Result<()> {
                 Ok(places)
             })
         }
+        "marked-distances" => marked_distances(&a),
         "check-distvel" => check_distvel(&a),
         "compare-distvel" => compare_distvel(&a),
         "known-distances" => known_distances(&a),
@@ -955,6 +957,82 @@ fn known_distances(a: &Args) -> Result<()> {
                     mode.name(), found.len(), percentile(&found, 0.5), percentile(&found, 0.25), percentile(&found, 0.75),
                     100.0 * near as f64 / found.len().max(1) as f64,
                 );
+            }
+        }
+        println!("{text}");
+        Ok(())
+    })
+}
+
+/// For stars that ESA marks as unreliable and that have both a distance from their spectrum and one from gdr4distvel:
+/// how many each of them puts close to the Sun, and how well each finds [`KNOWN`] objects.
+fn marked_distances(a: &Args) -> Result<()> {
+    let (cache, dir) = (Path::new(a.need("cache")?), Path::new(a.need("distvel")?));
+    let client = source_cdn::client()?;
+    let all = source_cdn::catalog(&client, &catalog_dir_for(Some(cache)))?;
+    let every: usize = a.num("every", 28)?;
+    // Marked stars, those with both distances, of the latter those within 100 and 500 pc by each, and all
+    // marked stars within 100 pc.
+    let sums = Mutex::new([0u64; 7]);
+    let ratios = Mutex::new(Vec::new());
+    let picked: Vec<_> = all.iter().step_by(every).collect();
+    build::parallel(picked.len(), a.num("jobs", 3)?, |i| {
+        let f = picked[i];
+        let table = source_distvel::load_region(dir, f.order, f.ipix)?;
+        source_cdn::read_file(&client, Some(cache), f, &[(0, u64::MAX >> 1)], |mut part| {
+            table.attach(&mut part);
+            let (mut n, mut r) = ([0u64; 7], Vec::new());
+            for s in part.iter().filter(|s| s.unreliable) {
+                n[0] += 1;
+                n[6] += (s.r_med_kinegeo < 100.0) as u64;
+                if s.distance_gspphot > 0.0 && s.r_med_kinegeo > 0.0 {
+                    n[1] += 1;
+                    n[2] += (s.distance_gspphot < 100.0) as u64;
+                    n[3] += (s.r_med_kinegeo < 100.0) as u64;
+                    n[4] += (s.distance_gspphot < 500.0) as u64;
+                    n[5] += (s.r_med_kinegeo < 500.0) as u64;
+                    r.push(s.distance_gspphot / s.r_med_kinegeo);
+                }
+            }
+            sums.lock().unwrap().iter_mut().zip(n).for_each(|(a, b)| *a += b);
+            ratios.lock().unwrap().extend(r);
+            Ok(())
+        })?;
+        Ok(())
+    })?;
+    let n = sums.into_inner().unwrap();
+    let mut r: Vec<f64> = ratios.into_inner().unwrap().into_iter().map(|v| v as f64).collect();
+    r.sort_unstable_by(f64::total_cmp);
+    println!("{} files: {} marked stars, {} of them within 100 pc by gdr4distvel, {} have both distances", picked.len(), n[0], n[6], n[1]);
+    println!("of those with both, within 100 pc: {} by spectrum, {} by gdr4distvel; within 500 pc: {} and {}", n[2], n[3], n[4], n[5]);
+    println!("spectrum / gdr4distvel: 10% {:.2}, median {:.2}, 90% {:.2}", percentile(&r, 0.1), percentile(&r, 0.5), percentile(&r, 0.9));
+    println!("In known objects, stars with both: median distance in pc and share within 20%, by spectrum and by gdr4distvel");
+    build::parallel(KNOWN.len(), a.num("jobs", 3)?, |k| {
+        let (name, l, b, radius, truth) = KNOWN[k];
+        let middle = sky::lb_to_galactic(l, b, 1.0);
+        let (lon, lat) = sky::galactic_to_lonlat(middle);
+        let mut found = [const { Vec::new() }; 2];
+        for f in all.iter().filter(|f| cdshealpix::nested::hash(f.order, lon, lat) == f.ipix) {
+            let table = source_distvel::load_region(dir, f.order, f.ipix)?;
+            source_cdn::read_file(&client, Some(cache), f, &[(0, u64::MAX >> 1)], |mut part| {
+                table.attach(&mut part);
+                for r in part.iter().filter(|r| r.distance_gspphot > 0.0 && r.r_med_kinegeo > 0.0) {
+                    let p = sky::radec_to_galactic(r.ra, r.dec);
+                    if p.iter().zip(middle).map(|(a, b)| a * b).sum::<f64>() > radius.to_radians().cos() {
+                        found[r.unreliable as usize].push([r.distance_gspphot as f64, r.r_med_kinegeo as f64]);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let mut text = format!("{name} ({truth} pc)");
+        for (stars, label) in found.iter().zip(["unmarked", "marked"]) {
+            text += &format!("; {label} {}", stars.len());
+            for i in 0..2 {
+                let mut d: Vec<f64> = stars.iter().map(|s| s[i]).collect();
+                d.sort_unstable_by(f64::total_cmp);
+                let near = d.iter().filter(|&&d| (d / truth - 1.0).abs() < 0.2).count();
+                text += &format!(" | {:.0} {:.0}%", percentile(&d, 0.5), 100.0 * near as f64 / d.len().max(1) as f64);
             }
         }
         println!("{text}");

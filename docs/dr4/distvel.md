@@ -57,6 +57,19 @@ From Earth, all of this looks the same. From elsewhere, the Magellanic Cloud bec
 
 **ESA marks many good stars in crowded places.** Toward M7 it marks 59% of the stars with a parallax. Their distances are spread like those of the others, and only 2.5% are within 100 pc. Without them, the plausible group has a fifth fewer stars there than now.
 
+## Why not the distance from the spectrum
+
+ESA's `distance_gspphot` is the second choice in the current files. An earlier plan for the new ones was to use it for the stars that ESA marks as unreliable, because it seemed independent of a wrong parallax. **It is not:** [ESA's description](https://gea.esac.esa.int/archive/documentation/GDR4/Data_analysis/chap_cu8par/sec_cu8par_apsis/ssec_cu8par_apsis_gspphot.html) has the parallax among its inputs, with more weight than in DR3. It also says that the published uncertainties are too small to be trusted.
+
+`marked-distances` compares both, in one of 28 files:
+
+- **Closer to the Sun than 100 pc**, where nearly all marked stars are wrong, are 441 of the marked stars by spectrum, and 3,750 of the same ones by gdr4distvel. So it helps those that have it.
+- **Only 7% of the marked stars have it.** All marked stars within 100 pc would go from 103,459 to 100,150.
+- **Toward the bulge it is worse.** Half of the marked stars toward M7 that have it are closer than 2.1 kpc by it, and half of all marked ones there closer than 7.2 kpc by gdr4distvel. Most stars there are in the bulge, about 8 kpc away.
+- **In globular clusters it is better**, for stars without a mark as well: 26% of those in M5 are within 20% of the true distance, and 3% by gdr4distvel. Lists of members solve that better than either.
+
+No star has a spectrum distance but none from gdr4distvel, because both need a parallax.
+
 ## With members of the Clouds
 
 ESA's list has 14,013,185 stars of the Large Cloud and 2,356,728 of the Small one, the numbers in the paper. Our plane differs from the coordinates in that table by 2.5% of the distance from the centre in the median, probably because those use older angles.
