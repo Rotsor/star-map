@@ -1168,6 +1168,20 @@ impl StarMapApp {
                     }
                 }
             }
+        } else if self.gaia3d.dr4.source == Dr4Source::default() {
+            ui.horizontal(|ui| {
+                ui.label(small("Catalog:".to_string()));
+                let _ = ui
+                    .selectable_label(true, small("DR4 baseline".to_string()))
+                    .on_hover_text("Current Gaia DR4 catalog on the server (parallax + GSP-Phot spectrum distances)");
+                ui.add_enabled(
+                    false,
+                    egui::SelectableLabel::new(false, small("gdr4distvel (upcoming)".to_string())),
+                )
+                .on_disabled_hover_text(
+                    "Improved Bailer-Jones & Malhan kinegeometric distances (2-tier + 110 kpc shell) — not yet deployed to the live server",
+                );
+            });
         }
         let dr4 = &self.gaia3d.dr4;
         let text = match (&dr4.open, &dr4.opening, dr4.problem()) {

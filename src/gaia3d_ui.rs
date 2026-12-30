@@ -454,21 +454,24 @@ pub fn view_cards(
                 } else {
                     egui::Color32::from_rgb(125, 210, 175)
                 };
-                let summary = if perf.worst_ms > 0.01 {
-                    format!(
+                let has_cpu = perf.worst_cpu_ms > 0.001;
+                let summary = match (perf.worst_ms > 0.01, has_cpu) {
+                    (true, true) => format!(
                         "{:.1} fps  •  worst {:.1}ms ({:.0} fps)  •  cpu {:.1}ms",
                         perf.avg_fps, perf.worst_ms, worst_fps, perf.avg_cpu_ms
-                    )
-                } else {
-                    format!("{:.1} fps  •  cpu {:.1}ms", gaia3d.measured_fps, perf.avg_cpu_ms)
+                    ),
+                    (true, false) => format!(
+                        "{:.1} fps  •  worst {:.1}ms ({:.0} fps)",
+                        perf.avg_fps, perf.worst_ms, worst_fps
+                    ),
+                    (false, true) => format!("{:.1} fps  •  cpu {:.1}ms", gaia3d.measured_fps, perf.avg_cpu_ms),
+                    (false, false) => format!("{:.1} fps", gaia3d.measured_fps),
                 };
-                let tip = format!(
+                let mut tip = format!(
                     "Rolling 1s window ({} frames):\n\
                      • Avg: {:.1} fps  ({:.2} ms/frame)\n\
                      • p95: {:.2} ms  ({:.1} fps)\n\
-                     • Worst 1s: {:.2} ms  ({:.1} fps)\n\
-                     • CPU update(): avg {:.2} ms, worst {:.2} ms\n\
-                     (High worst ms + low CPU ms = GPU/VSync wait; high CPU ms = CPU/UI work)",
+                     • Worst 1s: {:.2} ms  ({:.1} fps)",
                     perf.frames_1s,
                     perf.avg_fps,
                     perf.avg_ms,
@@ -476,9 +479,14 @@ pub fn view_cards(
                     if perf.p95_ms > 0.01 { 1000.0 / perf.p95_ms } else { 0.0 },
                     perf.worst_ms,
                     worst_fps,
-                    perf.avg_cpu_ms,
-                    perf.worst_cpu_ms,
                 );
+                if has_cpu {
+                    tip.push_str(&format!(
+                        "\n• CPU update(): avg {:.2} ms, worst {:.2} ms\n\
+                         (High worst ms + low CPU ms = GPU/VSync wait; high CPU ms = CPU/UI work)",
+                        perf.avg_cpu_ms, perf.worst_cpu_ms,
+                    ));
+                }
                 ui.label(egui::RichText::new(summary).monospace().size(9.5).color(col))
                     .on_hover_text(tip);
             }

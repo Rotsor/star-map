@@ -373,6 +373,17 @@ impl App {
                     ui.label(title.color(Color32::from_rgb(165, 185, 215)));
                 });
             });
+            ui.horizontal(|ui| {
+                let small = |text: &str| RichText::new(text).size(9.5);
+                ui.label(small("Catalog:"));
+                let _ = ui
+                    .selectable_label(true, small("DR4 baseline"))
+                    .on_hover_text("Current Gaia DR4 catalog on the server (parallax + GSP-Phot spectrum distances)");
+                ui.add_enabled(false, egui::SelectableLabel::new(false, small("gdr4distvel (upcoming)")))
+                    .on_disabled_hover_text(
+                        "Improved Bailer-Jones & Malhan kinegeometric distances (2-tier + 110 kpc shell) — not yet deployed to the live server",
+                    );
+            });
             gaia3d_ui::distances_row(ui, &mut self.gaia3d);
             gaia3d_ui::dust_row(ui, &mut self.gaia3d);
 
