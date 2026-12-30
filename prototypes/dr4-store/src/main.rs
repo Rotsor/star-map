@@ -833,7 +833,7 @@ fn known_distances(a: &Args) -> Result<()> {
     let (cache, dir) = (Path::new(a.need("cache")?), Path::new(a.need("distvel")?));
     let client = source_cdn::client()?;
     let all = source_cdn::catalog(&client, &catalog_dir_for(Some(cache)))?;
-    println!("Median distance in pc, and stars within 20% of the true one. `reliable` is what the app shows without guesses");
+    println!("Median distance in pc, and stars within 20% of the true one. `plausible` is what the app shows without `+ Unreliable`");
     build::parallel(KNOWN.len(), a.num("jobs", 4)?, |n| {
         let (name, l, b, radius, truth) = KNOWN[n];
         let middle = sky::lb_to_galactic(l, b, 1.0);
@@ -856,7 +856,7 @@ fn known_distances(a: &Args) -> Result<()> {
         }
         let mut text = format!("{name}: {} stars, {truth} pc", rows.len());
         for mode in [model::DistVelMode::None, model::DistVelMode::PreferKinegeo] {
-            for (tier, guesses) in [("reliable", false), ("all", true)] {
+            for (tier, guesses) in [("plausible", false), ("all", true)] {
                 let mut found: Vec<f64> = rows
                     .iter()
                     .filter_map(|r| r.distance_with(mode))
@@ -866,7 +866,7 @@ fn known_distances(a: &Args) -> Result<()> {
                 found.sort_unstable_by(f64::total_cmp);
                 let near = found.iter().filter(|&&d| (d / truth - 1.0).abs() < 0.2).count();
                 text += &format!(
-                    "\n  {:<15}{tier:<9} {:>8} stars, median {:>7.0} pc, quartiles {:>6.0} to {:>6.0}, right {:>5.1}%",
+                    "\n  {:<15}{tier:<10} {:>8} stars, median {:>7.0} pc, quartiles {:>6.0} to {:>6.0}, right {:>5.1}%",
                     mode.name(), found.len(), percentile(&found, 0.5), percentile(&found, 0.25), percentile(&found, 0.75),
                     100.0 * near as f64 / found.len().max(1) as f64,
                 );

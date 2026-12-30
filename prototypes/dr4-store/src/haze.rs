@@ -418,7 +418,7 @@ pub fn unpack(chunk: &[u8], count: usize) -> Result<Vec<(V, u16, [u8; 4])>> {
     Ok(stars.collect())
 }
 
-/// Builds the two-tier haze set (`haze.json` for Reliable + `haze-all.json` for + Unreliable).
+/// Builds the two-tier haze set (`haze.json` for Plausible + `haze-all.json` for + Unreliable).
 pub fn build_all(dir: &Path, out: &Path, few: usize, jobs: usize) -> Result<()> {
     for dist in [HazeDistances::Spectrum, HazeDistances::All] {
         build_for(dir, out, few, jobs, dist)?;

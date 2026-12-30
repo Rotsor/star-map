@@ -757,7 +757,7 @@ pub const ENTRIES: &[Entry] = &[
         "Лише зорі з точністю паралаксу краще 20% (те саме правило, що для DR3)",
         "Параллаксы 20%дан так белгилүү жылдыздар гана (DR3 эрежесиндей)",
     ]),
-    ("Reliable", ["可靠", "Fiables", "Fiables", "Confiáveis", "Надёжные", "Надійні", "Ишенимдүү"]),
+    ("Plausible", ["合理", "Plausibles", "Plausibles", "Plausíveis", "Правдоподобные", "Правдоподібні", "Ыктымал"]),
     ("+ Unreliable", ["+ 不可靠", "+ Dudosas", "+ Douteuses", "+ Duvidosas", "+ Ненадёжные", "+ Ненадійні", "+ Ишенимсиз"]),
     ("Stars whose distance is known to better than 20% from their parallax, or that Gaia estimated from their spectrum and brightness", [
         "视差距离精度优于 20% 的恒星，以及 Gaia 根据光谱和亮度估算距离的恒星",

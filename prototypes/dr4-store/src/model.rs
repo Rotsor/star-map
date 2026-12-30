@@ -53,7 +53,7 @@ pub enum DistVelMode {
     /// Keep `Parallax` and `Gspphot`; replace `Weak` with purely geometric `r_med_geo`.
     GeoOnly,
     /// Scientist-aligned 2-tier model:
-    /// - Reliable (`Parallax`/`Gspphot`, `haze.json`): all `unreliable_astrometry == false` stars
+    /// - Plausible (`Parallax`/`Gspphot`, `haze.json`): all `unreliable_astrometry == false` stars
     ///   using `r_med_kinegeo` (fallback `r_med_geo` -> `distance_gspphot` -> `1000/w`).
     /// - + Unreliable (`Weak`, `haze-all.json`): `unreliable_astrometry == true` stars (using
     ///   `distance_gspphot` when present to avoid `<25 pc` artifacts, else `r_med_kinegeo`/clamped
