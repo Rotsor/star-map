@@ -833,7 +833,7 @@ pub fn distances_row(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState) {
 }
 
 pub const BASELINE_HELP: &str = "The current stars, with distances from their parallax or their spectrum";
-const MEMBERS_HELP: &str = "The same, but stars on ESA's list of the Magellanic Clouds are there. The Clouds have their published shape, and the depth of each single star in them is simulated";
+const MEMBERS_HELP: &str = "The same, but stars on published lists of the Magellanic Clouds and of globular clusters are there. These have their published shapes, and the depth of each single star in them is simulated";
 pub const UPCOMING_HELP: &str = "Better distances by Bailer-Jones and Malhan, which also use how stars move and where the Milky Way has its stars. Not ready yet";
 
 const HAZE_HELP: &str = "The light of all stars that are too faint for a dot, which is what makes the Milky Way glow. It is drawn as soft blobs, and each step allows only half their size: sharper, but more to download and to draw. 0 is off";

@@ -10,7 +10,7 @@
 |---|---|---|
 | Current | `none` | a parallax known to 20%, else ESA's estimate from the spectrum, else a rough guess |
 | New | `prefer-kinegeo` | those of gdr4distvel for all stars that it has |
-| New, with members | `kinegeo-members` | the same, but stars on ESA's list of the Magellanic Clouds are there |
+| New, with members | `kinegeo-members` | the same, but stars on published lists of the Magellanic Clouds and of globular clusters are there |
 
 **We do not make up rules about distances.** Each comes from a publication:
 
@@ -22,11 +22,15 @@
 | Small Cloud | 62.8 kpc away, as in that paper |
 | Depth | normally distributed along the line of sight: 3.44 kpc for the Large Cloud and 4.23 kpc for the Small one, the [measured](https://arxiv.org/abs/0809.4362) standard deviations for their disks |
 
+| Which stars are in globular clusters | the list of [Hunt et al. 2026](https://arxiv.org/abs/2612.39517) ([files](https://zenodo.org/records/25562149)), with a probability above 0.5, which they use too |
+| Distances and sizes of globular clusters | the [table](https://people.smp.uq.edu.au/HolgerBaumgardt/globular/parameter.html) of Baumgardt et al., for 157 of the 174 in the list. The others are mostly candidates, and stay where gdr4distvel has them |
+| Depth in globular clusters | a Plummer sphere with the projected half-light radius of that table |
+
 **Our own choices** are only about what is shown:
 
-- **Two groups.** *Plausible* has the stars that ESA does not mark as unreliable, and members of the Clouds. *+ Unreliable* also has those that ESA marks, and those without any mark, because ESA could not decide. ESA [warns](https://gea.esac.esa.int/archive/documentation/GDR4/Gaia_archive/chap_datamodel/sec_dm_main_source_catalogue/ssec_dm_gaia_source.html) that many marked ones are fine.
+- **Two groups.** *Plausible* has the stars that ESA does not mark as unreliable, and members of the Clouds and clusters. *+ Unreliable* also has those that ESA marks, and those without any mark, because ESA could not decide. ESA [warns](https://gea.esac.esa.int/archive/documentation/GDR4/Gaia_archive/chap_datamodel/sec_dm_main_source_catalogue/ssec_dm_gaia_source.html) that many marked ones are fine.
 - **Stars without a distance** are on a sphere of 110 kpc around the Sun, in *+ Unreliable*, so that their light is there in the view from Earth.
-- **The depth of a single star is drawn by its ID.** Gaia cannot measure it. At one distance for all, the Clouds would be flat. The authors say that stars of different kinds add to the measured depth, so the Clouds may be thinner.
+- **The depth of a single star is drawn by its ID.** Gaia cannot measure it. At one distance for all, the Clouds and clusters would be flat. A Plummer sphere is a common model of a cluster, but not the only one. The authors say that stars of different kinds add to the measured depth, so the Clouds may be thinner.
 
 ## Measured (2026-12-30)
 
@@ -90,15 +94,15 @@ The list ends at magnitude 20.5 and lacks many stars in crowded places. Those st
 ```powershell
 dr4-store fetch-distvel --out D:/dr4-cache/gdr4distvel --cache gaia-columns --all yes
 dr4-store check-distvel --distvel D:/dr4-cache/gdr4distvel --cache gaia-columns
-dr4-store fetch-members --out D:/dr4-cache/members
-dr4-store chunks --root D:/dr4-cache --id with-members --label "New, with members" --cache gaia-columns --distvel D:/dr4-cache/gdr4distvel --distvel-mode kinegeo-members --members D:/dr4-cache/members --all yes
+dr4-store fetch-members --out D:/dr4-cache/members --clusters members.parquet
+dr4-store chunks --root D:/dr4-cache --id with-members --label "New distances, clusters and Clouds in place" --cache gaia-columns --distvel D:/dr4-cache/gdr4distvel --distvel-mode kinegeo-members --members D:/dr4-cache/members --all yes
 ```
 
 The distances take about 10 hours and 30 GB. `check-distvel` found all 1,852,748,614 stars that have a parallax in ESA's files, and 3,536,522 more. Those match a [known issue](https://www.cosmos.esa.int/web/gaia/dr4-known-issues) of DR4: nearly 3 million binary stars lack their parallax there.
 
-A version has 2.0 billion stars, needs about 80 GB, and 60 GB more while it is made.
+A version has 2.0 billion stars, needs about 80 GB, and about 40 GB more while it is made.
 
 ## Not done yet
 
-- **Globular clusters.** [Hunt et al. 2026](https://arxiv.org/abs/2612.39517) have lists of the members of 167 of them.
+- **Dwarf galaxies.** The list of Hunt et al. has members of 25 of them, such as the one in Sagittarius. Their stars are too close to the Sun.
 - **The website** only reads `haze.json`, and cannot switch between versions.

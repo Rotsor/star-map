@@ -8,7 +8,7 @@ use crate::model::{Row, COLUMNS};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use parquet::column::reader::{get_typed_column_reader, ColumnReader};
-use parquet::data_type::{BoolType, DataType, DoubleType, FloatType, Int64Type};
+use parquet::data_type::{BoolType, DataType, DoubleType, FloatType, Int32Type, Int64Type};
 use parquet::errors::ParquetError;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::reader::{ChunkReader, FileReader, Length, SerializedFileReader};
@@ -383,6 +383,22 @@ pub fn read_floats<const N: usize>(
         remote.release_data();
     }
     Ok((ids, out))
+}
+
+/// `members.parquet` of Hunt et al. 2026: the IDs of stars, the numbers of their clusters, and the probabilities.
+pub fn read_cluster_members(path: &Path) -> Result<(Vec<u64>, Vec<i32>, Vec<f64>)> {
+    let reader = SerializedFileReader::new(std::fs::File::open(path).with_context(|| format!("{path:?}"))?)?;
+    let schema = reader.metadata().file_metadata().schema_descr_ptr();
+    let number = |name: &str| schema.columns().iter().position(|c| c.name() == name).with_context(|| format!("column {name}"));
+    let [id, cluster, probability] = [number("source_id")?, number("id")?, number("probability")?];
+    let (mut ids, mut clusters, mut probabilities) = (Vec::new(), Vec::new(), Vec::new());
+    for (g, meta) in reader.metadata().row_groups().iter().enumerate() {
+        let (group, n) = (reader.get_row_group(g)?, meta.num_rows() as usize);
+        ids.extend(read_column::<Int64Type>(group.get_column_reader(id)?, 0, n, 0)?.into_iter().map(|i| i as u64));
+        clusters.extend(read_column::<Int32Type>(group.get_column_reader(cluster)?, 0, n, -1)?);
+        probabilities.extend(read_column::<DoubleType>(group.get_column_reader(probability)?, 0, n, 0.0)?);
+    }
+    Ok((ids, clusters, probabilities))
 }
 
 /// Stream the stars of `file` with IDs in any of the (sorted) `ranges` to `sink`, one row group at a time.

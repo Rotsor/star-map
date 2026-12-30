@@ -565,6 +565,29 @@ impl ChunkFiles {
     }
 }
 
+/// Stars of one file for one part: their number, the bytes that follow, and their bytes, which are a third smaller this way.
+fn write_temp(stars: &[u8]) -> Result<Vec<u8>> {
+    let mut columns = Vec::with_capacity(stars.len());
+    shuffle(stars.chunks_exact(TEMP).map(|s| <[u8; TEMP]>::try_from(s).unwrap()), &mut columns);
+    let data = zstd::bulk::compress(&columns, 1)?;
+    let head = [(stars.len() / TEMP) as u32, data.len() as u32].map(u32::to_le_bytes).concat();
+    Ok([head, data].concat())
+}
+
+fn read_temp(mut file: &[u8]) -> Result<Vec<Star>> {
+    let mut stars = Vec::new();
+    while !file.is_empty() {
+        let (head, rest) = file.split_at_checked(8).context("a temporary file is cut off")?;
+        let [n, bytes] = [0, 4].map(|i| u32::from_le_bytes(head[i..i + 4].try_into().unwrap()) as usize);
+        let (data, rest) = rest.split_at_checked(bytes).context("a temporary file is cut off")?;
+        let columns = zstd::bulk::decompress(data, n * TEMP)?;
+        ensure!(columns.len() == n * TEMP, "a temporary file is damaged");
+        stars.extend(unshuffle::<TEMP>(&columns).iter().map(|s| Star::read(s)));
+        file = rest;
+    }
+    Ok(stars)
+}
+
 pub struct Options<'a> {
     pub cache: &'a Path,
     pub out: &'a Path,
@@ -668,7 +691,8 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
         for part in order.chunk_by(|a, b| a.0 == b.0) {
             bytes.clear();
             part.iter().for_each(|&(_, i)| stars[i as usize].write(&mut bytes));
-            temps[part[0].0 as usize].lock().unwrap().write_all(&bytes)?;
+            let block = write_temp(&bytes)?;
+            temps[part[0].0 as usize].lock().unwrap().write_all(&block)?;
         }
         rows.fetch_add(r, Relaxed);
         unplaced.fetch_add(u, Relaxed);
@@ -695,7 +719,7 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     let (mut pages, mut bright, mut sum, mut layout) = (Vec::<Entry>::new(), Vec::new(), 0u64, 0u64);
     let worker = || {
         Ok(|i: usize| {
-            let mut stars: Vec<Star> = std::fs::read(path(i))?.chunks_exact(TEMP).map(Star::read).collect();
+            let mut stars = read_temp(&std::fs::read(path(i))?)?;
             // The order in the file depends on the threads.
             stars.sort_unstable_by_key(Star::id);
             let mut pages = Vec::new();

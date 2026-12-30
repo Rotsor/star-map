@@ -39,7 +39,8 @@ dr4-store files   [--sky L,B | --region R]                     list ESA's files,
 dr4-store fetch   --cache DIR (--all yes | --region R | --sky L,B) [--jobs 4]          keep the needed columns of ESA's files
 dr4-store fetch-distvel (--out DIR | --root DIR) (--all yes | --region R | --sky L,B) [--cache DIR] [--jobs 4]
                                                                fetch gdr4distvel.main from GAVO TAP into sidecar files
-dr4-store fetch-members --out DIR [--cache DIR]                 fetch ESA's list of the stars of the Magellanic Clouds.
+dr4-store fetch-members --out DIR [--clusters FILE] [--cache DIR]   fetch ESA's list of the stars of the Magellanic Clouds, and
+                                                               add those of globular clusters from `members.parquet`.
                                                                With --cache, compare the tilt of the LMC with ESA's
 dr4-store marked-distances --cache DIR --distvel DIR [--every 28]    compare both for stars that ESA marks as unreliable
 dr4-store check-distvel --cache DIR --distvel DIR [--jobs 10]     compare the stars of a finished download with ESA's
@@ -125,7 +126,7 @@ fn main() -> Result<()> {
         "fetch" => fetch(&a),
         "fetch-distvel" => fetch_distvel(&a),
         "fetch-members" => {
-            members::fetch(Path::new(a.need("out")?), a.num("jobs", 4)?)?;
+            members::fetch(Path::new(a.need("out")?), a.get("clusters").map(Path::new), a.num("jobs", 4)?)?;
             let Some(cache) = a.get("cache").map(Path::new) else { return Ok(()) };
             let client = source_cdn::client()?;
             let all = source_cdn::catalog(&client, &catalog_dir_for(Some(cache)))?;
