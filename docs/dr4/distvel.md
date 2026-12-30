@@ -20,8 +20,7 @@
 | Which stars are in the Clouds | ESA's table `gaiadr4.lmc_smc_members`, with a score above 0.01 as in [its paper](https://arxiv.org/abs/2612.04025) |
 | Large Cloud | in the plane of its disc, as in that paper: 49.5 kpc away, tilted by 28.5°, with the major axis at 318° |
 | Small Cloud | 62.8 kpc away, as in that paper |
-| Depth | normally distributed along the line of sight: 3.44 kpc for the Large Cloud and 4.23 kpc for the Small one, the [measured](https://arxiv.org/abs/0809.4362) standard deviations for their disks |
-
+| Depth of the Clouds | normally distributed along the line of sight: 3.44 kpc for the Large Cloud and 4.23 kpc for the Small one, the [measured](https://arxiv.org/abs/0809.4362) standard deviations for their disks |
 | Which stars are in globular clusters | the list of [Hunt et al. 2026](https://arxiv.org/abs/2612.39517) ([files](https://zenodo.org/records/25562149)), with a probability above 0.5, which they use too |
 | Distances and sizes of globular clusters | the [table](https://people.smp.uq.edu.au/HolgerBaumgardt/globular/parameter.html) of Baumgardt et al., for 157 of the 174 in the list. The others are mostly candidates, and stay where gdr4distvel has them |
 | Depth in globular clusters | a Plummer sphere with the projected half-light radius of that table |
@@ -74,7 +73,7 @@ ESA's `distance_gspphot` is the second choice in the current files. An earlier p
 
 No star has a spectrum distance but none from gdr4distvel, because both need a parallax.
 
-## With members of the Clouds
+## With members of clusters and Clouds
 
 ESA's list has 14,013,185 stars of the Large Cloud and 2,356,728 of the Small one, the numbers in the paper. Our plane differs from the coordinates in that table by 2.5% of the distance from the centre in the median, probably because those use older angles.
 
@@ -86,8 +85,14 @@ Stars in the middle of both, within 20% of the true distance:
 | Large Cloud, + Unreliable | 1.8% | 0% | 34% |
 | Small Cloud, Plausible | 5.2% | 0% | 71% |
 | Small Cloud, + Unreliable | 2.1% | 0% | 49% |
+| M13, Plausible | 23% | 10% | 57% |
+| M13, + Unreliable | 12% | 6% | 25% |
+| M5, Plausible | 21% | 2% | 70% |
+| M5, + Unreliable | 12% | 1% | 27% |
+| Omega Centauri, Plausible | 17% | 20% | 71% |
+| Omega Centauri, + Unreliable | 3% | 2% | 6% |
 
-The list ends at magnitude 20.5 and lacks many stars in crowded places. Those stay where gdr4distvel has them, about 2 kpc from the Sun.
+The lists end at magnitude 20.5 for the Clouds and 20 for clusters, and lack many stars in crowded places. Those stay where gdr4distvel has them, a few kpc from the Sun. So most of the stars of the crowded Omega Centauri are not in it with *+ Unreliable*.
 
 ## How to make them
 
