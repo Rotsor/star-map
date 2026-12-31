@@ -1,3 +1,4 @@
+use crate::dr4_catalog::{self, Dr4Catalog};
 use crate::dr4_source::Dr4Source;
 use crate::dr4_store::{Dr4Version, DR4_SOURCES};
 use crate::catalog::{
@@ -1060,13 +1061,17 @@ impl StarMapApp {
                 }
             });
         });
-        if let Some(cat) = self.gaia3d.dr4.catalog.clone() {
+        // Other ones, like those of single places in the sky, need more explanation.
+        let is_published = |c: &Dr4Catalog| c.releases.iter().all(|r| dr4_catalog::known_label(&r.id).is_some());
+        if self.gaia3d.dr4.catalog.as_ref().is_some_and(is_published) {
+            gaia3d_ui::catalog_row(ui, &mut self.gaia3d);
+        } else if let Some(cat) = self.gaia3d.dr4.catalog.clone() {
             let active_id = self.gaia3d.dr4.active_release.clone().unwrap_or_default();
             let active_label = cat
                 .release(&active_id)
-                .map(|r| r.label.clone())
+                .map(gaia3d_ui::release_label)
                 .unwrap_or_else(|| active_id.clone());
-            let swap_label = self.gaia3d.dr4.swap_candidate().map(|r| r.label.clone());
+            let swap_label = self.gaia3d.dr4.swap_candidate().map(gaia3d_ui::release_label);
             let mut chosen: Option<String> = None;
             let mut do_swap = false;
             ui.horizontal(|ui| {
@@ -1086,7 +1091,7 @@ impl StarMapApp {
                     .show_ui(ui, |ui| {
                         for rel in &cat.releases {
                             let tag = if rel.coverage.is_partial() { " [partial]" } else { "" };
-                            let text = format!("{}{tag}", rel.label);
+                            let text = format!("{}{tag}", gaia3d_ui::release_label(rel));
                             let hover = format!(
                                 "{} • {:.2}M stars • distvel={} • {}",
                                 rel.id,
@@ -1141,18 +1146,6 @@ impl StarMapApp {
                     }
                 }
             }
-        } else if self.gaia3d.dr4.source == Dr4Source::default() {
-            ui.horizontal(|ui| {
-                ui.label(small(t("Catalog:").to_string()));
-                let _ = ui
-                    .selectable_label(true, small("DR4 baseline".to_string()))
-                    .on_hover_text(t(gaia3d_ui::BASELINE_HELP));
-                ui.add_enabled(
-                    false,
-                    egui::SelectableLabel::new(false, small(t("gdr4distvel (upcoming)").to_string())),
-                )
-                .on_disabled_hover_text(t(gaia3d_ui::UPCOMING_HELP));
-            });
         }
         let dr4 = &self.gaia3d.dr4;
         let text = match (&dr4.open, &dr4.opening, dr4.problem()) {

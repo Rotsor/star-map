@@ -8,7 +8,7 @@ use super::timers::{Timers, STEPS};
 use super::tour::{self, TourPlayer};
 use crate::gaia3d::Camera3D;
 use crate::gaia3d_ui;
-use crate::panel::{self, choice, notice, row_from_right, Section, BAD, DIM, WARN};
+use crate::panel::{self, notice, row_from_right, Section, BAD, DIM, WARN};
 use crate::haze::stars::palette;
 use crate::i18n::{self, t, tf1, tf2};
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
@@ -148,7 +148,9 @@ impl App {
 
         let render_state = cc.wgpu_render_state.as_ref().ok_or("There is no WebGPU")?;
         let gpu = StarGpu::new(render_state, ctx.clone(), u32::MAX, &palette());
-        let mut gaia3d = Gaia3DState::new(ctx.clone(), gpu);
+        let fragment = read_fragment();
+        let release = fragment.split('&').find_map(|o| o.strip_prefix("cat="));
+        let mut gaia3d = Gaia3DState::new(ctx.clone(), gpu, release);
         gaia3d.start_on_earth();
         let search = location().and_then(|l| l.search().ok()).unwrap_or_default();
         let film = search.trim_start_matches('?').split('&').any(|o| o == "film" || o.starts_with("film="));
@@ -381,12 +383,7 @@ impl App {
             if gaia3d_ui::pause_button(ui, offline) {
                 self.gaia3d.set_offline_mode(!offline);
             }
-            panel::row(ui, "Catalog:", "", |ui| {
-                let _ = ui.selectable_label(true, choice("DR4 baseline")).on_hover_text(t(gaia3d_ui::BASELINE_HELP));
-                let upcoming = choice(t("gdr4distvel (upcoming)"));
-                ui.add_enabled(false, egui::SelectableLabel::new(false, upcoming))
-                    .on_disabled_hover_text(t(gaia3d_ui::UPCOMING_HELP));
-            });
+            gaia3d_ui::catalog_row(ui, &mut self.gaia3d);
             gaia3d_ui::distances_row(ui, &mut self.gaia3d);
             gaia3d_ui::missing_rows(ui, &mut self.gaia3d.settings);
 
@@ -470,7 +467,9 @@ impl App {
             "haze_visited": times.visited,
             "haze_blobs": times.blobs,
             "time": now,
-            "open": g.dr4.open.is_some(),
+            // Not while the stars of another version are shown.
+            "open": g.dr4.open.is_some() && !g.is_changing_release(),
+            "release": g.dr4.release(),
             "without_dust": g.dr4.is_without_dust(),
             "shows_dust_free": g.shows_dust_free,
             "dust_free_files": g.dr4.open.as_ref().is_some_and(|open| open.dust_free),

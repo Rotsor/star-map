@@ -59,6 +59,14 @@ rclone copy <folder> r2:star-map/gaia-dr4 --exclude "*.json" --transfers 4 --s3-
 rclone copy <folder> r2:star-map/gaia-dr4 --include "*.json" --header-upload "Cache-Control: no-cache"
 ```
 
+**Versions with other distances** lie in `gaia-dr4/releases/<name>`, each with its own `dust` and `nodust`. [catalog.json](../web/catalog.json) lists them, and is next to `dust` on the server. The usual version is called `current` and stays in the main folder, where older apps look for it. Both apps show the list under *Star Data & Downloads*, and `cat=<name>` in a link chooses one. [DISTANCES.md](../science/DISTANCES.md) explains the differences. To add one, upload its folder as above, give it a name in [dr4_catalog.rs](../src/dr4_catalog.rs), and upload the list last:
+
+```powershell
+rclone copyto web/catalog.json r2:star-map/gaia-dr4/catalog.json --header-upload "Cache-Control: no-cache"
+```
+
+`before-corrections` has the files that were in the main folder until 2026-12-31. They have no `haze-all.json`, so unreliable stars get the usual haze there.
+
 The names of stars are in a folder of their own, `names-<checksum>` in `target/web`. It only changes when [the names](star-names.md) do. Upload it before a page that needs it:
 
 ```powershell

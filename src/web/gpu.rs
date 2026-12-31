@@ -760,6 +760,23 @@ impl StarGpu {
         }
     }
 
+    /// Forget the haze of these files, because there is another one for them.
+    pub fn drop_haze(&mut self, dust_free: usize) {
+        if let Some(haze) = self.hazes[dust_free].take() {
+            self.old.extend(haze.retire());
+            (self.haze_view, self.painter, self.last) = (None, None, None);
+            self.spill_order = Rc::default();
+        }
+    }
+
+    /// Forget the haze of all files, because there are others now.
+    pub fn drop_hazes(&mut self) {
+        let hazes = std::mem::take(&mut self.hazes);
+        self.old.extend(hazes.into_iter().flatten().flat_map(HazeGpu::retire));
+        (self.haze_view, self.painter, self.last) = (None, None, None);
+        self.spill_order = Rc::default();
+    }
+
     /// The haze needs these too.
     pub fn device(&self) -> (&wgpu::Device, &wgpu::Queue) {
         (&self.device, &self.queue)

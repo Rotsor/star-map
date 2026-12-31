@@ -82,6 +82,13 @@ pub struct Frames {
     drawn: usize,
 }
 
+impl Frames {
+    /// Nobody can say any more which stars the last frames had.
+    pub(super) fn forget_bricks(&mut self) {
+        self.bricks.clear();
+    }
+}
+
 /// Whether any stars in a box can pass the cutoffs.
 pub fn passes_cutoffs(settings: &Gaia3DSettings, pivot: Vec3, aabb: Aabb) -> bool {
     let (near, far) = distance_range(aabb, SUN);
@@ -249,7 +256,7 @@ impl Gaia3DState {
         // In Night-Sky mode, stars with a glow are in both lists.
         let [first, second] = found.counts;
         self.frames.drawn = if self.settings.realistic_photometry { first } else { first + second };
-        let bricks = self.frames.bricks.iter().find(|(number, _)| *number == found.frame);
+        let bricks = self.frames.bricks.iter().find(|(number, _)| *number == found.frame).filter(|_| !self.shows_old_stars());
         let picked = found.picked.and_then(|picked| {
             let id = *bricks?.1.get(picked.brick)?;
             let (brick, chunk) = match id {

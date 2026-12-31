@@ -2555,6 +2555,8 @@ pub struct Dr4State {
     pub catalog: Option<Dr4Catalog>,
     /// Active release ID inside `catalog`.
     pub active_release: Option<String>,
+    /// What a link asks for, until it is known which releases there are.
+    wanted_release: Option<String>,
     /// Previously viewed release ID inside `catalog` for one-click A/B blinking.
     pub prev_release: Option<String>,
     /// Draw the 3D cone boundary of partial/patched releases when active.
@@ -2599,6 +2601,7 @@ impl Dr4State {
             source,
             catalog: None,
             active_release: None,
+            wanted_release: None,
             prev_release: None,
             show_coverage_bounds: true,
             open: None,
@@ -2618,6 +2621,16 @@ impl Dr4State {
             tx,
             rx,
         }
+    }
+
+    /// The version of the stars, by its name in the catalog, or "" without a catalog.
+    pub fn release(&self) -> &str {
+        self.active_release.as_deref().unwrap_or("")
+    }
+
+    /// Where the distances of this version are from.
+    pub fn recipe(&self) -> &str {
+        self.active_release_entry().map_or("", |r| &r.recipe.distvel_mode)
     }
 
     pub fn active_release_entry(&self) -> Option<&ReleaseEntry> {
@@ -2964,7 +2977,7 @@ impl Gaia3DState {
         let online = self.dr4.online.clone();
         let cur_source = self.dr4.source.clone();
         let known_catalog = self.dr4.catalog.clone();
-        let preferred_release = self.dr4.active_release.clone();
+        let preferred_release = self.dr4.wanted_release.clone().or(self.dr4.active_release.clone());
         let attempt = self.dr4.attempt;
         let (cache_dir, tx) = (self.cache_dir.clone(), self.dr4.tx.clone());
         let ctx = self.egui_ctx.clone();
@@ -2981,34 +2994,22 @@ impl Gaia3DState {
                             resolved_source: cur_source,
                             open,
                         }
-                    } else if matches!(cur_source, Dr4Source::Folder(_)) {
-                        // Local folder: cheap stat for `catalog.json` first (even if root also has `dust/`).
-                        match Dr4Catalog::load(&cur_source, false) {
-                            Ok(Some(cat)) => {
-                                let id = cat.pick_release_id(preferred_release.as_deref()).to_string();
-                                let resolved = cat
-                                    .resolve(&cur_source, &id)
-                                    .unwrap_or_else(|| cur_source.clone());
+                    } else {
+                        let found = match &cur_source {
+                            // Local folder: cheap stat for `catalog.json` first (even if root also has `dust/`).
+                            Dr4Source::Folder(_) => Dr4Catalog::load(&cur_source, false),
+                            // A server can have one next to the files of the usual version. The map works without it.
+                            _ => Ok(Dr4Catalog::load(&cur_source, online.load(Ordering::SeqCst)).unwrap_or_default()),
+                        };
+                        match found {
+                            Ok(catalog) => {
+                                let id = catalog.as_ref().map(|c| c.pick_release_id(preferred_release.as_deref()).to_string());
+                                let resolved = catalog.as_ref().and_then(|c| c.resolve(&cur_source, id.as_deref()?));
+                                let resolved = resolved.unwrap_or(cur_source);
                                 let open = OpenDr4::open(&resolved, &cache_dir, &progress, online, ctx.clone())
                                     .map(Some)
                                     .map_err(|e| format!("{e:#}"));
-                                Dr4OpenOutcome {
-                                    catalog: Some(cat),
-                                    active_release: Some(id),
-                                    resolved_source: resolved,
-                                    open,
-                                }
-                            }
-                            Ok(None) => {
-                                let open = OpenDr4::open(&cur_source, &cache_dir, &progress, online, ctx.clone())
-                                    .map(Some)
-                                    .map_err(|e| format!("{e:#}"));
-                                Dr4OpenOutcome {
-                                    catalog: None,
-                                    active_release: None,
-                                    resolved_source: cur_source,
-                                    open,
-                                }
+                                Dr4OpenOutcome { catalog, active_release: id, resolved_source: resolved, open }
                             }
                             Err(e) => Dr4OpenOutcome {
                                 catalog: None,
@@ -3016,50 +3017,6 @@ impl Gaia3DState {
                                 resolved_source: cur_source,
                                 open: Err(format!("{e:#}")),
                             },
-                        }
-                    } else {
-                        // Server / SQLite: open directly first (no extra HTTP round-trip on single-release
-                        // servers); if a server has no direct manifest, fall back to probing `catalog.json`.
-                        let direct = OpenDr4::open(&cur_source, &cache_dir, &progress, online.clone(), ctx.clone());
-                        match direct {
-                            Ok(open) => Dr4OpenOutcome {
-                                catalog: None,
-                                active_release: None,
-                                resolved_source: cur_source,
-                                open: Ok(Some(open)),
-                            },
-                            Err(direct_err) => {
-                                let is_online = online.load(Ordering::SeqCst);
-                                match Dr4Catalog::load(&cur_source, is_online) {
-                                    Ok(Some(cat)) => {
-                                        let id = cat.pick_release_id(preferred_release.as_deref()).to_string();
-                                        let resolved = cat
-                                            .resolve(&cur_source, &id)
-                                            .unwrap_or_else(|| cur_source.clone());
-                                        let open = OpenDr4::open(&resolved, &cache_dir, &progress, online, ctx.clone())
-                                            .map(Some)
-                                            .map_err(|e| format!("{e:#}"));
-                                        Dr4OpenOutcome {
-                                            catalog: Some(cat),
-                                            active_release: Some(id),
-                                            resolved_source: resolved,
-                                            open,
-                                        }
-                                    }
-                                    Ok(None) => Dr4OpenOutcome {
-                                        catalog: None,
-                                        active_release: None,
-                                        resolved_source: cur_source,
-                                        open: Err(format!("{direct_err:#}")),
-                                    },
-                                    Err(e) => Dr4OpenOutcome {
-                                        catalog: None,
-                                        active_release: None,
-                                        resolved_source: cur_source,
-                                        open: Err(format!("{e:#}")),
-                                    },
-                                }
-                            }
                         }
                     }
                 }
@@ -3107,6 +3064,15 @@ impl Gaia3DState {
         self.dr4.lacks_dust_free = false;
         self.rebuild_base_stars();
         self.open_dr4();
+    }
+
+    /// Show the version of the stars with this name, as soon as it is known whether there is one.
+    pub fn choose_dr4_release(&mut self, id: &str) {
+        if self.dr4.catalog.is_some() {
+            self.select_dr4_release(id);
+        } else if !id.is_empty() {
+            self.dr4.wanted_release = Some(id.to_string());
+        }
     }
 
     /// Switch to another release inside the currently loaded `catalog.json`, keeping the previous
@@ -3819,6 +3785,9 @@ impl Gaia3DState {
                     self.failed_messages.insert(lbl.clone(), format!("{}: {}", lbl, e));
                 }
             }
+        }
+        if let Some(id) = self.dr4.wanted_release.take_if(|_| self.dr4.catalog.is_some()) {
+            self.select_dr4_release(&id);
         }
         while let Ok((attempt, outcome)) = self.dr4.rx.try_recv() {
             if attempt != self.dr4.attempt {
@@ -7244,8 +7213,8 @@ mod tests {
         st.set_offline_mode(false);
         st.update_visible_cell_streaming(rect, 1.0);
         st.wait_for_dr4();
-        // The lists, after a look for the newer folders.
-        assert_eq!((st.dr4.problem(), server.requests()), (None, 4));
+        // The lists, after a look for the newer folders and for a list of versions.
+        assert_eq!((st.dr4.problem(), server.requests()), (None, 5));
         st.set_offline_mode(true);
         for _ in 0..5 {
             st.poll_background(1.0);
@@ -7254,7 +7223,7 @@ mod tests {
         }
         let missing = st.active_unloaded_count();
         assert!(missing > 10 && st.active_streaming_unloaded_count() == 0);
-        assert_eq!((server.requests(), st.active_queue_len(), st.disk_loads_pending), (4, 0, 0));
+        assert_eq!((server.requests(), st.active_queue_len(), st.disk_loads_pending), (5, 0, 0));
         let view = st.camera.build_view(rect);
         let boxes = collect_unloaded_boxes(&st, view.eye);
         assert_eq!(boxes.len(), missing, "every missing cube is marked");
@@ -7405,6 +7374,51 @@ mod tests {
         st.wait_for_dr4();
         assert_eq!(st.dr4.active_release.as_deref(), Some("v1-before"));
         assert_eq!(st.dr4.source, Dr4Source::Folder(r1));
+        let _ = fs::remove_dir_all(&st.cache_dir);
+    }
+
+    #[test]
+    fn test_a_server_can_have_other_versions_next_to_the_usual_one() {
+        use crate::dr4_server::test_server::{Behavior, TestServer};
+        let mut st = empty_state("dr4 server catalog", CacheBackend3D::Dr3);
+        let root = st.cache_dir.join("server");
+        crate::dr4_packed::write_test_chunks(&root);
+        crate::dr4_packed::write_test_chunks(&root.join("releases").join("with-members"));
+        let server = TestServer::start(&root, Behavior::default());
+        let source = Dr4Source::Server(server.url.clone());
+
+        // Without a list, there is only one.
+        st.set_offline_mode(false);
+        st.set_cache_backend(CacheBackend3D::Dr4);
+        st.set_dr4_source(source.clone());
+        st.wait_for_dr4();
+        assert_eq!((st.dr4.problem(), st.dr4.release(), st.dr4.recipe()), (None, "", ""));
+
+        let entry = |id: &str, path: &str, mode: &str| {
+            format!(r#"{{"id": "{id}", "label": "{id}", "path": "{path}", "created": "", "stars": 1,
+                "recipe": {{"distvel_mode": "{mode}", "bands": []}}, "coverage": {{"kind": "all"}}}}"#)
+        };
+        let (usual, other) = (entry("current", ".", "none"), entry("with-members", "releases/with-members", "kinegeo-members"));
+        let list = format!(r#"{{"format": "dr4-catalog-1", "default": "current", "releases": [{usual}, {other}]}}"#);
+        fs::write(root.join("catalog.json"), list).unwrap();
+        st.set_dr4_source(source.clone());
+        st.wait_for_dr4();
+        assert_eq!((st.dr4.problem(), st.dr4.release()), (None, "current"));
+        assert_eq!(st.dr4.source, source);
+        st.choose_dr4_release("with-members");
+        st.wait_for_dr4();
+        assert_eq!((st.dr4.problem(), st.dr4.release(), st.dr4.recipe()), (None, "with-members", "kinegeo-members"));
+        assert_eq!(st.dr4.source, Dr4Source::Server(format!("{}/releases/with-members", server.url)));
+        st.choose_dr4_release("nonsense");
+        assert_eq!(st.dr4.release(), "with-members");
+
+        // A link can come before the list.
+        st.set_dr4_source(source);
+        st.choose_dr4_release("with-members");
+        st.wait_for_dr4();
+        st.poll_background(0.0);
+        st.wait_for_dr4();
+        assert_eq!((st.dr4.problem(), st.dr4.release()), (None, "with-members"));
         let _ = fs::remove_dir_all(&st.cache_dir);
     }
 

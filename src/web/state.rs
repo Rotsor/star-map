@@ -7,6 +7,7 @@ use super::ticks::Ticks;
 use super::view::{passes_cutoffs, Frames, PickedStar};
 use crate::constellations::{all_constellations, Constellation};
 use crate::controls::Controls;
+use crate::dr4_catalog::{release_folder, Dr4Catalog, CURRENT};
 use crate::dr4_chunks::{ChunkIndex, SETS};
 use crate::dr4_packed::Manifest;
 use crate::dr4_store::{Dr4Cube, Dr4Distances, Dr4Version};
@@ -40,8 +41,10 @@ const UPLOAD_BYTES: usize = 6 << 20;
 /// because moving hundreds of megabytes to a larger buffer stops everything for a moment.
 const KEPT_STARS: u32 = 1 << 23;
 /// What the haze needs first, see [`crate::haze`]. The map works without it.
-/// The second one is for views without dust.
-const HAZE_FILES: [&str; 2] = ["dust/haze.json", "nodust/haze.json"];
+/// The second one of each is for views without dust, and the second two have the light of unreliable stars, too.
+const HAZE_FILES: [[&str; 2]; 2] = [["dust/haze.json", "nodust/haze.json"], ["dust/haze-all.json", "nodust/haze-all.json"]];
+/// Which versions of the stars the server has.
+const CATALOG: &str = "catalog.json";
 /// Pages of the haze to load pieces of with one job, about 6 KB each, and jobs at the same time, with and without
 /// stars to load.
 const HAZE_PAGES: usize = 64;
@@ -66,6 +69,14 @@ pub struct Brick {
 
 /// Gaia DR4 and what is known about it.
 pub struct Dr4State {
+    /// The versions to choose from, once they are known.
+    pub catalog: Option<Dr4Catalog>,
+    /// The version of [`Self::open`].
+    release: String,
+    /// What was asked for with another ticket is for another version.
+    ticket: u32,
+    /// The version that the user wants to see instead.
+    opening: Option<Opening>,
     /// The files in use.
     pub open: Option<ChunkIndex>,
     /// The others of the usual files and those for views without dust, once they were needed.
@@ -87,6 +98,21 @@ struct Switch {
     until: Option<f64>,
 }
 
+/// Another version of the stars, of which only the first files are on their way.
+struct Opening {
+    release: String,
+    ticket: u32,
+    /// Those of [`FIRST_FILES`] that have arrived.
+    files: HashMap<&'static str, Vec<u8>>,
+    haze: HazeFile,
+}
+
+/// Stars of the version before, which are shown until enough of the new ones are there.
+struct OldStars {
+    chunks: BTreeMap<Dr4Cube, Brick>,
+    dust_free: bool,
+}
+
 /// The files for views without dust.
 #[derive(Clone, Copy, PartialEq)]
 enum DustFree {
@@ -99,6 +125,21 @@ enum DustFree {
 }
 
 impl Dr4State {
+    /// The version that the user has chosen, by its name in the catalog.
+    pub fn release(&self) -> &str {
+        self.opening.as_ref().map_or(&self.release, |o| &o.release)
+    }
+
+    /// Where the distances of the chosen version are from.
+    pub fn recipe(&self) -> &str {
+        self.catalog.as_ref().and_then(|c| c.release(self.release())).map_or("", |r| &r.recipe.distvel_mode)
+    }
+
+    /// Where the files in use are, see [`release_folder`].
+    fn folder(&self) -> String {
+        release_folder(&self.release).unwrap_or_default()
+    }
+
     /// The index that a chunk or page belongs to.
     fn index_of(&mut self, dust_free: bool) -> Option<&mut ChunkIndex> {
         self.open.iter_mut().chain(&mut self.other).find(|index| index.dust_free == dust_free)
@@ -137,7 +178,7 @@ impl Dr4State {
             };
             return Some(text.to_string());
         }
-        let is_opening = self.open.is_none() && self.error.is_none();
+        let is_opening = self.opening.is_some() && self.error.is_none();
         is_opening.then(|| t("Opening Gaia DR4...").to_string())
     }
 
@@ -263,6 +304,7 @@ pub struct Gaia3DState {
     /// Whether the chunks that are drawn are those of the files for views without dust.
     pub(super) shows_dust_free: bool,
     switch: Option<Switch>,
+    old_stars: Option<OldStars>,
     /// Loaded stars of the chunks that the view needs.
     stars_in_view: usize,
     /// Chunks that are being loaded.
@@ -280,7 +322,7 @@ pub struct Gaia3DState {
     pages_not_kept: HashSet<(bool, usize)>,
     retry_at: f64,
     retry_delay: f64,
-    /// Those of [`FIRST_FILES`] and [`DUST_FREE_FILES`] that have arrived.
+    /// Those of [`DUST_FREE_FILES`] that have arrived.
     first_files: HashMap<&'static str, Vec<u8>>,
     /// Whether there are more stars in view than the graphics card can keep.
     pub(super) is_full: bool,
@@ -297,8 +339,10 @@ pub struct Gaia3DState {
     selected: Option<PickedStar>,
     /// Bytes from the server so far.
     pub downloaded: u64,
-    /// As in [`HAZE_FILES`].
+    /// With and without dust.
     haze_files: [HazeFile; 2],
+    /// The files in use have no haze with the light of unreliable stars, so the usual one has to do.
+    lacks_haze_of_all: bool,
     /// Whether all stars of a view have been there once. The haze waits for that.
     had_all_stars: bool,
     shown_haze_quality: f32,
@@ -309,9 +353,14 @@ pub struct Gaia3DState {
 }
 
 impl Gaia3DState {
-    pub fn new(ctx: egui::Context, gpu: StarGpu) -> Self {
+    /// `release` is the version of the stars to start with. `web/index.html` has started to download it.
+    pub fn new(ctx: egui::Context, gpu: StarGpu, release: Option<&str>) -> Self {
         let mut state = Self {
             dr4: Dr4State {
+                catalog: None,
+                release: String::new(),
+                ticket: 0,
+                opening: None,
                 open: None,
                 other: None,
                 // The same choice as in the desktop app.
@@ -354,6 +403,7 @@ impl Gaia3DState {
             chunks: BTreeMap::new(),
             shows_dust_free: false,
             switch: None,
+            old_stars: None,
             stars_in_view: 0,
             in_flight: HashSet::new(),
             missing: Vec::new(),
@@ -376,6 +426,7 @@ impl Gaia3DState {
             selected: None,
             downloaded: 0,
             haze_files: [HazeFile::Unknown, HazeFile::Unknown],
+            lacks_haze_of_all: false,
             had_all_stars: false,
             shown_haze_quality: 0.0,
             planned: 0,
@@ -383,8 +434,36 @@ impl Gaia3DState {
             ctx,
         };
         state.selected_landmark = state.landmarks.iter().position(|l| l.id == "solar_system");
-        FIRST_FILES.iter().chain(&HAZE_FILES[..1]).for_each(|name| state.loader.fetch(name));
+        state.loader.fetch(0, "", CATALOG);
+        state.start_opening(release.filter(|id| release_folder(id).is_some()).unwrap_or(CURRENT));
         state
+    }
+
+    /// Show another version of the stars. What is shown stays until that is there.
+    pub fn choose_dr4_release(&mut self, id: &str) {
+        if id == self.dr4.release() || release_folder(id).is_none() {
+            return;
+        }
+        self.dr4.error = None;
+        self.epoch += 1;
+        if id == self.dr4.release {
+            self.dr4.opening = None;
+        } else {
+            self.start_opening(id);
+        }
+    }
+
+    /// Whether some stars that are shown are not of the version that the user has chosen.
+    pub(super) fn is_changing_release(&self) -> bool {
+        self.dr4.opening.is_some() || self.old_stars.is_some()
+    }
+
+    fn start_opening(&mut self, id: &str) {
+        let Some(folder) = release_folder(id) else { return };
+        let ticket = self.dr4.opening.as_ref().map_or(self.dr4.ticket, |o| o.ticket) + 1;
+        let haze = HAZE_FILES[(self.dr4.distances == Dr4Distances::All) as usize][0];
+        FIRST_FILES.iter().chain([&haze]).for_each(|name| self.loader.fetch(ticket, &folder, name));
+        self.dr4.opening = Some(Opening { release: id.to_string(), ticket, files: HashMap::new(), haze: HazeFile::Unknown });
     }
 
     pub fn set_cache_backend(&mut self, _: CacheBackend3D) {}
@@ -480,9 +559,46 @@ impl Gaia3DState {
 
     pub fn set_dr4_distances(&mut self, distances: Dr4Distances) {
         if self.dr4.distances != distances {
+            let needs_other_haze = (self.dr4.distances == Dr4Distances::All) != (distances == Dr4Distances::All);
             self.dr4.distances = distances;
+            if needs_other_haze {
+                self.fetch_other_haze();
+            }
             // A chunk has only one kind of distance, so those that are loaded stay useful.
             self.epoch += 1;
+        }
+    }
+
+    /// The haze is the light of all stars that are shown, so it depends on which these are.
+    fn fetch_other_haze(&mut self) {
+        let names = HAZE_FILES[(self.dr4.distances == Dr4Distances::All) as usize];
+        if let Some(opening) = &mut self.dr4.opening {
+            opening.haze = HazeFile::Unknown;
+            let folder = release_folder(&opening.release).unwrap_or_default();
+            self.loader.fetch(opening.ticket, &folder, names[0]);
+        }
+        if self.dr4.open.is_none() || self.lacks_haze_of_all {
+            return;
+        }
+        let folder = self.dr4.folder();
+        let has_dust_free = matches!(self.dr4.dust_free, DustFree::Open | DustFree::Opening { .. });
+        names.iter().take(1 + has_dust_free as usize).for_each(|name| self.loader.fetch(self.dr4.ticket, &folder, name));
+    }
+
+    /// The header of a haze of the files in use has arrived, or they lack it.
+    fn take_in_haze(&mut self, dust_free: usize, has_all: bool, header: HazeFile) {
+        let wants_all = self.dr4.distances == Dr4Distances::All;
+        if has_all && wants_all && matches!(header, HazeFile::Missing) {
+            self.lacks_haze_of_all = true;
+            self.loader.fetch(self.dr4.ticket, &self.dr4.folder(), HAZE_FILES[0][dust_free]);
+        } else if has_all == wants_all || (wants_all && self.lacks_haze_of_all) {
+            // Pieces of the haze before would be in the wrong places.
+            self.jobs.retain(|_, job| match job {
+                Job::HazeIndex { dust_free: d } | Job::Haze { dust_free: d, .. } => *d as usize != dust_free,
+                _ => true,
+            });
+            self.gpu.drop_haze(dust_free);
+            self.haze_files[dust_free] = header;
         }
     }
 
@@ -511,7 +627,8 @@ impl Gaia3DState {
         if self.dr4.open.as_ref().is_some_and(|open| open.dust_free != dust_free) {
             std::mem::swap(&mut self.dr4.open, &mut self.dr4.other);
             let stars = self.stars_in_view;
-            self.switch = (self.shows_dust_free != dust_free).then_some(Switch { stars, until: None });
+            let is_other = self.shows_dust_free != dust_free || self.old_stars.is_some();
+            self.switch = is_other.then_some(Switch { stars, until: None });
         }
         if self.dr4.without_dust != without_dust {
             self.dr4.without_dust = without_dust;
@@ -530,7 +647,10 @@ impl Gaia3DState {
                 self.repaint_after(self.retry_at - now);
                 return false;
             }
-            DUST_FREE_FILES.iter().chain(&HAZE_FILES[1..]).for_each(|name| self.loader.fetch(name));
+            let folder = self.dr4.folder();
+            let has_all = self.dr4.distances == Dr4Distances::All && !self.lacks_haze_of_all;
+            let haze = HAZE_FILES[has_all as usize][1];
+            DUST_FREE_FILES.iter().chain([&haze]).for_each(|name| self.loader.fetch(self.dr4.ticket, &folder, name));
             self.dr4.dust_free = DustFree::Opening { left: DUST_FREE_FILES.len(), failed: false };
         }
         true
@@ -579,7 +699,14 @@ impl Gaia3DState {
 
     /// The chunks of one kind of files. The others stay in video memory as long as there is room.
     pub(super) fn shown_chunks(&self) -> impl Iterator<Item = (&Dr4Cube, &Brick)> {
-        self.chunks.iter().filter(move |(cube, _)| cube.is_dust_free() == self.shows_dust_free)
+        let now = (&self.chunks, self.shows_dust_free);
+        let (chunks, dust_free) = self.old_stars.as_ref().map_or(now, |old| (&old.chunks, old.dust_free));
+        chunks.iter().filter(move |(cube, _)| cube.is_dust_free() == dust_free)
+    }
+
+    /// Whether stars of the version before are shown. Nothing else is known about these any more.
+    pub(super) fn shows_old_stars(&self) -> bool {
+        self.old_stars.is_some()
     }
 
     /// Show the stars of the files in use once there are enough of them.
@@ -589,12 +716,22 @@ impl Gaia3DState {
         let is_complete = self.missing.is_empty() && self.missing_pages.is_empty();
         if is_complete || self.stars_in_view >= switch.stars || now >= until {
             self.shows_dust_free = open.dust_free;
-            self.gpu.use_haze(open.dust_free, self.settings.night_haze_quality <= BOTH_FIT);
             self.switch = None;
+            self.drop_old_stars();
+            self.gpu.use_haze(self.shows_dust_free, self.settings.night_haze_quality <= BOTH_FIT);
             self.epoch += 1;
             self.ctx.request_repaint();
         } else {
             self.repaint_after(until - now);
+        }
+    }
+
+    fn drop_old_stars(&mut self) {
+        if let Some(old) = self.old_stars.take() {
+            old.chunks.values().for_each(|b| self.gpu.release(b.start, b.header.stars));
+            self.gpu.drop_hazes();
+            // The last frames say where their stars are.
+            self.frames.forget_bricks();
         }
     }
 
@@ -675,30 +812,93 @@ impl Gaia3DState {
 
     // ------------------------------------------------------------------ What has arrived
 
-    fn open(&mut self) -> Result<()> {
-        let [manifest, root] = FIRST_FILES.map(|name| &self.first_files[name]);
+    fn open(&mut self, new: Opening) -> Result<()> {
+        let [manifest, root] = FIRST_FILES.map(|name| &new.files[name]);
         let manifest = Manifest::read(manifest)?;
         ensure!(manifest.has_chunks(), "the server has star files of an older format");
         let index = ChunkIndex::read(&manifest, root)?;
-        self.loader.start_workers(&format!("{:016x}", manifest.checksum))?;
+        let is_first = self.dr4.open.is_none();
+        if is_first {
+            self.loader.start_workers()?;
+        } else {
+            self.keep_old_stars();
+        }
         self.dr4.open = Some(index);
+        (self.dr4.release, self.dr4.ticket) = (new.release, new.ticket);
+        self.haze_files = [new.haze, HazeFile::Unknown];
+        self.dr4.error = None;
+        if !is_first {
+            return Ok(());
+        }
         for without_dust in [false, true] {
             let mut stars = Vec::new();
             let header = super::view::bright_brick(crate::bright_stars::stars(without_dust), &mut stars);
             self.bright_bricks[without_dust as usize] =
                 self.upload(&stars, &[]).map(|start| Brick { header, start, is_bright: true, last_needed: u64::MAX });
         }
-        self.first_files.clear();
         Ok(())
     }
 
+    /// Get ready for another version of the stars, and show those of this one until it is there.
+    fn keep_old_stars(&mut self) {
+        self.cancel_jobs(|_| true);
+        // What still comes back is about chunks and pages of this version.
+        self.jobs.clear();
+        self.in_flight.clear();
+        self.pages_in_flight.clear();
+        self.failures.clear();
+        self.not_kept.clear();
+        self.pages_not_kept.clear();
+        self.first_files.clear();
+        self.identities.clear();
+        (self.hovered, self.selected) = (None, None);
+        // The others are elsewhere now, or are not there.
+        self.selected_star = self.selected_star.filter(|s| crate::bright_stars::find(s.catalog_id, false).is_some());
+        let chunks = std::mem::take(&mut self.chunks);
+        if self.old_stars.is_some() {
+            // Those of a version that was never shown.
+            chunks.values().for_each(|b| self.gpu.release(b.start, b.header.stars));
+        } else {
+            self.switch = Some(Switch { stars: self.stars_in_view, until: None });
+            self.old_stars = Some(OldStars { chunks, dust_free: self.shows_dust_free });
+        }
+        if let Some(switch) = &mut self.switch {
+            switch.until = None;
+        }
+        self.shows_dust_free = false;
+        (self.dr4.other, self.dr4.dust_free) = (None, DustFree::NotAskedFor);
+        self.lacks_haze_of_all = false;
+        self.unneeded = (0, Vec::new());
+        self.signature = None;
+        (self.retry_at, self.retry_delay) = (0.0, RETRY_S);
+    }
+
+    /// One of the first files of the version that is being opened has arrived.
+    fn take_in_first(&mut self, name: &'static str, file: Result<Vec<u8>, FileError>) {
+        let Some(mut opening) = self.dr4.opening.take() else { return };
+        let opened = file.map_err(|e| anyhow::anyhow!("{name}: {}", e.text)).and_then(|file| {
+            opening.files.insert(name, file);
+            if opening.files.len() == FIRST_FILES.len() {
+                return self.open(opening);
+            }
+            self.dr4.opening = Some(opening);
+            Ok(())
+        });
+        if let Err(e) = opened {
+            // The version before stays, if there is one.
+            let has_stars = self.dr4.open.is_some();
+            let text = if has_stars { "{0}" } else { crate::i18n::t("{0}. Please reload the page") };
+            self.dr4.error = Some(text.replace("{0}", &format!("{e:#}")));
+        }
+    }
+
     fn receive_files(&mut self, now: f64) {
-        while let Some((name, file)) = self.loader.next_file() {
+        while let Some((ticket, name, file)) = self.loader.next_file() {
             let file = file.map(|file| js_sys::Uint8Array::new(&file).to_vec());
             self.epoch += 1;
-            if let Some(kind) = HAZE_FILES.iter().position(|&n| n == name) {
-                let header = file.ok().and_then(|file| serde_json::from_slice::<HazeHeader>(&file).ok());
-                self.haze_files[kind] = header.filter(HazeHeader::is_known).map_or(HazeFile::Missing, HazeFile::Known);
+            if name == CATALOG {
+                // A server with only one version has no list.
+                self.dr4.catalog = file.ok().and_then(|file| Dr4Catalog::read(&file).ok());
                 continue;
             }
             if let Some(kind) = star_names::FILES.iter().position(|&n| n == name) {
@@ -708,16 +908,25 @@ impl Gaia3DState {
                 }
                 continue;
             }
-            if name.starts_with(SETS[1]) {
-                self.take_in_dust_free(name, file, now);
+            let is_opening = self.dr4.opening.as_ref().is_some_and(|o| o.ticket == ticket);
+            if !is_opening && ticket != self.dr4.ticket {
+                // The user has changed their mind.
                 continue;
             }
-            let opened = file.map_err(|e| anyhow::anyhow!("{name}: {}", e.text)).and_then(|file| {
-                self.first_files.insert(name, file);
-                if self.first_files.len() == FIRST_FILES.len() { self.open() } else { Ok(()) }
-            });
-            if let Err(e) = opened {
-                self.dr4.error = Some(crate::i18n::tf1("{0}. Please reload the page", format!("{e:#}")));
+            let of_haze = HAZE_FILES.iter().enumerate().find_map(|(all, names)| Some((all, names.iter().position(|&n| n == name)?)));
+            if let Some((has_all, dust_free)) = of_haze {
+                let header = file.ok().and_then(|file| serde_json::from_slice::<HazeHeader>(&file).ok());
+                let header = header.filter(HazeHeader::is_known).map_or(HazeFile::Missing, HazeFile::Known);
+                let is_wanted = (has_all == 1) == (self.dr4.distances == Dr4Distances::All);
+                match &mut self.dr4.opening {
+                    // Without one of all stars, `launch_haze` asks for the usual one.
+                    Some(opening) if is_opening => if is_wanted { opening.haze = header },
+                    _ => self.take_in_haze(dust_free, has_all == 1, header),
+                }
+            } else if is_opening {
+                self.take_in_first(name, file);
+            } else if name.starts_with(SETS[1]) {
+                self.take_in_dust_free(name, file, now);
             }
         }
     }
@@ -860,6 +1069,10 @@ impl Gaia3DState {
                     may_grow = true;
                     continue;
                 }
+                if self.old_stars.is_some() {
+                    self.drop_old_stars();
+                    continue;
+                }
                 // There is room, but not in one piece.
                 self.usable = (self.usable * 0.9).max(0.3);
                 return None;
@@ -941,7 +1154,7 @@ impl Gaia3DState {
         let is_asked = self.search.is_used || self.selected_star.is_some();
         for (i, wanted) in [is_complete || is_asked, is_asked].into_iter().enumerate() {
             if online && wanted && !std::mem::replace(&mut self.asked_for_names[i], true) {
-                self.loader.fetch(star_names::FILES[i]);
+                self.loader.fetch(self.dr4.ticket, "", star_names::FILES[i]);
             }
         }
     }
@@ -988,12 +1201,15 @@ impl Gaia3DState {
         let is_loading = !self.missing.is_empty() || !self.missing_pages.is_empty();
         self.had_all_stars |= !is_loading;
         let is_shown = quality > 0.0 && self.settings.realistic_photometry;
+        if self.dr4.distances == Dr4Distances::All && !self.lacks_haze_of_all && matches!(self.haze_files[0], HazeFile::Missing) {
+            self.take_in_haze(0, true, HazeFile::Missing);
+        }
         // Soon, it will be that of the other files.
         let is_switching = self.switch.is_some();
         if !is_shown || !self.had_all_stars || is_switching || self.no_haze_because().is_some() {
             return;
         }
-        let dust_free = self.shows_dust_free;
+        let (dust_free, folder) = (self.shows_dust_free, self.dr4.folder());
         let Some(open) = self.dr4.index_of(dust_free) else { return };
         let haze = &mut self.gpu.hazes[dust_free as usize];
         if haze.is_none() {
@@ -1030,14 +1246,14 @@ impl Gaia3DState {
                     return;
                 }
                 let (file, range) = haze.header().index();
-                let part = part(open, format!("{file}.bin"), &file, String::new(), range);
+                let part = part(&folder, open, format!("{file}.bin"), &file, String::new(), range);
                 (Job::HazeIndex { dust_free }, HazeJob::Index(haze.header().num_pages()), vec![part], None)
             } else {
                 let free = [held < HELD_JOBS, running < most];
                 let Some(NextPieces { pages, held: data }) = haze.next_pieces(HAZE_PAGES, free) else { return };
                 let to_part = |&(page, _): &(u32, Vec<Request>)| {
                     let (file, range) = haze.place(page);
-                    part(open, format!("{file}.bin"), &file, page.to_string(), range)
+                    part(&folder, open, format!("{file}.bin"), &file, page.to_string(), range)
                 };
                 let parts: Vec<Part> = pages.iter().map(to_part).collect();
                 let below_chunks = haze.header().layers_below(0)[1];
@@ -1127,6 +1343,7 @@ impl Gaia3DState {
 
     /// Give the workers something to do.
     fn launch(&mut self, needs_errors: bool, online: bool) {
+        let folder = self.dr4.folder();
         // Pages come first, because they say what else to load.
         loop {
             let Some(open) = &self.dr4.open else { return };
@@ -1143,7 +1360,7 @@ impl Gaia3DState {
             // Neighbors become one request.
             pages.sort_unstable();
             let parts: Vec<Part> =
-                pages.iter().filter_map(|&p| star_part(open, 0, format!("p{p}"), open.pages[p].range())).collect();
+                pages.iter().filter_map(|&p| star_part(&folder, open, 0, format!("p{p}"), open.pages[p].range())).collect();
             let job: Vec<(usize, u32)> =
                 pages.iter().zip(&parts).map(|(&p, part)| (open.pages[p].num_chunks(), part.bytes)).collect();
             match self.loader.start("pages", &job, [Some(&parts), None], &version(open), !online) {
@@ -1190,8 +1407,8 @@ impl Gaia3DState {
             }
             let chunks = cubes.iter().filter_map(|&c| open.chunk(c)).map(|c| (c.stars, c.bytes)).collect();
             let job = ChunksJob { chunks, without_dust: self.dr4.without_dust };
-            let render = parts_of(open, &cubes, 0);
-            let detail = needs_errors.then(|| parts_of(open, &cubes, 1));
+            let render = parts_of(&folder, open, &cubes, 0);
+            let detail = needs_errors.then(|| parts_of(&folder, open, &cubes, 1));
             let files = [Some(&render[..]), detail.as_deref()];
             match self.loader.start("chunks", &job, files, &version(open), !online) {
                 Ok(id) => {
@@ -1272,6 +1489,7 @@ impl Gaia3DState {
             return;
         }
         let Some(cube) = picked.chunk else { return };
+        let folder = self.dr4.folder();
         // The pinned star may be from the files that are not in use.
         let Some(open) = self.dr4.index_of(cube.is_dust_free()) else { return };
         let Some(chunk) = open.chunk(cube) else { return };
@@ -1280,7 +1498,7 @@ impl Gaia3DState {
             steps: std::array::from_fn(|i| picked.words[i] & 0xff_ffff),
             mag: picked.words[3] as u16,
         };
-        let (render, detail) = (parts_of(open, &[cube], 0), parts_of(open, &[cube], 1));
+        let (render, detail) = (parts_of(&folder, open, &[cube], 0), parts_of(&folder, open, &[cube], 1));
         let version = version(open);
         match self.loader.start("identify", &job, [Some(&render), Some(&detail)], &version, !online) {
             Ok(id) => {
@@ -1297,23 +1515,23 @@ fn version(index: &ChunkIndex) -> String {
 }
 
 /// The browser keeps a part by its name in a list, no matter which file it is from. These names stay as they once
-/// were, so that visitors keep what they have.
-fn part(open: &ChunkIndex, path: String, list: &str, name: String, range: std::ops::Range<u64>) -> Part {
+/// were, so that visitors keep what they have. `folder` is that of the version.
+fn part(folder: &str, open: &ChunkIndex, path: String, list: &str, name: String, range: std::ops::Range<u64>) -> Part {
     let kept_in = if open.dust_free { "without-dust/" } else { "" };
     let key = format!("{kept_in}{list}.bin/{}/{name}", version(open));
-    Part { key, url: format!("{}/{path}", SETS[open.dust_free as usize]), offset: range.start, bytes: (range.end - range.start) as u32 }
+    Part { key, url: format!("{folder}{}/{path}", SETS[open.dust_free as usize]), offset: range.start, bytes: (range.end - range.start) as u32 }
 }
 
 /// A part of the index (0), the render (1) or the detail files (2). Must be within a page.
-fn star_part(open: &ChunkIndex, list: usize, name: String, range: std::ops::Range<u64>) -> Option<Part> {
+fn star_part(folder: &str, open: &ChunkIndex, list: usize, name: String, range: std::ops::Range<u64>) -> Option<Part> {
     let piece = open.files[list].pieces(range).next()?;
-    Some(part(open, piece.path.to_string(), ["index", "render", "detail"][list], name, piece.range))
+    Some(part(folder, open, piece.path.to_string(), ["index", "render", "detail"][list], name, piece.range))
 }
 
 /// Where chunks are in the render (0) or the detail files (1).
-fn parts_of(open: &ChunkIndex, cubes: &[Dr4Cube], file: usize) -> Vec<Part> {
+fn parts_of(folder: &str, open: &ChunkIndex, cubes: &[Dr4Cube], file: usize) -> Vec<Part> {
     let at = |&cube: &Dr4Cube| {
-        star_part(open, 1 + file, cube.chunk_number()?.to_string(), open.range(cube, file)?)
+        star_part(folder, open, 1 + file, cube.chunk_number()?.to_string(), open.range(cube, file)?)
     };
     cubes.iter().filter_map(at).collect()
 }

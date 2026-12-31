@@ -2,6 +2,7 @@
 //! status bar, the mouse, and views as text.
 
 use crate::controls;
+use crate::dr4_catalog::{self, ReleaseEntry};
 use crate::dr4_store::Dr4Distances;
 use crate::gaia3d::{
     render_gaia_3d_viewport, CacheBackend3D, Camera3D, Camera3DAnimation, ErrorBarMode, Gaia3DSettings, Gaia3DState,
@@ -805,14 +806,37 @@ fn debug_rows(ui: &mut Ui, gaia3d: &mut Gaia3DState) {
     }
 }
 
-/// Which stars of Gaia DR4 to show. The public files have distances from parallaxes and spectra. Other releases, which
-/// only the desktop app can open, can have those of the catalogue `gdr4distvel`.
+/// How the panel calls a version of the stars. Only those that we have published have a translated name.
+pub fn release_label(release: &ReleaseEntry) -> String {
+    dr4_catalog::known_label(&release.id).map_or_else(|| release.label.clone(), |label| t(label).to_string())
+}
+
+/// The versions of the stars to choose from.
+pub fn catalog_row(ui: &mut Ui, gaia3d: &mut Gaia3DState) {
+    let Some(catalog) = gaia3d.dr4.catalog.clone() else { return };
+    let mut chosen = gaia3d.dr4.release().to_string();
+    row(ui, "Catalog:", "", |ui| {
+        for release in &catalog.releases {
+            let label = choice(&release_label(release));
+            let button = ui.selectable_value(&mut chosen, release.id.clone(), label);
+            let help = match &release.id[..] {
+                dr4_catalog::CURRENT => BASELINE_HELP,
+                "before-corrections" => UNCORRECTED_HELP,
+                "milky-way-model" => MODEL_HELP,
+                "with-members" => MEMBERS_HELP,
+                _ => continue,
+            };
+            button.on_hover_text(t(help));
+        }
+    });
+    gaia3d.choose_dr4_release(&chosen);
+}
+
+/// Which stars of Gaia DR4 to show. Some versions have distances from parallaxes and spectra, and others those of the
+/// catalogue `gdr4distvel`.
 pub fn distances_row(ui: &mut Ui, gaia3d: &mut Gaia3DState) {
     let mut chosen = gaia3d.dr4.distances;
-    #[cfg(not(target_arch = "wasm32"))]
-    let recipe = gaia3d.dr4.active_release_entry().map_or("", |r| r.recipe.distvel_mode.as_str());
-    #[cfg(target_arch = "wasm32")]
-    let recipe = "";
+    let recipe = gaia3d.dr4.recipe();
     let (is_distvel, has_members) = (recipe == "prefer-kinegeo" || recipe == "kinegeo-members", recipe == "kinegeo-members");
     row(ui, "Distances:", "", |ui| {
         if chosen == Dr4Distances::Parallax {
@@ -893,9 +917,10 @@ pub fn pause_button(ui: &mut Ui, offline: bool) -> bool {
     ui.small_button(RichText::new(label).color(color)).on_hover_text(t(PAUSE_HELP)).clicked()
 }
 
-pub const BASELINE_HELP: &str = "The current stars, with distances from their parallax or their spectrum";
+const BASELINE_HELP: &str = "The current stars, with distances from their parallax or their spectrum";
 const MEMBERS_HELP: &str = "The same, but stars on published lists of the Magellanic Clouds and of globular clusters are there. These have their published shapes, and the depth of each single star in them is simulated";
-pub const UPCOMING_HELP: &str = "Better distances by Bailer-Jones and Malhan, which also use how stars move and where the Milky Way has its stars. Not ready yet";
+const UNCORRECTED_HELP: &str = "The same without ESA's corrections of known mistakes, as this map was until 31 December 2026";
+const MODEL_HELP: &str = "Distances by Bailer-Jones and Malhan, which also use how stars move and where the Milky Way has its stars. Star clusters and other galaxies are often much too close with them";
 
 const HAZE_HELP: &str = "The light of all stars that are too faint for a dot, which is what makes the Milky Way glow. It is drawn as soft blobs, and each step allows only half their size: sharper, but more to download and to draw. 0 is off";
 
@@ -1177,7 +1202,7 @@ pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec
     let c = &gaia3d.camera;
     let s = &gaia3d.settings;
     format!(
-        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} fade={} glow={} glare={:.2} gstart={:.2} blur={:.2} mblur={:.2} gcolor={} tone={} menus={} res={:.2} haze={:.1} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
+        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} fade={} glow={} glare={:.2} gstart={:.2} blur={:.2} mblur={:.2} gcolor={} tone={} menus={} res={:.2} haze={:.1} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cat={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
         c.target.x,
         c.target.y,
         c.target.z,
@@ -1215,6 +1240,7 @@ pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec
         } else {
             "off".to_string()
         },
+        gaia3d.dr4.release(),
         gaia3d.cache_backend.cli_name(),
         gaia3d.dr4.distances as u8,
         gaia3d.dr4.wants_no_dust() as u8,
@@ -1295,6 +1321,7 @@ pub fn apply_view(gaia3d: &mut Gaia3DState, cfg: &str) -> (bool, Option<bool>) {
                         (s.transverse_jitter_scale, s.transverse_jitter_seed) = (scale, seed);
                     }
                 }
+                "cat" => gaia3d.choose_dr4_release(v),
                 "cache" => {
                     if let Some(b) = CacheBackend3D::from_cli_name(v) {
                         gaia3d.set_cache_backend(b);

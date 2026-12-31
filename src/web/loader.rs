@@ -26,7 +26,7 @@ extern "C" {
 /// A part of a file on the server.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Part {
-    /// Path that begins with one of [`crate::dr4_chunks::SETS`].
+    /// Path that begins with one of [`crate::dr4_chunks::SETS`], or with the folder of a version and then one of these.
     pub url: String,
     /// Under which name the browser keeps it.
     pub key: String,
@@ -69,7 +69,9 @@ pub enum Failure {
 }
 
 type Inbox = Rc<RefCell<VecDeque<JsValue>>>;
-type Files = Rc<RefCell<Vec<(&'static str, Result<js_sys::ArrayBuffer, FileError>)>>>;
+/// A file with the ticket that it was asked for with.
+type NamedFile = (u32, &'static str, Result<js_sys::ArrayBuffer, FileError>);
+type Files = Rc<RefCell<Vec<NamedFile>>>;
 
 pub struct FileError {
     pub text: String,
@@ -113,8 +115,8 @@ impl Loader {
         }
     }
 
-    /// Start the workers, for this version of the DR4 files. They keep parts of them in the browser's cache.
-    pub fn start_workers(&mut self, version: &str) -> Result<()> {
+    /// Start the workers. They keep parts of the DR4 files in the browser, by names that say which version they are from.
+    pub fn start_workers(&mut self) -> Result<()> {
         let cores = web_sys::window().map_or(4.0, |w| w.navigator().hardware_concurrency());
         // The page itself, the browser and the graphics driver need some too.
         let workers = (cores as usize / 2).clamp(2, 6);
@@ -132,7 +134,7 @@ impl Loader {
             let hello = js_sys::Object::new();
             // Compiled only once.
             set(&hello, "module", &wasm_bindgen::module());
-            set(&hello, "version", &version.into());
+            set(&hello, "version", &"all".into());
             set(&hello, "tidy", &(i == 0).into());
             worker.post_message(&hello).map_err(|e| anyhow!("{}", error_text(&e)))?;
             self.workers.push(worker);
@@ -219,21 +221,23 @@ impl Loader {
         Some(Done { id, downloaded, result })
     }
 
-    /// Download one of the files that the page needs first. [`Self::next_file`] will return it.
-    pub fn fetch(&self, name: &'static str) {
+    /// Download one of the files that the page needs first, from the folder of a version or from the main one (""). It ends with
+    /// a slash. [`Self::next_file`] will return it with the same ticket.
+    pub fn fetch(&self, ticket: u32, folder: &str, name: &'static str) {
+        let path = format!("{folder}{name}");
         let (files, ctx) = (self.files.clone(), self.ctx.clone());
         wasm_bindgen_futures::spawn_local(async move {
-            let file = JsFuture::from(load_star_file(name)).await;
+            let file = JsFuture::from(load_star_file(&path)).await;
             let file = file.map(|f| f.unchecked_into()).map_err(|e| FileError {
                 text: error_text(&e),
                 is_missing: get(&e, "isMissing").is_truthy(),
             });
-            files.borrow_mut().push((name, file));
+            files.borrow_mut().push((ticket, name, file));
             ctx.request_repaint();
         });
     }
 
-    pub fn next_file(&self) -> Option<(&'static str, Result<js_sys::ArrayBuffer, FileError>)> {
+    pub fn next_file(&self) -> Option<NamedFile> {
         self.files.borrow_mut().pop()
     }
 }

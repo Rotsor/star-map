@@ -11,6 +11,8 @@ mod controls;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod data_end;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod dr4_catalog;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod dr4_chunks;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod dr4_packed;
@@ -54,7 +56,6 @@ mod app;
 mod bench3d;
 mod catalog;
 mod desktop_gpu;
-mod dr4_catalog;
 mod dr4_server;
 mod dr4_source;
 mod esa_tap;

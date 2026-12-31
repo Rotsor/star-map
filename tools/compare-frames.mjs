@@ -3,7 +3,7 @@
 // node tools/compare-frames.mjs APP STARS FRAMES [--views name,name] [--set "nlim=9&haze=4"] [--out FOLDER] [--data FOLDER]
 //
 // APP is the finished page (target/web) or the program of the desktop app, STARS the folder with `dust` and `nodust`, and FRAMES what
-// `dr4-store perfect-frames` wrote. It needs Node 24 or newer, and Chrome for the page. With --out, it writes pictures of the
+// `dr4-store perfect-frames` wrote. With --set cat=NAME, the page uses STARS/releases/NAME. It needs Node 24 or newer, and Chrome for the page. With --out, it writes pictures of the
 // haze: that of the app, the perfect one, and four times the difference. --data is the data folder of the desktop app.
 import { execFile, spawn } from "node:child_process";
 import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -30,6 +30,7 @@ const BORDER = 32;
 const list = JSON.parse(readFileSync(new URL("../prototypes/dr4-store/perfect-frames.json", import.meta.url), "utf8"));
 const views = list.filter(v => !wanted || wanted.includes(v.name));
 const settings = Object.fromEntries(new URLSearchParams(`nlim=8&haze=4&${extra}`));
+const release = (settings.cat ?? "current") === "current" ? "" : `releases/${settings.cat}`;
 
 // ------------------------------------------------------------------ The page
 
@@ -126,7 +127,7 @@ const floats = bytes => new Float32Array(bytes.buffer.slice(bytes.byteOffset, by
 function perfect(name, view, limit) {
   const head = JSON.parse(readFileSync(join(frames, `${name}.json`), "utf8")), [W, H] = head.cells, n = head.steps;
   if (head.view !== view) throw new Error("this view has changed, run dr4-store perfect-frames again");
-  const { checksum } = JSON.parse(readFileSync(join(stars, name.endsWith("-nodust") ? "nodust" : "dust", "manifest.json"), "utf8"));
+  const { checksum } = JSON.parse(readFileSync(join(stars, release, name.endsWith("-nodust") ? "nodust" : "dust", "manifest.json"), "utf8"));
   if (head.stars !== checksum) throw new Error("these frames are of other star files, run dr4-store perfect-frames again");
   const light = floats(zstdDecompressSync(readFileSync(join(frames, `${name}.light.zst`))));
   const brighter = limit < head.first_limit ? 0 : (limit - head.first_limit) * 2 + 1;

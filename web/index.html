@@ -162,13 +162,16 @@
     ? "https://stars.starmapexplorer.com/gaia-dr4/"
     : new URL("gaia-dr4/", location.href).href;
   // Those for views with dust, and the same stars in an order that suits views without it.
-  const folders = { dust: `${STARS}dust/`, nodust: `${STARS}nodust/` };
+  // Other versions of the stars, with other distances, have both in a folder of their own: `releases/<name>/`.
+  const folders = { all: STARS, dust: `${STARS}dust/`, nodust: `${STARS}nodust/` };
   const oldFolders = { dust: STARS, nodust: `${STARS}without-dust/` };
+  // The version in the address. `Gaia3DState::new` reads it too.
+  const version = /[#&]cat=([a-z0-9-]+)/.exec(location.hash)?.[1] ?? "current";
+  const versionFolder = version === "current" ? "" : `releases/${version}/`;
   // The server may lack the light of all faint stars (haze), and all that is without dust.
-  const starFiles = [
-    "dust/manifest.json", "dust/root.bin", "dust/haze.json",
-    "nodust/manifest.json", "nodust/root.bin", "nodust/haze.json",
-  ];
+  const haze = location.hash.includes("dr4d=2") ? "haze-all.json" : "haze.json";
+  const starFiles = ["dust", "nodust"].flatMap(set =>
+    ["manifest.json", "root.bin", haze].map(file => `${versionFolder}${set}/${file}`));
   async function fetchFile(url, cache) {
     const response = await fetch(url, { cache });
     if (!response.ok) {
@@ -182,7 +185,9 @@
   function fetchFresh(url) {
     return fetchFile(`${url}?t=${Math.floor(Date.now() / 300_000)}`, "no-cache");
   }
+  // `set` can begin with the folder of a version.
   async function fetchManifest(set) {
+    if (!(set in folders)) return fetchFresh(`${STARS}${set}/manifest.json`);
     const folder = folders[set];
     try {
       return await fetchFresh(`${folder}manifest.json`);
@@ -210,19 +215,22 @@
       const file = `STAR_NAMES/${name}`;
       return fetchFile(STARS + file, "default").catch(() => fetchFile(file, "default"));
     }
-    const [set, file] = name.split("/");
+    // The list of versions.
+    if (name === "catalog.json") return fetchFresh(STARS + name);
+    const [set, file] = [name.slice(0, name.lastIndexOf("/")), name.slice(name.lastIndexOf("/") + 1)];
+    const folder = () => folders[set] ?? `${STARS}${set}/`;
     if (file === "manifest.json") return getManifest(set);
     const manifest = JSON.parse(new TextDecoder().decode(await (manifests.get(set) ?? getManifest(set))));
     // The names of older files do not say which version they are.
-    if (file === "haze.json") return fetchFresh(folders[set] + file);
-    if (manifest.format === "dr4-chunks-2") return fetchFile(folders[set] + file, "no-cache");
-    return fetchFile(`${folders[set]}stars-${manifest.checksum}/${file}`, "force-cache");
+    if (file.endsWith(".json")) return fetchFresh(folder() + file);
+    if (manifest.format === "dr4-chunks-2") return fetchFile(folder() + file, "no-cache");
+    return fetchFile(`${folder()}stars-${manifest.checksum}/${file}`, "force-cache");
   }
   const early = new Map();
   if (navigator.gpu) {
-    for (const name of starFiles) {
+    for (const name of ["catalog.json", ...starFiles]) {
       // Views without dust say so in the address.
-      if (name.startsWith("nodust/") && !location.hash.includes("nodust=1")) continue;
+      if (name.includes("nodust/") && !location.hash.includes("nodust=1")) continue;
       const file = getStarFile(name);
       // `loadStarFile` reports errors.
       file.catch(() => {});

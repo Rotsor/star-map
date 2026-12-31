@@ -74,7 +74,7 @@ async function tidyUp(db, name, inUse) {
       all.objectStore("in-use").put(inUse[kind], kind);
     }
   }
-  // Stars of other versions of the files, and what earlier versions of the page kept.
+  // What earlier versions of the page kept.
   const isOld = other => other.startsWith("gaia-dr4-") && other !== name;
   for (const other of await indexedDB.databases?.() ?? []) {
     if (isOld(other.name)) indexedDB.deleteDatabase(other.name);
@@ -160,7 +160,8 @@ const total = files => files.flat().reduce((sum, part) => sum + (part ? part.byt
 // The bytes of neighboring parts of a file, one after the other.
 async function read(parts, version, signal, offline, again, report, kind) {
   const maxGap = MAX_GAP[kind] ?? 0;
-  const address = url => url.replace(/^\w+\//, set => folders[set.slice(0, -1)]);
+  // Other versions of the stars are in `releases`, with the same folders inside.
+  const address = url => url.startsWith("releases/") ? folders.all + url : url.replace(/^\w+\//, set => folders[set.slice(0, -1)]);
   parts = parts.map(part => ({ ...part, url: address(part.url), key: new URL(part.key, KEPT).href }));
   const store = kind === "haze" ? "haze" : "stars";
   const storage = await keep;

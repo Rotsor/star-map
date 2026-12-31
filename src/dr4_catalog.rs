@@ -4,12 +4,33 @@
 //! `catalog.json`, the app lists every release in the DR4 panel so the user can switch live
 //! between "before" and "after" builds from the same root without restarting.
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::dr4_source::Dr4Source;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 pub const CATALOG_FORMAT: &str = "dr4-catalog-1";
+/// The version that is in the main folder of the server, and not in `releases`.
+pub const CURRENT: &str = "current";
+
+/// The folder of a version on the server, with a slash at the end. `None` if this cannot be the name of one.
+pub fn release_folder(id: &str) -> Option<String> {
+    let is_name = !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    is_name.then(|| if id == CURRENT { String::new() } else { format!("releases/{id}/") })
+}
+
+/// How the panel calls the versions that we have published, in English.
+pub fn known_label(id: &str) -> Option<&'static str> {
+    Some(match id {
+        CURRENT => "Gaia DR4",
+        "before-corrections" => "Gaia DR4, uncorrected",
+        "milky-way-model" => "gdr4distvel",
+        "with-members" => "gdr4distvel + clusters",
+        _ => return None,
+    })
+}
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Dr4Catalog {
@@ -125,6 +146,10 @@ fn format_region_summary(prefix: &str, regions: &[CoveredRegion]) -> String {
 }
 
 fn is_safe_rel_path(path: &str) -> bool {
+    // The folder of the catalog itself.
+    if path == "." {
+        return true;
+    }
     let clean = path.replace('\\', "/");
     let clean = clean.trim_end_matches('/');
     !clean.is_empty()
@@ -134,6 +159,7 @@ fn is_safe_rel_path(path: &str) -> bool {
 }
 
 impl Dr4Catalog {
+    #[cfg(not(target_arch = "wasm32"))]
     /// Load `catalog.json` from a local folder or HTTP server if present. Returns `Ok(None)` when
     /// `root` is a plain single-release source without `catalog.json`.
     pub fn load(root: &Dr4Source, online: bool) -> Result<Option<Self>> {
@@ -168,7 +194,11 @@ impl Dr4Catalog {
             }
             Dr4Source::Sqlite(_) => return Ok(None),
         };
-        let cat: Self = serde_json::from_slice(&bytes).context("parsing catalog.json")?;
+        Self::read(&bytes).map(Some)
+    }
+
+    pub fn read(json: &[u8]) -> Result<Self> {
+        let cat: Self = serde_json::from_slice(json).context("parsing catalog.json")?;
         ensure!(
             cat.format == CATALOG_FORMAT,
             "unsupported catalog.json format {:?}",
@@ -183,13 +213,14 @@ impl Dr4Catalog {
                 r.path
             );
         }
-        Ok(Some(cat))
+        Ok(cat)
     }
 
     pub fn release(&self, id: &str) -> Option<&ReleaseEntry> {
         self.releases.iter().find(|r| r.id == id)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Pick the requested release if present, else `default`, else the last release.
     pub fn pick_release_id(&self, preferred: Option<&str>) -> &str {
         if let Some(id) = preferred {
@@ -203,11 +234,15 @@ impl Dr4Catalog {
         self.releases.last().unwrap().id.as_str()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Resolve a release ID to its concrete [`Dr4Source`] under `root`.
     pub fn resolve(&self, root: &Dr4Source, id: &str) -> Option<Dr4Source> {
         let rel = self.release(id)?;
         if !is_safe_rel_path(&rel.path) {
             return None;
+        }
+        if rel.path == "." {
+            return Some(root.clone());
         }
         let clean = rel.path.replace('\\', "/");
         let clean = clean.trim_matches('/');
@@ -289,5 +324,21 @@ mod tests {
         assert!(!is_safe_rel_path("/abs/path"));
         assert!(!is_safe_rel_path("C:/abs"));
         assert!(is_safe_rel_path("releases/2026-12-29-m7"));
+        assert!(!is_safe_rel_path("releases/./x") && !is_safe_rel_path(".."));
+    }
+
+    #[test]
+    fn the_server_has_all_versions_where_the_page_looks_for_them() {
+        let cat = Dr4Catalog::read(include_bytes!("../web/catalog.json")).unwrap();
+        assert!(cat.release(&cat.default).is_some() && cat.default == CURRENT);
+        let root = Dr4Source::Server("https://x/gaia-dr4".to_string());
+        for r in &cat.releases {
+            let folder = release_folder(&r.id).unwrap();
+            let url = format!("https://x/gaia-dr4/{folder}");
+            assert_eq!(cat.resolve(&root, &r.id), Some(Dr4Source::Server(url.trim_end_matches('/').to_string())));
+            assert!(known_label(&r.id).is_some(), "{}", r.id);
+        }
+        assert_eq!(release_folder("../x"), None);
+        assert_eq!(release_folder(""), None);
     }
 }
