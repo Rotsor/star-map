@@ -803,14 +803,14 @@ pub const ENTRIES: &[Entry] = &[
         "Зорі, вимірювання яких ESA не позначає як ненадійні, на відстані з gdr4distvel. Якщо паралакс надто неточний, це здебільшого там, де їх очікує модель Чумацького Шляху",
         "Өлчөөсүн ESA ишенимсиз деп белгилебеген жылдыздар, gdr4distvel берген аралыкта. Эгер параллакс өтө так эмес болсо, бул негизинен Саманчынын Жолунун модели күткөн жер",
     ]),
-    ("Also stars that ESA marks as unreliable or says nothing about, and stars without any distance, on a sphere of 110 kpc around the Sun", [
-        "还有被 ESA 标记为不可靠或没有说明的恒星，以及没有任何距离的恒星，后者放在以太阳为中心、半径 110 kpc 的球面上",
-        "También estrellas que la ESA marca como poco fiables o de las que no dice nada, y estrellas sin ninguna distancia, en una esfera de 110 kpc alrededor del Sol",
-        "Aussi les étoiles que l'ESA marque comme peu fiables ou dont elle ne dit rien, et les étoiles sans aucune distance, sur une sphère de 110 kpc autour du Soleil",
-        "Também estrelas que a ESA marca como pouco confiáveis ou sobre as quais nada diz, e estrelas sem nenhuma distância, numa esfera de 110 kpc ao redor do Sol",
-        "Также звёзды, которые ESA помечает как ненадёжные или о которых ничего не говорит, и звёзды без расстояния, на сфере 110 кпк вокруг Солнца",
-        "Також зорі, які ESA позначає як ненадійні або про які нічого не каже, і зорі без відстані, на сфері 110 кпк навколо Сонця",
-        "Ошондой эле ESA ишенимсиз деп белгилеген же эч нерсе айтпаган жылдыздар жана аралыгы жок жылдыздар, Күндүн айланасындагы 110 кпк сферада",
+    ("Also stars whose measurement is unreliable, and stars without any distance, on a sphere of 110 kpc around the Sun", [
+        "还有测量不可靠的恒星，以及没有任何距离的恒星，后者放在以太阳为中心、半径 110 kpc 的球面上",
+        "También estrellas cuya medición es poco fiable, y estrellas sin ninguna distancia, en una esfera de 110 kpc alrededor del Sol",
+        "Aussi les étoiles dont la mesure est peu fiable, et les étoiles sans aucune distance, sur une sphère de 110 kpc autour du Soleil",
+        "Também estrelas cuja medição é pouco confiável, e estrelas sem nenhuma distância, numa esfera de 110 kpc ao redor do Sol",
+        "Также звёзды с ненадёжными измерениями, и звёзды без расстояния, на сфере 110 кпк вокруг Солнца",
+        "Також зорі з ненадійними вимірюваннями, і зорі без відстані, на сфері 110 кпк навколо Сонця",
+        "Ошондой эле өлчөөсү ишенимсиз жылдыздар жана аралыгы жок жылдыздар, Күндүн айланасындагы 110 кпк сферада",
     ]),
     ("The same, but stars on published lists of the Magellanic Clouds and of globular clusters are there. These have their published shapes, and the depth of each single star in them is simulated", [
         "同上，但已发表的名单上属于 LMC、SMC 和球状星团的恒星位于这些天体中。它们的形状取自已发表的论文，其中每颗恒星的深度是模拟的",

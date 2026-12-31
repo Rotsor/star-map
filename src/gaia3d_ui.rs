@@ -822,7 +822,7 @@ pub fn distances_row(ui: &mut Ui, gaia3d: &mut Gaia3DState) {
         let help = if is_distvel {
             [
                 "Stars whose measurement ESA does not mark as unreliable, at the distance from gdr4distvel. If the parallax is much too uncertain, that is mostly where a model of the Milky Way expects them",
-                "Also stars that ESA marks as unreliable or says nothing about, and stars without any distance, on a sphere of 110 kpc around the Sun",
+                "Also stars whose measurement is unreliable, and stars without any distance, on a sphere of 110 kpc around the Sun",
             ]
         } else {
             [
