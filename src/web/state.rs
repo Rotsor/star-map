@@ -7,7 +7,7 @@ use super::ticks::Ticks;
 use super::view::{passes_cutoffs, Frames, PickedStar};
 use crate::constellations::{all_constellations, Constellation};
 use crate::controls::Controls;
-use crate::dr4_catalog::{release_folder, Dr4Catalog, CURRENT};
+use crate::dr4_catalog::{release_folder, Dr4Catalog, DEFAULT, MAIN};
 use crate::dr4_chunks::{ChunkIndex, SETS};
 use crate::dr4_packed::Manifest;
 use crate::dr4_store::{Dr4Cube, Dr4Distances, Dr4Version};
@@ -276,6 +276,8 @@ pub struct Gaia3DState {
     pub search: crate::star_search::Search,
     /// Which of [`star_names::FILES`] were asked for.
     asked_for_names: [bool; 2],
+    /// The same for [`star_names::PLACES`].
+    asked_for_places: [bool; 2],
     pub controls: Controls,
     pub loading_keys: HashSet<String>,
     pub offline_mode: bool,
@@ -383,6 +385,7 @@ impl Gaia3DState {
             selected_star: None,
             search: Default::default(),
             asked_for_names: [false; 2],
+            asked_for_places: [false; 2],
             controls: Controls::default(),
             loading_keys: HashSet::new(),
             offline_mode: false,
@@ -435,7 +438,7 @@ impl Gaia3DState {
         };
         state.selected_landmark = state.landmarks.iter().position(|l| l.id == "solar_system");
         state.loader.fetch(0, "", CATALOG);
-        state.start_opening(release.filter(|id| release_folder(id).is_some()).unwrap_or(CURRENT));
+        state.start_opening(release.filter(|id| release_folder(id).is_some()).unwrap_or(DEFAULT));
         state
     }
 
@@ -877,6 +880,12 @@ impl Gaia3DState {
     /// One of the first files of the version that is being opened has arrived.
     fn take_in_first(&mut self, name: &'static str, file: Result<Vec<u8>, FileError>) {
         let Some(mut opening) = self.dr4.opening.take() else { return };
+        let is_missing = file.as_ref().is_err_and(|e| e.is_missing);
+        if is_missing && self.dr4.open.is_none() && opening.release == DEFAULT {
+            // A server with only one version.
+            self.dr4.opening = Some(opening);
+            return self.start_opening(MAIN);
+        }
         let opened = file.map_err(|e| anyhow::anyhow!("{name}: {}", e.text)).and_then(|file| {
             opening.files.insert(name, file);
             if opening.files.len() == FIRST_FILES.len() {
@@ -903,12 +912,20 @@ impl Gaia3DState {
                 // A link can ask for a version that is not there any more.
                 let is_unknown = |c: &Dr4Catalog| c.release(self.dr4.release()).is_none();
                 if self.dr4.open.is_none() && self.dr4.catalog.as_ref().is_some_and(is_unknown) {
-                    self.choose_dr4_release(CURRENT);
+                    let default = self.dr4.catalog.as_ref().map(|c| c.default.clone()).unwrap_or_default();
+                    self.choose_dr4_release(&default);
                 }
                 continue;
             }
             if let Some(kind) = star_names::FILES.iter().position(|&n| n == name) {
                 let taken = file.map_err(|e| anyhow::anyhow!("{}", e.text)).and_then(|f| star_names::take_in(kind, &f));
+                if let Err(e) = taken {
+                    star_names::set_problem(Some(format!("{name}: {e:#}")));
+                }
+                continue;
+            }
+            if let Some(kind) = star_names::PLACES.iter().position(|&n| n == name) {
+                let taken = file.map_err(|e| anyhow::anyhow!("{}", e.text)).and_then(|f| star_names::take_in_places(kind, &f));
                 if let Err(e) = taken {
                     star_names::set_problem(Some(format!("{name}: {e:#}")));
                 }
@@ -1161,6 +1178,14 @@ impl Gaia3DState {
         for (i, wanted) in [is_complete || is_asked, is_asked].into_iter().enumerate() {
             if online && wanted && !std::mem::replace(&mut self.asked_for_names[i], true) {
                 self.loader.fetch(self.dr4.ticket, "", star_names::FILES[i]);
+            }
+        }
+        // These are where the usual version has them.
+        let places = star_names::places_of(self.dr4.release(), self.dr4.recipe());
+        let is_needed = star_names::show_places(places);
+        if let Some(i) = places.filter(|_| is_needed && online && (is_asked || is_complete && self.settings.show_landmarks)) {
+            if !std::mem::replace(&mut self.asked_for_places[i], true) {
+                self.loader.fetch(self.dr4.ticket, "", star_names::PLACES[i]);
             }
         }
     }

@@ -820,7 +820,7 @@ pub fn catalog_row(ui: &mut Ui, gaia3d: &mut Gaia3DState) {
             let label = choice(&release_label(release));
             let button = ui.selectable_value(&mut chosen, release.id.clone(), label);
             let help = match &release.id[..] {
-                dr4_catalog::CURRENT => BASELINE_HELP,
+                dr4_catalog::MAIN => BASELINE_HELP,
                 "before-corrections" => UNCORRECTED_HELP,
                 "milky-way-model" => MODEL_HELP,
                 "with-members" => MEMBERS_HELP,
@@ -917,8 +917,8 @@ pub fn pause_button(ui: &mut Ui, offline: bool) -> bool {
     ui.small_button(RichText::new(label).color(color)).on_hover_text(t(PAUSE_HELP)).clicked()
 }
 
-const BASELINE_HELP: &str = "The current stars, with distances from their parallax or their spectrum";
-const MEMBERS_HELP: &str = "The same, but stars on published lists of the Magellanic Clouds and of globular clusters are there. These have their published shapes, and the depth of each single star in them is simulated";
+const BASELINE_HELP: &str = "Only what Gaia itself knows: distances from the parallax or the spectrum of a star";
+const MEMBERS_HELP: &str = "Distances by Bailer-Jones and Malhan, like the next one, but stars on published lists of the Magellanic Clouds and of globular clusters are there. These have their published shapes, and the depth of each single star in them is simulated";
 const UNCORRECTED_HELP: &str = "The same without ESA's corrections of known mistakes, as this map was until 31 December 2026";
 const MODEL_HELP: &str = "Distances by Bailer-Jones and Malhan, which also use how stars move and where the Milky Way has its stars. Star clusters and other galaxies are often much too close with them";
 

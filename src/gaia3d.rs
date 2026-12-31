@@ -2997,9 +2997,9 @@ impl Gaia3DState {
                     } else {
                         let found = match &cur_source {
                             // Local folder: cheap stat for `catalog.json` first (even if root also has `dust/`).
-                            Dr4Source::Folder(_) => Dr4Catalog::load(&cur_source, false),
+                            Dr4Source::Folder(_) => Dr4Catalog::load(&cur_source, false, &cache_dir),
                             // A server can have one next to the files of the usual version. The map works without it.
-                            _ => Ok(Dr4Catalog::load(&cur_source, online.load(Ordering::SeqCst)).unwrap_or_default()),
+                            _ => Ok(Dr4Catalog::load(&cur_source, online.load(Ordering::SeqCst), &cache_dir).unwrap_or_default()),
                         };
                         match found {
                             Ok(catalog) => {
@@ -3785,6 +3785,10 @@ impl Gaia3DState {
                     self.failed_messages.insert(lbl.clone(), format!("{}: {}", lbl, e));
                 }
             }
+        }
+        if self.cache_backend == CacheBackend3D::Dr4 && self.dr4.open.is_some() {
+            let places = crate::star_names::places_of(self.dr4.release(), self.dr4.recipe());
+            crate::star_names::show_built_in_places(places);
         }
         if let Some(id) = self.dr4.wanted_release.take_if(|_| self.dr4.catalog.is_some()) {
             self.select_dr4_release(&id);
@@ -6095,7 +6099,8 @@ fn draw_3d_landmarks(
     if let Some(names) = star_names.filter(|_| !only_selected) {
         let faintest = 2.6 + places::magnified(view.focal_px);
         let mut stars: Vec<(f32, egui::Pos2, &crate::star_names::Notable)> = Vec::new();
-        for star in names.notable() {
+        let notable = names.notable();
+        for star in notable.iter() {
             let away = star.position.sub(view.eye);
             let squared = away.dot(away).max(1e-6);
             let score = star.abs_mag + 2.5 * (squared as f32).log10() - 5.0 + if star.is_official { 0.0 } else { 0.8 };
@@ -7411,6 +7416,16 @@ mod tests {
         assert_eq!(st.dr4.source, Dr4Source::Server(format!("{}/releases/with-members", server.url)));
         st.choose_dr4_release("nonsense");
         assert_eq!(st.dr4.release(), "with-members");
+
+        // Without a connection, it still knows them, and which one is the usual one.
+        st.set_offline_mode(true);
+        st.set_dr4_source(source.clone());
+        st.wait_for_dr4();
+        assert_eq!((st.dr4.problem(), st.dr4.release()), (None, "current"));
+        st.choose_dr4_release("with-members");
+        st.wait_for_dr4();
+        assert_eq!((st.dr4.problem(), st.dr4.release()), (None, "with-members"));
+        st.set_offline_mode(false);
 
         // A link can come before the list.
         st.set_dr4_source(source);

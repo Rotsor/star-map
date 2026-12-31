@@ -12,20 +12,24 @@ use serde::Deserialize;
 use std::time::Duration;
 
 pub const CATALOG_FORMAT: &str = "dr4-catalog-1";
-/// The version that is in the main folder of the server, and not in `releases`.
-pub const CURRENT: &str = "current";
+/// The version that is in the main folder of the server, and not in `releases`. Older apps show only this one.
+pub const MAIN: &str = "current";
+/// The version that the page shows if its address names none. It starts with that before it has the list of versions, which
+/// has to say the same. `web/index.html` has it too.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub const DEFAULT: &str = "with-members";
 
 /// The folder of a version on the server, with a slash at the end. `None` if this cannot be the name of one.
 #[cfg(any(test, target_arch = "wasm32"))]
 pub fn release_folder(id: &str) -> Option<String> {
     let is_name = !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    is_name.then(|| if id == CURRENT { String::new() } else { format!("releases/{id}/") })
+    is_name.then(|| if id == MAIN { String::new() } else { format!("releases/{id}/") })
 }
 
 /// How the panel calls the versions that we have published, in English.
 pub fn known_label(id: &str) -> Option<&'static str> {
     Some(match id {
-        CURRENT => "Gaia DR4",
+        MAIN => "Gaia DR4",
         "before-corrections" => "Gaia DR4, uncorrected",
         "milky-way-model" => "gdr4distvel",
         "with-members" => "gdr4distvel + clusters",
@@ -162,8 +166,9 @@ fn is_safe_rel_path(path: &str) -> bool {
 impl Dr4Catalog {
     #[cfg(not(target_arch = "wasm32"))]
     /// Load `catalog.json` from a local folder or HTTP server if present. Returns `Ok(None)` when
-    /// `root` is a plain single-release source without `catalog.json`.
-    pub fn load(root: &Dr4Source, online: bool) -> Result<Option<Self>> {
+    /// `root` is a plain single-release source without `catalog.json`. That of a server is kept in `cache_dir`, because
+    /// the app has to know without a connection which version its downloaded stars are of.
+    pub fn load(root: &Dr4Source, online: bool, cache_dir: &std::path::Path) -> Result<Option<Self>> {
         let bytes = match root {
             Dr4Source::Folder(dir) => {
                 let path = dir.join("catalog.json");
@@ -173,8 +178,11 @@ impl Dr4Catalog {
                 std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?
             }
             Dr4Source::Server(url) => {
+                let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+                let kept = cache_dir.join(format!("dr4-catalog-{hash:016x}.json"));
+                let last = || std::fs::read(&kept).ok().and_then(|bytes| Self::read(&bytes).ok());
                 if !online {
-                    return Ok(None);
+                    return Ok(last());
                 }
                 let url = format!("{}/catalog.json", url.trim_end_matches('/'));
                 let client = reqwest::blocking::Client::builder()
@@ -183,15 +191,21 @@ impl Dr4Catalog {
                     .build()?;
                 let resp = match client.get(&url).send() {
                     Ok(r) => r,
-                    Err(_) => return Ok(None),
+                    Err(_) => return Ok(last()),
                 };
                 if resp.status().as_u16() == 404 {
+                    let _ = std::fs::remove_file(&kept);
                     return Ok(None);
                 }
-                if !resp.status().is_success() {
-                    return Ok(None);
-                }
-                resp.bytes()?.to_vec()
+                // Some servers send a page instead of saying that there is no such file.
+                let sent = resp.error_for_status().and_then(|r| r.bytes()).ok();
+                let Some((bytes, catalog)) = sent.and_then(|b| Some((Self::read(&b).ok()?, b))).map(|(c, b)| (b, c)) else {
+                    return Ok(last());
+                };
+                let part = kept.with_extension("part");
+                let _ = std::fs::create_dir_all(cache_dir);
+                let _ = std::fs::write(&part, &bytes).and_then(|()| std::fs::rename(&part, &kept));
+                return Ok(Some(catalog));
             }
             Dr4Source::Sqlite(_) => return Ok(None),
         };
@@ -303,7 +317,7 @@ mod tests {
         }"#;
         std::fs::write(dir.join("catalog.json"), json).unwrap();
         let root = Dr4Source::Folder(dir.clone());
-        let cat = Dr4Catalog::load(&root, false).unwrap().unwrap();
+        let cat = Dr4Catalog::load(&root, false, &dir).unwrap().unwrap();
         assert_eq!(cat.pick_release_id(None), "v1-base");
         assert_eq!(cat.pick_release_id(Some("v2-m7")), "v2-m7");
         assert_eq!(cat.pick_release_id(Some("missing")), "v1-base");
@@ -331,7 +345,9 @@ mod tests {
     #[test]
     fn the_server_has_all_versions_where_the_page_looks_for_them() {
         let cat = Dr4Catalog::read(include_bytes!("../web/catalog.json")).unwrap();
-        assert!(cat.release(&cat.default).is_some() && cat.default == CURRENT);
+        assert!(cat.release(&cat.default).is_some() && cat.default == DEFAULT);
+        assert!(cat.releases[0].id == DEFAULT && cat.release(MAIN).unwrap().path == ".");
+        assert!(include_str!("../web/index.html").contains(&format!("exec(location.hash)?.[1] ?? \"{DEFAULT}\";")));
         let root = Dr4Source::Server("https://x/gaia-dr4".to_string());
         for r in &cat.releases {
             let folder = release_folder(&r.id).unwrap();

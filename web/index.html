@@ -165,8 +165,8 @@
   // Other versions of the stars, with other distances, have both in a folder of their own: `releases/<name>/`.
   const folders = { all: STARS, dust: `${STARS}dust/`, nodust: `${STARS}nodust/` };
   const oldFolders = { dust: STARS, nodust: `${STARS}without-dust/` };
-  // The version in the address. `Gaia3DState::new` reads it too.
-  const version = /[#&]cat=([a-z0-9-]+)/.exec(location.hash)?.[1] ?? "current";
+  // The version in the address, or `DEFAULT` in src/dr4_catalog.rs. `Gaia3DState::new` reads it too.
+  const version = /[#&]cat=([a-z0-9-]+)/.exec(location.hash)?.[1] ?? "with-members";
   const versionFolder = version === "current" ? "" : `releases/${version}/`;
   // The server may lack the light of all faint stars (haze), and all that is without dust.
   const haze = location.hash.includes("dr4d=2") ? "haze-all.json" : "haze.json";
@@ -210,7 +210,7 @@
     return file;
   }
   async function getStarFile(name) {
-    if (name === "star-names.bin" || name === "star-numbers.bin") {
+    if (/^star-(names|numbers|places-gaia|places-model)\.bin$/.test(name)) {
       // They are next to the page too, in case they were not uploaded to the server with the stars.
       const file = `STAR_NAMES/${name}`;
       return fetchFile(STARS + file, "default").catch(() => fetchFile(file, "default"));

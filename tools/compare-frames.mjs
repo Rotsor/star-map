@@ -29,8 +29,8 @@ const MOST = { score: 6, spot: 12, light: 0.03 };
 const BORDER = 32;
 const list = JSON.parse(readFileSync(new URL("../prototypes/dr4-store/perfect-frames.json", import.meta.url), "utf8"));
 const views = list.filter(v => !wanted || wanted.includes(v.name));
-const settings = Object.fromEntries(new URLSearchParams(`nlim=8&haze=4&${extra}`));
-const release = (settings.cat ?? "current") === "current" ? "" : `releases/${settings.cat}`;
+const settings = Object.fromEntries(new URLSearchParams(`nlim=8&haze=4&cat=current&${extra}`));
+const release = settings.cat === "current" ? "" : `releases/${settings.cat}`;
 
 // ------------------------------------------------------------------ The page
 

@@ -1,6 +1,6 @@
 # Names of stars and places, and the search for them
 
-**412,579 stars on the map have a name or a catalog number**, 88,333 of them one in words or letters: δ Cephei, Barnard's Star, 61 Cygni A, V1500 Cygni, TRAPPIST-1. The rest have a number in the catalogs HD, HIP or HR. Before, it was a table of about 110 stars in the code.
+**412,723 stars on the map have a name or a catalog number**, 88,391 of them one in words or letters: δ Cephei, Barnard's Star, 61 Cygni A, V1500 Cygni, TRAPPIST-1. The rest have a number in the catalogs HD, HIP or HR. Before, it was a table of about 110 stars in the code.
 
 The search is at the top of the panel, key `/`. It knows `δ Cephei`, `delta cep`, `del Cep`, `27 Cep`, `HD 213306`, `HIP 110991`, `HR 8571` and `2200153454733285248` as the same star. The name of a planet leads to its star. [Places](#places) are found too. From Earth, it turns to a star, and `▶` flies there. From elsewhere it always flies. A star without any name cannot be found, not even by its Gaia ID, because nothing on the server lists stars by ID.
 
@@ -65,7 +65,9 @@ This is worth it when SIMBAD has IDs of DR4 (then the second step can go), when 
 
 ```bash
 python tools/star-names/build.py <folder for downloads> names.tsv
-cargo run --release -- --export-star-names <folder with DR4 files> names.tsv web
+cargo run --release -- --export-star-names <folder of with-members> names.tsv web
+cargo run --release -- --export-star-places <folder of current> web web/star-places-gaia.bin
+cargo run --release -- --export-star-places <folder of milky-way-model> web web/star-places-model.bin
 ```
 
 `python tools/star-names/places.py <folder for downloads>` makes the list of places in less than a minute.
@@ -85,13 +87,15 @@ python tools/star-names/font.py
 
 | File | Size | Stars | The page loads it |
 |---|---:|---:|---|
-| `web/star-names.bin` | 2.3 MB | 88,333 | when the first view is complete |
-| `web/star-numbers.bin` | 7.0 MB | 324,246 | when somebody searches or pins a star |
+| `web/star-names.bin` | 2.3 MB | 88,391 | when the first view is complete |
+| `web/star-numbers.bin` | 7.0 MB | 324,332 | when somebody searches or pins a star |
+| `web/star-places-gaia.bin` | 8.0 MB | 408,056 | the same, or with *Landmarks*, if a version with distances from Gaia alone is shown |
+| `web/star-places-model.bin` | 0.2 MB | 9,542 | the same for `milky-way-model` |
 
-The desktop app has both built in. Each star comes with its place, brightness, color, dust and errors as on the map, so the search can go there and mark it before anything around it is loaded. [star_names.rs](../src/star_names.rs) describes the format, and has the rules for how names are written and compared. [star_search.rs](../src/star_search.rs) is the card in the panel.
+The desktop app has all four built in. The first two are for the default version of the stars, and the other two have only the places of the same stars in [other versions](../science/DISTANCES.md). Without them, the search would fly to the wrong place: 29,817 of these stars are more than 1% closer or farther in `current`. Each star comes with its place, brightness, color, dust and errors as on the map, so the search can go there and mark it before anything around it is loaded. [star_names.rs](../src/star_names.rs) describes the format, and has the rules for how names are written and compared. [star_search.rs](../src/star_search.rs) is the card in the panel.
 
 ## Credits
 
-Names and identifiers are from the SIMBAD database, operated at CDS, Strasbourg, France. SIMBAD is under the [ODbL](https://opendatacommons.org/licenses/odbl/1-0/), according to [its usage note as quoted by the MIT Libraries](https://libguides.mit.edu/simbad). The page of CDS itself could not be read. That license asks to name the source, and to offer a database made from it, such as the two files here, under the same terms. The names of the IAU are free to use. The panel of the page names both.
+Names and identifiers are from the SIMBAD database, operated at CDS, Strasbourg, France. SIMBAD is under the [ODbL](https://opendatacommons.org/licenses/odbl/1-0/), according to [its usage note as quoted by the MIT Libraries](https://libguides.mit.edu/simbad). The page of CDS itself could not be read. That license asks to name the source, and to offer a database made from it, such as the files here, under the same terms. The names of the IAU are free to use. The panel of the page names both.
 
 The catalog of open clusters is from VizieR, CDS. The figures of constellations are © 2015 Olaf Frohn under the [BSD license](../tools/star-names/d3-celestial-LICENSE.txt).

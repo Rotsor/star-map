@@ -15,6 +15,8 @@ The code is in [distance.rs](src/distance.rs), [members.rs](src/members.rs), [br
 | [New distances](#version-2-new-distances) | a catalogue that also uses the motions of the stars and a model of the Milky Way | `prefer-kinegeo` |
 | [New distances, clusters and Clouds in place](#version-3-clusters-and-clouds-in-place) | the same, but members of globular clusters and the Magellanic Clouds are there | `kinegeo-members` |
 
+The map shows the last one unless one chooses another under *Star Data & Downloads*. It is the only one with both the Milky Way and the objects around it where they are thought to be.
+
 ## Measured, estimated and unreliable
 
 In every version, the map shows either the stars with a *Measured* or *Estimated* distance or, with *+ Unreliable*, all of them. *Measured* means that the parallax decides the distance, and *Estimated* that a spectrum, a model of the Milky Way or a list of members does.

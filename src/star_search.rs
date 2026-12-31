@@ -25,7 +25,7 @@ pub struct Search {
     found: Vec<Found>,
     /// What `found` is for: the text, whether without dust, how many files with names there were,
     /// and the language.
-    is_for: Option<(String, bool, usize, Lang)>,
+    is_for: Option<(String, bool, (usize, usize), Lang)>,
     /// The result that Enter goes to.
     chosen: usize,
     wants_focus: bool,
@@ -44,7 +44,8 @@ impl Search {
     }
 
     fn update(&mut self, landmarks: &[crate::gaia3d::Landmark3D], without_dust: bool) {
-        let key = (self.typed.trim().to_string(), without_dust, star_names::num_loaded(), lang());
+        let files = (star_names::num_loaded(), star_names::places_changed());
+        let key = (self.typed.trim().to_string(), without_dust, files, lang());
         if self.is_for.as_ref() == Some(&key) {
             return;
         }

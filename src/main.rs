@@ -163,6 +163,12 @@ fn main() -> Result<()> {
         };
         return star_names::export(Path::new(dir), Path::new(list), Path::new(out));
     }
+    if let Some(i) = args.iter().position(|a| a == "--export-star-places") {
+        let [Some(dir), Some(web), Some(out)] = [1, 2, 3].map(|n| args.get(i + n)) else {
+            anyhow::bail!("--export-star-places needs a folder with DR4 files, the folder with the names, and a file to write");
+        };
+        return star_names::export_places(Path::new(dir), Path::new(web), Path::new(out));
+    }
     if let Some(i) = args.iter().position(|a| a == "--perfect-view") {
         let (Some(view), Some(out)) = (args.get(i + 1), args.get(i + 2)) else {
             anyhow::bail!("--perfect-view needs the text of Copy View in quotes, and a file to write");

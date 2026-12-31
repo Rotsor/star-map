@@ -59,7 +59,7 @@ rclone copy <folder> r2:star-map/gaia-dr4 --exclude "*.json" --transfers 4 --s3-
 rclone copy <folder> r2:star-map/gaia-dr4 --include "*.json" --header-upload "Cache-Control: no-cache"
 ```
 
-**Versions with other distances** lie in `gaia-dr4/releases/<name>`, each with its own `dust` and `nodust`. [catalog.json](../web/catalog.json) lists them, and is next to `dust` on the server. The usual version is called `current` and stays in the main folder, where older apps look for it. Both apps show the list under *Star Data & Downloads*, and `cat=<name>` in a link chooses one. [DISTANCES.md](../science/DISTANCES.md) explains the differences. To add one, upload its folder as above, give it a name in [dr4_catalog.rs](../src/dr4_catalog.rs), and upload the list last:
+**Versions with other distances** lie in `gaia-dr4/releases/<name>`, each with its own `dust` and `nodust`. [catalog.json](../web/catalog.json) lists them, and is next to `dust` on the server. `with-members` is the default since 2026-12-31. The page has that name in it (`DEFAULT` in [dr4_catalog.rs](../src/dr4_catalog.rs) and `version` in [index.html](../web/index.html)), so that it need not wait for the list, and the desktop app takes `default` from the list. `current` stays in the main folder, where older apps look for stars, and where the page looks if a server has no other version. Both apps show the list under *Star Data & Downloads*, and `cat=<name>` in a link chooses one. [DISTANCES.md](../science/DISTANCES.md) explains the differences. To add one, upload its folder as above, give it a name in [dr4_catalog.rs](../src/dr4_catalog.rs), and upload the list last:
 
 ```powershell
 rclone copy web r2:star-map/gaia-dr4 --include "/catalog.json" --header-upload "Cache-Control: no-cache"

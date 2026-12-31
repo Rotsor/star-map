@@ -510,6 +510,10 @@ fn credits(ui: &mut egui::Ui) {
         let license = "https://creativecommons.org/licenses/by-nc/3.0/igo/";
         ui.hyperlink_to(RichText::new("CC BY-NC 3.0 IGO").size(9.5), license);
         ui.label(small(t(". Rearranged for this map, with some distances estimated.")));
+        ui.label(small(t("Distances:")));
+        ui.hyperlink_to(RichText::new("gdr4distvel, Bailer-Jones & Malhan").size(9.5), "https://dc.g-vo.org/tableinfo/gdr4distvel.main");
+        ui.hyperlink_to(RichText::new("(CC BY 4.0)").size(9.5), "https://creativecommons.org/licenses/by/4.0/");
+        ui.hyperlink_to(RichText::new("Hunt et al. 2026").size(9.5), "https://arxiv.org/abs/2612.39517");
         ui.label(small(t("Names of stars:")));
         ui.hyperlink_to(RichText::new("SIMBAD, CDS").size(9.5), "https://simbad.cds.unistra.fr/");
         ui.hyperlink_to(RichText::new("(ODbL)").size(9.5), "https://opendatacommons.org/licenses/odbl/1-0/");

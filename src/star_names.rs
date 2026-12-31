@@ -174,7 +174,8 @@ pub struct Names {
     by_hip: Vec<(u32, u32)>,
     /// The words of all names, each with its star and rank. The search needs them.
     words: std::sync::OnceLock<Vec<(String, u32, Rank)>>,
-    notable: std::sync::OnceLock<Vec<Notable>>,
+    /// Made for this state of [`Places::changes`].
+    notable: std::sync::Mutex<Option<(usize, Arc<Vec<Notable>>)>>,
 }
 
 impl Names {
@@ -227,7 +228,14 @@ impl Names {
     }
 
     fn star(&self, i: usize, without_dust: bool) -> Star3D {
+        self.star_with(i, without_dust, places().as_deref())
+    }
+
+    /// `places` are those of the version of the stars that is shown, if it is another one.
+    fn star_with(&self, i: usize, without_dust: bool, places: Option<&Names>) -> Star3D {
         let r = &self.records[i];
+        let other = places.and_then(|p| Some(&p.records[p.records.binary_search_by_key(&id_of(r), id_of).ok()?]));
+        let r = other.unwrap_or(r);
         // The map shows these instead of what the star files have.
         if let Some(star) = bright_stars::find(id_of(r), without_dust) {
             return *star;
@@ -284,6 +292,79 @@ pub fn take_in(file: usize, data: &[u8]) -> Result<()> {
 /// How many of [`FILES`] are there.
 pub fn num_loaded() -> usize {
     loaded().iter().flatten().count()
+}
+
+/// Files with the same stars where other versions of the star files have them, but without names. [`FILES`] are for
+/// [`crate::dr4_catalog::DEFAULT`]. The first one is for distances from Gaia alone, and the second one for those of
+/// `gdr4distvel` without lists of members.
+pub const PLACES: [&str; 2] = ["star-places-gaia.bin", "star-places-model.bin"];
+
+struct Places {
+    files: [Option<Arc<Names>>; 2],
+    shown: Option<usize>,
+    /// How often the places of stars have changed.
+    changes: usize,
+}
+
+static OTHER_PLACES: RwLock<Places> = RwLock::new(Places { files: [None, None], shown: None, changes: 0 });
+
+/// Which of [`PLACES`] a version of the star files needs, by its name and recipe in the catalog.
+pub fn places_of(release: &str, recipe: &str) -> Option<usize> {
+    match (release, recipe) {
+        ("with-members", _) | (_, "kinegeo-members") => None,
+        ("milky-way-model", _) | (_, "prefer-kinegeo") => Some(1),
+        _ => Some(0),
+    }
+}
+
+/// Have all stars where this version has them. Returns whether its file is still needed.
+pub fn show_places(wanted: Option<usize>) -> bool {
+    let is_needed = |p: &Places| wanted.is_some_and(|i| p.files[i].is_none());
+    let now = OTHER_PLACES.read().unwrap();
+    if now.shown == wanted {
+        return is_needed(&now);
+    }
+    drop(now);
+    let mut places = OTHER_PLACES.write().unwrap();
+    places.shown = wanted;
+    places.changes += 1;
+    is_needed(&places)
+}
+
+/// Take in one of [`PLACES`].
+pub fn take_in_places(file: usize, data: &[u8]) -> Result<()> {
+    let names = Arc::new(Names::read(data)?);
+    let mut places = OTHER_PLACES.write().unwrap();
+    places.files[file] = Some(names);
+    places.changes += 1;
+    Ok(())
+}
+
+fn places() -> Option<Arc<Names>> {
+    let places = OTHER_PLACES.read().unwrap();
+    places.files[places.shown?].clone()
+}
+
+/// Changes when stars are at other places than before.
+pub fn places_changed() -> usize {
+    OTHER_PLACES.read().unwrap().changes
+}
+
+/// The same for the app, which has the files built in. Only few need them, so they are unpacked when somebody does.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn show_built_in_places(wanted: Option<usize>) {
+    static ONCE: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
+    let is_needed = show_places(wanted);
+    if let Some(i) = wanted.filter(|_| is_needed) {
+        ONCE[i].call_once(|| {
+            std::thread::spawn(move || {
+                let files: [&[u8]; 2] = [include_bytes!("../web/star-places-gaia.bin"), include_bytes!("../web/star-places-model.bin")];
+                if let Err(e) = take_in_places(i, files[i]) {
+                    set_problem(Some(format!("{}: {e:#}", PLACES[i])));
+                }
+            });
+        });
+    }
 }
 
 static PROBLEM: RwLock<Option<String>> = RwLock::new(None);
@@ -394,15 +475,22 @@ pub fn for_labels() -> Option<Arc<Names>> {
 }
 
 impl Names {
-    pub fn notable(&self) -> &[Notable] {
-        self.notable.get_or_init(|| {
+    pub fn notable(&self) -> Arc<Vec<Notable>> {
+        let changes = places_changed();
+        let mut notable = self.notable.lock().unwrap();
+        if let Some((_, known)) = notable.as_ref().filter(|n| n.0 == changes) {
+            return known.clone();
+        }
+        let now: Arc<Vec<Notable>> = Arc::new({
             let of = |i: usize| {
                 let best = self.names(i).map(|n| n.0).min().filter(|rank| *rank <= Rank::Flamsteed)?;
                 let star = self.star(i, false);
                 Some(Notable { position: star.pos(), abs_mag: star.abs_mag, is_official: best == Rank::Official, star: i })
             };
             (0..self.records.len()).filter_map(of).collect()
-        })
+        });
+        *notable = Some((changes, now.clone()));
+        now
     }
 
     pub fn name_and_star(&self, notable: &Notable, without_dust: bool) -> (String, Star3D) {
@@ -669,6 +757,34 @@ pub fn export(dir: &Path, list: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Write one of [`PLACES`]: where the star files in `dir` have the stars of [`FILES`] in `web`, if not at the same place.
+pub fn export_places(dir: &Path, web: &Path, out: &Path) -> Result<()> {
+    let mut known: HashMap<u64, Record> = HashMap::new();
+    for file in FILES {
+        let names = Names::read(&std::fs::read(web.join(file))?)?;
+        known.extend(names.records.iter().filter(|r| !bright_stars::replaces(id_of(r))).map(|r| (id_of(r), *r)));
+    }
+    let folder = Dr4Source::Folder(dir.to_path_buf()).folder_for(false).context("no folder")?;
+    let (folder, contents, Some(index)) = Folder::open(&folder)? else {
+        anyhow::bail!("{} has no chunk files", folder.display());
+    };
+    let packed = Packed::new(Arc::new(contents), Box::new(folder));
+    let entries = known.keys().map(|&id| (id, Entry::default())).collect();
+    let (found, _) = scan(&packed, index.num_chunks(), &entries)?;
+    let mut others: Vec<(Record, String)> = Vec::new();
+    for (id, mut record) in found.iter().map(|(id, r)| (*id, *r)) {
+        // The names and numbers are in the other files.
+        record[30..].fill(0);
+        if record[..30] != known[&id][..30] {
+            others.push((record, String::new()));
+        }
+    }
+    others.sort_by_key(|s| id_of(&s.0));
+    let packed = write(&others)?;
+    println!("{} of {} stars are at another place or look different, {} are missing, {} KB", others.len(), known.len(), known.len() - found.len(), packed.len() / 1000);
+    Ok(std::fs::write(out, packed)?)
+}
+
 fn write(stars: &[(Record, String)]) -> Result<Vec<u8>> {
     let mut data = MAGIC.to_vec();
     data.extend((stars.len() as u32).to_le_bytes());
@@ -781,6 +897,33 @@ mod tests {
         );
         // The same number means nothing in another release.
         assert!(search("Gaia DR3 2200153454733285248", 8, false).is_empty());
+    }
+
+    #[test]
+    fn test_named_stars_are_where_each_version_of_the_star_files_has_them() {
+        let read = |file: &[u8]| Names::read(file).unwrap();
+        let names = read(include_bytes!("../web/star-names.bin"));
+        let [gaia, model] = [&include_bytes!("../web/star-places-gaia.bin")[..], include_bytes!("../web/star-places-model.bin")].map(read);
+        // S Doradus is in the Large Magellanic Cloud, 49,500 pc away.
+        let id = search_id(&names, "S Dor");
+        let distance = |places| names.star_with(id, false, places).dist_pc;
+        assert!((40_000.0..60_000.0).contains(&distance(None)), "{}", distance(None));
+        assert!(distance(Some(&model)) < 30_000.0, "{}", distance(Some(&model)));
+        assert!((distance(Some(&gaia)) / distance(None) - 1.0).abs() > 0.01, "{}", distance(Some(&gaia)));
+        // It is always in the same direction.
+        for i in (0..names.records.len()).step_by(97) {
+            let place = |places| names.star_with(i, false, places).pos().normalize();
+            for places in [&gaia, &model] {
+                assert!(place(Some(places)).sub(place(None)).norm() < 1e-4, "{:?}", names.star(i, false));
+            }
+        }
+        assert!(gaia.records.len() > 100_000 && (100..20_000).contains(&model.records.len()));
+        assert_eq!([("with-members", ""), ("x", "kinegeo-members")].map(|(id, recipe)| places_of(id, recipe)), [None; 2]);
+        assert_eq!([("milky-way-model", ""), ("current", ""), ("", "")].map(|(id, recipe)| places_of(id, recipe)), [Some(1), Some(0), Some(0)]);
+    }
+
+    fn search_id(names: &Names, name: &str) -> usize {
+        (0..names.records.len()).find(|&i| names.names(i).any(|n| n.1 == name)).unwrap_or_else(|| panic!("no {name}"))
     }
 
     #[test]

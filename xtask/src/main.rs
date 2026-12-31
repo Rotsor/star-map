@@ -59,7 +59,7 @@ fn build_web(root: &Path, dev: bool) -> Result<()> {
     // Not with the program, because they rarely change and the public page gets them from another server.
     let names = out.join("names");
     fs::create_dir_all(&names)?;
-    for file in ["star-names.bin", "star-numbers.bin"] {
+    for file in ["star-names.bin", "star-numbers.bin", "star-places-gaia.bin", "star-places-model.bin"] {
         fs::copy(root.join("web").join(file), names.join(file))?;
     }
 
