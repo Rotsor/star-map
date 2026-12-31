@@ -43,18 +43,18 @@ From the main folder. The downloads need 130 GB, and take about half a day.
    cargo run --release -p science -- ingest --gaia data/gaia-columns --corrections data/corrections --distances data/gdr4distvel --members data/members --all yes
    ```
 
-   This is the result, from 2026-12-30. The checksum only depends on which stars there are and where, not on their order:
+   This is the result, from 2026-12-31. The checksum only depends on which stars there are and where, not on their order:
 
    | | Current distances (`none`) | New distances (`prefer-kinegeo`) | Clusters and Clouds in place (`kinegeo-members`) |
    |---|---:|---:|---:|
-   | Stars | 1,856,279,490 | 2,000,033,276 | 2,000,033,276 |
-   | Good parallax | 243,990,785 | 229,042,890 | 228,983,122 |
-   | Estimated | 755,133,176 | 1,105,893,724 | 1,107,298,327 |
-   | Unreliable | 857,155,529 | 665,096,662 | 663,751,827 |
-   | Left out | 143,753,786 | 0 | 0 |
-   | Of these stars: without a distance | 0 | 143,748,140 | 143,748,140 |
-   | Of these stars: members | 0 | 0 | 16,988,797 |
-   | Checksum | `39eb321da37b9792` | `8e4e0c038fb2f6ff` | `1cb9550fae92819a` |
+   | Stars | 1,856,175,261 | 1,999,914,541 | 1,999,914,541 |
+   | Good parallax | 246,545,120 | 246,545,120 | 246,473,143 |
+   | Estimated | 752,418,728 | 1,132,072,090 | 1,132,477,863 |
+   | Unreliable | 857,211,413 | 621,297,331 | 620,963,535 |
+   | Left out, besides the 118,735 that ESA has twice or by mistake | 143,739,280 | 0 | 0 |
+   | Of these stars: without a distance | 0 | 143,739,284 | 143,739,284 |
+   | Of these stars: members | 0 | 0 | 16,988,780 |
+   | Checksum | `b9ac94288a7982e7` | `fc9bd9acd9801ba0` | `3b348bc88768cce8` |
 
 To try it with a small part of the sky, use `--sky 309.1,14.97` instead of `--all yes` in steps 1 and 5. That is Omega Centauri.
 

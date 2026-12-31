@@ -186,26 +186,26 @@ On 2026-12-31, with `science measure`: in every 28th file (`--every 28`, 67 mill
 
 - Where the parallax is at least ten times its error, 98% of the new distances are within 4% of those from the parallax alone.
 - Toward M7 and the bulge behind it, stars whose distance is from their spectrum have a median of 2.8 kpc in version 1, and 7.4 kpc in gdr4distvel, where the bulge is.
-- Of the stars that ESA marks, far fewer are wrongly close to the Sun: 103,459 instead of 315,405 within 100 pc in every 28th file, and about half as many toward M7.
-- The measured and estimated stars have no crowd of false neighbours of the Sun: 12,581 of them are within 100 pc in every 28th file. That would be about 350,000 in the whole sky, and [about 330,000](https://arxiv.org/abs/2012.02061) are known to be there. 432 of them are from the calculation for stars close to a brighter one, and 905 are double stars.
+- Of the stars that ESA marks, far fewer are wrongly close to the Sun: 103,450 instead of 315,547 within 100 pc in every 28th file, and about half as many toward M7.
+- The measured and estimated stars have no crowd of false neighbours of the Sun: 12,580 of them are within 100 pc in every 28th file. That would be about 350,000 in the whole sky, and [about 330,000](https://arxiv.org/abs/2012.02061) are known to be there. 431 of them are from the calculation for stars close to a brighter one, and 905 are double stars.
 
 **Bad for everything outside of its model.** The catalogue assumes that each source is a star of our Galaxy and says so. Medians in pc of the measured and estimated stars in the middle of each object:
 
 | Object | True distance | Version 1 | Version 2 |
 |---|---:|---:|---:|
-| M67 (open cluster) | 839 | 841 | 854 |
-| M5 | 7,480 | 5,125 | 2,454 |
-| M13 | 7,420 | 5,331 | 3,690 |
-| M92 | 8,500 | 5,836 | 3,136 |
-| M3 | 10,180 | 5,790 | 3,278 |
-| M15 | 10,710 | 5,248 | 4,444 |
-| M2 | 11,690 | 5,324 | 3,013 |
+| M67 (open cluster) | 839 | 840 | 854 |
+| M5 | 7,480 | 5,120 | 2,454 |
+| M13 | 7,420 | 5,326 | 3,690 |
+| M92 | 8,500 | 5,817 | 3,136 |
+| M3 | 10,180 | 5,788 | 3,278 |
+| M15 | 10,710 | 5,245 | 4,444 |
+| M2 | 11,690 | 5,323 | 3,013 |
 | Large Magellanic Cloud | 49,600 | 5,821 | 4,241 |
 | Small Magellanic Cloud | 62,400 | 9,409 | 3,769 |
 
 From Earth, all of this looks the same. From elsewhere, the Clouds become swarms of dim stars a few thousand parsecs from the Sun. That was so in version 1 too, but they are closer now.
 
-**The estimated distances are often just the model.** ESA's mark is about the quality of the measurement, not about the size of the error. Where the parallax is less than twice its error, the distance is mostly what the model expects. That is 60% of the measured and estimated stars in every 28th file, 68% toward M7, and 90% toward the Large Magellanic Cloud.
+**The estimated distances are often just the model.** ESA's mark is about the quality of the measurement, not about the size of the error. Where the parallax is less than twice its error, the distance is mostly what the model expects. That is 60% of the measured and estimated stars in every 28th file, 66% toward M7, and 90% toward the Large Magellanic Cloud.
 
 **ESA marks many good stars in crowded places.** Toward M7 it marks 59% of the stars with a parallax. Their distances are spread like those of the others, and only 2.5% are within 100 pc. Without them, the measured and estimated group has a third fewer stars there than in version 1.
 
@@ -224,4 +224,4 @@ From Earth, all of this looks the same. From elsewhere, the Clouds become swarms
 | Omega Centauri, without *Unreliable* | 17% | 23% | 70% |
 | Omega Centauri, + Unreliable | 3% | 2% | 6% |
 
-Our plane of the Large Cloud differs from the coordinates in that table by 2.5% of the distance from the centre in the median, probably because those use older angles.
+Our plane of the Large Cloud agrees with ESA's own coordinates in that table to 4 pc in the median, and 9 pc at most.
