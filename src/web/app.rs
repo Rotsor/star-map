@@ -702,7 +702,8 @@ impl eframe::App for App {
                 if let Some(shot) = tour_shot {
                     let overlay = ui.painter().with_clip_rect(rect);
                     let bottom = self.gaia3d.controls.sticks_top(rect).unwrap_or(rect.bottom());
-                    tour::draw_overlays(&overlay, rect, bottom, self.gaia3d.displayed_camera(), &self.tour, &shot);
+                    let orion = self.gaia3d.constellations.iter().find(|c| c.abbr == "Ori").map_or(&[][..], |c| &c.places);
+                    tour::draw_overlays(&overlay, rect, bottom, self.gaia3d.displayed_camera(), &self.tour, &shot, orion);
                 }
             }
         });

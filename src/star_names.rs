@@ -474,6 +474,15 @@ pub fn for_labels() -> Option<Arc<Names>> {
     loaded()[0].clone()
 }
 
+/// Positions and magnitudes of the stars that people know, as far as they are loaded, where the map has them now.
+pub fn bright_and_named() -> Vec<(Vec3, f32)> {
+    let mut stars: Vec<(Vec3, f32)> = bright_stars::stars(false).iter().map(|s| (s.pos(), s.g_mag)).collect();
+    if let Some(names) = for_labels() {
+        stars.extend((0..names.records.len()).map(|i| names.star(i, false)).map(|s| (s.pos(), s.g_mag)));
+    }
+    stars
+}
+
 impl Names {
     pub fn notable(&self) -> Arc<Vec<Notable>> {
         let changes = places_changed();
@@ -924,6 +933,46 @@ mod tests {
 
     fn search_id(names: &Names, name: &str) -> usize {
         (0..names.records.len()).find(|&i| names.names(i).any(|n| n.1 == name)).unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    /// Lines of constellations, and landmarks for stars, against all stars of the names files in each version.
+    #[test]
+    fn test_lines_end_at_the_stars_of_each_version() {
+        use crate::constellations::{all_constellations, follow_stars};
+        let read = |file: &[u8]| Names::read(file).unwrap();
+        let names = read(include_bytes!("../web/star-names.bin"));
+        let others = [read(include_bytes!("../web/star-places-gaia.bin")), read(include_bytes!("../web/star-places-model.bin"))];
+        for places in [None, Some(&others[0]), Some(&others[1])] {
+            let named = (0..names.records.len()).map(|i| names.star_with(i, false, places));
+            let stars: Vec<Star3D> = named.chain(bright_stars::stars(false).iter().copied()).collect();
+            let (mut figures, mut landmarks) = (all_constellations(), crate::gaia3d::all_3d_landmarks());
+            let typed = (figures.clone(), landmarks.clone());
+            follow_stars(&mut figures, &mut landmarks, stars.iter().map(|s| (s.pos(), s.g_mag)));
+            let mut alone = Vec::new();
+            for (c, typed) in figures.iter().zip(&typed.0) {
+                for (at, typed) in c.places.iter().zip(&typed.places) {
+                    let star = stars.iter().filter(|s| s.pos().sub(*at).norm() < 1e-9).min_by(|a, b| a.g_mag.total_cmp(&b.g_mag));
+                    if star.is_none_or(|s| s.g_mag > 7.0) {
+                        alone.push((c.name, star.map(|s| s.g_mag), at.norm()));
+                    }
+                    // What is used until the names are loaded is for the usual version.
+                    let is_same = (at.norm() / typed.norm() - 1.0).abs() < 5e-3;
+                    assert!(places.is_some() || is_same, "{}: {} instead of {}", c.name, typed.norm(), at.norm());
+                }
+            }
+            // Gaia DR4 lacks Mira, and HR 8485 is only in the second file.
+            assert_eq!(alone.iter().map(|a| a.0).collect::<Vec<_>>(), ["Cetus", "Lacerta"], "{alone:?}");
+            let mut wrong = Vec::new();
+            for (l, typed) in landmarks.iter().zip(&typed.1).filter(|(l, _)| l.kind == crate::gaia3d::Landmark3DKind::Star) {
+                assert!(stars.iter().any(|s| (s.pos().norm() - l.dist_pc).abs() < 1e-9), "{}", l.name);
+                if places.is_none() && (typed.dist_pc / l.dist_pc - 1.0).abs() > 5e-3 {
+                    wrong.push((l.id, typed.dist_pc, l.dist_pc));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:?}");
+        }
+        let orion = |figures: &[crate::constellations::Constellation]| figures.iter().find(|c| c.abbr == "Ori").unwrap().places[0].norm();
+        assert!((orion(&all_constellations()) - 152.67).abs() < 0.1, "Betelgeuse");
     }
 
     #[test]

@@ -270,6 +270,8 @@ pub struct Gaia3DState {
     pub settings: Gaia3DSettings,
     pub landmarks: Vec<Landmark3D>,
     pub constellations: Vec<Constellation>,
+    /// Which stars [`Self::follow_stars`] has followed.
+    pub followed_stars: Option<[u64; 3]>,
     pub selected_landmark: Option<usize>,
     pub visit: Option<crate::visits::Visit>,
     pub selected_star: Option<Star3D>,
@@ -380,6 +382,7 @@ impl Gaia3DState {
             settings: Gaia3DSettings::default(),
             landmarks: all_3d_landmarks(),
             constellations: all_constellations(),
+            followed_stars: None,
             selected_landmark: None,
             visit: None,
             selected_star: None,
@@ -1183,7 +1186,7 @@ impl Gaia3DState {
         // These are where the usual version has them.
         let places = star_names::places_of(self.dr4.release(), self.dr4.recipe());
         let is_needed = star_names::show_places(places);
-        if let Some(i) = places.filter(|_| is_needed && online && (is_asked || is_complete && self.settings.show_landmarks)) {
+        if let Some(i) = places.filter(|_| is_needed && online && (is_asked || is_complete && (self.settings.show_landmarks || self.settings.show_constellations))) {
             if !std::mem::replace(&mut self.asked_for_places[i], true) {
                 self.loader.fetch(self.dr4.ticket, "", star_names::PLACES[i]);
             }

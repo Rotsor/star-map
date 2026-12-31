@@ -30,11 +30,13 @@ Bright stars that DR3 lacks are found by their place: at most 3″ away (6″ up
 | Globular clusters | 167 | [Baumgardt and others](https://people.smp.uq.edu.au/HolgerBaumgardt/globular/) |
 | Nebulae | 79 | chosen by hand, with places from SIMBAD |
 | Galaxies | 65 | all in the Messier catalog, and others chosen by hand |
-| Constellations | 70 | figures of [d3-celestial](https://github.com/ofrohn/d3-celestial), with distances of their stars from SIMBAD. The other 18 are in [constellations.rs](../src/constellations.rs) |
+| Constellations | 70 | figures of [d3-celestial](https://github.com/ofrohn/d3-celestial), whose lines follow the stars on the map. The other 18 are in [constellations.rs](../src/constellations.rs) |
 
 [gaia3d.rs](../src/gaia3d.rs) has 33 more, which the panel lists. Of the Messier catalog, only M40 and M73 are missing, a pair and a small group of stars.
 
 **Distances of nebulae are rough.** They are those of a cluster in them, or the middle one of all in SIMBAD, or a usual value typed in by hand (`=` in `places.py`).
+
+**Lines of constellations end at the stars that the map shows**, in every version of the stars, and so do the landmarks for single stars and Orion in the film tour. `follow_stars` in [constellations.rs](../src/constellations.rs) finds each star by its direction and brightness. The distances in the lists are those of the usual version, and are only used until the names are loaded.
 
 **Constellations and galaxies are spots in the sky.** Going there means looking there from Earth, or from where the camera is if they are within 5° of their place from there. That is nearly everywhere for Andromeda, but only near the Sun for Orion.
 

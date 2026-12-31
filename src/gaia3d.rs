@@ -469,7 +469,7 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             kind: Landmark3DKind::Star,
             ra_deg: 219.902,
             dec_deg: -60.834,
-            dist_pc: 1.34,
+            dist_pc: 1.325,
             radius_pc: 0.3,
             priority: 72,
         },
@@ -502,7 +502,7 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             kind: Landmark3DKind::Star,
             ra_deg: 88.793,
             dec_deg: 7.407,
-            dist_pc: 168.0,
+            dist_pc: 152.7,
             radius_pc: 3.0,
             priority: 69,
         },
@@ -700,7 +700,7 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             kind: Landmark3DKind::Star,
             ra_deg: 37.962,
             dec_deg: 89.264,
-            dist_pc: 108.8,
+            dist_pc: 109.7,
             radius_pc: 2.5,
             priority: 68,
         },
@@ -711,7 +711,7 @@ fn chosen_landmarks() -> Vec<Landmark3D> {
             kind: Landmark3DKind::Star,
             ra_deg: 310.358,
             dec_deg: 45.280,
-            dist_pc: 802.0,
+            dist_pc: 432.9,
             radius_pc: 6.0,
             priority: 66,
         },
@@ -2714,6 +2714,8 @@ pub struct Gaia3DState {
     pub settings: Gaia3DSettings,
     pub landmarks: Vec<Landmark3D>,
     pub constellations: Vec<Constellation>,
+    /// Which stars [`Self::follow_stars`] has followed.
+    pub followed_stars: Option<[u64; 3]>,
     pub selected_landmark: Option<usize>,
     /// The place that is shown with its story.
     pub visit: Option<crate::visits::Visit>,
@@ -2816,6 +2818,7 @@ impl Gaia3DState {
             settings: Gaia3DSettings::default(),
             landmarks,
             constellations,
+            followed_stars: None,
             selected_landmark: sun_idx,
             visit: None,
             selected_star: None,
@@ -3952,6 +3955,27 @@ impl Gaia3DState {
 
 /// Flights and presets, the same on the desktop and on the web.
 impl Gaia3DState {
+    /// Keep the lines of constellations and the landmarks for stars at the stars that are shown.
+    pub fn follow_stars(&mut self) {
+        let dr4 = [0, crate::star_names::places_changed() as u64, crate::star_names::num_loaded() as u64];
+        #[cfg(not(target_arch = "wasm32"))]
+        let now = if self.cache_backend == CacheBackend3D::Dr4 { dr4 } else { [1, self.stars.id, 0] };
+        #[cfg(target_arch = "wasm32")]
+        let now = dr4;
+        if self.followed_stars == Some(now) {
+            return;
+        }
+        self.followed_stars = Some(now);
+        #[cfg(not(target_arch = "wasm32"))]
+        if now[0] == 1 {
+            let stars = self.stars.clone();
+            let stars = stars.stars.iter().map(|s| (s.pos(), s.g_mag));
+            return crate::constellations::follow_stars(&mut self.constellations, &mut self.landmarks, stars);
+        }
+        let stars = crate::star_names::bright_and_named().into_iter();
+        crate::constellations::follow_stars(&mut self.constellations, &mut self.landmarks, stars);
+    }
+
     pub fn fly_to_landmark(&mut self, idx: usize, now: f64) {
         if let Some(lm) = self.landmarks.get(idx).cloned() {
             self.selected_landmark = Some(idx);
@@ -4171,6 +4195,7 @@ pub fn render_gaia_3d_viewport(
     state: &mut Gaia3DState,
     hover_pos: Option<egui::Pos2>,
 ) -> Gaia3DFrameStats {
+    state.follow_stars();
     let mut stats = Gaia3DFrameStats {
         stars_total: state.loaded_star_count(),
         ..Default::default()
@@ -4361,15 +4386,12 @@ fn draw_3d_constellations(
     for c in constellations {
         let mut edges_drawn = 0usize;
         for &(a, b) in c.edges {
-            let sa = c.stars[a];
-            let sb = c.stars[b];
+            let (sa, sb) = (c.places[a], c.places[b]);
             // Only draw segments whose anchor stars pass the active heliocentric distance slice (when enabled)
-            if use_cutoff
-                && (sa.dist_pc < min_d || sa.dist_pc > max_d || sb.dist_pc < min_d || sb.dist_pc > max_d)
-            {
+            if use_cutoff && [sa, sb].iter().any(|s| !(min_d..=max_d).contains(&s.norm())) {
                 continue;
             }
-            if let Some((pa, pb)) = view.project_segment(sa.galactic_pos_pc(), sb.galactic_pos_pc()) {
+            if let Some((pa, pb)) = view.project_segment(sa, sb) {
                 painter.line_segment([pa, pb], line_stroke);
                 edges_drawn += 1;
             }
@@ -6074,7 +6096,7 @@ fn draw_3d_landmarks(
         } else {
             continue;
         };
-        let pos = facts.position;
+        let pos = if lm.kind == Landmark3DKind::Star { lm.pos_pc() } else { facts.position };
         let is_center = lm.kind == Landmark3DKind::GalacticCenter;
         // The slice and the focus are for places. The Galactic Center is a direction marker when they are not too tight.
         let is_kept = is_selected
@@ -6461,7 +6483,7 @@ mod tests {
     fn test_named_stars_are_found_where_dr4_has_them() {
         for (ra, dec, dist, g, name) in [
             (269.4477, 4.7439, 1.8282, 8.23, "Barnard's Star"),
-            (37.9624, 89.2639, 108.809, 1.87, "Polaris"),
+            (37.9624, 89.2639, 109.707, 1.87, "Polaris"),
         ] {
             let star = Star3D::from_icrs(1, ra, dec, dist, 0.02, g, 1.0, LAYER_DR4);
             assert_eq!(lookup_star_common_name(&star).map(|n| n.0), Some(name));

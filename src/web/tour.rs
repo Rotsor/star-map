@@ -749,16 +749,8 @@ const CAPTIONS: &[Caption] = &[
     },
 ];
 
-const ORION_STARS: &[(&str, [f64; 3])] = &[
-    ("Betelgeuse", [-121.819, -43.827, -20.409]),
-    ("Bellatrix", [-68.542, -20.861, -20.481]),
-    ("Meissa", [-337.151, -90.667, -74.178]),
-    ("Mintaka", [-166.719, -73.726, -58.317]),
-    ("Alnilam", [-355.589, -167.419, -121.977]),
-    ("Alnitak", [-215.052, -106.997, -71.539]),
-    ("Saiph", [-208.367, -143.284, -84.594]),
-    ("Rigel", [-187.022, -104.699, -101.065]),
-];
+/// The stars of Orion that get a name, by their number in `src/constellations.rs`, and whether that is below them.
+const ORION_NAMES: &[(usize, &str, bool)] = &[(0, "Betelgeuse", false), (1, "Bellatrix", false), (4, "Alnilam", false), (7, "Rigel", true)];
 
 const ORION_EDGES: &[(usize, usize)] = &[
     (0, 2), (2, 1), (0, 5), (1, 3), (3, 4), (4, 5), (3, 7), (5, 6), (7, 6),
@@ -773,6 +765,7 @@ pub fn draw_overlays(
     camera: &Camera3D,
     tour: &TourPlayer,
     shot: &TourShot,
+    orion: &[Vec3],
 ) {
     if !tour.active {
         return;
@@ -819,17 +812,15 @@ pub fn draw_overlays(
     if lines_a > 0.01 {
         let stroke = Stroke::new(1.5_f32, with_alpha(Color32::from_rgb(143, 180, 255), lines_a * 0.6));
         for &(i, j) in ORION_EDGES {
-            let a = Vec3::new(ORION_STARS[i].1[0], ORION_STARS[i].1[1], ORION_STARS[i].1[2]);
-            let b = Vec3::new(ORION_STARS[j].1[0], ORION_STARS[j].1[1], ORION_STARS[j].1[2]);
+            let (Some(&a), Some(&b)) = (orion.get(i), orion.get(j)) else { continue };
             if let (Some((pa, _)), Some((pb, _))) = (view.project(a), view.project(b)) {
                 painter.line_segment([pa, pb], stroke);
             }
         }
         use crate::i18n::{number, t as tr, tf1};
         let names_a = during(18.0, 31.0, t, 1.0);
-        for &(idx, down) in &[(0usize, false), (1, false), (4, false), (7, true)] {
-            let (name, arr) = ORION_STARS[idx];
-            let p = Vec3::new(arr[0], arr[1], arr[2]);
+        for &(i, name, down) in ORION_NAMES {
+            let Some(&p) = orion.get(i) else { continue };
             let ly = (p.norm() * LY / 10.0).round() * 10.0;
             mark(p, tr(name), names_a, Some(tf1("about {0} light-years", number(ly, 0))), down);
         }

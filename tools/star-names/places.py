@@ -331,10 +331,15 @@ def main():
     vector = lambda ra, dec: (math.cos(math.radians(dec)) * math.cos(math.radians(ra)),
                               math.cos(math.radians(dec)) * math.sin(math.radians(ra)), math.sin(math.radians(dec)))
     stars = [(vector(float(r), float(d)), 1000 / float(p), float(v)) for r, d, p, v in stars]
+    # Those that are in the list already are as on the map, see `test_lines_end_at_the_stars_of_each_version`.
+    before = [line.split("\t")[8] for line in out.read_text(encoding="utf8").splitlines() if line.startswith("C\t")] if out.exists() else []
+    before = {tuple(end.split(" ")[:2]): float(end.split(" ")[2]) for f in before for end in f.replace(";", ",").split(",") if end}
     unknown = 0
     def star(ra, dec):
         """The distance of the star at the end of a line."""
         nonlocal unknown
+        if known := before.get((f"{ra % 360:.3f}", f"{dec:.3f}")):
+            return known
         p = vector(ra, dec)
         near = [(math.dist(p, s[0]) * 600 + s[2] / 3, s[1]) for s in stars if math.dist(p, s[0]) < math.radians(0.15)]
         unknown += not near

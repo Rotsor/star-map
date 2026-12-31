@@ -80,7 +80,7 @@ pub fn more_constellations() -> &'static [Constellation] {
                 }
             }
             // These stay for as long as the program runs, like the other ones.
-            Constellation { name: line.name, abbr: line.others.first().unwrap_or(&line.name), stars: stars.leak(), edges: edges.leak() }
+            Constellation { name: line.name, abbr: line.others.first().unwrap_or(&line.name), stars: stars.leak(), edges: edges.leak(), places: Vec::new() }
         };
         lines().filter(|l| l.kind == "C").map(make).collect()
     })
