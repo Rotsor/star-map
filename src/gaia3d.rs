@@ -912,6 +912,49 @@ pub fn curated_bright_stars() -> Vec<Star3D> {
         .collect()
 }
 
+/// Map an MK spectral type string (e.g. `"B8Ia"`, `"A0Vvar"`, `"G2V"`, `"K2IIIp"`, `"M1-2Ia-ab"`)
+/// to an approximate Gaia `BP - RP` color index for Hipparcos bright-star rendering.
+pub fn sptype_to_bp_rp(sptype: &str) -> f32 {
+    let s = sptype.trim().trim_matches('"');
+    let mut chars = s.chars().peekable();
+    // Skip any leading prefix like 'd', 'g', 's', 'w', 'p'
+    while let Some(&c) = chars.peek() {
+        if matches!(c, 'O' | 'B' | 'A' | 'F' | 'G' | 'K' | 'M' | 'C' | 'S' | 'W') {
+            break;
+        }
+        chars.next();
+    }
+    let Some(cls) = chars.next() else {
+        return 0.65;
+    };
+    // Parse optional numeric subtype (0..9.5), default 5.0
+    let mut num_str = String::new();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() || (c == '.' && !num_str.contains('.')) {
+            num_str.push(c);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    let sub = num_str.parse::<f32>().unwrap_or(4.0).clamp(0.0, 9.5) / 10.0;
+    let rest = s.to_ascii_uppercase();
+    let is_giant = rest.contains("III") || rest.contains("II") || rest.contains("IA") || rest.contains("IB");
+
+    let base = match cls {
+        'O' | 'W' => -0.46 + 0.10 * sub,
+        'B' => -0.38 + 0.36 * sub,
+        'A' => -0.02 + 0.38 * sub,
+        'F' => 0.36 + 0.38 * sub,
+        'G' => 0.74 + 0.30 * sub + if is_giant { 0.14 } else { 0.0 },
+        'K' => 1.04 + 0.78 * sub + if is_giant { 0.18 } else { 0.0 },
+        'M' => 1.85 + 1.65 * sub,
+        'C' | 'S' => 2.60,
+        _ => 0.65,
+    };
+    base.clamp(-0.5, 3.6)
+}
+
 desktop! {
 // =========================================================================
 // BINARY CACHE (`G3D3`, includes Gaia source_id / HIP ID & parallax_error)
@@ -1351,49 +1394,6 @@ pub(crate) fn run_esa_tap_async_with_retries_unless(
     last
 }
 
-/// Map an MK spectral type string (e.g. `"B8Ia"`, `"A0Vvar"`, `"G2V"`, `"K2IIIp"`, `"M1-2Ia-ab"`)
-/// to an approximate Gaia `BP - RP` color index for Hipparcos bright-star rendering.
-pub fn sptype_to_bp_rp(sptype: &str) -> f32 {
-    let s = sptype.trim().trim_matches('"');
-    let mut chars = s.chars().peekable();
-    // Skip any leading prefix like 'd', 'g', 's', 'w', 'p'
-    while let Some(&c) = chars.peek() {
-        if matches!(c, 'O' | 'B' | 'A' | 'F' | 'G' | 'K' | 'M' | 'C' | 'S' | 'W') {
-            break;
-        }
-        chars.next();
-    }
-    let Some(cls) = chars.next() else {
-        return 0.65;
-    };
-    // Parse optional numeric subtype (0..9.5), default 5.0
-    let mut num_str = String::new();
-    while let Some(&c) = chars.peek() {
-        if c.is_ascii_digit() || (c == '.' && !num_str.contains('.')) {
-            num_str.push(c);
-            chars.next();
-        } else {
-            break;
-        }
-    }
-    let sub = num_str.parse::<f32>().unwrap_or(4.0).clamp(0.0, 9.5) / 10.0;
-    let rest = s.to_ascii_uppercase();
-    let is_giant = rest.contains("III") || rest.contains("II") || rest.contains("IA") || rest.contains("IB");
-
-    let base = match cls {
-        'O' | 'W' => -0.46 + 0.10 * sub,
-        'B' => -0.38 + 0.36 * sub,
-        'A' => -0.02 + 0.38 * sub,
-        'F' => 0.36 + 0.38 * sub,
-        'G' => 0.74 + 0.30 * sub + if is_giant { 0.14 } else { 0.0 },
-        'K' => 1.04 + 0.78 * sub + if is_giant { 0.18 } else { 0.0 },
-        'M' => 1.85 + 1.65 * sub,
-        'C' | 'S' => 2.60,
-        _ => 0.65,
-    };
-    base.clamp(-0.5, 3.6)
-}
-
 fn parse_hipparcos_gavo_csv(csv: &str) -> Vec<Star3D> {
     let mut out = Vec::new();
     let mut lines = csv.lines();
@@ -1618,6 +1618,8 @@ pub struct Camera3D {
     pub pitch: f64,
     /// Vertical field of view (degrees).
     pub fov_deg: f64,
+    /// Where right, up and forward are, instead of `yaw` and `pitch`. Only the game has it, because a ship can roll.
+    pub attitude: Option<[Vec3; 3]>,
 }
 
 impl Default for Camera3D {
@@ -1629,6 +1631,7 @@ impl Default for Camera3D {
             yaw: -0.78,
             pitch: 0.42,
             fov_deg: 50.0,
+            attitude: None,
         }
     }
 }
@@ -1650,6 +1653,9 @@ impl Camera3D {
 
     /// Forward unit vector from camera toward `target`.
     pub fn basis(&self) -> (Vec3, Vec3, Vec3, Vec3) {
+        if let Some([right, up, forward]) = self.attitude {
+            return (self.target.sub(forward.scale(self.distance)), right, up, forward);
+        }
         let cp = self.pitch.cos();
         let sp = self.pitch.sin();
         let cy = self.yaw.cos();
@@ -1662,6 +1668,12 @@ impl Camera3D {
         let right = forward.cross(world_up).normalize();
         let up = right.cross(forward).normalize();
         (eye, right, up, forward)
+    }
+
+    /// All that decides what is in view, for comparisons.
+    pub fn numbers(&self) -> [f64; 8] {
+        let tilt = self.attitude.map_or(0.0, |[right, ..]| right.z);
+        [self.target.x, self.target.y, self.target.z, self.distance, self.yaw, self.pitch, self.fov_deg, tilt]
     }
 
     pub fn build_view(&self, rect: egui::Rect) -> View3D {
@@ -2520,7 +2532,7 @@ struct StreamSignature {
     epoch: u64,
     backend: CacheBackend3D,
     online: bool,
-    camera: [f64; 7],
+    camera: [f64; 8],
     viewport: egui::Vec2,
     night: bool,
     mag_limit: f64,
@@ -3435,7 +3447,7 @@ impl Gaia3DState {
             epoch: self.stream_epoch,
             backend: self.cache_backend,
             online,
-            camera: [c.target.x, c.target.y, c.target.z, c.distance, c.yaw, c.pitch, c.fov_deg],
+            camera: c.numbers(),
             viewport: rect.size(),
             night: s.realistic_photometry,
             mag_limit: s.streaming_mag_limit(),
@@ -6587,6 +6599,7 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
             fov_deg: 60.0,
+            attitude: None,
         };
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0));
         let view = cam.build_view(rect);

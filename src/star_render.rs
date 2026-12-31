@@ -872,7 +872,7 @@ mod tests {
         let seen: Vec<(f32, f32)> = [0.0, 0.2, 0.4, 0.6]
             .into_iter()
             .map(|yaw| {
-                let view = Camera3D { target: origin, distance: 0.0, yaw, pitch: 0.0, fov_deg: 60.0 }
+                let view = Camera3D { target: origin, distance: 0.0, yaw, pitch: 0.0, fov_deg: 60.0, attitude: None }
                     .build_view(rect);
                 let (_, _, sx, _, app_mag) =
                     projected_brick(&brick, &brick.stars, &settings, &view, origin, rect).next().unwrap();

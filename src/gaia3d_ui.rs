@@ -5,7 +5,7 @@ use crate::controls;
 use crate::dr4_catalog::{self, ReleaseEntry};
 use crate::dr4_store::Dr4Distances;
 use crate::gaia3d::{
-    render_gaia_3d_viewport, CacheBackend3D, Camera3D, Camera3DAnimation, ErrorBarMode, Gaia3DSettings, Gaia3DState,
+    render_gaia_3d_viewport, CacheBackend3D, Camera3D, Camera3DAnimation, ErrorBarMode, Gaia3DFrameStats, Gaia3DSettings, Gaia3DState,
     MagLimit, MissingDataVizMode, MAX_HAZE_QUALITY, NIGHT_MAG_LIMITS, NO_DOTS, PC_TO_LY,
 };
 use crate::i18n::{t, tf1, tf2, tf3, tf4};
@@ -1636,6 +1636,29 @@ fn star_counts(gaia3d: &Gaia3DState) -> String {
     text
 }
 
+/// Load what the camera sees, and draw it.
+pub fn sky(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    gaia3d: &mut Gaia3DState,
+    hover_pos: Option<egui::Pos2>,
+    now: f64,
+) -> Gaia3DFrameStats {
+    // Browsers have no such clock.
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = std::time::Instant::now();
+    let held_camera = gaia3d.begin_viewport_frame(ctx, rect, now);
+    gaia3d.update_visible_cell_streaming(rect, now);
+    let stats = render_gaia_3d_viewport(ctx, painter, rect, gaia3d, hover_pos);
+    gaia3d.end_viewport_frame(ctx, held_camera, now);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        gaia3d.frame_perf.map_ms = start.elapsed().as_secs_f32() * 1e3;
+    }
+    stats
+}
+
 /// Draw the 3D map in the rest of the window, and let the mouse and keyboard move the camera.
 pub fn map(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState, now: f64) {
     let ctx = ui.ctx().clone();
@@ -1649,24 +1672,8 @@ pub fn map(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState, now: f64) {
     visits::step(&ctx, gaia3d, is_steered, now);
 
     let painter = ui.painter();
-    // Browsers have no such clock.
-    #[cfg(not(target_arch = "wasm32"))]
-    let start = std::time::Instant::now();
-    let held_camera = gaia3d.begin_viewport_frame(&ctx, rect, now);
-    gaia3d.update_visible_cell_streaming(rect, now);
-    let stats3d = render_gaia_3d_viewport(
-        &ctx,
-        painter,
-        rect,
-        gaia3d,
-        hover_pos,
-    );
-    gaia3d.end_viewport_frame(&ctx, held_camera, now);
+    let stats3d = sky(&ctx, painter, rect, gaia3d, hover_pos, now);
     gaia3d.controls.draw_sticks(painter, rect);
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        gaia3d.frame_perf.map_ms = start.elapsed().as_secs_f32() * 1e3;
-    }
     watch_speed(gaia3d, now);
 
     if response.clicked() {

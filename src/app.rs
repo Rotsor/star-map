@@ -110,6 +110,9 @@ pub struct StarMapApp {
     paste_view_str: String,
     /// For settings that the app saves.
     data_root: PathBuf,
+    /// While somebody plays, it has the whole window.
+    game: Option<crate::game::Game>,
+    game_listener: crate::game::Listener,
     /// Text field for where to read Gaia DR4 from.
     dr4_source_input: String,
     esa_login_open: bool,
@@ -238,6 +241,8 @@ impl StarMapApp {
             goto_error: None,
             paste_view_str: String::new(),
             data_root,
+            game: None,
+            game_listener: Default::default(),
             dr4_source_input,
             esa_login_open: false,
             esa_user_input: String::new(),
@@ -506,6 +511,21 @@ impl StarMapApp {
         ));
     }
 
+    /// See [`crate::game`].
+    fn start_game(&mut self, now: f64) {
+        if self.game.is_none() {
+            self.enter_3d_mode();
+            let store = crate::game::Store::new(Some(&self.data_root));
+            self.game = Some(crate::game::Game::start(store, &mut self.gaia3d, &mut self.sidebar_open, now));
+        }
+    }
+
+    fn stop_game(&mut self) {
+        if let Some(game) = self.game.take() {
+            game.stop(&mut self.gaia3d, &mut self.sidebar_open);
+        }
+    }
+
     fn handle_hotkeys(&mut self, ctx: &egui::Context, now: f64) {
         if ctx.wants_keyboard_input() || ctx.input(|i| crate::controls::has_command(&i.modifiers)) {
             return;
@@ -627,12 +647,11 @@ impl StarMapApp {
                 // --- PINNED TOP HEADER (never scrolls away!) ---
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(t("★ STAR MAP EXPLORER"))
-                            .size(16.0)
-                            .strong()
-                            .color(rgb(COLOR_ROMAN)),
-                    );
+                    let title = egui::RichText::new(t("★ STAR MAP EXPLORER")).size(16.0).strong().color(rgb(COLOR_ROMAN));
+                    let title = ui.add(egui::Label::new(title).selectable(false).sense(egui::Sense::click()));
+                    if title.clicked() && self.game_listener.knock(now) {
+                        self.start_game(now);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.view_mode == ViewMode::Sky2D {
                             if ui.small_button(t("Full Sky [0]")).clicked() {
@@ -2327,6 +2346,21 @@ impl eframe::App for StarMapApp {
             false
         };
         let animating = animating_2d || animating_3d;
+
+        if self.view_mode == ViewMode::Gaia3D && self.game_listener.listen(ctx, now) {
+            self.start_game(now);
+        }
+        if let Some(game) = &mut self.game {
+            if !game.frame(ctx, &mut self.gaia3d, now) {
+                self.stop_game();
+            }
+            self.gaia3d.light_up(ctx);
+            let cpu_ms = frame_now.elapsed().as_secs_f32() * 1000.0;
+            let dt_ms = if lone_ms > recorded_dt_ms { lone_ms } else { recorded_dt_ms };
+            self.gaia3d.frame_perf.record(now, dt_ms, cpu_ms);
+            (self.asked_for_frame, self.is_for_measuring, self.was_sent) = (true, false, true);
+            return;
+        }
 
         self.handle_hotkeys(ctx, now);
 
