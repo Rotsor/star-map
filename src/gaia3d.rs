@@ -6325,7 +6325,13 @@ fn draw_3d_hud(
                 .replace("{5}", &format!("{:.2}", st.plx_err_mas))
                 .replace("{6}", &format!("{:.1}", st.parallax_rel_err() * 100.0))
         } else if st.plx_err_mas == DISTANCE_FROM_SPECTRUM {
-            t(" (estimated from its spectrum)").to_string()
+            let is_dr4 = matches!(st.layer, LAYER_DR4 | LAYER_DR4_NEARBY);
+            let text = match state.dr4.recipe() {
+                "kinegeo-members" if is_dr4 => " (estimated by a model or a list of members)",
+                "prefer-kinegeo" if is_dr4 => " (estimated by a model of the Milky Way)",
+                _ => " (estimated from its spectrum)",
+            };
+            t(text).to_string()
         } else if st.plx_err_mas == DISTANCE_GUESSED {
             t(" (rough guess!)").to_string()
         } else {

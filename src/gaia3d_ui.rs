@@ -918,7 +918,7 @@ pub fn pause_button(ui: &mut Ui, offline: bool) -> bool {
 }
 
 const BASELINE_HELP: &str = "Only what Gaia itself knows: distances from the parallax or the spectrum of a star";
-const MEMBERS_HELP: &str = "Distances by Bailer-Jones and Malhan, like the next one, but stars on published lists of the Magellanic Clouds and of globular clusters are there. These have their published shapes, and the depth of each single star in them is simulated";
+const MEMBERS_HELP: &str = "Distances by Bailer-Jones and Malhan, but stars on published lists of the Magellanic Clouds and of globular clusters are there. These have their published shapes, and the depth of each single star in them is simulated";
 const UNCORRECTED_HELP: &str = "The same without ESA's corrections of known mistakes, as this map was until 31 December 2026";
 const MODEL_HELP: &str = "Distances by Bailer-Jones and Malhan, which also use how stars move and where the Milky Way has its stars. Star clusters and other galaxies are often much too close with them";
 
