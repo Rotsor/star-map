@@ -16,6 +16,7 @@ pub const CATALOG_FORMAT: &str = "dr4-catalog-1";
 pub const CURRENT: &str = "current";
 
 /// The folder of a version on the server, with a slash at the end. `None` if this cannot be the name of one.
+#[cfg(any(test, target_arch = "wasm32"))]
 pub fn release_folder(id: &str) -> Option<String> {
     let is_name = !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     is_name.then(|| if id == CURRENT { String::new() } else { format!("releases/{id}/") })
