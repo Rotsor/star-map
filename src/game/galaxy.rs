@@ -51,6 +51,7 @@ impl System {
 pub struct Galaxy {
     /// The Sun is the first one.
     pub systems: Vec<System>,
+    /// By the numbers of all stars, not only the one that gave its number to the system.
     by_id: HashMap<u64, usize>,
     names_loaded: usize,
 }
@@ -75,14 +76,16 @@ impl Galaxy {
         let mut all: Vec<Star3D> = crate::bright_stars::stars(true).to_vec();
         all.sort_by(|a, b| a.abs_mag.total_cmp(&b.abs_mag).then(a.catalog_id.cmp(&b.catalog_id)));
         let mut systems = vec![system(sun)];
+        let mut by_id = HashMap::from([(0, 0)]);
         for star in all {
             // The error of the distance can tear pairs apart, but they are still in the same direction.
-            match systems.iter_mut().find(|s| s.pos.sub(star.pos()).norm() < TOGETHER_PC) {
-                Some(s) => s.stars += 1,
+            let known = systems.iter().position(|s| s.pos.sub(star.pos()).norm() < TOGETHER_PC);
+            by_id.insert(star.catalog_id, known.unwrap_or(systems.len()));
+            match known {
+                Some(i) => systems[i].stars += 1,
                 None => systems.push(system(star)),
             }
         }
-        let by_id = systems.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
         let mut galaxy = Self { systems, by_id, names_loaded: usize::MAX };
         galaxy.refresh_names();
         galaxy
@@ -110,6 +113,24 @@ impl Galaxy {
 
     pub fn find(&self, id: u64) -> Option<usize> {
         self.by_id.get(&id).copied()
+    }
+
+    /// Replace the numbers of stars in a saved game by those of their systems. With better distances, a star can turn out to belong
+    /// to a brighter one, which then stands for both.
+    pub fn update_ids(&self, saved: &mut serde_json::Value) {
+        use serde_json::Value;
+        match saved {
+            Value::Array(all) => all.iter_mut().for_each(|v| self.update_ids(v)),
+            Value::Object(all) => all.values_mut().for_each(|v| self.update_ids(v)),
+            Value::Number(n) => {
+                // Small numbers are other things, like money. The stars that Gaia lacks have small ones, too, but stay what they are.
+                let id = n.as_u64().filter(|&id| id > u32::MAX as u64);
+                if let Some(i) = id.and_then(|id| self.find(id)) {
+                    *n = self.systems[i].id.into();
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The first system with exactly this name, for facts and tests.
@@ -197,6 +218,16 @@ pub mod tests {
         for s in &g.systems[1..] {
             let doubtful = stars::is_color_doubtful(s.star.g_mag, s.star.layer != LAYER_CURATED);
             assert_eq!(doubtful, s.spectrum.is_some(), "{}", s.name);
+        }
+    }
+
+    #[test]
+    fn test_all_stars_lead_to_their_system() {
+        let g = galaxy();
+        assert!(g.systems.iter().enumerate().all(|(i, s)| g.find(s.id) == Some(i)));
+        for s in crate::bright_stars::stars(true) {
+            let i = g.find(s.catalog_id).unwrap();
+            assert!(g.systems[i].pos.sub(s.pos()).norm() < TOGETHER_PC, "{}", s.catalog_id);
         }
     }
 

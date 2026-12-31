@@ -18,7 +18,7 @@ Then the player looks back: somebody who is 40 light-years from a place sees wha
 | How long light needs from one star to another | Jumps faster than light, the *Cassandra*, all of her story |
 | Temperature, size and brightness of stars, computed from their color and magnitude with published relations, see [stars.rs](../src/game/stars.rs) | The borders between the kinds of stars, which are only for the prices |
 | How uncertain distances are. Jumps to such stars can need more fuel | Better distances from the ship's telescope. Its geometry is right, but the results are part of the game |
-| Kinds of the 49 stars that are too bright for Gaia to measure their color, from their spectral types in SIMBAD | |
+| Kinds of the 180 stars that are too bright for Gaia to measure their color, from their spectral types in SIMBAD | |
 | The facts about stars, each with its source, see [facts.rs](../src/game/facts.rs) | |
 
 In the game, blue text is for what was measured or follows from it.

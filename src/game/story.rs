@@ -142,6 +142,21 @@ pub fn begin(galaxy: &Galaxy, seed: u64) -> Story {
     Story { host: galaxy.systems[host].id, ..Default::default() }
 }
 
+/// Bring a saved game up to date with the places of the stars, which can change when better distances are known. Else the old dates
+/// could rule out where she is, or nobody could see her end from anywhere.
+pub fn update(galaxy: &Galaxy, player: &mut Player) {
+    let Some(host) = galaxy.find(player.story.host).filter(|&h| h != 0) else { return };
+    for reading in &mut player.story.readings {
+        if let Some(at) = galaxy.find(reading.at) {
+            *reading = listen(galaxy, at, host);
+        }
+    }
+    let story = &player.story;
+    if story.stage == Stage::LookBack && !reachable(galaxy).iter().any(|&i| sees_the_end(galaxy, story, i)) {
+        player.story.end_year = choose_end(galaxy, player.seed, host).or(story.end_year);
+    }
+}
+
 /// How far she is from the place of a reading, in parsecs.
 pub fn radius_pc(reading: &Reading) -> Option<f64> {
     reading.year.map(|y| (NOW - y) / PC_TO_LY)
@@ -495,6 +510,24 @@ mod tests {
         assert_eq!(hearings(&g, 0).len(), LISTENERS.len());
     }
 
+    #[test]
+    fn test_a_saved_game_can_still_be_won_when_stars_have_moved() {
+        let g = galaxy();
+        let mut p = Player { seed: 5, story: begin(&g, 5), ..Default::default() };
+        let host = g.find(p.story.host).unwrap();
+        let there = g.systems[g.within(0, 10.0)[0]].id;
+        p.story.readings = [0, there].map(|at| Reading { at, year: Some(2060.0) }).to_vec();
+        assert!(!candidates(&g, &p.story).contains(&host));
+        update(&g, &mut p);
+        assert!(candidates(&g, &p.story).contains(&host) && p.story.end_year.is_none());
+        (p.story.stage, p.story.end_year) = (Stage::LookBack, Some(NOW - 0.1));
+        update(&g, &mut p);
+        assert!(reachable(&g).iter().any(|&i| sees_the_end(&g, &p.story, i)));
+        let before = p.clone();
+        update(&g, &mut p);
+        assert_eq!(before, p);
+    }
+
     /// Somebody who plays sensibly but not perfectly, and wins all fights with some damage.
     struct Bot<'a> {
         g: &'a Galaxy,
@@ -629,7 +662,8 @@ mod tests {
                 // Where she really is can always be reached, but not everywhere she could be.
                 let to = fit.iter().copied().find(|&i| g.route(b.at(), i, economy::fit(&b.p).range).is_some());
                 match to {
-                    Some(to) if b.p.drive > 0 && fit.len() <= 3 => b.go(to),
+                    // When more dates do not help, only looking does.
+                    Some(to) if b.p.drive > 0 && (fit.len() <= 3 || b.p.jumps > 30) => b.go(to),
                     _ => b.trade(),
                 }
             }

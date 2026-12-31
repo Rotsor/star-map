@@ -92,7 +92,7 @@ pub const FACTS: &[Fact] = &[
         url: "https://arxiv.org/abs/0706.0867",
     },
     Fact {
-        star: "ξ Bootis B",
+        star: "ξ Bootis",
         text: "The brighter star here has a magnetic field that changed clearly within 40 nights. Such stars help to \
             understand the activity of the Sun.",
         source: "Petit et al. 2005",

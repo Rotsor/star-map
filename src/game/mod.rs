@@ -159,7 +159,10 @@ impl Game {
         }
         let galaxy = Galaxy::new();
         let player = Player::default();
-        let saved = store.load().filter(|p| galaxy.find(p.at).is_some());
+        let mut saved = store.load(&galaxy).filter(|p| galaxy.find(p.at).is_some());
+        if let Some(player) = &mut saved {
+            story::update(&galaxy, player);
+        }
         let chart = chart::Chart::new(&galaxy, &player);
         let world = new_world(&galaxy, &player, false, Vec3::new(1.0, 0.0, 0.0), &[], false);
         let look = Attitude::towards(Vec3::new(1.0, 0.25, 0.1));
