@@ -97,14 +97,14 @@ pub fn measure(inputs: &Inputs, all: &[SkyFile], files: &[SkyFile], jobs: usize)
         ratios: Vec<f64>,
         /// Stars whose current distance is from the spectrum: that, and the new one.
         spectrum: [Vec<f64>; 2],
-        /// Plausible stars by the parallax divided by its error: below 1, 2, 5, and above.
-        plausible: [u64; 4],
+        /// Measured and estimated stars by the parallax divided by its error: below 1, 2, 5, and above.
+        sound: [u64; 4],
         /// With a parallax: all, marked, and marked with a distance from the spectrum.
         stars: [u64; 3],
         /// Marked stars within 100 pc by the guess, and by the catalogue. Of those with a spectrum, by both.
         close: [u64; 4],
         marked: [Vec<f64>; 2],
-        /// For each of [`Origin::ALL`]: all stars, plausible ones, and those of them within 100 pc by both distances.
+        /// For each of [`Origin::ALL`]: all stars, measured or estimated ones, and those of them within 100 pc by both distances.
         origins: [[u64; 4]; 4],
     }
     let found = Mutex::new(Found::default());
@@ -116,13 +116,13 @@ pub fn measure(inputs: &Inputs, all: &[SkyFile], files: &[SkyFile], jobs: usize)
                 let is_close = |pc: f64| (pc < 100.0) as u64;
                 n.stars[0] += 1;
                 let now = Mode::GaiaOnly.distance(s);
-                let is_plausible = Mode::MilkyWay.distance(s).is_some_and(|d| d.1 != Kind::Unreliable);
+                let is_sound = Mode::MilkyWay.distance(s).is_some_and(|d| d.1 != Kind::Unreliable);
                 let origin = &mut n.origins[s.origin as usize];
                 origin[0] += 1;
-                if is_plausible {
+                if is_sound {
                     origin[1] += 1;
                     origin[2] += is_close(new);
-                    n.plausible[[1.0, 2.0, 5.0].iter().filter(|&&limit| s.parallax_over_error >= limit).count()] += 1;
+                    n.sound[[1.0, 2.0, 5.0].iter().filter(|&&limit| s.parallax_over_error >= limit).count()] += 1;
                 }
                 origin[3] += now.map_or(0, |(pc, kind)| if kind == Kind::Unreliable { 0 } else { is_close(pc) });
                 match now {
@@ -154,7 +154,7 @@ pub fn measure(inputs: &Inputs, all: &[SkyFile], files: &[SkyFile], jobs: usize)
             f.spectrum[i].append(&mut n.spectrum[i]);
             f.marked[i].append(&mut n.marked[i]);
         }
-        f.plausible.iter_mut().zip(n.plausible).for_each(|(a, b)| *a += b);
+        f.sound.iter_mut().zip(n.sound).for_each(|(a, b)| *a += b);
         f.origins.iter_mut().flatten().zip(n.origins.into_iter().flatten()).for_each(|(a, b)| *a += b);
         f.stars.iter_mut().zip(n.stars).for_each(|(a, b)| *a += b);
         f.close.iter_mut().zip(n.close).for_each(|(a, b)| *a += b);
@@ -172,10 +172,10 @@ pub fn measure(inputs: &Inputs, all: &[SkyFile], files: &[SkyFile], jobs: usize)
         "Current distance from the spectrum: {} stars, median {:.0} pc, and {:.0} pc in gdr4distvel",
         f.spectrum[0].len(), percentile(&f.spectrum[0], 0.5), percentile(&f.spectrum[1], 0.5),
     );
-    let plausible: u64 = f.plausible.iter().sum();
+    let sound: u64 = f.sound.iter().sum();
     println!(
-        "Plausible new distances: {plausible}. The parallax is less than 1, 2 and 5 times its error for {:.0}%, {:.0}% and {:.0}%",
-        percent(f.plausible[0], plausible), percent(f.plausible[..2].iter().sum(), plausible), percent(f.plausible[..3].iter().sum(), plausible),
+        "Measured and estimated new distances: {sound}. The parallax is less than 1, 2 and 5 times its error for {:.0}%, {:.0}% and {:.0}%",
+        percent(f.sound[0], sound), percent(f.sound[..2].iter().sum(), sound), percent(f.sound[..3].iter().sum(), sound),
     );
     println!(
         "Marked by ESA: {} ({:.0}%), median {:.0} pc in gdr4distvel, and closer than 100 pc: {} there, {} guesses now",
@@ -185,8 +185,8 @@ pub fn measure(inputs: &Inputs, all: &[SkyFile], files: &[SkyFile], jobs: usize)
         "  of these with a spectrum: {}, median {:.0} pc by that, and closer than 100 pc: {} by that, {} in gdr4distvel",
         f.stars[2], percentile(&f.marked[0], 0.5), f.close[2], f.close[3],
     );
-    for (origin, [all, plausible, new, now]) in Origin::ALL.iter().zip(f.origins) {
-        println!("{origin:?}: {all} stars, {plausible} plausible, of which {new} are closer than 100 pc in gdr4distvel, and {now} now");
+    for (origin, [all, sound, new, now]) in Origin::ALL.iter().zip(f.origins) {
+        println!("{origin:?}: {all} stars, {sound} measured or estimated, of which {new} are closer than 100 pc in gdr4distvel, and {now} now");
     }
     println!("Known objects: stars, median distance in pc, and share within 20% of the true one");
     parallel(KNOWN.len(), jobs, |k| known(inputs, all, k))
@@ -215,7 +215,7 @@ fn known(inputs: &Inputs, all: &[SkyFile], k: usize) -> Result<()> {
         text += &format!("\n  {label:<38} {:>8} {:>7.0} {:>5.1}%", pc.len(), percentile(&pc, 0.5), percent(right as u64, pc.len() as u64));
     };
     for mode in Mode::ALL {
-        for (group, most) in [("Plausible", Kind::Estimate), ("+ Unreliable", Kind::Unreliable)] {
+        for (group, most) in [("Measured & estimated", Kind::Estimate), ("+ Unreliable", Kind::Unreliable)] {
             let found = stars.iter().filter_map(|s| mode.distance(s)).filter(|d| d.1 as u8 <= most as u8);
             line(&format!("{}, {group}", mode.name()), found.map(|d| d.0).collect());
         }

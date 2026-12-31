@@ -15,13 +15,13 @@ The code is in [distance.rs](src/distance.rs), [members.rs](src/members.rs), [br
 | [New distances](#version-2-new-distances) | a catalogue that also uses the motions of the stars and a model of the Milky Way | `prefer-kinegeo` |
 | [New distances, clusters and Clouds in place](#version-3-clusters-and-clouds-in-place) | the same, but members of globular clusters and the Magellanic Clouds are there | `kinegeo-members` |
 
-## Plausible and unreliable
+## Measured, estimated and unreliable
 
-In every version, the map shows either the *Plausible* stars or, with *+ Unreliable*, all of them.
+In every version, the map shows either the stars with a *Measured* or *Estimated* distance or, with *+ Unreliable*, all of them. *Measured* means that the parallax decides the distance, and *Estimated* that a spectrum, a model of the Milky Way or a list of members does.
 
 ESA got the position and the parallax of a star from one of several calculations, and the column `astrometry_origin` says from which. Each has its own rule for a *sound* measurement, by [Hunt et al. 2026](https://arxiv.org/abs/2612.39517) (Sect. 2):
 
-| Calculation | Stars | Sound if | Plausible |
+| Calculation | Stars | Sound if | Measured or estimated |
 |---|---:|---|---:|
 | the usual one, for single stars | 95% | 📄 ESA marks it as fine | 76% |
 | for stars close to a brighter one (`gaia_source_environment`) | 4% | 📄 it is not marked, and the error of the parallax is below 0.2 mas | 45% |
@@ -38,7 +38,7 @@ ESA got the position and the parallax of a star from one of several calculations
 - 📄 **All stars of Gaia DR4 are read**, 2,000,033,276 in all. None is filtered out for being faint or badly measured. Only those that ESA has twice or by mistake are [left out](#mistakes-in-esas-main-table).
 - 📄 **Parallaxes are corrected** for the small error that all of them share, about 0.05 mas, by ESA's `tentative_parallax_bias`. Only version 1 calculates a distance from this. The catalogue in version 2 has its own.
    - 📄 For stars close to a brighter one, ESA does not give that number, but [says](https://arxiv.org/abs/2612.02792) (Sect. 6.1) to calculate it as for the others. We do, with [ESA's recipe](https://github.com/esa/gaia-dr4-parallax-bias-correction). It needs a colour, which becomes a wavenumber by Eq. 3 of [Lindegren et al. 2021](https://arxiv.org/abs/2012.03380). That is from the release before, and still fits DR4 to 0.007 per μm.
-   - ✋ For the few in the most crowded places, it counts as zero. Their errors are much larger than that, and they are never *Plausible* by it.
+   - ✋ For the few in the most crowded places, it counts as zero. Their errors are much larger than that, and they are never *Measured* by it.
 - 📄 **The place** is the direction times the distance, turned to the axes of the Galaxy with the standard matrix of the [Hipparcos catalogue](https://www.cosmos.esa.int/web/hipparcos) (Vol. 1, Sect. 1.5.3).
 - 📄 **The true brightness** follows from the brightness on the sky and the distance. A wrong distance makes it wrong too, in just the way that the star looks right from Earth.
 - **Dust** is not corrected, unless views without dust are chosen. Those use 📄 ESA's estimates `ag` and `ebpminrp`, which about half of the stars have. ✋ The others stay as they are.
@@ -65,9 +65,9 @@ ESA has a [list of known mistakes](https://www.cosmos.esa.int/web/gaia/dr4-known
 
 Each star gets the first of these that it has:
 
-1. **The inverse of the parallax**, if the parallax is at least 5 times its error and the measurement is [sound](#plausible-and-unreliable). *Plausible.*
+1. **The inverse of the parallax**, if the parallax is at least 5 times its error and the measurement is [sound](#measured-estimated-and-unreliable). *Measured.*
    - 📄 An error of up to 20% is where the simple inverse still works: [Bailer-Jones 2015](https://arxiv.org/abs/1507.02105). Beyond that it is biased, and [Luri et al. 2018](https://arxiv.org/abs/1804.09376) advise against it.
-2. **ESA's distance from the spectrum**, `distance_gspphot`. *Plausible.*
+2. **ESA's distance from the spectrum**, `distance_gspphot`. *Estimated.*
    - 📄 ESA calculates it from the spectrum, the brightness and the parallax ([description](https://gea.esac.esa.int/archive/documentation/GDR4/Data_analysis/chap_cu8par/sec_cu8par_apsis/ssec_cu8par_apsis_gspphot.html)). It is known to be often too small for distant stars.
    - ✋ Using it second, and also for marked stars, is ours. It depends on the parallax as well.
 3. **A guess.** *Unreliable.*
@@ -105,7 +105,7 @@ No star has a spectrum distance but none from gdr4distvel, because both need a p
 
 ## Version 3: Clusters and Clouds in place
 
-Like version 2, except for stars that a published list counts as members of one of these objects. These are at the distance of the object. They are *Plausible* even if the measurement is not sound: the list is better evidence than the parallax.
+Like version 2, except for stars that a published list counts as members of one of these objects. These are at the distance of the object. They are *Estimated*, even if the measurement is not sound: the list is better evidence than the parallax.
 
 ### Who is a member
 
@@ -187,9 +187,9 @@ On 2026-12-31, with `science measure`: in every 28th file (`--every 28`, 67 mill
 - Where the parallax is at least ten times its error, 98% of the new distances are within 4% of those from the parallax alone.
 - Toward M7 and the bulge behind it, stars whose distance is from their spectrum have a median of 2.8 kpc in version 1, and 7.4 kpc in gdr4distvel, where the bulge is.
 - Of the stars that ESA marks, far fewer are wrongly close to the Sun: 103,459 instead of 315,405 within 100 pc in every 28th file, and about half as many toward M7.
-- The plausible stars have no crowd of false neighbours of the Sun: 12,581 of them are within 100 pc in every 28th file. That would be about 350,000 in the whole sky, and [about 330,000](https://arxiv.org/abs/2012.02061) are known to be there. 432 of them are from the calculation for stars close to a brighter one, and 905 are double stars.
+- The measured and estimated stars have no crowd of false neighbours of the Sun: 12,581 of them are within 100 pc in every 28th file. That would be about 350,000 in the whole sky, and [about 330,000](https://arxiv.org/abs/2012.02061) are known to be there. 432 of them are from the calculation for stars close to a brighter one, and 905 are double stars.
 
-**Bad for everything outside of its model.** The catalogue assumes that each source is a star of our Galaxy and says so. Medians in pc of the plausible stars in the middle of each object:
+**Bad for everything outside of its model.** The catalogue assumes that each source is a star of our Galaxy and says so. Medians in pc of the measured and estimated stars in the middle of each object:
 
 | Object | True distance | Version 1 | Version 2 |
 |---|---:|---:|---:|
@@ -205,23 +205,23 @@ On 2026-12-31, with `science measure`: in every 28th file (`--every 28`, 67 mill
 
 From Earth, all of this looks the same. From elsewhere, the Clouds become swarms of dim stars a few thousand parsecs from the Sun. That was so in version 1 too, but they are closer now.
 
-**The plausible distances are often just the model.** ESA's mark is about the quality of the measurement, not about the size of the error. Where the parallax is less than twice its error, the distance is mostly what the model expects. That is 60% of the plausible stars in every 28th file, 68% toward M7, and 90% toward the Large Magellanic Cloud.
+**The estimated distances are often just the model.** ESA's mark is about the quality of the measurement, not about the size of the error. Where the parallax is less than twice its error, the distance is mostly what the model expects. That is 60% of the measured and estimated stars in every 28th file, 68% toward M7, and 90% toward the Large Magellanic Cloud.
 
-**ESA marks many good stars in crowded places.** Toward M7 it marks 59% of the stars with a parallax. Their distances are spread like those of the others, and only 2.5% are within 100 pc. Without them, the plausible group has a third fewer stars there than in version 1.
+**ESA marks many good stars in crowded places.** Toward M7 it marks 59% of the stars with a parallax. Their distances are spread like those of the others, and only 2.5% are within 100 pc. Without them, the measured and estimated group has a third fewer stars there than in version 1.
 
 **Version 3 puts most of the listed stars right.** Stars in the middle of each object that are within 20% of its true distance:
 
 | | Version 1 | Version 2 | Version 3 |
 |---|---:|---:|---:|
-| Large Cloud, Plausible | 5.5% | 0% | 77% |
+| Large Cloud, without *Unreliable* | 5.5% | 0% | 77% |
 | Large Cloud, + Unreliable | 1.8% | 0% | 34% |
-| Small Cloud, Plausible | 5.2% | 0% | 71% |
+| Small Cloud, without *Unreliable* | 5.2% | 0% | 71% |
 | Small Cloud, + Unreliable | 2.1% | 0% | 49% |
-| M13, Plausible | 23% | 12% | 56% |
+| M13, without *Unreliable* | 23% | 12% | 56% |
 | M13, + Unreliable | 12% | 6% | 25% |
-| M5, Plausible | 21% | 2% | 70% |
+| M5, without *Unreliable* | 21% | 2% | 70% |
 | M5, + Unreliable | 12% | 1% | 27% |
-| Omega Centauri, Plausible | 17% | 23% | 70% |
+| Omega Centauri, without *Unreliable* | 17% | 23% | 70% |
 | Omega Centauri, + Unreliable | 3% | 2% | 6% |
 
 Our plane of the Large Cloud differs from the coordinates in that table by 2.5% of the distance from the centre in the median, probably because those use older angles.

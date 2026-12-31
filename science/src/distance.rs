@@ -26,7 +26,7 @@ pub enum Mode {
     WithMembers,
 }
 
-/// Where a distance comes from. The app shows the first two as `Plausible`, and all three as `+ Unreliable`.
+/// Where a distance comes from. The app shows the first two as `Measured & estimated`, and all three as `+ Unreliable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// The parallax decides it.

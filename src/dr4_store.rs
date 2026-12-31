@@ -70,17 +70,17 @@ impl Dr4Distances {
         })
     }
 
-    /// Short 2-tier UI label (`Plausible` vs `+ Unreliable`, saving a 3rd haze DB).
+    /// Short 2-tier UI label (`Measured & estimated` vs `+ Unreliable`, saving a 3rd haze DB).
     pub fn ui_label(self) -> &'static str {
         match self {
             Self::Parallax => "Parallax",
-            Self::Spectrum => "Plausible",
+            Self::Spectrum => "Measured & estimated",
             Self::All => "+ Unreliable",
         }
     }
 
     pub const CHOICES: [Self; NUM_DISTANCE_KINDS] = [Self::Parallax, Self::Spectrum, Self::All];
-    /// Two-tier choices exposed in the UI (`Plausible` -> `haze.json`, `+ Unreliable` -> `haze-all.json`).
+    /// Two-tier choices exposed in the UI (`Measured & estimated` -> `haze.json`, `+ Unreliable` -> `haze-all.json`).
     pub const UI_CHOICES: [Self; 2] = [Self::Spectrum, Self::All];
 
     /// Whether a star is shown, by the last byte of its render record.

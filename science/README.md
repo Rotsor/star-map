@@ -49,7 +49,7 @@ From the main folder. The downloads need 130 GB, and take about half a day.
    |---|---:|---:|---:|
    | Stars | 1,856,279,490 | 2,000,033,276 | 2,000,033,276 |
    | Good parallax | 243,990,785 | 229,042,890 | 228,983,122 |
-   | Other plausible ones | 755,133,176 | 1,105,893,724 | 1,107,298,327 |
+   | Estimated | 755,133,176 | 1,105,893,724 | 1,107,298,327 |
    | Unreliable | 857,155,529 | 665,096,662 | 663,751,827 |
    | Left out | 143,753,786 | 0 | 0 |
    | Of these stars: without a distance | 0 | 143,748,140 | 143,748,140 |
