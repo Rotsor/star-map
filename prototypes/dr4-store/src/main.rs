@@ -34,6 +34,10 @@ use std::sync::Mutex;
 use std::time::Instant;
 use store::{Coverage, Store};
 
+// Many threads allocate at once, which the allocator of Windows is slow at.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "\
 dr4-store files   [--sky L,B | --region R]                     list ESA's files, or the ones at a place
 dr4-store register --root DIR --id ID --path REL [--label TEXT] [--all yes | --region R | --sky L,B] [--cache DIR] [--distvel-mode MODE] [--set-default yes]
@@ -169,20 +173,8 @@ fn main() -> Result<()> {
             let inputs = Inputs::open(cache, distvel.as_deref(), a.get("members").map(Path::new))?;
             let partial_distvel = a.get("partial-distvel") == Some("yes");
             let whole_sky = a.get("all") == Some("yes");
-            for (bands, out) in &sets {
-                println!("making {}", out.display());
-                chunks::build(
-                    &files,
-                    &chunks::Options {
-                        bands: *bands,
-                        inputs: &inputs,
-                        out,
-                        jobs,
-                        whole_sky,
-                        mode,
-                        partial_distvel,
-                    },
-                )?;
+            chunks::build(&files, &chunks::Options { inputs: &inputs, sets: &sets, jobs, whole_sky, mode, partial_distvel })?;
+            for (_, out) in &sets {
                 haze::build_all(out, out, HAZE_STARS, jobs)?;
             }
             if let (Some(r), Some(id)) = (root, release_id) {
@@ -225,10 +217,7 @@ fn main() -> Result<()> {
             let out = a.get("out").map_or(chunks, Path::new);
             let stars = a.num("stars", HAZE_STARS)?;
             let jobs = a.num("jobs", 12)?;
-            for dist in haze::HazeDistances::parse(a.get("distances").unwrap_or("every"))? {
-                haze::build_for(chunks, out, stars, jobs, dist)?;
-            }
-            Ok(())
+            haze::build(chunks, out, stars, jobs, &haze::HazeDistances::parse(a.get("distances").unwrap_or("every"))?)
         }
         "perfect-frames" => frames::build(
             Path::new(a.need("chunks")?),

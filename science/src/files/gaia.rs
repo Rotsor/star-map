@@ -5,11 +5,11 @@
 //! pages of 20,000 stars that can be fetched and decoded one by one.
 
 use super::id_range;
-use crate::star::{RawStar, COLUMNS};
+use crate::star::{Origin, RawStar, COLUMNS, ORIGIN_COLUMN};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use parquet::column::reader::{get_typed_column_reader, ColumnReader};
-use parquet::data_type::{BoolType, DataType, DoubleType, FloatType, Int32Type, Int64Type};
+use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DataType, DoubleType, FloatType, Int32Type, Int64Type};
 use parquet::errors::ParquetError;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::reader::{ChunkReader, FileReader, Length, SerializedFileReader};
@@ -157,6 +157,56 @@ pub fn fetch(client: &reqwest::blocking::Client, file: &SkyFile, cache: &Path) -
     drop(out);
     std::fs::rename(part, to)?;
     Ok(chunks.iter().map(|c| c.1.len() as u64).sum())
+}
+
+/// Where the origins of the stars of a file are kept: how many there are, then a compressed byte for each.
+pub fn origins_path(cache: &Path, file: &SkyFile) -> PathBuf {
+    cache.join(format!("{}.origins", file.path.rsplit('/').next().unwrap()))
+}
+
+/// Downloads where the numbers of each star are from, after [`fetch`]. Returns the bytes.
+pub fn fetch_origins(client: &reqwest::blocking::Client, file: &SkyFile, cache: &Path) -> Result<u64> {
+    // This already has the footer of the file.
+    let remote = Remote::open_cached(client, format!("{BASE}{}", file.path), &cached_path(cache, file))?;
+    let reader = SerializedFileReader::new(remote.clone())?;
+    let column = origin_number(&reader)?;
+    let ranges = reader.metadata().row_groups().iter().map(|g| {
+        let (start, len) = g.column(column).byte_range();
+        (start, start + len)
+    });
+    remote.prefetch(ranges.collect())?;
+    let mut codes = Vec::new();
+    for (g, meta) in reader.metadata().row_groups().iter().enumerate() {
+        let origins = read_origins(reader.get_row_group(g)?.get_column_reader(column)?, 0, meta.num_rows() as usize)?;
+        codes.extend(origins.iter().map(|&o| o as u8));
+    }
+    let data = [&(codes.len() as u32).to_le_bytes()[..], &zstd::bulk::compress(&codes, 9)?].concat();
+    let (to, part) = (origins_path(cache, file), origins_path(cache, file).with_extension("origins-part"));
+    std::fs::write(&part, data)?;
+    std::fs::rename(part, to)?;
+    Ok(remote.0.bytes.load(Relaxed))
+}
+
+fn load_origins(path: &Path, rows: usize) -> Result<Vec<Origin>> {
+    let data = std::fs::read(path)?;
+    let (count, data) = data.split_first_chunk::<4>().context("a file with origins is cut off")?;
+    let codes = zstd::bulk::decompress(data, u32::from_le_bytes(*count) as usize)?;
+    anyhow::ensure!(codes.len() == rows, "{path:?} has {} stars, not {rows}: delete it and fetch again", codes.len());
+    codes.into_iter().map(|c| Origin::ALL.get(c as usize).copied().context("unknown origin")).collect()
+}
+
+fn origin_number(reader: &SerializedFileReader<Remote>) -> Result<usize> {
+    let schema = reader.metadata().file_metadata().schema_descr();
+    schema.columns().iter().position(|c| c.name() == ORIGIN_COLUMN).with_context(|| format!("column {ORIGIN_COLUMN}"))
+}
+
+fn read_origins(reader: ColumnReader, skip: usize, n: usize) -> Result<Vec<Origin>> {
+    let names = read_column::<ByteArrayType>(reader, skip, n, ByteArray::from(""))?;
+    let origin = |name: &ByteArray| {
+        let name = name.as_utf8()?;
+        Origin::parse(name).with_context(|| format!("unknown origin {name:?}"))
+    };
+    names.iter().map(origin).collect()
 }
 
 /// A file on the CDN. Ranges that were announced with `prefetch` are served from memory.
@@ -333,7 +383,7 @@ fn read_column<T: DataType>(
     null: T::T,
 ) -> Result<Vec<T::T>>
 where
-    T::T: Copy,
+    T::T: Clone,
 {
     let mut col = get_typed_column_reader::<T>(reader);
     anyhow::ensure!(col.skip_records(skip)? == skip, "skip past end");
@@ -350,7 +400,7 @@ where
             let mut v = values.iter();
             out.extend(
                 defs.iter()
-                    .map(|d| if *d > 0 { *v.next().unwrap() } else { null }),
+                    .map(|d| if *d > 0 { v.next().unwrap().clone() } else { null.clone() }),
             );
         }
     }
@@ -464,9 +514,15 @@ pub fn read_file(
     let reader = SerializedFileReader::new_with_options(remote.clone(), options)?;
     let meta = reader.metadata();
     let cols = column_numbers(&reader)?;
-    let mut rows_read = 0;
+    let origins = match cache.map(|c| origins_path(c, file)).filter(|p| p.exists()) {
+        Some(path) => Some(load_origins(&path, meta.file_metadata().num_rows() as usize)?),
+        None => None,
+    };
+    let (mut rows_read, mut next_row) = (0, 0);
     for g in 0..meta.num_row_groups() {
         let group_rows = meta.row_group(g).num_rows() as usize;
+        let first_row = next_row;
+        next_row += group_rows;
         let index = meta.page_index_for_row_group(g);
         let Some(ColumnIndexMetaData::INT64(ids)) = index.column_index(cols[0]) else {
             return Err(anyhow!("{} has no source_id page index", file.path));
@@ -492,7 +548,8 @@ pub fn read_file(
         let (r0, r1) = (row_at(first)?, row_at(last + 1)?);
         // Pages between two wanted ones are read too: one longer request beats two.
         let mut fetch = Vec::new();
-        for &c in &cols {
+        let origin_col = if origins.is_none() { Some(origin_number(&reader)?) } else { None };
+        for &c in cols.iter().chain(&origin_col) {
             let hit = pages(c)?.iter().enumerate().filter(|(p, l)| {
                 let end = pages(c)
                     .unwrap()
@@ -522,6 +579,14 @@ pub fn read_file(
         let (ebp, ag) = (f32s(10)?, f32s(11)?);
         let marks = |null| read_column::<BoolType>(group.get_column_reader(cols[12])?, r0, n, null);
         let (bad, bad_or_none) = (marks(false)?, marks(true)?);
+        let read_now;
+        let origin = match (&origins, origin_col) {
+            (Some(all), _) => &all[first_row + r0..first_row + r1],
+            (None, column) => {
+                read_now = read_origins(group.get_column_reader(column.context("column")?)?, r0, n)?;
+                &read_now
+            }
+        };
         remote.release_data();
         let rows = (0..n)
             .filter(|&i| ranges.iter().any(|r| (r.0..=r.1).contains(&(id[i] as u64))))
@@ -540,6 +605,7 @@ pub fn read_file(
                 ag: ag[i],
                 unreliable: bad[i],
                 unmarked: bad[i] != bad_or_none[i],
+                origin: origin[i],
                 r_med_geo: f32::NAN,
                 r_med_kinegeo: f32::NAN,
                 member_of: None,

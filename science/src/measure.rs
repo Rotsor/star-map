@@ -4,6 +4,7 @@ use anyhow::{ensure, Result};
 use science::files::gaia::{self, SkyFile};
 use science::files::{files_at, gdr4distvel, parallel, Inputs, ALL_IDS};
 use science::star::{lb_to_galactic, radec_to_galactic};
+use science::star::Origin;
 use science::{Kind, Mode, RawStar};
 use std::path::Path;
 use std::sync::Mutex;
@@ -103,6 +104,8 @@ pub fn measure(inputs: &Inputs, all: &[SkyFile], files: &[SkyFile], jobs: usize)
         /// Marked stars within 100 pc by the guess, and by the catalogue. Of those with a spectrum, by both.
         close: [u64; 4],
         marked: [Vec<f64>; 2],
+        /// For each of [`Origin::ALL`]: all stars, plausible ones, and those of them within 100 pc by both distances.
+        origins: [[u64; 4]; 4],
     }
     let found = Mutex::new(Found::default());
     parallel(files.len(), jobs, |i| {
@@ -113,6 +116,15 @@ pub fn measure(inputs: &Inputs, all: &[SkyFile], files: &[SkyFile], jobs: usize)
                 let is_close = |pc: f64| (pc < 100.0) as u64;
                 n.stars[0] += 1;
                 let now = Mode::GaiaOnly.distance(s);
+                let is_plausible = Mode::MilkyWay.distance(s).is_some_and(|d| d.1 != Kind::Unreliable);
+                let origin = &mut n.origins[s.origin as usize];
+                origin[0] += 1;
+                if is_plausible {
+                    origin[1] += 1;
+                    origin[2] += is_close(new);
+                    n.plausible[[1.0, 2.0, 5.0].iter().filter(|&&limit| s.parallax_over_error >= limit).count()] += 1;
+                }
+                origin[3] += now.map_or(0, |(pc, kind)| if kind == Kind::Unreliable { 0 } else { is_close(pc) });
                 match now {
                     Some((pc, Kind::Parallax)) if s.parallax_over_error >= 10.0 => n.ratios.push(new / pc),
                     Some((pc, Kind::Estimate)) => {
@@ -132,8 +144,6 @@ pub fn measure(inputs: &Inputs, all: &[SkyFile], files: &[SkyFile], jobs: usize)
                         n.close[3] += is_close(new);
                         n.marked[0].push(spectrum);
                     }
-                } else if !s.unmarked {
-                    n.plausible[[1.0, 2.0, 5.0].iter().filter(|&&limit| s.parallax_over_error >= limit).count()] += 1;
                 }
             }
             Ok(())
@@ -145,6 +155,7 @@ pub fn measure(inputs: &Inputs, all: &[SkyFile], files: &[SkyFile], jobs: usize)
             f.marked[i].append(&mut n.marked[i]);
         }
         f.plausible.iter_mut().zip(n.plausible).for_each(|(a, b)| *a += b);
+        f.origins.iter_mut().flatten().zip(n.origins.into_iter().flatten()).for_each(|(a, b)| *a += b);
         f.stars.iter_mut().zip(n.stars).for_each(|(a, b)| *a += b);
         f.close.iter_mut().zip(n.close).for_each(|(a, b)| *a += b);
         Ok(())
@@ -174,6 +185,9 @@ pub fn measure(inputs: &Inputs, all: &[SkyFile], files: &[SkyFile], jobs: usize)
         "  of these with a spectrum: {}, median {:.0} pc by that, and closer than 100 pc: {} by that, {} in gdr4distvel",
         f.stars[2], percentile(&f.marked[0], 0.5), f.close[2], f.close[3],
     );
+    for (origin, [all, plausible, new, now]) in Origin::ALL.iter().zip(f.origins) {
+        println!("{origin:?}: {all} stars, {plausible} plausible, of which {new} are closer than 100 pc in gdr4distvel, and {now} now");
+    }
     println!("Known objects: stars, median distance in pc, and share within 20% of the true one");
     parallel(KNOWN.len(), jobs, |k| known(inputs, all, k))
 }

@@ -141,6 +141,11 @@ fn fetch(a: &Args) -> Result<()> {
     try_all("of ESA's files", todo.len(), jobs, |i| {
         gaia::fetch(&client, todo[i], dir).with_context(|| todo[i].path.clone())
     })?;
+    // Separate, because these were needed later.
+    let todo: Vec<&SkyFile> = files.iter().filter(|f| !gaia::origins_path(dir, f).exists()).collect();
+    try_all("files with the origins of the stars", todo.len(), jobs, |i| {
+        gaia::fetch_origins(&client, todo[i], dir).with_context(|| todo[i].path.clone())
+    })?;
     let Some(dir) = a.path("distances") else { return Ok(()) };
     std::fs::create_dir_all(dir)?;
     let mut todo = gdr4distvel::unique_regions(&files);

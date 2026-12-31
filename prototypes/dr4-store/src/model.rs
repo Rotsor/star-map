@@ -270,6 +270,7 @@ mod tests {
             ag: 1.0,
             unreliable: false,
             unmarked: false,
+            origin: science::star::Origin::Usual,
             r_med_geo: f32::NAN,
             r_med_kinegeo: f32::NAN,
             member_of: None,

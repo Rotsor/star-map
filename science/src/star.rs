@@ -21,6 +21,37 @@ pub const COLUMNS: [&str; 13] = [
     "unreliable_astrometry",
 ];
 
+/// One more column. It has names of tables, see [`Origin`].
+pub const ORIGIN_COLUMN: &str = "astrometry_origin";
+
+/// Which of ESA's calculations the position and the parallax of a star are from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The usual one, for single stars.
+    Usual,
+    /// For stars close to a brighter one (SEAPipe).
+    Environment,
+    /// For the most crowded places.
+    CrowdedField,
+    /// With the orbit or the curved path of a double star.
+    DoubleStar,
+}
+
+impl Origin {
+    pub const ALL: [Self; 4] = [Self::Usual, Self::Environment, Self::CrowdedField, Self::DoubleStar];
+
+    /// From the name of the table that has the whole result.
+    pub fn parse(table: &str) -> Option<Self> {
+        match table {
+            "all_source_astrometry" => Some(Self::Usual),
+            "gaia_source_environment" => Some(Self::Environment),
+            // The documentation says `crowded_field_source`.
+            "crowded_field_source" | "crowded_field" => Some(Self::CrowdedField),
+            _ => table.starts_with("nss_").then_some(Self::DoubleStar),
+        }
+    }
+}
+
 /// A star as published, with what other catalogues have about it. Missing values are NaN.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RawStar {
@@ -42,8 +73,9 @@ pub struct RawStar {
     pub ag: f32,
     /// ESA's warning that the position fit, and so the parallax, may be wrong. Missing counts as false.
     pub unreliable: bool,
-    /// ESA has no such mark for this star, because it is unknown. That is not the same as a good fit.
+    /// ESA has no such mark for this star. What that means depends on the origin.
     pub unmarked: bool,
+    pub origin: Origin,
     /// Medians of the geometric and the kinegeometric distance in `gdr4distvel.main`, in pc.
     pub r_med_geo: f32,
     pub r_med_kinegeo: f32,
@@ -132,6 +164,7 @@ pub(crate) mod tests {
             ag: 1.0,
             unreliable: false,
             unmarked: false,
+            origin: Origin::Usual,
             r_med_geo: f32::NAN,
             r_med_kinegeo: f32::NAN,
             member_of: None,

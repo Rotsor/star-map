@@ -1,6 +1,6 @@
 //! Reads stars from ESA's Gaia archive database with asynchronous ADQL queries.
 
-use science::star::COLUMNS;
+use science::star::{Origin, COLUMNS, ORIGIN_COLUMN};
 use science::RawStar;
 use crate::source_cdn::Cost;
 use anyhow::{anyhow, Context, Result};
@@ -70,7 +70,7 @@ pub fn sql(ranges: &[(u64, u64)], dist: (f64, f64), g: (f64, f64)) -> String {
     cond.extend(distance_predicate(dist));
     format!(
         "SELECT TOP {MAXREC} {} FROM gaiadr4.gaia_source WHERE {}",
-        COLUMNS.join(", "),
+        columns().collect::<Vec<_>>().join(", "),
         cond.join(" AND ")
     )
 }
@@ -159,10 +159,14 @@ pub fn query(client: &reqwest::blocking::Client, sql: &str) -> Result<(Vec<RawSt
     Ok((rows, cost, ready))
 }
 
+fn columns() -> impl Iterator<Item = &'static str> {
+    COLUMNS.into_iter().chain([ORIGIN_COLUMN])
+}
+
 pub fn parse_csv(text: &str) -> Result<Vec<RawStar>> {
     let mut lines = text.lines();
     let head = lines.next().context("empty result")?;
-    anyhow::ensure!(head.split(',').eq(COLUMNS), "unexpected columns: {head}");
+    anyhow::ensure!(head.split(',').eq(columns()), "unexpected columns: {head}");
     fn num<T: std::str::FromStr>(s: &str, null: T) -> Result<T> {
         match s {
             "" | "null" => Ok(null),
@@ -172,7 +176,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<RawStar>> {
     lines
         .map(|line| {
             let f: Vec<&str> = line.split(',').collect();
-            anyhow::ensure!(f.len() == COLUMNS.len(), "bad row {line:?}");
+            anyhow::ensure!(f.len() == COLUMNS.len() + 1, "bad row {line:?}");
             Ok(RawStar {
                 source_id: f[0].parse()?,
                 ra: num(f[1], f64::NAN)?,
@@ -188,6 +192,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<RawStar>> {
                 ag: num(f[11], f32::NAN)?,
                 unreliable: num(&f[12].to_lowercase(), false)?,
                 unmarked: f[12].is_empty(),
+                origin: Origin::parse(f[13]).with_context(|| format!("unknown origin {:?}", f[13]))?,
                 r_med_geo: f32::NAN,
                 r_med_kinegeo: f32::NAN,
                 member_of: None,

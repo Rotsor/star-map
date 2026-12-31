@@ -161,6 +161,9 @@ fn halve(stars: &mut [Star], whole: Blob, few: usize, layers: usize) -> Below {
         out.ends.push(out.units.len() as u32);
         parts = next;
     }
+    // There are hundreds of thousands of these in memory.
+    out.units.shrink_to_fit();
+    out.pairs.shrink_to_fit();
     out
 }
 
@@ -229,7 +232,7 @@ fn join_all(chunks: &mut [u32], arena: &mut Vec<Node>) -> u32 {
 }
 
 /// The unit below a node. `far` gets the nodes that other units continue, and whether they are chunks.
-fn unit_above(arena: &[Node], top: u32, below: &[Below], far: &mut Vec<(u32, bool)>) -> Unit {
+fn unit_above(arena: &[Node], top: u32, below: &[&Below], far: &mut Vec<(u32, bool)>) -> Unit {
     let mut unit = Unit { whole: arena[top as usize].blob, pairs: Vec::new() };
     let mut waiting = VecDeque::from([(top, 1)]);
     while let Some((node, level)) = waiting.pop_front() {
@@ -427,19 +430,14 @@ pub fn unpack(chunk: &[u8], count: usize) -> Result<Vec<(V, u16, [u8; 4])>> {
 
 /// Builds the two-tier haze set (`haze.json` for Plausible + `haze-all.json` for + Unreliable).
 pub fn build_all(dir: &Path, out: &Path, few: usize, jobs: usize) -> Result<()> {
-    for dist in [HazeDistances::Spectrum, HazeDistances::All] {
-        build_for(dir, out, few, jobs, dist)?;
-    }
-    Ok(())
+    build(dir, out, few, jobs, &[HazeDistances::Spectrum, HazeDistances::All])
 }
 
-/// Builds the default (`+ Spectrum`) haze.
-#[allow(dead_code)]
-pub fn build(dir: &Path, out: &Path, few: usize, jobs: usize) -> Result<()> {
-    build_for(dir, out, few, jobs, HazeDistances::Spectrum)
-}
+/// What is known about the chunks of a page: its number, their light, and the nodes with all that is below them.
+type PageNodes = (usize, f64, Vec<(Node, Below)>);
 
-pub fn build_for(dir: &Path, out: &Path, few: usize, jobs: usize, dist: HazeDistances) -> Result<()> {
+/// Builds the haze for each of these choices of distances. The stars are read once for all of them.
+pub fn build(dir: &Path, out: &Path, few: usize, jobs: usize, choices: &[HazeDistances]) -> Result<()> {
     let start = Instant::now();
     let files = ChunkFiles::open(dir)?;
     let (manifest, pages) = (&files.manifest, &files.pages);
@@ -452,7 +450,7 @@ pub fn build_for(dir: &Path, out: &Path, few: usize, jobs: usize, dist: HazeDist
     let colors: Vec<[f32; 2]> = (0..=255).map(red_and_blue).collect();
     let lights: Vec<f64> = (0..=u16::MAX).map(light_of).collect();
 
-    let max_kind = dist.max_kind();
+    let max_kind = choices.iter().map(|d| d.max_kind()).max().context("no distances were chosen")?;
     let found = Mutex::new(Vec::new());
     parallel(pages.len(), jobs, |n| {
         let (page, first_chunk) = (&pages[n], first_chunks[n]);
@@ -496,6 +494,22 @@ pub fn build_for(dir: &Path, out: &Path, few: usize, jobs: usize, dist: HazeDist
     let mut found = found.into_inner().unwrap();
     // The same file every time.
     found.sort_unstable_by_key(|f| f.0);
+    println!("read all stars: {:.1} s", start.elapsed().as_secs_f64());
+    choices.iter().try_for_each(|&dist| write_trees(&files, &found, layers_below, out, jobs, dist))
+}
+
+/// Joins the chunks of a choice of distances to trees, and writes them.
+fn write_trees(
+    files: &ChunkFiles,
+    all: &[PageNodes],
+    layers_below: usize,
+    out: &Path,
+    jobs: usize,
+    dist: HazeDistances,
+) -> Result<()> {
+    let start = Instant::now();
+    let (manifest, pages) = (&files.manifest, &files.pages);
+    let mut found: Vec<&PageNodes> = all.iter().filter(|f| pages[f.0].group >> 4 <= dist.max_kind()).collect();
     // A tree needs two chunks. Only small parts of the sky have bands with one.
     let mut chunks_in = [0; 16];
     found.iter().for_each(|(n, _, nodes)| chunks_in[(pages[*n].group & 15) as usize] += nodes.len());
@@ -509,15 +523,14 @@ pub fn build_for(dir: &Path, out: &Path, few: usize, jobs: usize, dist: HazeDist
         return Ok(());
     }
     let all_light: f64 = found.iter().map(|f| f.1).sum();
-    println!("[{}] read all stars: {:.1} s", dist.label(), start.elapsed().as_secs_f64());
 
     // The first nodes are the chunks.
     let mut bands: BTreeMap<u8, Vec<u32>> = Default::default();
-    let (mut arena, mut below) = (Vec::new(), Vec::new());
+    let (mut arena, mut below): (Vec<Node>, Vec<&Below>) = Default::default();
     for (n, _, nodes) in found {
         for (node, units) in nodes {
-            bands.entry(pages[n].group & 15).or_default().push(arena.len() as u32);
-            arena.push(node);
+            bands.entry(pages[*n].group & 15).or_default().push(arena.len() as u32);
+            arena.push(*node);
             below.push(units);
         }
     }
@@ -598,7 +611,7 @@ pub fn build_for(dir: &Path, out: &Path, few: usize, jobs: usize, dist: HazeDist
                         while first.get(chunk + 1).is_some_and(|&f| f <= unit) {
                             chunk += 1;
                         }
-                        let below = &below[chunks[chunk] as usize];
+                        let below = below[chunks[chunk] as usize];
                         below.unit(&below.layer(l - first_below)[unit - first[chunk]])
                     })
                     .collect();

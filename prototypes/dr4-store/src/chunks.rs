@@ -599,13 +599,24 @@ fn read_temp(mut file: &[u8]) -> Result<Vec<Star>> {
 
 pub struct Options<'a> {
     pub inputs: &'a Inputs,
-    pub out: &'a Path,
+    /// Files to make with the same stars. All catalogues are read just once for all of them.
+    pub sets: &'a [(Bands, PathBuf)],
     pub jobs: usize,
     pub whole_sky: bool,
-    pub bands: Bands,
     pub mode: Mode,
     /// Where gdr4distvel is not downloaded yet, use `Mode::GaiaOnly` instead of failing. Only for trials.
     pub partial_distvel: bool,
+}
+
+/// Which part each star belongs to in a set, and the temporary files for the parts.
+struct Sorting {
+    trees: Vec<Tree>,
+    folder: PathBuf,
+    files: Vec<Mutex<File>>,
+}
+
+fn part_path(folder: &Path, part: usize) -> PathBuf {
+    folder.join(format!("{part}.part"))
 }
 
 pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
@@ -614,9 +625,9 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     // Where some of it is not there yet, only the rest is used.
     let mode_of = |f: &SkyFile| if o.partial_distvel && !o.inputs.has_distances(f) { Mode::GaiaOnly } else { o.mode };
     o.inputs.check(files, if o.partial_distvel { Mode::GaiaOnly } else { o.mode })?;
-    ensure!(!o.out.join("manifest.json").exists(), "{:?} already has files: choose another folder", o.out);
-    let temp = o.out.join("temp");
-    std::fs::create_dir_all(&temp)?;
+    for (_, out) in o.sets {
+        ensure!(!out.join("manifest.json").exists(), "{out:?} already has files: choose another folder");
+    }
     // Only used for the parts of `place` that this format does without.
     let grid = Grid { base_pc: 2560.0, min_pc: 80.0 };
     let read = |f: &SkyFile, ids: (u64, u64), stars: &mut Vec<Star>| -> Result<(u64, u64)> {
@@ -642,39 +653,41 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
         Ok(())
     })?;
     let mut sample = sample.into_inner().unwrap();
-    // The order depends on the threads.
-    sample.sort_unstable_by_key(|s| (s.group(o.bands), s.id()));
-    let mut parts = 0;
-    let trees: Vec<Tree> = (0..=u8::MAX)
-        .map(|group| {
-            let from = sample.partition_point(|s| s.group(o.bands) < group);
-            let to = sample.partition_point(|s| s.group(o.bands) <= group);
-            Tree::grow(&mut sample[from..to], PART_STARS / SAMPLE as usize, &mut parts)
-        })
-        .collect();
-    println!("sampled {} stars, {parts} parts: {:.0} s", sample.len(), seconds());
+    let mut sortings = Vec::new();
+    for (bands, out) in o.sets {
+        // The order depends on the threads.
+        sample.sort_unstable_by_key(|s| (s.group(*bands), s.id()));
+        let mut parts = 0;
+        let trees: Vec<Tree> = (0..=u8::MAX)
+            .map(|group| {
+                let from = sample.partition_point(|s| s.group(*bands) < group);
+                let to = sample.partition_point(|s| s.group(*bands) <= group);
+                Tree::grow(&mut sample[from..to], PART_STARS / SAMPLE as usize, &mut parts)
+            })
+            .collect();
+        println!("sampled {} stars, {parts} parts for {}: {:.0} s", sample.len(), out.display(), seconds());
+        let folder = out.join("temp");
+        std::fs::create_dir_all(&folder)?;
+        let files = (0..parts).map(|i| Ok(Mutex::new(File::create(part_path(&folder, i))?))).collect::<Result<_>>()?;
+        sortings.push(Sorting { trees, folder, files });
+    }
     drop(sample);
 
-    let path = |i: usize| -> PathBuf { temp.join(format!("{i}.part")) };
-    let temps = (0..parts)
-        .map(|i| Ok(Mutex::new(std::fs::File::create(path(i))?)))
-        .collect::<Result<Vec<_>>>()?;
     let [rows, unplaced, stored, identities, done] = [const { AtomicU64::new(0) }; 5];
     parallel(files.len(), o.jobs, |i| {
         let mut stars = Vec::new();
         let (r, u) = read(&files[i], ALL_IDS, &mut stars)?;
-        let mut order: Vec<(u32, u32)> = stars
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (trees[s.group(o.bands) as usize].part_of(&s.p) as u32, i as u32))
-            .collect();
-        order.sort_unstable();
         let mut bytes = Vec::new();
-        for part in order.chunk_by(|a, b| a.0 == b.0) {
-            bytes.clear();
-            part.iter().for_each(|&(_, i)| stars[i as usize].write(&mut bytes));
-            let block = write_temp(&bytes)?;
-            temps[part[0].0 as usize].lock().unwrap().write_all(&block)?;
+        for ((bands, _), sorting) in o.sets.iter().zip(&sortings) {
+            let part_of = |s: &Star| sorting.trees[s.group(*bands) as usize].part_of(&s.p) as u32;
+            let mut order: Vec<(u32, u32)> = stars.iter().enumerate().map(|(i, s)| (part_of(s), i as u32)).collect();
+            order.sort_unstable();
+            for part in order.chunk_by(|a, b| a.0 == b.0) {
+                bytes.clear();
+                part.iter().for_each(|&(_, i)| stars[i as usize].write(&mut bytes));
+                let block = write_temp(&bytes)?;
+                sorting.files[part[0].0 as usize].lock().unwrap().write_all(&block)?;
+            }
         }
         rows.fetch_add(r, Relaxed);
         unplaced.fetch_add(u, Relaxed);
@@ -687,14 +700,27 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
         }
         Ok(())
     })?;
-    drop(temps);
     let [rows, unplaced, stored, identities] =
         [rows, unplaced, stored, identities].map(AtomicU64::into_inner);
     println!("{rows} rows, {stored} stars, {unplaced} without distance");
     ensure!(!o.whole_sky || rows == crate::build::ALL_ROWS, "the whole table has other rows");
 
+    for ((bands, out), sorting) in o.sets.iter().zip(sortings) {
+        let (temp, parts) = (sorting.folder, sorting.files.len());
+        // Windows does not delete open files.
+        drop(sorting.files);
+        write_set(out, *bands, o, &temp, parts, (stored, identities))?;
+        println!("finished {}: {:.0} s", out.display(), seconds());
+    }
+    Ok(())
+}
+
+/// Makes the files of a set from its temporary ones, which are deleted. `expected` has the number of stars and their checksum.
+fn write_set(out: &Path, bands: Bands, o: &Options, temp: &Path, parts: usize, expected: (u64, u64)) -> Result<()> {
+    let start = Instant::now();
+    let path = |i: usize| part_path(temp, i);
     // Until its name is known.
-    let folder = o.out.join("stars-new");
+    let folder = out.join("stars-new");
     std::fs::create_dir(&folder).context("cannot make stars-new, which must not exist")?;
     let [mut rf, mut df] = ["render", "detail"].map(|list| Cutter::new(&folder, list, MAX_FILE));
     let mut xf = BufWriter::new(File::create(folder.join("index.bin"))?);
@@ -706,7 +732,7 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
             stars.sort_unstable_by_key(Star::id);
             let mut pages = Vec::new();
             halve(&mut stars, PAGE_CHUNKS, &mut |s| {
-                let page = Page::new(s, o.bands)?;
+                let page = Page::new(s, bands)?;
                 let index = page.index()?;
                 pages.push((page, index));
                 Ok(())
@@ -740,7 +766,7 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
             });
         }
         if (n + 1) % (parts / 20).max(1) == 0 {
-            println!("PROGRESS wrote {} of {parts} parts: {:.0} s", n + 1, seconds());
+            println!("PROGRESS wrote {} of {parts} parts: {:.0} s", n + 1, start.elapsed().as_secs_f64());
         }
         Ok(())
     })?;
@@ -750,16 +776,16 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     // Windows does not rename folders with open files.
     drop(xf);
     let stars: u64 = pages.iter().map(|p| p.stars as u64).sum();
-    ensure!((stars, sum) == (stored, identities), "the files hold other stars than were read");
+    ensure!((stars, sum) == expected, "the files hold other stars than were read");
     let root = write_root(&pages, &bright)?;
     std::fs::write(folder.join("root.bin"), &root)?;
     let chunks: u64 = pages.iter().map(|p| p.chunks as u64).sum();
     let bytes: [u64; 3] = std::array::from_fn(|i| pages.iter().map(|p| p.bytes[i] as u64).sum());
     let dust = |c: crate::model::DustCode| serde_json::json!({"step_mag": (c.step as f64 * 1e4).round() / 1e4, "code_of_zero": c.zero, "no_estimate": NO_DUST});
     let checksum = mix_bytes(layout, &root);
-    rename(&folder, &o.out.join(star_files::folder(checksum)))?;
+    rename(&folder, &out.join(star_files::folder(checksum)))?;
     let manifest = serde_json::json!({
-        "format": FORMAT, "bands": o.bands.name(), "distances": o.mode.name(),
+        "format": FORMAT, "bands": bands.name(), "distances": o.mode.name(),
         "stars": stars, "chunks": chunks, "pages": pages.len(),
         "checksum": format!("{checksum:016x}"),
         "stars_checksum": format!("{sum:016x}"),
@@ -769,13 +795,12 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
         "ebpminrp": dust(EBPMINRP), "ag": dust(AG),
         "note": "The format is described in docs/dr4/chunks.md. Magnitudes and colours are not corrected for dust, except brightest_free in the index.",
     });
-    std::fs::write(o.out.join("manifest.json"), serde_json::to_string_pretty(&manifest)?)?;
-    std::fs::remove_dir(&temp)?;
+    std::fs::write(out.join("manifest.json"), serde_json::to_string_pretty(&manifest)?)?;
+    std::fs::remove_dir(temp)?;
     println!("{manifest:#}");
     let per = |b: u64| b as f64 / stars.max(1) as f64;
     println!("bytes per star: render {:.2}, detail {:.2}; root.bin has {} bytes", per(bytes[1]), per(bytes[2]), root.len());
     println!("{} render files, {} detail files", rf.firsts.len(), df.firsts.len());
-    println!("finished: {:.0} s", seconds());
     Ok(())
 }
 

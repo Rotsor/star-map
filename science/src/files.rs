@@ -42,6 +42,8 @@ impl Inputs {
     pub fn check(&self, files: &[SkyFile], mode: Mode) -> Result<()> {
         let missing = files.iter().filter(|f| !gaia::cached_path(&self.gaia, f).exists()).count();
         ensure!(missing == 0, "{missing} of ESA's files are not in {:?}: fetch them first", self.gaia);
+        let missing = files.iter().filter(|f| !gaia::origins_path(&self.gaia, f).exists()).count();
+        ensure!(missing == 0, "the origins of the stars are missing for {missing} of ESA's files: fetch them first");
         if mode != Mode::GaiaOnly {
             let missing = files.iter().filter(|f| !self.has_distances(f)).count();
             ensure!(missing == 0, "gdr4distvel is missing for {missing} files: fetch it first");

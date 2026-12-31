@@ -1,10 +1,12 @@
 //! How far away a star is, in each version of the map. The reasons and their sources are in `DISTANCES.md`.
 
-use crate::star::RawStar;
+use crate::star::{Origin, RawStar};
 
 /// A parallax this many times larger than its error is good enough to use its inverse as the distance: the error is below
 /// 20%, up to which that works well (Bailer-Jones 2015, arXiv:1507.02105).
 pub const GOOD_PARALLAX: f32 = 5.0;
+/// Largest error of a parallax in mas, for stars from the calculation for close neighbours: Hunt et al. 2026 (arXiv:2612.39517), Sect. 2.
+pub const MAX_ENVIRONMENT_ERROR: f32 = 0.2;
 /// Our choice: nothing is farther than this, in pc. It only stops guesses that make no sense.
 pub const MAX_PC: f64 = 100_000.0;
 /// Our choice: stars without any distance are on a sphere of this radius in pc. So their light is in the view from Earth, and
@@ -65,11 +67,24 @@ fn has_good_parallax(s: &RawStar) -> bool {
     s.parallax_over_error >= GOOD_PARALLAX && s.unbiased_parallax() > 0.0
 }
 
-/// 1. The inverse of a good parallax, unless ESA marks it as unreliable: those put millions of distant stars next to the Sun.
+/// Whether the measurement can be used, by the rules of Hunt et al. 2026 (arXiv:2612.39517), Sect. 2, for each of ESA's calculations.
+/// ESA's mark is about the usual one, and is empty for most of the others.
+fn is_sound(s: &RawStar) -> bool {
+    match s.origin {
+        // Without a mark, ESA lacked what it is calculated from.
+        Origin::Usual => !s.unreliable && !s.unmarked,
+        Origin::Environment => !s.unreliable && s.parallax_error < MAX_ENVIRONMENT_ERROR,
+        // They leave all of these out, because the errors are much larger.
+        Origin::CrowdedField => false,
+        Origin::DoubleStar => true,
+    }
+}
+
+/// 1. The inverse of a good parallax of a sound measurement: the others put millions of distant stars next to the Sun.
 /// 2. ESA's estimate from the spectrum.
 /// 3. A guess, if there is a parallax at all.
 fn gaia_only(s: &RawStar) -> Option<(f64, Kind)> {
-    let (pc, kind) = if has_good_parallax(s) && !s.unreliable {
+    let (pc, kind) = if has_good_parallax(s) && is_sound(s) {
         (1000.0 / s.unbiased_parallax(), Kind::Parallax)
     } else if s.distance_gspphot > 0.0 {
         (s.distance_gspphot as f64, Kind::Estimate)
@@ -87,14 +102,14 @@ fn guess(s: &RawStar) -> Option<f64> {
     (w.is_finite() && error > 0.0).then(|| 2000.0 / (w + (w * w + 4.0 * error * error).sqrt()))
 }
 
-/// The distance in the catalogue, for every star that it has. ESA's mark, or a missing one, only decides about the kind.
+/// The distance in the catalogue, for every star that it has. Whether the measurement is sound only decides about the kind.
 fn milky_way(s: &RawStar) -> Option<(f64, Kind)> {
     let median = [s.r_med_kinegeo, s.r_med_geo].into_iter().find(|&pc| pc > 0.0);
     let Some(pc) = median else {
         let is_somewhere = s.ra.is_finite() && s.dec.is_finite();
         return is_somewhere.then_some((NO_DISTANCE_PC, Kind::Unreliable));
     };
-    let kind = if s.unreliable || s.unmarked {
+    let kind = if !is_sound(s) {
         Kind::Unreliable
     } else if has_good_parallax(s) {
         Kind::Parallax
@@ -120,14 +135,30 @@ mod tests {
     #[test]
     fn a_good_parallax_is_inverted_unless_it_is_marked() {
         assert_eq!(Mode::GaiaOnly.distance(&star()), Some((1000.0 / 3.53, Kind::Parallax)));
-        // No mark counts as a good one in this version.
-        let unmarked = RawStar { unmarked: true, ..star() };
-        assert_eq!(Mode::GaiaOnly.distance(&unmarked), Mode::GaiaOnly.distance(&star()));
         let marked = RawStar { unreliable: true, ..star() };
         let (pc, kind) = Mode::GaiaOnly.distance(&marked).unwrap();
         assert!(kind == Kind::Unreliable && (pc - 1000.0 / 3.53).abs() < 0.1);
         let with_spectrum = RawStar { distance_gspphot: 900.0, ..marked };
         assert_eq!(Mode::GaiaOnly.distance(&with_spectrum), Some((900.0, Kind::Estimate)));
+    }
+
+    #[test]
+    fn a_missing_mark_means_something_else_for_each_calculation() {
+        let kind = |origin, unreliable, unmarked, parallax_error| {
+            let s = RawStar { origin, unreliable, unmarked, parallax_error, r_med_kinegeo: 285.0, ..star() };
+            // The same in both versions.
+            let kinds = [Mode::GaiaOnly, Mode::MilkyWay].map(|m| m.distance(&s).unwrap().1);
+            assert_eq!(kinds[0], kinds[1]);
+            kinds[0]
+        };
+        use Origin::*;
+        assert_eq!(kind(Usual, false, false, 0.3), Kind::Parallax);
+        assert_eq!(kind(Usual, false, true, 0.1), Kind::Unreliable);
+        assert_eq!(kind(DoubleStar, false, true, 0.3), Kind::Parallax);
+        assert_eq!(kind(Environment, false, true, 0.1), Kind::Parallax);
+        assert_eq!(kind(Environment, false, true, 0.2), Kind::Unreliable);
+        assert_eq!(kind(Environment, true, false, 0.1), Kind::Unreliable);
+        assert_eq!(kind(CrowdedField, false, true, 0.1), Kind::Unreliable);
     }
 
     #[test]
