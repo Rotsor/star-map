@@ -441,7 +441,8 @@ impl Gaia3DState {
 
     /// Show another version of the stars. What is shown stays until that is there.
     pub fn choose_dr4_release(&mut self, id: &str) {
-        if id == self.dr4.release() || release_folder(id).is_none() {
+        let is_unknown = self.dr4.catalog.as_ref().is_some_and(|c| c.release(id).is_none());
+        if id == self.dr4.release() || release_folder(id).is_none() || is_unknown {
             return;
         }
         self.dr4.error = None;
@@ -899,6 +900,11 @@ impl Gaia3DState {
             if name == CATALOG {
                 // A server with only one version has no list.
                 self.dr4.catalog = file.ok().and_then(|file| Dr4Catalog::read(&file).ok());
+                // A link can ask for a version that is not there any more.
+                let is_unknown = |c: &Dr4Catalog| c.release(self.dr4.release()).is_none();
+                if self.dr4.open.is_none() && self.dr4.catalog.as_ref().is_some_and(is_unknown) {
+                    self.choose_dr4_release(CURRENT);
+                }
                 continue;
             }
             if let Some(kind) = star_names::FILES.iter().position(|&n| n == name) {
