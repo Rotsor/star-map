@@ -134,7 +134,7 @@ Gaia cannot measure this. With one distance for all of its stars, a cluster woul
 ### What is still wrong
 
 - The lists end at magnitude 20.5 for the Clouds and 20 for clusters, and lack stars in the most crowded places. Those stay a few thousand parsecs from the Sun, mostly in *+ Unreliable*.
-- Dwarf galaxies, such as the one in Sagittarius, are not in place. Hunt et al. have members of 25 of them.
+- Dwarf galaxies, such as the one in Sagittarius, are not in place.
 - Open clusters are not changed. Most are close enough for the parallax to be good.
 
 ## Bright stars
@@ -165,6 +165,18 @@ About 4,400 of the stars that the eye can see have a better distance than the on
 - Some famous stars, such as Betelgeuse, have special measurements of their own.
 
 DR3, which the desktop app can show for comparison, only has stars with a parallax of more than 5 times its error, and the inverse of that as the distance.
+
+## Could be better
+
+What a search through ESA's documentation and the papers about DR4 found, and is not done. The most certain gain is first.
+
+1. **Quasars and galaxies are shown as stars.** ESA has [two queries](https://arxiv.org/abs/2612.06191) (Appendix C) that find 2.9 million quasars and 7.0 million galaxies among its candidates. It calls these "purer", but does not say how many true stars are among them. Their distances here are those of stars, and wrong by a factor of thousands. Open is only how to show them: on the sphere of the stars without a distance, or not at all.
+2. **Dwarf galaxies**: Hunt et al. have members of 25, like those of the globular clusters.
+3. **Open clusters**: the same lists have their members. The distance of a cluster is better than that of its faint stars, but it needs a depth as well.
+4. **Stars of a known brightness**, such as RR Lyrae and Cepheids: good distances far beyond the reach of parallaxes, but each kind needs a formula, and there are several published ones.
+5. **Pairs of stars that belong together** (`nss_resolved_pair`): the fainter one could have the distance of the brighter one.
+6. **M31 and M33**: ESA has lists of members, 80,000 in all.
+7. **Dust from maps in 3D** for the half of the stars without an estimate. That would be a model, not a measurement of the star.
 
 ## Measured
 
