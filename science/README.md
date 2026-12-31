@@ -10,6 +10,8 @@ Every decision about which stars are in the map, and where. Everything else in t
 | [distance.rs](src/distance.rs) | how far away it is, in each version |
 | [members.rs](src/members.rs) | members of the Magellanic Clouds and of globular clusters |
 | [bright.rs](src/bright.rs), [bright_stars.csv](src/bright_stars.csv) | bright stars that are shown instead of those in the star files, and which parallax they have |
+| [corrections.rs](src/corrections.rs) | known mistakes in the main table of Gaia DR4, and what is used instead |
+| [parallax_bias.rs](src/parallax_bias.rs) | the small error that all parallaxes share, by ESA's recipe |
 | [hipparcos.rs](src/hipparcos.rs) | how stars of Hipparcos are found in Gaia |
 | [files.rs](src/files.rs) and `files/` | downloads and reads the published catalogues. It decides nothing |
 | [main.rs](src/main.rs), [measure.rs](src/measure.rs) | the program below |
@@ -32,9 +34,13 @@ From the main folder. The downloads need 130 GB, and take about half a day.
    ```
    cargo run --release -p science -- check --gaia data/gaia-columns --distances data/gdr4distvel
    ```
-4. **Decide where each star is**, in all three versions. With `--out <folder>`, it also writes the stars as Parquet files, which Python and most other tools can read. For the whole sky, that needs about 300 GB.
+4. **Corrections** of known mistakes in ESA's main table. This asks ESA's archive some questions, which can take an hour, downloads parts of two tables about double stars, and looks for stars that are there twice.
    ```
-   cargo run --release -p science -- ingest --gaia data/gaia-columns --distances data/gdr4distvel --members data/members --all yes
+   cargo run --release -p science -- corrections --gaia data/gaia-columns --corrections data/corrections --answers data/answers
+   ```
+5. **Decide where each star is**, in all three versions. With `--out <folder>`, it also writes the stars as Parquet files, which Python and most other tools can read. For the whole sky, that needs about 300 GB.
+   ```
+   cargo run --release -p science -- ingest --gaia data/gaia-columns --corrections data/corrections --distances data/gdr4distvel --members data/members --all yes
    ```
 
    This is the result, from 2026-12-30. The checksum only depends on which stars there are and where, not on their order:
@@ -50,7 +56,7 @@ From the main folder. The downloads need 130 GB, and take about half a day.
    | Of these stars: members | 0 | 0 | 16,988,797 |
    | Checksum | `39eb321da37b9792` | `8e4e0c038fb2f6ff` | `1cb9550fae92819a` |
 
-To try it with a small part of the sky, use `--sky 309.1,14.97` instead of `--all yes` in steps 1 and 4. That is Omega Centauri.
+To try it with a small part of the sky, use `--sky 309.1,14.97` instead of `--all yes` in steps 1 and 5. That is Omega Centauri.
 
 `dr4-store chunks` makes the files for the app. It reads and decides with the same code, so it gets the same stars.
 
@@ -59,7 +65,7 @@ To try it with a small part of the sky, use `--sky 309.1,14.97` instead of `--al
 - `measure` compares the distances with each other and with clusters and galaxies whose distance is known. The numbers in DISTANCES.md come from there.
 - `clusters` makes [globular_clusters.csv](src/globular_clusters.csv) again, from `clusters.parquet` on Zenodo and the saved [page of Baumgardt et al.](https://people.smp.uq.edu.au/HolgerBaumgardt/globular/parameter.html)
 
-- `bright --answers <folder> --out science/src/bright_stars.csv` makes the list of bright stars again. It asks ESA's archive for six tables, and keeps the answers in the folder.
+- `bright --answers <folder> --out science/src/bright_stars.csv` makes the list of bright stars again. It asks ESA's archive for nine tables, and keeps the answers in the folder.
 
 ## Changing a decision
 

@@ -21,6 +21,10 @@ pub const COLUMNS: [&str; 13] = [
     "unreliable_astrometry",
 ];
 
+/// Colour of stars without one, in mag: the effective wavenumber that ESA uses for them, 1.43 per μm (arXiv:2612.03167), by Eq. 3 of
+/// Lindegren et al. 2021, arXiv:2012.03380. That is the mean of faint stars, which nearly all of them are.
+pub const UNKNOWN_BP_RP: f32 = 1.413;
+
 /// One more column. It has names of tables, see [`Origin`].
 pub const ORIGIN_COLUMN: &str = "astrometry_origin";
 

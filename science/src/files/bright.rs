@@ -1,60 +1,16 @@
 //! Makes `bright_stars.csv` from tables in ESA's archive. See `crate::bright` for which parallax is used.
 
-use super::gdr4distvel;
+use super::archive::{ask, number, Row};
 use crate::bright::{choose, Parallax, Source, HEADER, LISTED_G};
 use crate::hipparcos::{at_gaias_date, could_be_same, ALONE_V, MATCH_DEG};
-use crate::star::radec_to_galactic;
-use anyhow::{ensure, Context, Result};
+use crate::parallax_bias::{parallax_bias, wavenumber};
+use crate::star::{radec_to_galactic, UNKNOWN_BP_RP};
+use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::time::Duration;
 
-const ESA_TAP: &str = "https://gea.esac.esa.int/tap-server/tap/sync";
 /// Stars of Gaia that can match one of Hipparcos of magnitude [`ALONE_V`].
 const FAINTEST_G: f64 = 7.0;
-
-type Row = HashMap<String, String>;
-
-/// The answer to a query. It is kept in `dir`, because the server is often busy.
-fn ask(dir: &Path, name: &str, query: &str) -> Result<Vec<Row>> {
-    let path = dir.join(format!("{name}.csv"));
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(_) => {
-            let client = gdr4distvel::client()?;
-            let form = [("REQUEST", "doQuery"), ("LANG", "ADQL"), ("FORMAT", "csv"), ("QUERY", query)];
-            let answer = || -> Result<String> {
-                let answer = client.post(ESA_TAP).form(&form).send()?;
-                let (status, text) = (answer.status(), answer.text()?);
-                ensure!(status.is_success() && !text.starts_with('<'), "{status}: {}", text.lines().find(|l| l.contains("Message") || l.contains("Cannot") || l.contains("Unknown")).unwrap_or("no reason given").trim());
-                Ok(text)
-            };
-            let mut text = answer();
-            for wait in [10, 30, 60] {
-                if let Err(e) = &text {
-                    println!("{name}: {e:#}. Trying again in {wait} s");
-                    std::thread::sleep(Duration::from_secs(wait));
-                    text = answer();
-                }
-            }
-            let text = text.with_context(|| format!("cannot get {name}"))?;
-            std::fs::create_dir_all(dir)?;
-            std::fs::write(&path, &text)?;
-            text
-        }
-    };
-    let mut lines = text.lines();
-    let names: Vec<&str> = lines.next().context("an empty answer")?.split(',').collect();
-    let rows: Vec<Row> =
-        lines.map(|l| names.iter().zip(l.split(',')).map(|(n, v)| (n.to_string(), v.trim_matches('"').to_string())).collect()).collect();
-    ensure!(!rows.is_empty(), "{path:?} is empty");
-    println!("{name}: {} rows", rows.len());
-    Ok(rows)
-}
-
-fn number(row: &Row, name: &str) -> Option<f64> {
-    row.get(name)?.parse().ok().filter(|v: &f64| v.is_finite())
-}
 
 fn parallax(row: &Row, source: Source) -> Option<Parallax> {
     Some(Parallax { value: number(row, "parallax")?, error: number(row, "parallax_error")?, source })
@@ -87,13 +43,18 @@ pub fn table(dir: &Path) -> Result<String> {
     // The parallaxes of three million double stars are missing in `gaia_source`, but not in these tables, see
     // ESA's list of known issues.
     let mut doubles: HashMap<(String, String), Parallax> = HashMap::new();
-    for table in ["nss_acceleration_astro", "nss_two_body_orbit", "nss_multiple_orbits"] {
+    // ESA found most of the bright double stars too late for `gaia_source`, and has them in three more tables.
+    const LATE: &str = "_supp";
+    let mut tables = vec!["nss_acceleration_astro", "nss_two_body_orbit", "nss_multiple_orbits"];
+    tables.extend(["nss_acceleration_astro_supp", "nss_two_body_orbit_supp", "nss_multiple_orbits_supp"]);
+    for table in tables {
         for row in ask(dir, table, &format!(
             "SELECT n.source_id, n.parallax, n.parallax_error FROM gaiadr4.{table} AS n JOIN gaiadr4.gaia_source AS g \
              ON g.source_id = n.source_id WHERE g.phot_g_mean_mag < {FAINTEST_G:?} AND n.parallax IS NOT NULL"
         ))? {
             let Some(new) = parallax(&row, Source::Gaia) else { continue };
-            let best = doubles.entry((table.to_string(), row["source_id"].clone())).or_insert(new);
+            let from = if table.ends_with(LATE) { LATE } else { table };
+            let best = doubles.entry((from.to_string(), row["source_id"].clone())).or_insert(new);
             if new.error < best.error {
                 *best = new;
             }
@@ -134,12 +95,25 @@ pub fn table(dir: &Path) -> Result<String> {
         let same = near.min_by(|a, b| (a.v - g).abs().total_cmp(&(b.v - g).abs()));
         found.extend(same.map(|o| o.hip));
         let (origin, mark) = (&r["astrometry_origin"], &r["unreliable_astrometry"]);
-        if g as f64 >= LISTED_G || mark == "false" {
+        let double = |from: &str| doubles.get(&(from.to_string(), r["source_id"].clone())).copied();
+        // For other double stars, ESA prefers this over the usual measurement. So it is preferred here too, even if its error is larger. Of
+        // two results for double stars, the one with the smaller error is used.
+        let is_late_worse = |late: &Parallax| {
+            let now = parallax(r, Source::Gaia).or_else(|| double(origin));
+            origin.starts_with("nss_") && now.is_some_and(|now| now.error <= late.error)
+        };
+        let late = double(LATE).filter(|late| !is_late_worse(late));
+        if g as f64 >= LISTED_G || (mark == "false" && late.is_none()) {
             continue;
         }
-        let bias = number(r, "tentative_parallax_bias").unwrap_or(0.0);
-        let own = parallax(r, Source::Gaia).or_else(|| doubles.get(&(origin.clone(), r["source_id"].clone())).copied());
-        let own = own.map(|p| Parallax { value: p.value - bias, ..p }).filter(|_| mark != "true");
+        let calculated = || {
+            let color = number(r, "bp_rp").unwrap_or(f64::NAN);
+            if origin == "gaia_source_environment" { parallax_bias(g as f64, wavenumber(color), ra, dec) } else { 0.0 }
+        };
+        let bias = number(r, "tentative_parallax_bias").unwrap_or_else(calculated);
+        let own = late.or_else(|| parallax(r, Source::Gaia).or_else(|| double(origin)).filter(|_| mark != "true"));
+        // As for all stars, the published numbers decide whether it is good, not the corrected ones.
+        let own = own.filter(Parallax::is_good).map(|p| Parallax { value: p.value - bias, ..p });
         let others: Vec<Parallax> = of_brightest(at).chain(same.and_then(|o| o.parallax)).collect();
         let Some(best) = choose(own, &others) else {
             *counts.entry("no good parallax, left as it is".into()).or_default() += 1;
@@ -150,7 +124,7 @@ pub fn table(dir: &Path) -> Result<String> {
         let dust = |name| number(r, name).map_or(String::new(), |v| format!("{v:.3}"));
         lines.push((ra, format!(
             "{},{hip},{ra:.7},{dec:.7},{g:.3},{:.2},{:.4},{:.4},{},{},{}",
-            r["source_id"], number(r, "bp_rp").unwrap_or(0.8), best.value, best.error, best.source.name(), dust("ag"), dust("ebpminrp"),
+            r["source_id"], number(r, "bp_rp").unwrap_or(UNKNOWN_BP_RP as f64), best.value, best.error, best.source.name(), dust("ag"), dust("ebpminrp"),
         )));
     }
     for o in strips.values().flatten().filter(|o| o.v < ALONE_V) {

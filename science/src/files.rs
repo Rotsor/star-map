@@ -1,14 +1,18 @@
 //! Downloads and reads the published catalogues, and joins them star by star. It decides nothing: see the other modules.
 
+pub mod archive;
 pub mod bright;
 pub mod clusters;
+pub mod corrections;
 pub mod gaia;
 pub mod gdr4distvel;
 pub mod members;
 
+use crate::corrections::complete;
 use crate::distance::Mode;
 use crate::star::{lb_to_galactic, galactic_to_lonlat, RawStar};
 use anyhow::{ensure, Context, Result};
+use corrections::Corrections;
 use gaia::SkyFile;
 use members::Members;
 use std::path::{Path, PathBuf};
@@ -25,16 +29,18 @@ pub struct Inputs {
     gaia: PathBuf,
     distances: Option<PathBuf>,
     members: Option<Members>,
+    corrections: Corrections,
 }
 
 impl Inputs {
-    /// Folders with the columns of ESA's files, with gdr4distvel, and with the list of members.
-    pub fn open(gaia: &Path, distances: Option<&Path>, members: Option<&Path>) -> Result<Self> {
+    /// Folders with the columns of ESA's files, with the corrections, with gdr4distvel, and with the list of members.
+    pub fn open(gaia: &Path, corrections: &Path, distances: Option<&Path>, members: Option<&Path>) -> Result<Self> {
         Ok(Self {
             client: gaia::client()?,
             gaia: gaia.to_path_buf(),
             distances: distances.map(Path::to_path_buf),
             members: members.map(Members::load).transpose()?,
+            corrections: Corrections::load(corrections)?,
         })
     }
 
@@ -52,11 +58,17 @@ impl Inputs {
         Ok(())
     }
 
+    /// How many stars [`Inputs::read`] gives for the whole sky.
+    pub fn all_stars(&self) -> u64 {
+        ALL_ROWS - self.corrections.dropped()
+    }
+
     pub fn has_distances(&self, f: &SkyFile) -> bool {
         self.distances.as_ref().is_some_and(|dir| gdr4distvel::cached_path(dir, f.order, f.ipix).exists())
     }
 
-    /// The stars of a file with these IDs, with all that this version needs to know about them, in several parts.
+    /// The stars of a file with these IDs, with all that this version needs to know about them, in several parts. ESA's mistakes are
+    /// corrected.
     pub fn read(&self, f: &SkyFile, ids: (u64, u64), mode: Mode, mut sink: impl FnMut(Vec<RawStar>) -> Result<()>) -> Result<()> {
         let table = match &self.distances {
             _ if mode == Mode::GaiaOnly => None,
@@ -65,6 +77,8 @@ impl Inputs {
         };
         let members = (mode == Mode::WithMembers).then(|| self.members.as_ref().context("the list of members is missing")).transpose()?;
         gaia::read_file(&self.client, Some(&self.gaia), f, &[ids], |mut part| {
+            part.retain_mut(|s| self.corrections.of(s.source_id).all(|c| c.apply(s)));
+            part.iter_mut().for_each(complete);
             if let Some(t) = &table {
                 t.attach(&mut part);
             }

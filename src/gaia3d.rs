@@ -117,7 +117,7 @@ impl Star3D {
         let g = icrs_to_galactic(radec_deg_to_vec(ra_deg, dec_deg));
         let d = dist_pc.max(0.01);
         let abs_mag = g_mag - 5.0 * (d as f32).log10() + 5.0;
-        let clean_bprp = if bp_rp.is_finite() { bp_rp } else { 0.82 };
+        let clean_bprp = if bp_rp.is_finite() { bp_rp } else { science::star::UNKNOWN_BP_RP };
         let clean_err = if plx_err_mas.is_finite() && plx_err_mas >= 0.0 {
             plx_err_mas
         } else {
@@ -1042,7 +1042,7 @@ pub(crate) fn parse_gaia_csv(csv: &str, layer: u8) -> Vec<Star3D> {
         let bp_rp = cols
             .next()
             .and_then(|s| s.trim().parse::<f32>().ok())
-            .unwrap_or(0.82);
+            .unwrap_or(science::star::UNKNOWN_BP_RP);
         if !plx.is_finite() || plx <= 0.05 || !ra.is_finite() || !dec.is_finite() {
             continue;
         }
@@ -7039,7 +7039,15 @@ mod tests {
 
         // Both are kept on disk by now.
         st.set_offline_mode(true);
-        let requests = server.requests();
+        // A download that had started before still reaches the server.
+        let mut requests = server.requests();
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+            if server.requests() == requests {
+                break;
+            }
+            requests = server.requests();
+        }
         for wants_no_dust in [false, true] {
             st.set_without_dust(wants_no_dust);
             st.wait_for_dr4();

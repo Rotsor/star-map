@@ -4,6 +4,7 @@
 
 use crate::distance::GOOD_PARALLAX;
 use crate::star::radec_to_galactic;
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// `root.bin` lists the stars up to this magnitude, so that those on our list can be found in the star files. Our choice: about
@@ -117,25 +118,30 @@ pub fn replaced(files: impl Iterator<Item = ([f32; 3], f32)>) -> Vec<[f32; 3]> {
     const STRIPS: f64 = 1000.0;
     let strip = |z: f64| ((z + 1.0) * STRIPS / 2.0) as i64;
     let mut strips = vec![Vec::new(); STRIPS as usize + 1];
-    for (at, g) in files {
+    for (number, (at, g)) in files.enumerate() {
         let v = at.map(|v| v as f64);
         let length = v.iter().map(|v| v * v).sum::<f64>().sqrt();
         if length > 0.0 {
             let v = v.map(|v| v / length);
-            strips[strip(v[2]) as usize].push((v, g, at));
+            strips[strip(v[2]) as usize].push((v, g, at, number));
         }
     }
     // Both have the same measurement of the same star, so little more than rounding is allowed.
-    let is_same = |s: &BrightStar, v: &[f64; 3], g: f32| {
-        let apart2: f64 = (0..3).map(|i| (s.direction[i] - v[i]).powi(2)).sum();
-        apart2 < (0.2f64 / 206_265.0).powi(2) && (s.mag - g).abs() < 0.02
-    };
-    let find = |s: &BrightStar| {
+    let mut matches = Vec::new();
+    for (i, s) in stars().iter().enumerate().filter(|(_, s)| s.gaia_id.is_some()) {
         let n = strip(s.direction[2]);
-        let near = (n - 1..=n + 1).filter_map(|n| strips.get(usize::try_from(n).ok()?)).flatten();
-        near.filter(|(v, g, _)| is_same(s, v, *g)).map(|(_, _, at)| *at).next()
-    };
-    stars().iter().filter(|s| s.gaia_id.is_some()).filter_map(find).collect()
+        for (v, g, at, number) in (n - 1..=n + 1).filter_map(|n| strips.get(usize::try_from(n).ok()?)).flatten() {
+            let apart2: f64 = (0..3).map(|i| (s.direction[i] - v[i]).powi(2)).sum();
+            if apart2 < (0.2f64 / 206_265.0).powi(2) && (s.mag - g).abs() < 0.02 {
+                matches.push((apart2, i, *number, *at));
+            }
+        }
+    }
+    // The two stars of some double stars are as close and as similar as that. So the closest match is first, and each star has just one.
+    matches.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut listed, mut found) = (HashSet::new(), HashSet::new());
+    matches.retain(|m| !listed.contains(&m.1) && !found.contains(&m.2) && listed.insert(m.1) && found.insert(m.2));
+    matches.into_iter().map(|m| m.3).collect()
 }
 
 #[cfg(test)]
@@ -183,6 +189,14 @@ mod tests {
             let files = of_gaia.iter().map(|s| (at(s, pc), s.mag));
             assert_eq!(replaced(files).len(), of_gaia.len(), "at {pc} pc");
         }
+        // One star of a close pair is not taken for the other.
+        for part in of_gaia.chunks(97) {
+            assert_eq!(replaced(part.iter().step_by(2).map(|s| (at(s, 300.0), s.mag))).len(), part.len().div_ceil(2));
+        }
+        let mut both: Vec<[f32; 3]> = replaced(of_gaia.iter().map(|s| (at(s, 300.0), s.mag)));
+        both.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        both.dedup();
+        assert_eq!(both.len(), of_gaia.len());
         // A companion of another brightness is left alone, and so is everything else.
         assert!(replaced(of_gaia.iter().map(|s| (at(s, 10.0), s.mag + 0.5))).len() < 20);
         assert!(replaced([([1.0, 2.0, 3.0], 5.0)].into_iter()).is_empty());

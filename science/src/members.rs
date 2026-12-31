@@ -64,7 +64,7 @@ impl Cluster {
 }
 
 pub struct Shape {
-    /// Of the centre, ICRS degrees (Table 1 of the same paper).
+    /// Of the centre, ICRS degrees.
     pub ra: f64,
     pub dec: f64,
     pub pc: f64,
@@ -116,10 +116,12 @@ impl Object {
                 let c = &clusters()[i as usize];
                 Shape { ra: c.ra, dec: c.dec, pc: c.pc, disc: None, depth: c.half_light_pc }
             }
-            // The distance is by Pietrzynski et al. 2019, as in the model that the angles are from.
-            Self::Lmc => Shape { ra: 81.28, dec: -69.78, pc: 49_500.0, disc: Some((28.5, 318.0)), depth: 3_440.0 },
-            // Cioni et al. 2000.
-            Self::Smc => Shape { ra: 12.75, dec: -73.12, pc: 62_800.0, disc: None, depth: 4_230.0 },
+            // The centre and the angles belong together: both are from the model in Table 4 of the paper with the list. The distance is what
+            // that model assumes. Pietrzynski et al. 2019 measured 49,590 pc.
+            Self::Lmc => Shape { ra: 80.98, dec: -69.30, pc: 49_500.0, disc: Some((28.5, 318.0)), depth: 3_440.0 },
+            // The centre is from Table 1 of that paper. The distance is by Graczyk et al. 2020, arXiv:2010.08754, from double stars that eclipse
+            // each other, like that of the Large Cloud.
+            Self::Smc => Shape { ra: 12.75, dec: -73.12, pc: 62_440.0, disc: None, depth: 4_230.0 },
         }
     }
 

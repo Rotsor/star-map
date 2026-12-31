@@ -153,17 +153,17 @@ A step is at most 0.05″ as seen from the Sun.
 
 ```bash
 cd prototypes/dr4-store
-cargo run --release -- chunks        --cache <gaia-columns> --out <new folder> --all yes
+cargo run --release -- chunks        --cache <gaia-columns> --corrections <corrections> --out <new folder> --all yes
 cargo run --release -- verify-chunks --out <new folder> [--against <packed files>]
 ```
 
-This makes everything that a server needs: both sets of files with their haze, in the arrangement [above](#without-dust). [web.md](../web.md#cloudflare-r2) says how to upload them. They need 71 GB, and up to 56 GB more while they are made. `--bands seen`, `free` or `middle` makes only one set.
+`science corrections` makes the folder with the corrections, see [science](../../science/README.md). This makes everything that a server needs: both sets of files with their haze, in the arrangement [above](#without-dust). [web.md](../web.md#cloudflare-r2) says how to upload them. They need 71 GB, and up to 80 GB more while they are made, because both are made at the same time. `--bands seen`, `free` or `middle` makes only one set.
 
-For each kind and band, space is cut in half until a part has at most 2,048 stars. The cut goes across the longest side of the part's box, at the star in the middle, so nearly all chunks are full and there is no grid. All of DR4 took 10 minutes from the cached columns, without downloads.
+For each kind and band, space is cut in half until a part has at most 2,048 stars. The cut goes across the longest side of the part's box, at the star in the middle, so nearly all chunks are full and there is no grid. All of DR4 took 19 minutes from the cached columns, without downloads, for both sets with their haze.
 
 **Checked on the full files:**
 
-- 2,000,033,276 rows were read, exactly the size of ESA's table, and 1,856,279,490 stars were written, as many as in `packed-2`.
+- 2,000,033,276 rows were read, exactly the size of ESA's table (before the corrections, which leave out a few), and 1,856,279,490 stars were written, as many as in `packed-2`.
 - `verify-chunks --against packed-2`: all stars are there with the same ID, brightness, color, dust and errors. 452,572 of them were compared one by one. Their positions differ by at most 0.016 pc, and by at most 3″ as seen from the Sun, because the packed files are coarser close to the Sun.
 - `--check-dr4`: 2,000 random chunks match the index, with and without dust. This was done for both sets.
 

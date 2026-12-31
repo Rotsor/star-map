@@ -703,7 +703,7 @@ pub fn build(files: &[SkyFile], o: &Options) -> Result<()> {
     let [rows, unplaced, stored, identities] =
         [rows, unplaced, stored, identities].map(AtomicU64::into_inner);
     println!("{rows} rows, {stored} stars, {unplaced} without distance");
-    ensure!(!o.whole_sky || rows == crate::build::ALL_ROWS, "the whole table has other rows");
+    ensure!(!o.whole_sky || rows == o.inputs.all_stars(), "the whole table has other rows");
 
     for ((bands, out), sorting) in o.sets.iter().zip(sortings) {
         let (temp, parts) = (sorting.folder, sorting.files.len());

@@ -7,8 +7,11 @@ A standalone program that turns Gaia DR4 into the files that the app reads. It c
 Run it from this folder. To make all files for a server, which are two sets of [chunk files](../../docs/dr4/chunks.md) with their [haze](../../docs/dr4/haze.md):
 
 ```
-cargo run --release -p science -- fetch --gaia <cache folder> --all yes        # in the main folder
-cargo run --release -- chunks        --cache <cache folder> --out <new folder> --all yes
+# in the main folder:
+cargo run --release -p science -- fetch --gaia <cache folder> --all yes
+cargo run --release -p science -- corrections --gaia <cache folder> --corrections <corrections> --answers <folder>
+# here:
+cargo run --release -- chunks        --cache <cache folder> --corrections <corrections> --out <new folder> --all yes
 cargo run --release -- verify-chunks --out <new folder> [--against <packed files>]
 # The light of every star in some views, to compare the web version with, see docs/dr4/perfect-frames.md
 cargo run --release -- perfect-frames --chunks <new folder> --views perfect-frames.json --out <frames>
@@ -16,7 +19,7 @@ cargo run --release -- perfect-frames --chunks <new folder> --views perfect-fram
 
 The first set is in the folder `dust`, and the second one, for views without dust, in `nodust`. See [Without dust](../../docs/dr4/chunks.md#without-dust). `--bands seen` or `--bands free` makes only one of them.
 
-For the new distances, add `--distvel <folder> --distvel-mode prefer-kinegeo`, or `kinegeo-members` with `--members <folder>`. With `--root <folder> --id <name> --label <text>` instead of `--out`, the files become a version that the desktop app offers when `--dr4-source` is that folder. One version has 2.0 billion stars and 81 GB, and needs about 45 GB more while it is made.
+For the new distances, add `--distvel <folder> --distvel-mode prefer-kinegeo`, or `kinegeo-members` with `--members <folder>`. With `--root <folder> --id <name> --label <text>` instead of `--out`, the files become a version that the desktop app offers when `--dr4-source` is that folder. One version has 2.0 billion stars and 82 GB, and needs up to 80 GB more while it is made. It takes 19 minutes with 12 threads.
 
 `cargo run --release -- haze --chunks <chunk files>` makes only the haze, for chunk files that are already there.
 

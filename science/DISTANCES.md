@@ -7,7 +7,7 @@ Each decision is marked:
 - 📄 **Published**: it follows a paper or ESA's documentation.
 - ✋ **Ours**: no publication says this. These decide what is shown and how, or fill in where nothing better exists.
 
-The code is in [distance.rs](src/distance.rs), [members.rs](src/members.rs), [bright.rs](src/bright.rs), [hipparcos.rs](src/hipparcos.rs) and [star.rs](src/star.rs). There is no second copy of these rules.
+The code is in [distance.rs](src/distance.rs), [members.rs](src/members.rs), [bright.rs](src/bright.rs), [hipparcos.rs](src/hipparcos.rs), [corrections.rs](src/corrections.rs) and [star.rs](src/star.rs). There is no second copy of these rules.
 
 | Version | Short answer | Name in files |
 |---|---|---|
@@ -19,29 +19,47 @@ The code is in [distance.rs](src/distance.rs), [members.rs](src/members.rs), [br
 
 In every version, the map shows either the *Plausible* stars or, with *+ Unreliable*, all of them.
 
-ESA got the position and the parallax of a star from one of several calculations, and the column `astrometry_origin` says from which. Each has its own rule for a *sound* measurement. All are those of [Hunt et al. 2026](https://arxiv.org/abs/2612.39517) (Sect. 2):
+ESA got the position and the parallax of a star from one of several calculations, and the column `astrometry_origin` says from which. Each has its own rule for a *sound* measurement, by [Hunt et al. 2026](https://arxiv.org/abs/2612.39517) (Sect. 2):
 
 | Calculation | Stars | Sound if | Plausible |
 |---|---:|---|---:|
 | the usual one, for single stars | 95% | 📄 ESA marks it as fine | 76% |
 | for stars close to a brighter one (`gaia_source_environment`) | 4% | 📄 it is not marked, and the error of the parallax is below 0.2 mas | 45% |
-| with the orbit or curved path of a double star (`nss_…`) | 0.4% | 📄 always | 100% |
+| with the orbit or curved path of a double star (`nss_…`) | 0.4% | ✋ always | 100% |
 | for the most crowded places (`crowded_field_source`) | below 0.1% | 📄 never: the errors are much larger | 0% |
 
 - 📄 **ESA's mark** is `unreliable_astrometry`. Without it, millions of distant stars would be next to the Sun, because a wrong parallax is often a large one. [ESA says](https://gea.esac.esa.int/archive/documentation/GDR4/Gaia_archive/chap_datamodel/sec_dm_main_source_catalogue/ssec_dm_gaia_source.html) that many marked stars are fine. So they are not deleted, only in the second group.
 - 📄 **An empty mark** says that something was missing to decide it. For the usual calculation, that is not good enough. For most of the others it is always empty, and means nothing.
 - ✋ **Two groups with these names.** ESA does not say how a map should show marked stars.
-- ✋ **Two cuts of that paper are left out:** stars fainter than magnitude 20, and those with `astrometric_gof_al` above 5, which says how well the calculation fits. They make the search for clusters cleaner.
+- ✋ **Two cuts of that paper are left out:** stars fainter than magnitude 20, and those with `astrometric_gof_al` above 5, which says how well the calculation fits. They make the search for clusters cleaner. For most double stars, the second one is the only cut that the paper has. That is why their rule is marked as ours.
 
 ## For every star
 
-- 📄 **All stars of Gaia DR4 are read**, 2,000,033,276 in all. None is filtered out for being faint or badly measured.
-- 📄 **Parallaxes are corrected** for the small error that all of them share, by ESA's `tentative_parallax_bias`. ESA calls it tentative. ✋ Where it is unknown, for about 5%, it counts as zero. Only version 1 calculates a distance from this. The catalogue in version 2 has its own.
+- 📄 **All stars of Gaia DR4 are read**, 2,000,033,276 in all. None is filtered out for being faint or badly measured. Only those that ESA has twice or by mistake are [left out](#mistakes-in-esas-main-table).
+- 📄 **Parallaxes are corrected** for the small error that all of them share, about 0.05 mas, by ESA's `tentative_parallax_bias`. Only version 1 calculates a distance from this. The catalogue in version 2 has its own.
+   - 📄 For stars close to a brighter one, ESA does not give that number, but [says](https://arxiv.org/abs/2612.02792) (Sect. 6.1) to calculate it as for the others. We do, with [ESA's recipe](https://github.com/esa/gaia-dr4-parallax-bias-correction). It needs a colour, which becomes a wavenumber by Eq. 3 of [Lindegren et al. 2021](https://arxiv.org/abs/2012.03380). That is from the release before, and still fits DR4 to 0.007 per μm.
+   - ✋ For the few in the most crowded places, it counts as zero. Their errors are much larger than that, and they are never *Plausible* by it.
 - 📄 **The place** is the direction times the distance, turned to the axes of the Galaxy with the standard matrix of the [Hipparcos catalogue](https://www.cosmos.esa.int/web/hipparcos) (Vol. 1, Sect. 1.5.3).
 - 📄 **The true brightness** follows from the brightness on the sky and the distance. A wrong distance makes it wrong too, in just the way that the star looks right from Earth.
 - **Dust** is not corrected, unless views without dust are chosen. Those use 📄 ESA's estimates `ag` and `ebpminrp`, which about half of the stars have. ✋ The others stay as they are.
+- 📄 **The colour of stars without one**, about 15%, is `BP - RP = 1.41`. That is what ESA assumes for them (1.43 per μm, [the mean of faint stars](https://arxiv.org/abs/2612.03167), and nearly all of these are faint), by the same Eq. 3.
 - ✋ **Stars without a brightness** are left out: there is nothing to draw.
 - ✋ **Nothing is farther than 100,000 pc**, except stars without a distance in versions 2 and 3.
+
+### Mistakes in ESA's main table
+
+ESA has a [list of known mistakes](https://www.cosmos.esa.int/web/gaia/dr4-known-issues) in DR4. These matter here, and are corrected from ESA's other tables, as that page says:
+
+| Mistake | Stars | What we do |
+|---|---:|---|
+| 📄 The parallax of some double stars is missing | 3,536,522 | It is taken from the tables about double stars |
+| 📄 Dust is that of a hot star, which these are not | 71,213 | The other estimate is used (`ap_xp`) |
+| 📄 The brightness cannot be trusted | 32,933 | The other one is used (`raw_g_mean_mag`) |
+| 📄 The parallax or the motion is exactly zero | 683 | ✋ The measurement is not sound |
+| 📄 One source is there twice, closer than 0.12 arcseconds, or is not real | 118,735 | One of the two is left out |
+
+- Which one of two? 📄 ESA itself [keeps](https://arxiv.org/abs/2612.02792) (Sect. 3.3) the one with the best measurement, where it noticed. ✋ We take the smallest error of the parallax for that.
+- `science corrections` collects all of this. The first three numbers are those that ESA gives. ESA counts 118,920 pairs of the same source, and we find 118,823: we do not look across the borders of ESA's files.
 
 ## Version 1: Current distances
 
@@ -55,7 +73,7 @@ Each star gets the first of these that it has:
 3. **A guess.** *Unreliable.*
    - ✋ With the parallax `w` and its error `s`, the distance is `1 / x`, where `x` is the positive solution of `x - s²/x = w`. That is close to the inverse of a good parallax, and never negative or infinite for a bad one. It is not a real estimate, which would need a model of where stars are.
 
-Stars without a parallax are left out. That includes 3.5 million double stars whose parallax ESA [left out of the main table by mistake](https://www.cosmos.esa.int/web/gaia/dr4-known-issues), unless they have a distance from the spectrum. The catalogue in version 2 has them.
+Stars without a parallax are left out.
 
 **Good at:** stars up to a few thousand parsecs away. **Bad at:** the centre of the Galaxy, which becomes a long smear towards the Sun, and everything beyond.
 
@@ -91,7 +109,7 @@ Like version 2, except for stars that a published list counts as members of one 
 
 ### Who is a member
 
-- 📄 **Magellanic Clouds:** ESA's table `lmc_smc_members`. A neural network gave each star a score, by its place, motion, parallax and brightness. A score above 0.01 counts, as in the "complete" samples of [its paper](https://arxiv.org/abs/2612.04025). That is 14,013,185 stars in the Large Cloud and 2,356,728 in the Small one.
+- 📄 **Magellanic Clouds:** ESA's table `lmc_smc_members`. A neural network gave each star a score, by its place, motion, parallax and brightness. A score above 0.01 counts, as in the "clean" samples of [its paper](https://arxiv.org/abs/2612.04025). That is 14,013,185 stars in the Large Cloud and 2,356,728 in the Small one.
 - 📄 **Globular clusters:** the lists of [Hunt et al. 2026](https://arxiv.org/abs/2612.39517) ([files](https://zenodo.org/records/25562149)). A probability above 0.5 counts, which they use for their own distances: 618,884 stars.
 - ✋ **In both lists?** The cluster counts, because some are in front of the Clouds.
 
@@ -99,8 +117,8 @@ Like version 2, except for stars that a published list counts as members of one 
 
 | Object | Distance | Shape |
 |---|---|---|
-| Large Cloud | 📄 49,500 pc ([Pietrzyński et al. 2019](https://arxiv.org/abs/1903.08096)) | 📄 a flat disc, tilted by 28.5°, with the major axis at 318° (Table 4 of the paper about the members) |
-| Small Cloud | 📄 62,800 pc (Cioni et al. 2000, as in the same paper) | 📄 no disc: its shape is irregular |
+| Large Cloud | 📄 49,500 pc, as in the paper about the members. That is rounded from 49,590 pc ([Pietrzyński et al. 2019](https://arxiv.org/abs/1903.08096)) | 📄 a flat disc around 80.98°, -69.30°, tilted by 28.5°, with the major axis at 318° (Table 4 there). Our places in the disc agree with ESA's to 9 pc |
+| Small Cloud | 📄 62,440 pc ([Graczyk et al. 2020](https://arxiv.org/abs/2010.08754)), by the same method as the Large Cloud | 📄 no disc: its shape is irregular |
 | 157 globular clusters | 📄 the [table](https://people.smp.uq.edu.au/HolgerBaumgardt/globular/parameter.html) of Baumgardt et al., see [Baumgardt and Vasiliev 2021](https://arxiv.org/abs/2105.09526) | 📄 round, with the half-light radius of the same table |
 
 Hunt et al. have 17 more globular clusters, mostly candidates. That table does not have them, so their stars stay where version 2 has them. ✋ Clusters are the same in both if their centres are within 0.1°. The worst match is 0.06° off, and the next cluster is always much farther away.
@@ -121,21 +139,21 @@ Gaia cannot measure this. With one distance for all of its stars, a cluster woul
 
 ## Bright stars
 
-About 2,900 of the stars that the eye can see have a better distance than the one in the star files, or a good one that was hidden, or are not in Gaia. They are on one list, [bright_stars.csv](src/bright_stars.csv). The app shows them from there in every version, with and without *+ Unreliable*, instead of what the star files have. So none of them moves when that changes, and a better distance needs no new star files. The rules are in [bright.rs](src/bright.rs).
+About 4,400 of the stars that the eye can see have a better distance than the one in the star files, or a good one that was hidden, or are not in Gaia. They are on one list, [bright_stars.csv](src/bright_stars.csv). The app shows them from there in every version, with and without *+ Unreliable*, instead of what the star files have. So none of them moves when that changes, and a better distance needs no new star files. The rules are in [bright.rs](src/bright.rs).
 
 **Which stars:**
 
-- ✋ Stars of Gaia up to G = 6.79, unless their distance is a plain measurement that ESA marks as fine. That one needs no help.
+- ✋ Stars of Gaia up to G = 6.79, unless their distance is a plain measurement that ESA marks as fine, and there is no result for a double star. That one needs no help.
 - ✋ Stars of Hipparcos up to V = 5 that Gaia lacks. Gaia has nearly all fainter ones.
 
 **Which parallax:** the first of these that is known to better than 20%, 📄 the same limit as in version 1.
 
-1. **Gaia's own**, for 2,706 stars, unless ESA marks it. Most of these are double stars, for which 📄 ESA calculated the orbit or the curved path as well (the `nss` tables, [described here](https://arxiv.org/abs/2612.06191)). Their errors are around 0.01 to 0.02 mas. Those of Hipparcos are 30 to 50 times larger. The two agree within the errors.
+1. **Gaia's own**, for 4,158 stars, unless ESA marks it. Most of these are double stars, for which 📄 ESA calculated the orbit or the curved path as well (the `nss` tables, [described here](https://arxiv.org/abs/2612.06191)). Many bright ones were [found too late](https://arxiv.org/abs/2612.04623) for the main table, and are in extra tables (`_supp`). ESA prefers these results over the usual ones, and so do we. Where the two clearly differ, Hipparcos is closer to the double-star result for 199 of 303 stars. If a star has two such results, the one with the smaller error counts. Their errors are around 0.01 to 0.02 mas. Those of Hipparcos are 30 to 50 times larger. The two agree within the errors.
 2. **The one with the smaller error of these two:**
    - 📄 `bright_source_astrometry`, special observations by Gaia of the very brightest stars. Only 21 stars have a parallax there, and it is the best one for 2.
-   - 📄 The new reduction of Hipparcos ([van Leeuwen 2007](https://arxiv.org/abs/0708.1752)), for 218 stars. It is up to four times better than the catalogue of 1997.
+   - 📄 The new reduction of Hipparcos ([van Leeuwen 2007](https://arxiv.org/abs/0708.1752)), for 213 stars. It is up to four times better than the catalogue of 1997.
 
-18 stars have no good parallax anywhere, and stay as they are in the star files.
+19 stars have no good parallax anywhere, and stay as they are in the star files.
 
 - 📄 **Places** of stars that Gaia lacks are moved to the date of Gaia DR4 (2017.5) by the motions in Hipparcos (1991.25). The fastest of these stars moved by more than two arcminutes.
 - ✋ **The same star** is one within 10 arcseconds after that, and not more than 2 magnitudes fainter in Gaia. In double stars, the one with the most similar brightness counts.

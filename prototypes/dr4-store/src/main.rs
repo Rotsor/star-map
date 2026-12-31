@@ -44,7 +44,7 @@ dr4-store register --root DIR --id ID --path REL [--label TEXT] [--all yes | --r
                                                                register an existing chunk release folder in <root>/catalog.json
 dr4-store build   --cache DIR --out DIR (--all yes | --region R | --sky L,B) [--jobs 12] [--parts 1024]
                                                                make packed files straight from the cache
-dr4-store chunks  (--out DIR | --root DIR --id ID [--label TEXT] [--set-default yes]) [--cache DIR] (--all yes | --region R | --sky L,B) [--jobs 12] [--bands both|seen|free|middle] [--distvel DIR] [--distvel-mode prefer-kinegeo|kinegeo-members] [--members DIR] [--partial-distvel yes]
+dr4-store chunks  (--out DIR | --root DIR --id ID [--label TEXT] [--set-default yes]) [--cache DIR] (--all yes | --region R | --sky L,B) [--jobs 12] [--bands both|seen|free|middle] [--distvel DIR] [--distvel-mode prefer-kinegeo|kinegeo-members] [--members DIR] [--corrections DIR] [--partial-distvel yes]
                                                                make everything that the app reads, straight from the
                                                                cache: chunk files and their haze, for views with dust
                                                                in the folder `dust`, and for others in `nodust`. With
@@ -170,7 +170,12 @@ fn main() -> Result<()> {
                 _ => None,
             };
             anyhow::ensure!(distvel.is_none() || mode != Mode::GaiaOnly, "--distvel needs a --distvel-mode that uses it");
-            let inputs = Inputs::open(cache, distvel.as_deref(), a.get("members").map(Path::new))?;
+            let corrections = match (a.get("corrections"), root) {
+                (Some(dir), _) => PathBuf::from(dir),
+                (None, Some(r)) => r.join("corrections"),
+                (None, None) => PathBuf::from(a.need("corrections")?),
+            };
+            let inputs = Inputs::open(cache, &corrections, distvel.as_deref(), a.get("members").map(Path::new))?;
             let partial_distvel = a.get("partial-distvel") == Some("yes");
             let whole_sky = a.get("all") == Some("yes");
             chunks::build(&files, &chunks::Options { inputs: &inputs, sets: &sets, jobs, whole_sky, mode, partial_distvel })?;

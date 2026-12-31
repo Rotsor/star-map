@@ -367,8 +367,8 @@ pub fn load_cube(
 
 /// `BP - RP` from a render record.
 pub fn bp_rp(stored: u8) -> f32 {
-    // 0 means that the color is unknown. The average star is shown like in the DR3 map.
-    if stored == 0 { 0.82 } else { (stored as f32 + 0.5) / 36.0 - 1.0 }
+    // 0 means that the color is unknown.
+    if stored == 0 { science::star::UNKNOWN_BP_RP } else { (stored as f32 + 0.5) / 36.0 - 1.0 }
 }
 
 pub fn star(render: &[u8], detail: &[u8], origin: Vec3, size: f64) -> Star3D {

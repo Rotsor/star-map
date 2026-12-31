@@ -438,6 +438,95 @@ pub fn read_floats<const N: usize>(
     Ok((ids, out))
 }
 
+/// A column of any table.
+pub enum Column {
+    /// Missing ones are NaN. Truth values are 0 and 1.
+    Numbers(Vec<f64>),
+    /// Whole numbers, such as IDs. Missing ones are `i64::MIN`.
+    Integers(Vec<i64>),
+    /// Missing ones are empty.
+    Texts(Vec<String>),
+}
+
+impl Column {
+    pub fn number(&self, i: usize) -> f64 {
+        if let Self::Numbers(v) = self { v[i] } else { panic!("not a column of numbers") }
+    }
+
+    pub fn integer(&self, i: usize) -> Option<i64> {
+        if let Self::Integers(v) = self { Some(v[i]).filter(|v| *v != i64::MIN) } else { panic!("not a column of whole numbers") }
+    }
+
+    pub fn text(&self, i: usize) -> &str {
+        if let Self::Texts(v) = self { &v[i] } else { panic!("not a column of texts") }
+    }
+}
+
+/// The names of all files of a table of ESA, by the folder it is in.
+pub fn table_files(client: &reqwest::blocking::Client, table: &str) -> Result<Vec<String>> {
+    let base = format!("https://cdn.gea.esac.esa.int/Gaia/gdr4/{table}/");
+    let list = client.get(format!("{base}_data_file_sizes.txt")).send()?.error_for_status()?.text()?;
+    let files: Vec<String> =
+        list.split_whitespace().filter(|w| w.ends_with(".parquet")).map(|f| format!("{base}{}", f.trim_start_matches("./"))).collect();
+    anyhow::ensure!(!files.is_empty(), "ESA lists no files of {table}");
+    Ok(files)
+}
+
+/// All IDs of a file of another table, and some of its columns.
+pub fn read_columns(client: &reqwest::blocking::Client, url: &str, names: &[&str]) -> Result<(Vec<u64>, Vec<Column>)> {
+    let remote = Remote::open(client, url.to_string())?;
+    let reader = SerializedFileReader::new(remote.clone())?;
+    let schema = reader.metadata().file_metadata().schema_descr_ptr();
+    let number = |name: &str| schema.columns().iter().position(|c| c.name() == name).with_context(|| format!("column {name} in {url}"));
+    let id = number("source_id")?;
+    let columns = names.iter().map(|n| number(n)).collect::<Result<Vec<_>>>()?;
+    let (mut ids, mut out) = (Vec::new(), Vec::new());
+    for (g, meta) in reader.metadata().row_groups().iter().enumerate() {
+        let range = |c: usize| {
+            let (start, len) = meta.column(c).byte_range();
+            (start, start + len)
+        };
+        remote.prefetch(std::iter::once(id).chain(columns.iter().copied()).map(range).collect())?;
+        let (group, n) = (reader.get_row_group(g)?, meta.num_rows() as usize);
+        ids.extend(read_column::<Int64Type>(group.get_column_reader(id)?, 0, n, 0)?.into_iter().map(|i| i as u64));
+        for (k, &c) in columns.iter().enumerate() {
+            let reader = group.get_column_reader(c)?;
+            let new = match reader {
+                ColumnReader::ByteArrayColumnReader(_) => {
+                    let texts = read_column::<ByteArrayType>(reader, 0, n, ByteArray::from(""))?;
+                    Column::Texts(texts.iter().map(|t| Ok(t.as_utf8()?.to_string())).collect::<Result<_>>()?)
+                }
+                // With a second look at which are missing, because these types have no value for that.
+                ColumnReader::BoolColumnReader(_) => {
+                    let known = read_column::<BoolType>(reader, 0, n, false)?;
+                    let other = read_column::<BoolType>(group.get_column_reader(c)?, 0, n, true)?;
+                    let value = |(a, b): (bool, bool)| if a == b { a as u8 as f64 } else { f64::NAN };
+                    Column::Numbers(known.into_iter().zip(other).map(value).collect())
+                }
+                ColumnReader::Int32ColumnReader(_) => {
+                    let numbers = read_column::<Int32Type>(reader, 0, n, i32::MIN)?;
+                    Column::Numbers(numbers.into_iter().map(|v| if v == i32::MIN { f64::NAN } else { v as f64 }).collect())
+                }
+                ColumnReader::Int64ColumnReader(_) => Column::Integers(read_column::<Int64Type>(reader, 0, n, i64::MIN)?),
+                ColumnReader::FloatColumnReader(_) => {
+                    Column::Numbers(read_column::<FloatType>(reader, 0, n, f32::NAN)?.into_iter().map(f64::from).collect())
+                }
+                ColumnReader::DoubleColumnReader(_) => Column::Numbers(read_column::<DoubleType>(reader, 0, n, f64::NAN)?),
+                _ => anyhow::bail!("column {} has an unknown type", names[k]),
+            };
+            match (out.get_mut(k), new) {
+                (None, new) => out.push(new),
+                (Some(Column::Numbers(all)), Column::Numbers(new)) => all.extend(new),
+                (Some(Column::Integers(all)), Column::Integers(new)) => all.extend(new),
+                (Some(Column::Texts(all)), Column::Texts(new)) => all.extend(new),
+                _ => anyhow::bail!("column {} changes its type", names[k]),
+            }
+        }
+        remote.release_data();
+    }
+    Ok((ids, out))
+}
+
 /// `members.parquet` of Hunt et al. 2026: the IDs of stars, the numbers of their clusters, and the probabilities.
 pub fn read_cluster_members(path: &Path) -> Result<(Vec<u64>, Vec<i32>, Vec<f64>)> {
     let reader = SerializedFileReader::new(std::fs::File::open(path).with_context(|| format!("{path:?}"))?)?;

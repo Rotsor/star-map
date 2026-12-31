@@ -64,7 +64,7 @@ pub fn red_and_blue(code: u8) -> [f32; 2] {
         (2.00, [255.0, 158.0, 96.0]),
         (3.40, [255.0, 112.0, 72.0]),
     ];
-    let c = if code == 0 { 0.82 } else { (code as f32 + 0.5) / 36.0 - 1.0 }.clamp(-0.5, 3.4);
+    let c = if code == 0 { science::star::UNKNOWN_BP_RP } else { (code as f32 + 0.5) / 36.0 - 1.0 }.clamp(-0.5, 3.4);
     let i = STOPS[1..6].iter().position(|s| c <= s.0).unwrap_or(5);
     let ((x0, a), (x1, b)) = (STOPS[i], STOPS[i + 1]);
     let rgb: [f32; 3] = std::array::from_fn(|k| {
