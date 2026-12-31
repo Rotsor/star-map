@@ -177,10 +177,15 @@
     }
     return response.arrayBuffer();
   }
+  // For the small files that are replaced when there are new stars. Cloudflare has kept them for days, whatever they say
+  // about that themselves, so they get another address every five minutes.
+  function fetchFresh(url) {
+    return fetchFile(`${url}?t=${Math.floor(Date.now() / 300_000)}`, "no-cache");
+  }
   async function fetchManifest(set) {
     const folder = folders[set];
     try {
-      return await fetchFile(`${folder}manifest.json`, "no-cache");
+      return await fetchFresh(`${folder}manifest.json`);
     } catch (e) {
       if (!e.isMissing) throw e;
       if (set === "dust") {
@@ -189,7 +194,7 @@
         await manifests.get("dust")?.catch(() => {});
       }
       if (folders[set] === folder) throw e;
-      return fetchFile(`${folders[set]}manifest.json`, "no-cache");
+      return fetchFresh(`${folders[set]}manifest.json`);
     }
   }
   // The last ones that were asked for. They say where the other files are.
@@ -209,7 +214,8 @@
     if (file === "manifest.json") return getManifest(set);
     const manifest = JSON.parse(new TextDecoder().decode(await (manifests.get(set) ?? getManifest(set))));
     // The names of older files do not say which version they are.
-    if (file === "haze.json" || manifest.format === "dr4-chunks-2") return fetchFile(folders[set] + file, "no-cache");
+    if (file === "haze.json") return fetchFresh(folders[set] + file);
+    if (manifest.format === "dr4-chunks-2") return fetchFile(folders[set] + file, "no-cache");
     return fetchFile(`${folders[set]}stars-${manifest.checksum}/${file}`, "force-cache");
   }
   const early = new Map();

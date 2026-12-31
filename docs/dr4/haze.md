@@ -274,7 +274,7 @@ The plan is Cloudflare with its storage R2. It [does not keep files](https://dev
 - **`haze-<id>/0000.bin`, `0001.bin` and so on.** `<id>` is a checksum of all pages. So the contents of a file never change, and any cache may keep it forever: `Cache-Control: public, max-age=31536000, immutable`.
 - **The few pages above chunks share the first files** (13 MB). All visitors need some of them. Each layer below chunks starts a new file, and in a layer, neighbors in space are neighbors in the files.
 - **`haze-<id>/index.bin`** (0.5 MB) has the sizes of all pages.
-- **`haze.json`** says in which file each page is. It is the only file that is replaced, so caches have to ask for it each time. Cloudflare does not keep JSON files by default.
+- **`haze.json`** says in which file each page is. It is the only file that is replaced, so caches have to ask for it each time. Cloudflare does not keep JSON files by default, but [a rule can change that](../web.md#cloudflare-r2).
 
 [web.md](../web.md#cloudflare-r2) has the settings.
 

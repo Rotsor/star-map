@@ -69,6 +69,8 @@ Without it, the page takes its own copy.
 
 1. **An address of its own** for the bucket (Settings → Custom Domains). The address `r2.dev` is for tests only and has no cache.
 2. **A cache rule** for this address (Caching → Cache Rules) and all files that end in `.bin`: eligible for cache, and [Origin Range Requests](https://developers.cloudflare.com/cache/reference/range-requests/) on. Without the latter, the first visitor of a place waits until Cloudflare has all 256 MB of a file.
+
+   **The `.json` files must not be cached.** On 2026-12-31, Cloudflare still gave out those of 2026-12-28 after an update, although the new ones say `no-cache`. The page now asks for them with `?t=` and a number that changes every five minutes, but the desktop app does not. So after an update, purge their addresses (Caching → Configuration → Custom Purge).
 3. **Permission for the page** to read from another address (Settings → CORS Policy):
 
    ```json
