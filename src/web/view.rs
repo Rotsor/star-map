@@ -489,7 +489,7 @@ pub fn render_night_sky(
         faintest_mag,
         fade_steepness: s.night_fade_steepness(),
         flux_one_mag: FLUX_ONE_MAG,
-        exposure_ev: s.exposure_ev,
+        exposure_ev: s.image_ev(),
         invisible: optics.invisible,
         glow_mag,
         halo_peak: optics.halo_peak,

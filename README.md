@@ -83,7 +83,7 @@ cargo run --release -- --verify-alignment orion_nebula
 ```
 
 ### Web Version
-The 3D map also runs in the browser, at <https://starmapexplorer.com/>. It needs WebGPU. [docs/web.md](docs/web.md) explains how it works and how to build it.
+The 3D map also runs in the browser, at <https://starmapexplorer.com/>. It needs WebGPU. `V` switches to a [2D sky](docs/sky-2d.md) with the same stars and photos of Hubble, Webb, Euclid, Rubin and Roman, and back. [docs/web.md](docs/web.md) explains how it works and how to build it.
 ```bash
 cargo xtask web
 ```

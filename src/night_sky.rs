@@ -674,7 +674,7 @@ pub fn exposed_flux(app_mag: f32, settings: &Gaia3DSettings) -> f32 {
     // user has been before, so it must not show.
     let t = ((settings.faintest_night_mag() - app_mag) * settings.night_fade_steepness()).clamp(0.0, 1.0);
     let fade = t * t * (3.0 - 2.0 * t);
-    fade * 10.0_f32.powf(-0.4 * (app_mag - FLUX_ONE_MAG)) * 2.0_f32.powf(settings.exposure_ev)
+    fade * 10.0_f32.powf(-0.4 * (app_mag - FLUX_ONE_MAG)) * 2.0_f32.powf(settings.image_ev())
 }
 
 pub struct PointLight {
@@ -902,7 +902,7 @@ impl Optics {
 
     /// Faintest apparent magnitude of stars with a visible glow.
     pub fn glow_mag(&self, settings: &Gaia3DSettings) -> f32 {
-        FLUX_ONE_MAG - 2.5 * self.glow_flux().log10() + 2.5 * 2.0_f32.log10() * settings.exposure_ev
+        FLUX_ONE_MAG - 2.5 * self.glow_flux().log10() + 2.5 * 2.0_f32.log10() * settings.image_ev()
     }
 
     /// Upper limit of [`Self::glow_radius_px`] for this glow, in points.

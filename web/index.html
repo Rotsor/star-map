@@ -242,6 +242,71 @@
     early.delete(name);
     return file;
   }
+  // The images of the Roman telescope for the 2D sky. All other photos come from the servers of CDS.
+  const PHOTOS = location.hostname === "starmapexplorer.com"
+    ? "https://stars.starmapexplorer.com/photos/"
+    : new URL("photos/", location.href).href;
+  function photoUrl(name) {
+    return PHOTOS + name;
+  }
+  async function fetchPart(url, offset, bytes) {
+    const headers = bytes > 0 ? { Range: `bytes=${offset}-${offset + bytes - 1}` } : {};
+    const response = await fetch(url, { headers });
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error(`The server answered ${response.status}`);
+    // Simple servers send the whole file.
+    if (bytes > 0 && response.status !== 206) return (await response.blob()).slice(offset, offset + bytes);
+    return response.blob();
+  }
+  async function loadPicture(url, offset, bytes) {
+    const file = await fetchPart(url, offset, bytes);
+    if (!file) return null;
+    const picture = await createImageBitmap(file);
+    return url.endsWith(".png") ? withoutGaps(picture) : picture;
+  }
+  // Some photos have black areas where the telescope saw nothing: around M13, or between the parts of M51. They are
+  // exactly black, and the darkest sky in the photos is not. Make them transparent, so that they do not hide the stars.
+  function withoutGaps(picture) {
+    const { width, height } = picture;
+    const canvas = new OffscreenCanvas(width, height);
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.drawImage(picture, 0, 0);
+    const image = context.getImageData(0, 0, width, height);
+    const pixels = new Uint32Array(image.data.buffer);
+    const BLACK = 0xff000000;
+    const area = new Int32Array(pixels.length);
+    let changed = false;
+    for (let first = 0; first < pixels.length; first++) {
+      if (pixels[first] !== BLACK) continue;
+      // All black pixels connected to this one. 1 marks those already found.
+      let found = 0;
+      const add = i => { if (pixels[i] === BLACK) { pixels[i] = 1; area[found++] = i; } };
+      add(first);
+      for (let next = 0; next < found; next++) {
+        const i = area[next], x = i % width;
+        if (x > 0) add(i - 1);
+        if (x < width - 1) add(i + 1);
+        if (i >= width) add(i - width);
+        if (i < pixels.length - width) add(i + width);
+      }
+      // Single black pixels are part of the photo.
+      const isGap = found >= 64;
+      for (let k = 0; k < found; k++) pixels[area[k]] = isGap ? 0 : 2;
+      changed ||= isGap;
+    }
+    if (!changed) return picture;
+    for (let i = 0; i < pixels.length; i++) if (pixels[i] === 2) pixels[i] = BLACK;
+    context.putImageData(image, 0, 0);
+    picture.close();
+    return createImageBitmap(canvas);
+  }
+  async function loadPhotoFile(name, offset, bytes) {
+    // The list is replaced when there are other photos. The name of their folder changes with them.
+    if (name.endsWith(".json")) return fetchFresh(photoUrl(name));
+    const file = await fetchPart(photoUrl(name), offset, bytes);
+    if (!file) throw new Error("The server answered 404");
+    return file.arrayBuffer();
+  }
   function makeStarWorker() {
     const worker = new Worker("PROGRAM/worker.js", { type: "module" });
     worker.postMessage({ folders });

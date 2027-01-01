@@ -9,6 +9,7 @@
 //! - [`crate::haze`] has the haze of the Milky Way, also for the desktop app, and [`timers`] measures how long it takes.
 //! - [`interface`] draws labels and menus to an image, so that light can spill over them.
 //! - [`keys`] makes hotkeys work in all keyboard layouts.
+//! - [`sky_2d`] connects the map with the 2D sky of [`crate::sky`], and [`pictures`] gets the photos for it.
 //! - [`app`] is the window with its panels. Most of that is shared with the desktop app.
 //!
 //! The desktop app contains only the parts that its haze needs or its tests can check.
@@ -33,6 +34,10 @@ mod tour;
 mod app;
 #[cfg(target_arch = "wasm32")]
 mod loader;
+#[cfg(target_arch = "wasm32")]
+mod pictures;
+#[cfg(target_arch = "wasm32")]
+mod sky_2d;
 #[cfg(target_arch = "wasm32")]
 mod state;
 #[cfg(target_arch = "wasm32")]

@@ -1,0 +1,510 @@
+//! Draws photos and surveys on the 2D sky, and marks the places that have photos.
+
+use super::layers::{Layer, Photo, PHOTOS, SURVEYS};
+use super::{healpix, Sky};
+use crate::gaia3d::{Camera3D, View3D};
+use crate::i18n::{t, tf2};
+use crate::wcs::{icrs_to_galactic, TanWcs, Vec3};
+use egui::{pos2, vec2, Color32, Mesh, Pos2, Rect, Shape, Stroke, TextureId};
+
+/// Pixels along the side of a cell of a HiPS.
+const CELL_PX: f64 = 512.0;
+/// The angle that a cell of order 0 has along its side, in radians.
+const FACE: f64 = 1.0233;
+/// One pixel of a picture covers at most this many of the screen, unless it has no finer ones.
+const COARSEST: f64 = 1.25;
+/// Smaller photos are not worth a download, in points.
+const SMALLEST: f64 = 6.0;
+/// Photos with a larger radius on the screen, in points, need no mark, because they can be seen.
+const SEEN: f64 = 46.0;
+const MOST_MARKS: usize = 12;
+
+/// A cell of a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Tile {
+    pub of: Source,
+    /// The number of the level. Each has cells of half the size of the one before.
+    pub level: u8,
+    /// In nested order for a HiPS, and the row times 2^32 plus the column for an image of Roman.
+    pub number: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Source {
+    Photos(u8),
+    Survey(u8),
+    Roman(u8),
+}
+
+impl Source {
+    pub fn layer(self) -> Option<&'static Layer> {
+        match self {
+            Source::Photos(i) => Some(&PHOTOS[i as usize]),
+            Source::Survey(i) => Some(&SURVEYS[i as usize]),
+            Source::Roman(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Found {
+    Ready(TextureId),
+    /// It is on its way, or will be.
+    Waiting,
+    /// The server has no such cell.
+    Missing,
+}
+
+/// Where the cells come from.
+pub trait Tiles {
+    /// Ask for a cell that this view needs.
+    fn get(&mut self, tile: Tile) -> Found;
+    /// The same without a download.
+    fn peek(&mut self, tile: Tile) -> Found;
+    /// The images of Roman that there are, by their numbers in the list.
+    fn roman(&self) -> Vec<(u8, Pyramid)>;
+}
+
+/// An image of Roman, cut into squares at several sizes.
+#[derive(Debug, Clone, Copy)]
+pub struct Pyramid {
+    pub wcs: TanWcs,
+    pub width: u32,
+    pub height: u32,
+    /// Pixels along the side of a cell. Around it, there are `border` more where the image goes on.
+    pub cell: u32,
+    pub border: u32,
+    /// The level at which the image has all of its pixels, and those that there are.
+    pub full_level: u8,
+    pub levels: (u8, u8),
+}
+
+impl Pyramid {
+    /// Width and height of the whole image at a level.
+    pub fn size(&self, level: u8) -> [u32; 2] {
+        let shift = self.full_level.saturating_sub(level) as u32;
+        [self.width, self.height].map(|v| v.div_ceil(1 << shift).max(1))
+    }
+
+    pub fn cells(&self, level: u8) -> [u32; 2] {
+        self.size(level).map(|v| v.div_ceil(self.cell))
+    }
+}
+
+/// What the cells of a picture are on the sky.
+#[derive(Clone, Copy)]
+enum Grid<'a> {
+    Healpix,
+    Flat(&'a Pyramid),
+}
+
+/// The part of a cell that has a picture, and where that is in its texture: an offset and a scale along both sides.
+struct Part {
+    filled: [f64; 2],
+    offset: [f64; 2],
+    scale: [f64; 2],
+}
+
+fn column_row(number: u64) -> [u32; 2] {
+    [number as u32, (number >> 32) as u32]
+}
+
+impl Grid<'_> {
+    /// A point in a cell in galactic coordinates. In a HiPS, `x` and `y` are as in [`healpix::point`].
+    fn point(&self, tile: Tile, x: f64, y: f64) -> Vec3 {
+        icrs_to_galactic(match self {
+            Grid::Healpix => healpix::point(tile.level, tile.number, x, y),
+            Grid::Flat(p) => {
+                let ([column, row], [width, height]) = (column_row(tile.number), p.size(tile.level));
+                let side = p.cell as f64;
+                p.wcs.uv_to_vec((column as f64 + x) * side / width as f64, (row as f64 + y) * side / height as f64)
+            }
+        })
+    }
+
+    fn part(&self, tile: Tile) -> Part {
+        match self {
+            Grid::Healpix => Part { filled: [1.0; 2], offset: [0.0; 2], scale: [1.0; 2] },
+            Grid::Flat(p) => {
+                let (at, size) = (column_row(tile.number), p.size(tile.level));
+                let pixels = [0, 1].map(|i| size[i].saturating_sub(at[i] * p.cell).min(p.cell) as f64);
+                let before = at.map(|i| if i > 0 { p.border as f64 } else { 0.0 });
+                let after = [0, 1].map(|i| if (at[i] + 1) * p.cell < size[i] { p.border as f64 } else { 0.0 });
+                let total = [0, 1].map(|i| (before[i] + pixels[i] + after[i]).max(1.0));
+                Part {
+                    filled: pixels.map(|n| n / p.cell as f64),
+                    offset: [0, 1].map(|i| before[i] / total[i]),
+                    scale: total.map(|n| p.cell as f64 / n),
+                }
+            }
+        }
+    }
+
+    /// The four halves of a cell along both sides, with their places in it.
+    fn children(&self, tile: Tile) -> impl Iterator<Item = (Tile, [f64; 2])> {
+        let level = tile.level + 1;
+        let (is_flat, cells) = match self {
+            Grid::Healpix => (false, [u32::MAX; 2]),
+            Grid::Flat(p) => (true, p.cells(level)),
+        };
+        (0..4u64).filter_map(move |i| {
+            let half = [i & 1, i >> 1];
+            let number = if is_flat {
+                let [column, row] = column_row(tile.number).map(|v| 2 * v as u64);
+                let (column, row) = (column + half[0], row + half[1]);
+                if column >= cells[0] as u64 || row >= cells[1] as u64 {
+                    return None;
+                }
+                row << 32 | column
+            } else {
+                tile.number << 2 | i
+            };
+            Some((Tile { level, number, ..tile }, half.map(|h| h as f64 * 0.5)))
+        })
+    }
+
+    fn parent(&self, tile: Tile) -> Tile {
+        let number = match self {
+            Grid::Healpix => tile.number >> 2,
+            Grid::Flat(_) => {
+                let [column, row] = column_row(tile.number).map(|v| v as u64 / 2);
+                row << 32 | column
+            }
+        };
+        Tile { level: tile.level - 1, number, ..tile }
+    }
+}
+
+/// A texture that covers a cell, maybe with more around it.
+#[derive(Clone, Copy)]
+struct Cover {
+    texture: TextureId,
+    tile: Tile,
+    /// Where the cell is in the one of the texture, and how large.
+    corner: [f64; 2],
+    size: f64,
+}
+
+struct Drawing<'a, T> {
+    painter: &'a egui::Painter,
+    view: &'a View3D,
+    tiles: &'a mut T,
+    grid: Grid<'a>,
+    /// The levels that there are, and the one that this view needs.
+    first: u8,
+    goal: u8,
+    /// Circles that the picture is in, or none if it is everywhere.
+    circles: Option<Vec<(Vec3, f64)>>,
+    /// Half of the diagonal of the view, in radians.
+    reach: f64,
+    /// How far away the picture is drawn, in parsecs.
+    depth: f64,
+    tint: Color32,
+}
+
+fn angle(a: Vec3, b: Vec3) -> f64 {
+    2.0 * (0.5 * a.sub(b).norm()).min(1.0).asin()
+}
+
+/// Half of the diagonal of a view, in radians.
+fn reach(view: &View3D) -> f64 {
+    ((view.rect.size().length() * 0.5) as f64 / view.focal_px).atan()
+}
+
+impl<T: Tiles> Drawing<'_, T> {
+    fn is_needed(&self, tile: Tile) -> bool {
+        let middle = self.grid.point(tile, 0.5, 0.5);
+        let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+        let radius = corners.iter().map(|&(x, y)| angle(self.grid.point(tile, x, y), middle)).fold(0.0, f64::max) * 1.05;
+        // The sides of the largest cells are far from straight.
+        let radius = if matches!(self.grid, Grid::Healpix) && tile.level < 2 { 1.25 * radius } else { radius };
+        angle(middle, self.view.forward) < self.reach + radius
+            && self.circles.as_ref().is_none_or(|c| c.iter().any(|(center, r)| angle(middle, *center) < r + radius))
+    }
+
+    fn visit(&mut self, tile: Tile, mut cover: Option<Cover>) {
+        if !self.is_needed(tile) {
+            return;
+        }
+        let whole = |texture| Cover { texture, tile, corner: [0.0; 2], size: 1.0 };
+        if tile.level >= self.first && tile.level < self.goal {
+            // One that is a bit coarser arrives sooner.
+            let found = if tile.level + 2 == self.goal { self.tiles.get(tile) } else { self.tiles.peek(tile) };
+            if let Found::Ready(texture) = found {
+                cover = Some(whole(texture));
+            }
+        }
+        if tile.level < self.goal {
+            for (child, half) in self.grid.children(tile) {
+                let part = cover.map(|c| Cover { corner: [0, 1].map(|i| c.corner[i] + half[i] * c.size), size: 0.5 * c.size, ..c });
+                self.visit(child, part);
+            }
+            return;
+        }
+        let mut above = tile;
+        loop {
+            match self.tiles.get(above) {
+                Found::Ready(texture) if above == tile => {
+                    cover = Some(whole(texture));
+                    break;
+                }
+                // Some photos end at a coarser level than others.
+                Found::Missing if above.level > self.first => above = self.grid.parent(above),
+                _ => break,
+            }
+        }
+        if let Some(cover) = cover {
+            self.paint(tile, cover);
+        }
+    }
+
+    fn paint(&self, tile: Tile, cover: Cover) {
+        let is_flat = matches!(self.grid, Grid::Flat(_));
+        let steps = if is_flat { 2 } else { [12, 8, 6, 4, 4, 3].get(tile.level as usize).copied().unwrap_or(2) };
+        let (filled, part) = (self.grid.part(tile).filled, self.grid.part(cover.tile));
+        let mut mesh = Mesh::with_texture(cover.texture);
+        let mut is_shown = Vec::with_capacity((steps + 1) * (steps + 1));
+        for i in 0..=steps {
+            for j in 0..=steps {
+                let at = [j, i].map(|v| v as f64 / steps as f64);
+                let at = [at[0] * filled[0], at[1] * filled[1]];
+                let place = self.grid.point(tile, at[0], at[1]).scale(self.depth);
+                let on_screen = self.view.project(place).map(|(p, _)| p);
+                is_shown.push(on_screen.is_some());
+                let uv = [0, 1].map(|k| (part.offset[k] + (cover.corner[k] + at[k] * cover.size) * part.scale[k]) as f32);
+                // Pictures of a HiPS are stored with both sides swapped.
+                let uv = if is_flat { pos2(uv[0], uv[1]) } else { pos2(uv[1], uv[0]) };
+                mesh.vertices.push(egui::epaint::Vertex { pos: on_screen.unwrap_or(Pos2::ZERO), uv, color: self.tint });
+            }
+        }
+        for i in 0..steps {
+            for j in 0..steps {
+                let a = i * (steps + 1) + j;
+                let corners = [a, a + 1, a + steps + 1, a + steps + 2];
+                if corners.iter().all(|&c| is_shown[c]) {
+                    let [a, b, c, d] = corners.map(|c| c as u32);
+                    mesh.indices.extend([a, b, c, b, d, c]);
+                }
+            }
+        }
+        if !mesh.indices.is_empty() {
+            self.painter.add(Shape::mesh(mesh));
+        }
+    }
+}
+
+/// Draw the chosen survey and the photos in view.
+pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: &Sky, tiles: &mut impl Tiles) {
+    let strength = sky.strength();
+    if strength <= 0.0 {
+        return;
+    }
+    let solid = Color32::WHITE.gamma_multiply(strength);
+    let (reach, px_per_point) = (reach(view), painter.ctx().pixels_per_point() as f64);
+    // During the flight from 3D, they are where the place in the middle is. Afterwards it does not matter.
+    let depth = camera.target.norm().max(1.0);
+    let pixels = view.focal_px * px_per_point;
+    let level = |angle_per_pixel: f64| (angle_per_pixel * pixels / COARSEST).log2().ceil().max(0.0) as u8;
+    let roman = tiles.roman();
+    let mut draw = |grid: Grid, of: Source, (first, last): (u8, u8), goal: u8, circles: Option<Vec<(Vec3, f64)>>, tint: Color32| {
+        let goal = goal.clamp(first, last);
+        let mut drawing = Drawing { painter, view, tiles: &mut *tiles, grid, first, goal, circles, reach, depth, tint };
+        let roots: Vec<Tile> = match grid {
+            Grid::Healpix => (0..12).map(|number| Tile { of, level: 0, number }).collect(),
+            Grid::Flat(p) => {
+                let [columns, rows] = p.cells(first).map(u64::from);
+                (0..rows).flat_map(|r| (0..columns).map(move |c| Tile { of, level: first, number: r << 32 | c })).collect()
+            }
+        };
+        for root in roots {
+            drawing.visit(root, None);
+        }
+    };
+    if let Some(i) = sky.survey {
+        draw(Grid::Healpix, Source::Survey(i as u8), (0, SURVEYS[i].max_order), level(FACE / CELL_PX), None, solid);
+    }
+    let in_view = |p: &Photo| angle(p.direction, view.forward) < reach + p.radius && p.radius * view.focal_px > SMALLEST;
+    for shown in sky.stack.iter().filter(|s| s.is_on && s.opacity > 0.0) {
+        let (i, tint) = (shown.layer, solid.gamma_multiply(shown.opacity));
+        if let Some(layer) = PHOTOS.get(i) {
+            let circles: Vec<(Vec3, f64)> = sky.photos.iter().filter(|p| p.layer == i && in_view(p)).map(|p| (p.direction, p.radius)).collect();
+            if !circles.is_empty() {
+                draw(Grid::Healpix, Source::Photos(i as u8), (0, layer.max_order), level(FACE / CELL_PX), Some(circles), tint);
+            }
+            continue;
+        }
+        for (number, pyramid) in &roman {
+            let (center, radius) = (icrs_to_galactic(pyramid.wcs.center_vec()), pyramid.wcs.bounding_radius_rad());
+            if angle(center, view.forward) < reach + radius && radius * view.focal_px > SMALLEST {
+                // The size of its pixels at level 0. Its coordinates can be about an image with more pixels.
+                let pixel = (pyramid.wcs.pixel_scale_arcsec() / 3600.0).to_radians() * pyramid.wcs.ref_width / pyramid.width as f64;
+                let coarsest = pixel * (1u64 << pyramid.full_level) as f64;
+                draw(Grid::Flat(pyramid), Source::Roman(*number), pyramid.levels, level(coarsest), None, tint);
+            }
+        }
+    }
+}
+
+/// Mark places with photos. In 3D, only those whose distance is known can be shown where they are. The other ones are spots in
+/// the sky of the Sun's surroundings.
+pub fn marks(painter: &egui::Painter, view: &View3D, sky: &mut Sky, hover: Option<Pos2>) {
+    sky.marks.clear();
+    if !sky.hints {
+        return;
+    }
+    let (is_2d, at_home) = (sky.active, view.eye.norm() < 1.0);
+    let area = view.rect.shrink(14.0);
+    let mut found: Vec<(f64, usize, Pos2, f64)> = Vec::new();
+    for (i, photo) in sky.photos.iter().enumerate() {
+        let (place, size) = match photo.distance {
+            _ if at_home => (view.eye.add(photo.direction.scale(1e4)), photo.radius * view.focal_px),
+            Some(d) => {
+                let place = photo.direction.scale(d);
+                let away = place.sub(view.eye).norm().max(1e-3);
+                (place, photo.radius * d / away * view.focal_px)
+            }
+            None => continue,
+        };
+        // A photo that can be seen needs no mark, and neither does a place that the camera is in.
+        let is_seen = is_2d && sky.opacity(photo.layer) > 0.0 && (size <= SEEN || !sky.is_covered(photo));
+        if size > if is_seen { SEEN } else { 0.5 * view.rect.height() as f64 } || size < 0.4 {
+            continue;
+        }
+        if let Some((at, _)) = view.project(place).filter(|(at, _)| area.contains(*at)) {
+            found.push((size.ln() + photo.weight() - photo.radius.ln(), i, at, size));
+        }
+    }
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut tip = None;
+    for (_, i, at, size) in found {
+        if sky.marks.len() >= MOST_MARKS {
+            break;
+        }
+        let icon = Rect::from_center_size(at + vec2(-12.0, 10.0), vec2(16.0, 12.0));
+        if sky.marks.iter().any(|(_, r)| r.expand(26.0).contains(icon.center())) {
+            continue;
+        }
+        let photo = &sky.photos[i];
+        let [r, g, b] = PHOTOS.get(photo.layer).map_or(crate::catalog::COLOR_ROMAN, |l| l.color);
+        let is_hovered = hover.is_some_and(|p| icon.expand(5.0).contains(p));
+        let color = Color32::from_rgb(r, g, b).gamma_multiply(if is_hovered { 1.0 } else { 0.75 });
+        if size > 9.0 {
+            painter.circle_stroke(at, size as f32, Stroke::new(1.0_f32, color.gamma_multiply(0.45)));
+        }
+        // A small framed picture: mountains and a sun.
+        painter.rect(icon, 2.0, Color32::from_rgb(8, 12, 22), Stroke::new(1.1_f32, color), egui::StrokeKind::Inside);
+        let corner = |x: f32, y: f32| icon.min + vec2(x, y);
+        painter.add(Shape::convex_polygon(vec![corner(3.0, 10.0), corner(7.0, 5.0), corner(11.0, 10.0)], color, Stroke::NONE));
+        painter.circle_filled(corner(11.5, 4.2), 1.3, color);
+        if is_hovered {
+            tip = Some((icon, i));
+        }
+        sky.marks.push((i, icon.expand(5.0)));
+    }
+    if let Some((icon, i)) = tip {
+        let photo = &sky.photos[i];
+        let text = match photo.name {
+            Some(name) => tf2("{0} photo: {1}", photo.telescope(), t(name)),
+            None => tf2("{0} photo: {1}", photo.telescope(), t("click to see it")),
+        };
+        let galley = painter.layout_no_wrap(text, egui::FontId::proportional(12.0), Color32::from_rgb(230, 238, 250));
+        let size = galley.size() + vec2(12.0, 6.0);
+        let left = (icon.right() + 6.0).min(view.rect.right() - size.x);
+        let pill = Rect::from_min_size(pos2(left, icon.center().y - 0.5 * size.y), size);
+        painter.rect_filled(pill, 4.0, Color32::from_rgb(8, 12, 22));
+        painter.galley(pill.min + vec2(6.0, 3.0), galley, Color32::WHITE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sky::from_sun;
+    use std::collections::HashMap;
+
+    /// Has all cells up to a level, and remembers which were asked for.
+    #[derive(Default)]
+    struct MadeUp {
+        last: u8,
+        asked: HashMap<Tile, usize>,
+        roman: Vec<(u8, Pyramid)>,
+    }
+
+    impl Tiles for MadeUp {
+        fn get(&mut self, tile: Tile) -> Found {
+            *self.asked.entry(tile).or_default() += 1;
+            self.peek(tile)
+        }
+        fn peek(&mut self, tile: Tile) -> Found {
+            if tile.level <= self.last { Found::Ready(TextureId::User(tile.level as u64)) } else { Found::Missing }
+        }
+        fn roman(&self) -> Vec<(u8, Pyramid)> {
+            self.roman.clone()
+        }
+    }
+
+    fn draw(camera: &Camera3D, sky: &Sky, tiles: &mut MadeUp) -> Vec<std::sync::Arc<Mesh>> {
+        let ctx = egui::Context::default();
+        let map = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
+        let output = ctx.run(egui::RawInput { screen_rect: Some(map), ..Default::default() }, |ctx| {
+            pictures(&ctx.layer_painter(egui::LayerId::background()), &camera.build_view(map), camera, sky, tiles);
+        });
+        output.shapes.into_iter().filter_map(|s| if let Shape::Mesh(m) = s.shape { Some(m) } else { None }).collect()
+    }
+
+    fn is_covered(meshes: &[std::sync::Arc<Mesh>], p: Pos2) -> bool {
+        meshes.iter().any(|m| m.indices.chunks(3).any(|t| {
+            let [a, b, c] = [0, 1, 2].map(|i| m.vertices[t[i] as usize].pos);
+            let side = |a: Pos2, b: Pos2| (b - a).x as f64 * (p - a).y as f64 - (b - a).y as f64 * (p - a).x as f64;
+            let sides = [side(a, b), side(b, c), side(c, a)];
+            sides.iter().all(|s| *s >= -1e-3) || sides.iter().all(|s| *s <= 1e-3)
+        }))
+    }
+
+    #[test]
+    fn test_a_survey_covers_the_view_with_few_cells() {
+        let mut sky = Sky::new(Vec::new());
+        (sky.active, sky.survey) = (true, Some(0));
+        for (direction, field) in [(Vec3::new(1.0, 0.0, 0.0), 110.0), (Vec3::new(0.1, 0.1, 1.0), 50.0), (Vec3::new(-0.4, 0.7, 0.2), 3.0), (Vec3::new(0.2, -0.7, -0.6), 0.02)] {
+            let camera = from_sun(direction, 100.0, field);
+            let mut tiles = MadeUp { last: 14, ..Default::default() };
+            let meshes = draw(&camera, &sky, &mut tiles);
+            assert!((1..130).contains(&tiles.asked.len()), "{} cells at {field}", tiles.asked.len());
+            for i in 0..=12 {
+                for j in 0..=8 {
+                    let p = pos2(i as f32 * 119.9 + 0.5, j as f32 * 112.4 + 0.5);
+                    assert!(is_covered(&meshes, p), "a hole at {p:?} with a field of {field}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_coarser_cells_fill_in_where_finer_ones_are_missing() {
+        let mut sky = Sky::new(Vec::new());
+        (sky.active, sky.survey) = (true, Some(0));
+        let camera = from_sun(Vec3::new(0.3, 0.5, 0.1), 100.0, 0.5);
+        let mut tiles = MadeUp { last: 6, ..Default::default() };
+        let meshes = draw(&camera, &sky, &mut tiles);
+        assert!(!meshes.is_empty() && meshes.iter().all(|m| m.texture_id == TextureId::User(6)));
+        assert!(meshes.iter().flat_map(|m| &m.vertices).all(|v| (0.0..=1.0).contains(&v.uv.x) && (0.0..=1.0).contains(&v.uv.y)));
+        assert!(is_covered(&meshes, pos2(720.0, 450.0)) && is_covered(&meshes, pos2(3.0, 3.0)));
+    }
+
+    #[test]
+    fn test_images_of_roman_lie_where_their_coordinates_say() {
+        let wcs = crate::catalog::roman_first_images().remove(1).wcs;
+        // Smaller than the one that its coordinates are about, which does not matter.
+        let pyramid = Pyramid { wcs, width: 6695, height: 7000, cell: 256, border: 1, full_level: 13, levels: (8, 13) };
+        let mut sky = Sky::new(Vec::new());
+        sky.active = true;
+        let camera = from_sun(icrs_to_galactic(wcs.center_vec()), 400.0, 2.0);
+        let mut tiles = MadeUp { last: 13, roman: vec![(1, pyramid)], ..Default::default() };
+        let meshes = draw(&camera, &sky, &mut tiles);
+        let view = camera.build_view(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0)));
+        let on_screen = |u, v| view.project(icrs_to_galactic(wcs.uv_to_vec(u, v)).scale(400.0)).unwrap().0;
+        for (u, v, inside) in [(0.5, 0.5, true), (0.02, 0.02, true), (0.98, 0.98, true), (-0.02, 0.5, false), (0.5, 1.02, false)] {
+            assert_eq!(is_covered(&meshes, on_screen(u, v)), inside, "{u} {v}");
+        }
+    }
+}

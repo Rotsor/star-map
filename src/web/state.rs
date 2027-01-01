@@ -292,6 +292,9 @@ pub struct Gaia3DState {
     pub measured_fps: f32,
     /// Rolling 1-second frame timing stats.
     pub frame_perf: crate::gaia3d::FramePerf,
+    /// The 2D sky, and its photos.
+    pub sky: crate::sky::Sky,
+    pub pictures: super::pictures::Pictures,
     pub strain: crate::strain::Strain,
     pub(super) frame_gate: FrameGate,
     pub(super) ticks: Ticks,
@@ -358,8 +361,11 @@ pub struct Gaia3DState {
 
 impl Gaia3DState {
     /// `release` is the version of the stars to start with. `web/index.html` has started to download it.
-    pub fn new(ctx: egui::Context, gpu: StarGpu, release: Option<&str>) -> Self {
+    pub fn new(ctx: egui::Context, gpu: StarGpu, pictures: super::pictures::Pictures, release: Option<&str>) -> Self {
+        let landmarks = all_3d_landmarks();
         let mut state = Self {
+            sky: crate::sky::Sky::new(crate::sky::layers::all_photos(&landmarks)),
+            pictures,
             dr4: Dr4State {
                 catalog: None,
                 release: String::new(),
@@ -380,7 +386,7 @@ impl Gaia3DState {
             camera: Camera3D::default(),
             animation: None,
             settings: Gaia3DSettings::default(),
-            landmarks: all_3d_landmarks(),
+            landmarks,
             constellations: all_constellations(),
             followed_stars: None,
             selected_landmark: None,

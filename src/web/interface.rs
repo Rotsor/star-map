@@ -5,6 +5,7 @@ use super::gpu::{grown_buffer, Layer, Painter};
 use crate::haze::stars::{Image, Old};
 use eframe::egui_wgpu::RenderState;
 use egui::epaint::{ClippedPrimitive, Primitive, Vertex};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use wgpu::util::DeviceExt as _;
@@ -50,6 +51,8 @@ pub struct Interface {
     indices: wgpu::Buffer,
     /// As large as the screen. Alpha is how much of the sky is covered.
     pub image: Option<Image>,
+    /// Textures that egui cannot give back, because they are ours.
+    pub pictures: HashMap<egui::TextureId, wgpu::Texture>,
 }
 
 impl Interface {
@@ -139,6 +142,7 @@ impl Interface {
             vertices: buffer(wgpu::BufferUsages::VERTEX),
             indices: buffer(wgpu::BufferUsages::INDEX),
             image: None,
+            pictures: HashMap::new(),
             state: state.clone(),
         }
     }
@@ -192,7 +196,8 @@ impl Interface {
                     let texture = match ids.iter().position(|id| *id == mesh.texture_id) {
                         Some(i) => i,
                         None => {
-                            let known = renderer.texture(&mesh.texture_id).and_then(|t| t.texture.as_ref());
+                            let egui_has = || renderer.texture(&mesh.texture_id).and_then(|t| t.texture.as_ref());
+                            let known = self.pictures.get(&mesh.texture_id).or_else(egui_has);
                             let Some(texture) = known else {
                                 // It is uploaded with this frame.
                                 ctx.request_repaint();

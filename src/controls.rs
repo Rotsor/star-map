@@ -56,8 +56,7 @@ const KEYS: Rows = &[
     ("Esc", "Close this list, or unpin the star"),
     ("Tab", "Show or hide the panel"),
     ("/", "Search for a star or a landmark by name"),
-    #[cfg(not(target_arch = "wasm32"))]
-    ("V", "Switch to the 2D sky map"),
+    ("V", if WEB { "Switch between 3D and the 2D sky with photos" } else { "Switch to the 2D sky map" }),
     (if WEB { "?  or  H" } else { "?  or  H  or  F1" }, "Show or hide this list"),
 ];
 const WEB: bool = cfg!(target_arch = "wasm32");
@@ -68,6 +67,8 @@ pub struct Controls {
     pub show_list: bool,
     /// Whether the user has a touch screen, going by the last input. It shows the stick and the lever.
     pub is_touch: bool,
+    /// Whether there is nowhere to fly, as in the 2D sky. Then touch screens have no stick and no lever.
+    pub is_flat: bool,
     /// Keys that are held down, by their places on the keyboard.
     held: HashSet<Key>,
     /// Those on the map.
@@ -119,6 +120,9 @@ impl Controls {
     }
 
     fn role(&self, map: Rect, pos: Pos2) -> Does {
+        if self.is_flat {
+            return Does::Look;
+        }
         let (stick, lever) = places(map);
         if stick.expand(8.0).contains(pos) {
             Does::Fly
@@ -195,12 +199,12 @@ impl Controls {
     /// The upper edge of the stick and the lever, if they are on the screen.
     #[cfg(target_arch = "wasm32")]
     pub fn sticks_top(&self, map: Rect) -> Option<f32> {
-        self.is_touch.then(|| places(map).0.top())
+        (self.is_touch && !self.is_flat).then(|| places(map).0.top())
     }
 
     /// Draw the stick and the lever on touch screens.
     pub fn draw_sticks(&self, painter: &egui::Painter, map: Rect) {
-        if !self.is_touch {
+        if !self.is_touch || self.is_flat {
             return;
         }
         let (stick, lever) = places(map);
@@ -288,6 +292,31 @@ pub fn steer(ui: &egui::Ui, gaia3d: &mut Gaia3DState, response: &egui::Response)
                 fly[speed] += push as f64 * boost;
             }
         });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    if gaia3d.sky.is_shown() {
+        let at = match &gaia3d.controls.fingers[..] {
+            [] => response.hover_pos(),
+            fingers => Some((fingers.iter().fold(Vec2::ZERO, |sum, f| sum + f.at.to_vec2()) / fingers.len() as f32).to_pos2()),
+        };
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        // The keys to fly with move the sky, and zoom with the ones for up and down.
+        let keys = vec2(-fly[0] as f32, fly[2] as f32) * map.height() * 0.5 * dt;
+        zoom *= (fly[1] * dt as f64).exp();
+        if (turn + pan + keys != Vec2::ZERO || (zoom - 1.0).abs() > 1e-5) && !gaia3d.sky.is_flying() {
+            // Around the pointer, or around the middle with keys.
+            let to = at.filter(|_| fly == [0.0; 3]).unwrap_or(map.center());
+            gaia3d.sky.drag(&mut gaia3d.camera, map, to - turn - pan - keys, to, zoom);
+        }
+        if fly != [0.0; 3] {
+            ctx.request_repaint();
+        }
+        return match &gaia3d.controls.fingers[..] {
+            [one] => Some(one.at),
+            _ if is_touching => None,
+            _ => response.hover_pos(),
+        };
     }
 
     let camera = &mut gaia3d.camera;

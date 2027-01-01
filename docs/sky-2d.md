@@ -1,0 +1,89 @@
+# The 2D sky of the web version
+
+`V`, or `2D Sky` in the panel, turns the 3D map into a map of the sky as seen from Earth, with photos of telescopes on it. The code is in [src/sky](../src/sky), and the parts that only browsers need are in [sky_2d.rs](../src/web/sky_2d.rs) and [pictures.rs](../src/web/pictures.rs). The desktop app still has its own 2D map ([renderer.rs](../src/renderer.rs)).
+
+## The stars
+
+It is the same scene as in 3D, with the camera exactly at the Sun and a lens that zooms from 110° to 7″. So the sky looks the same as in 3D by construction, with the same settings, and **needs no files of its own**. Other ways would have been:
+
+- A picture of the sky made from our haze. It would be the same light a second time, with a fixed tone and a fixed limit between dots and haze.
+- The [Gaia flux maps of CDS](https://alasky.cds.unistra.fr/ancillary/GaiaDR3/), which the 2D map of the desktop app has. They end at 0.8′ per pixel, and are of DR3.
+
+The lens works like a telescope: at half the field of view, each part of the sky gets four times the light (2 EV), so stars that are 1.5 mag fainter appear. Since the view gets four times smaller, there are about as many dots as before, and as much to download. At 17 EV all stars of Gaia are shown, and it stops there. Fields wider than the 50° of the 3D map get no less light than that.
+
+The star files have positions in steps of at most 0.05″ as seen from the Sun. The list of [bright stars](../science/README.md) is coarser, so the nearest of them can be some arc seconds off in a very narrow view.
+
+## Between 3D and 2D
+
+On the way to 2D, the camera flies back from the place in the middle of the view until it is at the Sun, and the lens gets longer at the same rate. So that place stays in the middle and as large as it is, and the light that it loses by the distance is exactly what the lens gains. Meanwhile the camera turns to the direction from Earth.
+
+The 2D sky keeps how far that place is from the Sun, and shows it at the top. Moving and zooming do not change it, because it would be a guess what somebody looks at. Only choosing something does: a star, or a photo, landmark or search result with a known distance.
+
+On the way back, photos in the view fade out first, because they are only right as seen from the Sun. Then the camera goes to where the middle of the 2D sky is now, at that distance. It looks from the side of the Sun, and everything there is as large as in 2D. From the view from Earth, it goes back to that view. If nothing was moved or chosen, it goes back to exactly where it was, with its orientation.
+
+**Where a flight goes stays in view on the way,** as soon as it is there. If place, direction and zoom just change at the same time, it does not: the view shrinks much faster than the way to its middle. So flights between 2D and 3D steer by where the place is on the screen, and it goes straight to the middle. Turns in the 2D sky, and flights in 3D, take the path of [van Wijk and Nuij](../src/zoom_path.rs), which zooms out just as far as needed.
+
+Anything that flies through 3D, like *Overview* or *Show me around*, ends the 2D sky. The search and the names of landmarks turn it instead.
+
+## The photos
+
+| Photos | From | License |
+|---|---|---|
+| Hubble, Webb, Euclid, Rubin | [HiPS](https://aladin.cds.unistra.fr/hips/) of CDS in Strasbourg, straight from there | ODbL 1.0, and credits for each |
+| Roman | our own storage, `photos/` next to `gaia-dr4/` | STScI: free to use with credit |
+| DSS2, Pan-STARRS, DECaPS, 2MASS, WISE, to show instead of our stars | HiPS of CDS | ODbL 1.0, and credits for each |
+
+The servers of CDS allow all pages to read them. Those of STScI with the tiles of Roman only allow pages of STScI, so those have to be copied. Left out: the HiPS of Chandra, which states no license, and Mellinger's panorama, whose author reserves all rights.
+
+Where photos overlap, those with more detail are on top: Webb, Hubble, Roman, Euclid, Rubin. The panel can change that, hide each of them, and make them transparent. **Clicking a mark brings its photos to the top,** so that what was chosen is never hidden.
+
+The panel names whose photos are shown. At most ten cells are downloaded at a time, and the browser keeps them. 320 MB of video memory are for photos.
+
+**Marks** show where photos are, in 3D too, and a click leads there. [coverage.py](../tools/photos/coverage.py) makes their list, [coverage.tsv](../src/sky/coverage.tsv), from the coverage maps of CDS. The page also uses it to skip places without photos. A few cells in between are still asked for and answered with 404, which is normal. Names and distances are those of a cluster, nebula or galaxy of ours whose middle is in the photo. Only photos with such a distance are marked away from the Sun. This match is only for display, and a cluster in front of what the photo shows can be taken for it.
+
+Some photos have black areas where the telescope saw nothing. `withoutGaps` in [index.html](../web/index.html) makes them transparent, so that they do not hide the stars.
+
+## The images of Roman
+
+[roman.py](../tools/photos/roman.py) packs them, each into a folder of its own with files of at most 256 MB. The black around the mosaics becomes transparent. It needs Python with Pillow and NumPy.
+
+```powershell
+# From the JPEG files that the desktop app downloads, up to 7,750 pixels wide: 74 MB for all six
+python tools/photos/roman.py <folder> --jpegs data/roman
+# With every pixel: 366,000 tiles of STScI, 12.6 GB, about half an hour
+python tools/photos/roman.py <folder> --full
+```
+
+Upload the files first, and the list that names their folders last:
+
+```powershell
+rclone copy <folder> r2:star-map/photos --exclude "*.json" --exclude "/parts/**" --transfers 4 --s3-chunk-size 32M --header-upload "Cache-Control: public, max-age=31536000, immutable" --progress
+rclone copy <folder> r2:star-map/photos --include "/roman.json" --header-upload "Cache-Control: no-cache"
+```
+
+The cache rule for `*.bin` and the CORS policy in [web.md](web.md#cloudflare-r2) cover them too. Without these files, the page works and only lacks the images of Roman.
+
+**To add a new image,** describe it in [roman-images.json](../tools/photos/roman-images.json), then run the same three commands. Only the new image is packed and uploaded, and **the page does not have to be built again**: it gets places, names and credits from `roman.json`. An image needs
+
+- the address, format and size of its tiles, which its `manifest.dzi` at STScI has,
+- its place on the sky, as `cd`, or as `scale` and `rotation`. The image files have it in their AVM tags (`Spatial.*`),
+- its name and credit. A name is only translated if the page knows it already,
+- its distance with a source, if our stars reach that far. Then it is marked in 3D, too.
+
+An image that was made again gets a new folder, so nobody sees a mixture of both. The old folder can be deleted a day after the new list was uploaded.
+
+### Other sources of the same images
+
+| | Size | Pixels |
+|---|---|---|
+| Tiles of STScI, used here | 12.6 GB | 0.11″, JPEG |
+| [TIFF files at IPAC](https://roman.ipac.caltech.edu/image/roman20261207g) | 42 GB for all six | the same ones, without JPEG losses |
+| Measurements in the archive MAST, one file for each filter and visit | many TB, about 9 TB for the Galactic Center alone | 0.055″, up to eight filters |
+
+The last ones would allow colors of our own, and the sampling is twice as fine. They need a pipeline that evens out the background, fills in the middle of bright stars, and maps filters to colors.
+
+The marks of places with photos have a checkbox of their own, *Photo marks*, below *Landmarks*.
+
+## Links
+
+`sky=<yaw>,<pitch>,<field in degrees>,<distance of the middle in pc>` at the start of the address is the 2D sky. `layers=rubin,hubble,roman:0.5` has the photos that are shown, from the lowest to the topmost, with their opacity, and `survey=dss2` shows a survey.

@@ -7,6 +7,8 @@ macro_rules! desktop {
 // Shared with the web version, which does not need all of it.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod constellations;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod catalog;
 mod controls;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod data_end;
@@ -33,6 +35,9 @@ mod bright_stars;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod night_sky;
 mod panel;
+// Only the web version has this 2D sky so far. The 2D map of the desktop app is in `renderer.rs`.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod sky;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod star_files;
 mod places;
@@ -40,6 +45,7 @@ mod star_names;
 mod star_search;
 mod strain;
 mod visits;
+mod zoom_path;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod wcs;
 mod whole_frame;
@@ -54,7 +60,6 @@ desktop! {
 mod all_stars;
 mod app;
 mod bench3d;
-mod catalog;
 mod desktop_gpu;
 mod dr4_server;
 mod dr4_source;

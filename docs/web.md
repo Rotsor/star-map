@@ -1,6 +1,6 @@
 # The web version
 
-The 3D star map as a web page, at <https://starmapexplorer.com/>. It is this app compiled to WebAssembly. It shows Gaia DR4 only, and draws with WebGPU. There is no 2D map, no DR3 and no ESA login. The panels and their settings come from the same code as in the desktop app ([gaia3d_ui.rs](../src/gaia3d_ui.rs)).
+The 3D star map as a web page, at <https://starmapexplorer.com/>. It is this app compiled to WebAssembly. It shows Gaia DR4 only, and draws with WebGPU. There is no DR3 and no ESA login. Its [2D sky](sky-2d.md) is another one than that of the desktop app. The panels and their settings come from the same code as in the desktop app ([gaia3d_ui.rs](../src/gaia3d_ui.rs)).
 
 ## Build it
 
@@ -74,6 +74,8 @@ rclone copy target/web r2:star-map/gaia-dr4 --include "/names-*/*.bin" --header-
 ```
 
 Without it, the page takes its own copy.
+
+The images of the Roman telescope for the 2D sky are in `photos`, see [sky-2d.md](sky-2d.md#the-images-of-roman).
 
 1. **An address of its own** for the bucket (Settings → Custom Domains). The address `r2.dev` is for tests only and has no cache.
 2. **A cache rule** for this address (Caching → Cache Rules) and all files that end in `.bin`: eligible for cache, and [Origin Range Requests](https://developers.cloudflare.com/cache/reference/range-requests/) on. Without the latter, the first visitor of a place waits until Cloudflare has all 256 MB of a file.

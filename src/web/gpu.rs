@@ -310,7 +310,7 @@ pub struct StarGpu {
     spill_order: Rc<Vec<SpillStep>>,
     /// Whether the last night sky needs [`Self::light_up`].
     over_menus: bool,
-    interface: Interface,
+    pub(super) interface: Interface,
     /// The callbacks from [`Self::layer`] in this frame.
     layers: Vec<(*const (), Layer)>,
     /// Browsers free memory of the graphics card only when they collect garbage, which can take minutes.

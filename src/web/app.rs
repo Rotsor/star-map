@@ -3,6 +3,7 @@
 use super::cursor;
 use super::gpu::{self, StarGpu};
 use super::keys::Keys;
+use super::pictures::Pictures;
 use super::state::Gaia3DState;
 use super::timers::{Timers, STEPS};
 use super::tour::{self, TourPlayer};
@@ -148,9 +149,10 @@ impl App {
 
         let render_state = cc.wgpu_render_state.as_ref().ok_or("There is no WebGPU")?;
         let gpu = StarGpu::new(render_state, ctx.clone(), u32::MAX, &palette());
+        let pictures = Pictures::new(render_state, ctx.clone());
         let fragment = read_fragment();
         let release = fragment.split('&').find_map(|o| o.strip_prefix("cat="));
-        let mut gaia3d = Gaia3DState::new(ctx.clone(), gpu, release);
+        let mut gaia3d = Gaia3DState::new(ctx.clone(), gpu, pictures, release);
         gaia3d.start_on_earth();
         let search = location().and_then(|l| l.search().ok()).unwrap_or_default();
         let film = search.trim_start_matches('?').split('&').any(|o| o == "film" || o.starts_with("film="));
@@ -267,6 +269,7 @@ impl App {
         // egui does not know the size of the window before the first frame.
         let width = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|w| w.as_f64());
         let is_narrow = width.is_some_and(|w| (w as f32) < NARROW);
+        self.gaia3d.stop_sky();
         self.tour.start(t, &mut self.gaia3d, &mut self.sidebar_open, is_narrow);
         self.apply_tour_shot(&tour::shot_at(t), true);
     }
@@ -347,10 +350,11 @@ impl App {
                 ui.separator();
                 panel::scroll_above_notices(ui, self, Self::notices, |app, ui| {
                     gaia3d_ui::basics(ui, &mut app.gaia3d, now);
+                    app.gaia3d.photos_section(ui);
                     gaia3d_ui::sections(ui, &mut app.gaia3d, now);
                     app.data_section(ui);
                     app.share_section(ui, now);
-                    credits(ui);
+                    credits(ui, &app.gaia3d);
                 });
             });
     }
@@ -372,6 +376,9 @@ impl App {
         }
         if let Some(problem) = g.dr4.problem() {
             notice(ui, problem, BAD);
+        }
+        if let Some(problem) = self.gaia3d.pictures.problem.as_ref().filter(|_| self.gaia3d.sky.active) {
+            notice(ui, tf1("Some photos did not load: {0}", problem), WARN);
         }
         gaia3d_ui::trouble_notice(ui, &mut self.gaia3d);
     }
@@ -453,6 +460,16 @@ impl App {
         let per_frame = |sum: f64| sum / times.frames.max(1) as f64;
         let steps: serde_json::Map<_, _> =
             STEPS.iter().zip(times.sums).map(|(s, t)| (s.to_string(), per_frame(t).into())).collect();
+        let marks = g.sky.marks.iter().map(|(i, r)| (g.sky.photos[*i].name, [r.center().x, r.center().y]));
+        let sky = serde_json::json!({
+            "shown": g.sky.active,
+            "flying": g.sky.is_shown() && (!g.sky.active || g.sky.is_flying()),
+            "eye_pc": g.camera.eye().norm(),
+            "field": g.camera.fov_deg,
+            "loading": g.pictures.is_loading(),
+            "loaded": g.pictures.loaded(),
+            "marks": marks.collect::<Vec<_>>(),
+        });
         let stats = serde_json::json!({
             "gpu_ms": steps,
             "gpu_total_ms": per_frame(times.total),
@@ -490,6 +507,7 @@ impl App {
             "hovered": g.last_stats.hovered_star.map(|s| s.identity_and_copy_text().0),
             "pinned": g.selected_star.map(|s| s.identity_and_copy_text().0),
             "problem": g.dr4.problem(),
+            "sky": sky,
         });
         if let Some(window) = web_sys::window() {
             let _ = js_sys::Reflect::set(&window, &"starMapStats".into(), &stats.to_string().into());
@@ -498,7 +516,7 @@ impl App {
 }
 
 /// Whose data the map shows. Their licenses ask for this, so it is never hidden in a section.
-fn credits(ui: &mut egui::Ui) {
+fn credits(ui: &mut egui::Ui, gaia3d: &Gaia3DState) {
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
@@ -523,6 +541,7 @@ fn credits(ui: &mut egui::Ui) {
         ui.hyperlink_to(RichText::new("H. Baumgardt").size(9.5), "https://people.smp.uq.edu.au/HolgerBaumgardt/globular/");
         let license = "https://github.com/ofrohn/d3-celestial/blob/master/LICENSE";
         ui.hyperlink_to(RichText::new("d3-celestial, © O. Frohn").size(9.5), license);
+        gaia3d.photo_credits(ui);
     });
 }
 
@@ -584,6 +603,7 @@ impl eframe::App for App {
             self.whole_frames.sent();
         }
         self.follow_address();
+        self.gaia3d.begin_sky(ctx, now);
         if let Some(flight) = self.gaia3d.animation.take() {
             if flight.apply(&mut self.gaia3d.camera, now) {
                 self.gaia3d.animation = Some(flight);
@@ -716,6 +736,7 @@ impl eframe::App for App {
         if copy_view {
             self.copy_view(ctx, now);
         }
+        self.gaia3d.end_sky();
         self.gaia3d.gpu.light_up(ctx);
         let want_cursor = self.gaia3d.settings.realistic_photometry
             && self.gaia3d.settings.night_tone.spill > 0.0

@@ -66,6 +66,10 @@ impl Search {
 
 /// Whether the camera is in the Solar System, so that turning it is enough to see any star.
 fn is_at_home(state: &Gaia3DState) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    if state.sky.active {
+        return true;
+    }
     state.camera.target.norm() < 1.0 && state.camera.distance < 1.0
 }
 
@@ -74,6 +78,11 @@ pub fn show_star(state: &mut Gaia3DState, star: Star3D, flies: bool, now: f64) {
     state.selected_star = Some(star);
     state.selected_landmark = None;
     let place = star.pos();
+    #[cfg(target_arch = "wasm32")]
+    if state.sky.active && !flies {
+        state.sky.look_at(&state.camera, place, Some(star.dist_pc as f64), None, now);
+        return;
+    }
     if !flies && is_at_home(state) {
         state.look_from(state.camera.eye(), place.sub(state.camera.eye()).normalize(), now);
         return;

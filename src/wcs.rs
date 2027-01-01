@@ -124,23 +124,18 @@ pub fn galactic_to_icrs(v: Vec3) -> Vec3 {
 
 /// Format RA in degrees as `HHh MMm SS.ss`.
 pub fn format_ra_hms(ra_deg: f64) -> String {
-    let mut hours = (ra_deg.rem_euclid(360.0)) / 15.0;
-    let h = hours.floor() as u32;
-    hours = (hours - h as f64) * 60.0;
-    let m = hours.floor() as u32;
-    let s = (hours - m as f64) * 60.0;
-    format!("{:02}h {:02}m {:05.2}s", h, m, s)
+    // Rounded before it is split, so that it never shows 60 seconds.
+    let hundredths = (ra_deg.rem_euclid(360.0) * 24_000.0).round() as u64 % 8_640_000;
+    let (h, m, s) = (hundredths / 360_000, hundredths / 6_000 % 60, hundredths % 6_000);
+    format!("{:02}h {:02}m {:02}.{:02}s", h, m, s / 100, s % 100)
 }
 
 /// Format Dec in degrees as `+DD° MM' SS.s"`.
 pub fn format_dec_dms(dec_deg: f64) -> String {
     let sign = if dec_deg < 0.0 { '-' } else { '+' };
-    let mut a = dec_deg.abs();
-    let d = a.floor() as u32;
-    a = (a - d as f64) * 60.0;
-    let m = a.floor() as u32;
-    let s = (a - m as f64) * 60.0;
-    format!("{}{:02}° {:02}' {:04.1}\"", sign, d, m, s)
+    let tenths = (dec_deg.abs() * 36_000.0).round() as u64;
+    let (d, m, s) = (tenths / 36_000, tenths / 600 % 60, tenths % 600);
+    format!("{}{:02}° {:02}' {:02}.{}\"", sign, d, m, s / 10, s % 10)
 }
 
 /// Format an angular span (in degrees) human-readably (`°`, `'`, `"`).
@@ -802,6 +797,14 @@ impl CameraAnimation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinates_never_show_60_seconds() {
+        assert_eq!(format_dec_dms(6.999_999_9), "+07° 00' 00.0\"");
+        assert_eq!(format_dec_dms(-5.39), "-05° 23' 24.0\"");
+        assert_eq!(format_ra_hms(83.82), "05h 35m 16.80s");
+        assert_eq!(format_ra_hms(359.999_999_9), "00h 00m 00.00s");
+    }
 
     #[test]
     fn test_tan_wcs_roundtrip_and_galactic_center() {

@@ -1,0 +1,208 @@
+//! Connects the map with the 2D sky of [`crate::sky`]: what switches between them, and the part of the panel about photos.
+
+use super::state::Gaia3DState;
+use crate::gaia3d::EARTH_VIEW_PC;
+use crate::i18n::{t, tf1, tf3};
+use crate::panel::{choice, heading, Section, DIM};
+use crate::sky::layers::{roman_photo, PHOTOS, ROMAN, SURVEYS};
+use crate::sky::{direction, read_stack, stack_text, usual_stack, Looks};
+use crate::wcs::{format_angle, format_dec_dms, format_ra_hms, galactic_to_icrs, vec_to_radec_deg};
+use egui::{RichText, Ui};
+
+impl Gaia3DState {
+    fn looks(&self) -> Looks {
+        (self.settings.realistic_photometry, self.settings.use_focus_cutoff)
+    }
+
+    /// The 2D sky shows stars as they look, and all of them.
+    fn use_sky_looks(&mut self) {
+        (self.settings.realistic_photometry, self.settings.use_focus_cutoff) = (true, false);
+        self.animation = None;
+        self.visit = None;
+    }
+
+    fn restore(&mut self, looks: Option<Looks>) {
+        if let Some((night, focus)) = looks {
+            (self.settings.realistic_photometry, self.settings.use_focus_cutoff) = (night, focus);
+        }
+    }
+
+    /// Fly from 3D to the 2D sky or back.
+    pub fn switch_sky(&mut self, now: f64) {
+        if self.sky.is_flying() {
+            return;
+        }
+        if self.sky.active {
+            let looks = self.sky.leave(&self.camera, now);
+            self.restore(looks);
+        } else {
+            let looks = self.looks();
+            self.use_sky_looks();
+            self.sky.enter(&self.camera, looks, now);
+        }
+    }
+
+    pub fn show_photo(&mut self, photo: usize, now: f64) {
+        if self.sky.is_flying() {
+            return;
+        }
+        let looks = self.looks();
+        self.use_sky_looks();
+        self.sky.show_photo(&self.camera, photo, looks, now);
+    }
+
+    /// Back to the 3D map without a flight, for a film or a link that brings its own view.
+    pub fn stop_sky(&mut self) {
+        self.sky.stop(&mut self.camera);
+        self.settings.lens_ev = 0.0;
+    }
+
+    /// Move the camera if it flies to or from the 2D sky. To be called before anything else moves it in a frame.
+    pub fn begin_sky(&mut self, ctx: &egui::Context, now: f64) {
+        if self.sky.active && self.animation.is_some() {
+            // Somebody has asked for a place in 3D.
+            let looks = self.sky.give_up(&self.camera, now);
+            if let Some(animation) = &mut self.animation {
+                animation.start_time += self.sky.wait(now);
+            }
+            if looks.is_some_and(|(night, _)| !night) && self.visit.is_none() {
+                self.restore(looks);
+            }
+        }
+        if self.sky.step(&mut self.camera, now) {
+            let cap = self.settings.fps_cap() as f64;
+            let wait = if cap > 0.0 { self.frame_gate_wait(now) } else { 0.0 };
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
+        self.settings.lens_ev = self.sky.stops(&self.camera);
+        self.controls.is_flat = self.sky.active;
+        self.pictures.begin(now);
+        if !self.offline_mode {
+            self.pictures.ask_for_roman();
+        }
+        let images = self.pictures.new_roman();
+        self.sky.photos.extend(images.iter().map(|(wcs, name, distance)| roman_photo(wcs, name, *distance)));
+    }
+
+    /// To be called when the map was drawn, but before the light spills over it.
+    pub fn end_sky(&mut self) {
+        self.settings.lens_ev = self.sky.stops(&self.camera);
+        self.pictures.end(!self.offline_mode);
+        self.gpu.interface.pictures = self.pictures.textures();
+    }
+
+    /// Where the 2D sky looks.
+    pub fn sky_text(&self) -> String {
+        let (ra, dec) = vec_to_radec_deg(galactic_to_icrs(direction(&self.camera)));
+        tf3("2D SKY  •  {0}  {1}  •  Field {2}", format_ra_hms(ra), format_dec_dms(dec), format_angle(self.camera.fov_deg))
+    }
+
+    /// How far from the Sun the middle of the 3D map will be on the way back, unless that is at home.
+    pub fn sky_distance_text(&self) -> Option<String> {
+        let distance = self.sky.way_back(self.sky.goal(&self.camera)).target.norm();
+        (self.sky.active && distance > 1.0).then(|| tf1("In 3D: {0} from the Sun", self.settings.format_dist(distance)))
+    }
+
+    /// What a link has about the 2D sky. Its angles need more digits than those of the 3D map, and come first, because
+    /// older versions of the page take the last ones.
+    pub fn sky_link(&self) -> String {
+        if !self.sky.active {
+            return String::new();
+        }
+        let c = self.sky.goal(&self.camera);
+        let layers = stack_text(&self.sky.stack);
+        let layers = if layers.is_empty() { layers } else { format!("layers={layers} ") };
+        let survey = self.sky.survey.map_or(String::new(), |i| format!("survey={} ", SURVEYS[i].id));
+        format!("sky={:.8},{:.8},{:.6},{:.3} {layers}{survey}", c.yaw, c.pitch, c.fov_deg, c.distance.max(EARTH_VIEW_PC))
+    }
+
+    /// Show the 2D sky if a link asks for it.
+    pub fn open_sky(&mut self, link: &str) -> bool {
+        let value = |name: &str| link.split_whitespace().find_map(|part| part.strip_prefix(name)?.strip_prefix('='));
+        let numbers: Option<Vec<f64>> = value("sky").and_then(|v| v.split(',').map(|n| n.parse().ok().filter(|n: &f64| n.is_finite())).collect());
+        let Some(&[yaw, pitch, field, distance]) = numbers.as_deref() else {
+            self.settings.lens_ev = 0.0;
+            return false;
+        };
+        self.use_sky_looks();
+        (self.camera.yaw, self.camera.pitch, self.camera.fov_deg) = (yaw, pitch, field);
+        self.camera.distance = distance.clamp(EARTH_VIEW_PC, 1e7);
+        self.sky.open(&mut self.camera);
+        self.sky.stack = read_stack(value("layers"));
+        self.sky.survey = value("survey").and_then(|v| SURVEYS.iter().position(|s| s.id == v));
+        true
+    }
+
+    /// Which photos to show, and what to show behind them.
+    pub fn photos_section(&mut self, ui: &mut Ui) {
+        let sky = &mut self.sky;
+        let state = sky.survey.map_or(String::new(), |i| SURVEYS[i].name.to_string());
+        let is_changed = sky.survey.is_some() || sky.stack != usual_stack();
+        let resets = Section::new("Photos of Telescopes").settings(state, is_changed).show(ui, |ui| {
+            heading(ui, "IN THE 2D SKY");
+            // The topmost first, as they lie on each other.
+            let has_roman = self.pictures.has_roman();
+            let listed: Vec<usize> = (0..sky.stack.len()).rev().filter(|i| has_roman || sky.stack[*i].layer != ROMAN).collect();
+            let mut raised = None;
+            for (row, &i) in listed.iter().enumerate() {
+                let shown = &mut sky.stack[i];
+                let about = ("Roman", "Pictures of the Nancy Grace Roman Space Telescope, in infrared light");
+                let (name, help) = PHOTOS.get(shown.layer).map_or(about, |l| (l.name, l.help));
+                ui.horizontal(|ui| {
+                    let size = egui::vec2(88.0, ui.spacing().interact_size.y);
+                    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_min_size(size);
+                        ui.checkbox(&mut shown.is_on, choice(name)).on_hover_text(t(help));
+                    });
+                    ui.spacing_mut().slider_width = (ui.available_width() - 40.0).clamp(40.0, 160.0);
+                    let slider = egui::Slider::new(&mut shown.opacity, 0.0..=1.0).show_value(false);
+                    ui.add_enabled(shown.is_on, slider).on_hover_text(t("How much these photos cover what is below them"));
+                    if row > 0 && ui.small_button("▲").on_hover_text(t("Show these photos over all others")).clicked() {
+                        raised = Some(shown.layer);
+                    }
+                });
+            }
+            if let Some(layer) = raised {
+                sky.bring_to_front(layer);
+            }
+            heading(ui, "BEHIND THEM");
+            ui.horizontal_wrapped(|ui| {
+                let ours = ui.selectable_label(sky.survey.is_none(), choice(t("Our stars")));
+                if ours.on_hover_text(t("The same stars and haze as in 3D")).clicked() {
+                    sky.survey = None;
+                }
+                for (i, survey) in SURVEYS.iter().enumerate() {
+                    if ui.selectable_label(sky.survey == Some(i), choice(survey.name)).on_hover_text(t(survey.help)).clicked() {
+                        sky.survey = Some(i);
+                    }
+                }
+            });
+            if !sky.active {
+                ui.label(RichText::new(t("Press [V] for the 2D sky")).size(11.0).color(DIM));
+            }
+        });
+        if resets {
+            (sky.survey, sky.stack) = (None, usual_stack());
+        }
+    }
+
+    /// Whose photos are shown.
+    pub fn photo_credits(&self, ui: &mut Ui) {
+        if !self.sky.active {
+            return;
+        }
+        let small = |text: &str| RichText::new(text).size(9.5);
+        ui.label(small(t("Photos:")).color(DIM));
+        let shown = PHOTOS.iter().enumerate().filter(|(i, _)| self.sky.opacity(*i) > 0.0).map(|(_, l)| l);
+        for layer in shown.chain(self.sky.survey.map(|i| &SURVEYS[i])) {
+            ui.hyperlink_to(small(&format!("{}: {}", layer.name, layer.credit)), layer.credit_url);
+        }
+        if self.sky.opacity(ROMAN) > 0.0 {
+            for (credit, url) in self.pictures.roman_credits() {
+                ui.hyperlink_to(small(&format!("Roman: {credit}")), url);
+            }
+        }
+        ui.hyperlink_to(small("HiPS: CDS, Strasbourg"), "https://aladin.cds.unistra.fr/hips/");
+        ui.hyperlink_to(small("(ODbL)"), "https://opendatacommons.org/licenses/odbl/1-0/");
+    }
+}

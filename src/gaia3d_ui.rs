@@ -69,6 +69,18 @@ pub fn basics(ui: &mut Ui, gaia3d: &mut Gaia3DState, now: f64) {
         None => {}
     }
 
+    #[cfg(target_arch = "wasm32")]
+    {
+        let is_2d = gaia3d.sky.active;
+        let views = [
+            (t("3D Map"), "Fly among the stars. From the 2D sky, it goes back to where you came from, or to the place in the middle", CYAN, !is_2d),
+            (t("2D Sky"), "The sky from Earth with photos of telescopes. It keeps what is in the middle of the view, as large as it is [V]", CYAN, is_2d),
+        ];
+        if buttons(ui, &views).is_some_and(|i| (i == 1) != is_2d) {
+            gaia3d.switch_sky(now);
+        }
+    }
+
     ui.add_space(4.0);
     ui.separator();
     let is_night = gaia3d.settings.realistic_photometry;
@@ -115,7 +127,15 @@ pub fn basics(ui: &mut Ui, gaia3d: &mut Gaia3DState, now: f64) {
         checkbox(&mut columns[0], &mut s.show_constellations, "Constellations [K]", "");
         checkbox(&mut columns[1], &mut s.show_landmarks, "Landmarks [L]", "");
         checkbox(&mut columns[0], &mut s.show_galactic_grid, "Grid [G]", "Galactic grid");
-        dust_checkbox(&mut columns[1], gaia3d);
+        // Only the web version has photos in its map.
+        #[cfg(target_arch = "wasm32")]
+        let dust_column = {
+            checkbox(&mut columns[1], &mut gaia3d.sky.hints, "Photo marks", "Small pictures on the map. Click one to see the photo in the 2D sky");
+            0
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let dust_column = 1;
+        dust_checkbox(&mut columns[dust_column], gaia3d);
     });
     ui.add_space(4.0);
 }
@@ -157,7 +177,7 @@ fn relieve(s: &mut Gaia3DSettings, relief: Relief) {
         Relief::Limit(limit) if s.realistic_photometry => {
             // Only a cap, so that a lower exposure still draws fewer stars. To undo that, `limit` is as before the cap.
             s.night_mag_limit.most = None;
-            if limit < s.limiting_mag() - 0.001 {
+            if limit < s.usual_limiting_mag() - 0.001 {
                 s.night_mag_limit.most = Some(limit);
             }
         }
@@ -174,7 +194,7 @@ fn watch_speed(gaia3d: &mut Gaia3DState, now: f64) {
     let look = Look {
         is_night,
         without_dust: gaia3d.cache_backend == CacheBackend3D::Dr4 && gaia3d.dr4.wants_no_dust(),
-        limit: if is_night { s.limiting_mag() } else { s.viz_mag_limit },
+        limit: if is_night { s.usual_limiting_mag() } else { s.viz_mag_limit },
         haze: if has_haze { s.night_haze_quality } else { 0.0 },
     };
     let c = &gaia3d.camera;
@@ -395,7 +415,7 @@ fn faint_rows(ui: &mut Ui, gaia3d: &mut Gaia3DState) {
     let s = &mut gaia3d.settings;
     // One step beyond the range means that there is no such bound.
     const NO_CAP: f32 = NIGHT_MAG_LIMITS.1 + 0.3;
-    let now = s.limiting_mag();
+    let now = s.usual_limiting_mag();
     let limit = &mut s.night_mag_limit;
     let most = limit.most.unwrap_or(NO_CAP);
     // A cap from a suggestion can be below the other bound.
@@ -589,7 +609,7 @@ fn performance_section(ui: &mut Ui, gaia3d: &mut Gaia3DState) {
     let is_night = s.realistic_photometry;
     let mut state = Vec::new();
     if is_night {
-        let limit = s.limiting_mag();
+        let limit = s.usual_limiting_mag();
         state.push(if limit < NIGHT_MAG_LIMITS.0 { t("None").to_string() } else { format!("≤ {limit:.1} mag") });
         if s.night_haze_quality != usual.night_haze_quality {
             state.push(tf1("Haze quality {0}", format!("{:.1}", s.night_haze_quality)));
@@ -1201,8 +1221,12 @@ fn tone_curve(ui: &mut egui::Ui, tone: &Tone, exposure_ev: f32, color: egui::Col
 pub fn format_view(gaia3d: &Gaia3DState, offline_mode: bool, viewport: egui::Vec2, dpi: f32) -> String {
     let c = &gaia3d.camera;
     let s = &gaia3d.settings;
+    #[cfg(target_arch = "wasm32")]
+    let sky = gaia3d.sky_link();
+    #[cfg(not(target_arch = "wasm32"))]
+    let sky = "";
     format!(
-        "mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} fade={} glow={} glare={:.2} gstart={:.2} blur={:.2} mblur={:.2} gcolor={} tone={} menus={} res={:.2} haze={:.1} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cat={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
+        "{sky}mode=3d tx={:.3} ty={:.3} tz={:.3} dist={:.3} yaw={:.4} pitch={:.4} fov={:.2} viz={} ev={:.2} nlim={} fade={} glow={} glare={:.2} gstart={:.2} blur={:.2} mblur={:.2} gcolor={} tone={} menus={} res={:.2} haze={:.1} mlim={:.1} slice={} dmin={:.1} dmax={:.1} focus={} fr={:.1} miss={} end={} jitter={} cat={} cache={} dr4d={} nodust={} offline={} size={}x{} dpi={:.2}",
         c.target.x,
         c.target.y,
         c.target.z,
@@ -1262,6 +1286,8 @@ pub fn apply_view(gaia3d: &mut Gaia3DState, cfg: &str) -> (bool, Option<bool>) {
     gaia3d.animation = None;
     gaia3d.visit = None;
     gaia3d.prev_view = None;
+    #[cfg(target_arch = "wasm32")]
+    gaia3d.sky.stop(&mut gaia3d.camera);
     let (mut applied_any, mut offline) = (false, None);
     for token in cfg.split_whitespace() {
         if let Some((k, v)) = token.split_once('=') {
@@ -1339,6 +1365,10 @@ pub fn apply_view(gaia3d: &mut Gaia3DState, cfg: &str) -> (bool, Option<bool>) {
             }
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    if applied_any && gaia3d.open_sky(cfg) {
+        return (true, offline);
+    }
     gaia3d.camera.clamp();
     (applied_any, offline)
 }
@@ -1408,6 +1438,11 @@ pub fn hotkeys(
         }
         if i.key_pressed(egui::Key::Num0) {
             fly_to_overview(gaia3d, now);
+        }
+        // The desktop app handles this key itself, because its 2D map is not part of this one.
+        #[cfg(target_arch = "wasm32")]
+        if i.key_pressed(egui::Key::V) {
+            gaia3d.switch_sky(now);
         }
     });
     if gaia3d.search.is_opening() {
@@ -1540,7 +1575,13 @@ pub fn status_bar(
         ui.separator();
     }
     let c = &gaia3d.camera;
-    let place = if c.target.norm() + c.distance < 0.1 {
+    #[cfg(target_arch = "wasm32")]
+    let sky = gaia3d.sky.active.then(|| gaia3d.sky_text());
+    #[cfg(not(target_arch = "wasm32"))]
+    let sky = None;
+    let place = if let Some(sky) = sky {
+        sky
+    } else if c.target.norm() + c.distance < 0.1 {
         t("Solar System").to_string()
     } else {
         let format = |pc| gaia3d.settings.format_dist(pc);
@@ -1673,6 +1714,11 @@ pub fn map(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState, now: f64) {
         let clicked = response.interact_pointer_pos();
         if let Some(cp) = clicked.filter(|&p| !gaia3d.controls.covers(rect, p)) {
             let mut hit_landmark = false;
+            #[cfg(target_arch = "wasm32")]
+            if let Some(photo) = gaia3d.sky.marks.iter().find(|(_, r)| r.contains(cp)).map(|m| m.0) {
+                gaia3d.show_photo(photo, now);
+                return end_map(&ctx, rect, gaia3d, stats3d, now);
+            }
             for &(lm_idx, lm_rect) in &stats3d.clickable_landmarks {
                 if lm_rect.contains(cp) {
                     gaia3d.fly_to_landmark(lm_idx, now);
@@ -1687,15 +1733,24 @@ pub fn map(ui: &mut egui::Ui, gaia3d: &mut Gaia3DState, now: f64) {
             if !hit_landmark {
                 // Click a star to pin it (for easy Copy [C]); click empty space to unpin
                 gaia3d.selected_star = stats3d.hovered_star;
+                #[cfg(target_arch = "wasm32")]
+                if let Some(star) = gaia3d.selected_star.filter(|_| gaia3d.sky.active) {
+                    gaia3d.sky.choose_distance(&mut gaia3d.camera, star.dist_pc as f64);
+                }
                 if gaia3d.visit.is_none() {
                     gaia3d.selected_landmark = None;
                 }
             }
         }
     }
+    end_map(&ctx, rect, gaia3d, stats3d, now);
+}
+
+/// What goes over the map.
+fn end_map(ctx: &egui::Context, rect: egui::Rect, gaia3d: &mut Gaia3DState, stats3d: crate::gaia3d::Gaia3DFrameStats, now: f64) {
     gaia3d.last_stats = stats3d;
-    visits::card(&ctx, rect, gaia3d, now);
-    controls::list_window(&ctx, &mut gaia3d.controls);
+    visits::card(ctx, rect, gaia3d, now);
+    controls::list_window(ctx, &mut gaia3d.controls);
 }
 
 #[cfg(test)]

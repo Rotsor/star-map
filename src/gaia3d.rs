@@ -1914,8 +1914,10 @@ pub struct Camera3DAnimation {
     pub end_pitch: f64,
     pub start_time: f64,
     pub duration: f64,
-    /// How much farther away the camera is halfway, as a logarithm.
-    rise: f64,
+    /// Pulls back on the way until both ends are in view.
+    path: Option<crate::zoom_path::ZoomPath>,
+    /// The goal is in view from the start, and so it has to stay there.
+    is_seen: bool,
 }
 
 impl Camera3DAnimation {
@@ -1945,7 +1947,8 @@ impl Camera3DAnimation {
             end_pitch,
             start_time: now,
             duration: duration.max(0.1),
-            rise: 0.0,
+            path: None,
+            is_seen: false,
         }
     }
 
@@ -1953,8 +1956,14 @@ impl Camera3DAnimation {
     pub fn with_context(cam: &Camera3D, end_target: Vec3, end_dist: f64, end_yaw: f64, end_pitch: f64, now: f64) -> Self {
         let mut flight = Self::new(cam, end_target, end_dist, end_yaw, end_pitch, now, 1.05);
         let apart = end_target.sub(cam.target).norm().clamp(0.1, 0.8 * Camera3D::MAX_DIST_PC);
-        flight.rise = (apart.ln() - 0.5 * (flight.start_log_dist + flight.end_log_dist)).max(0.0);
-        flight.duration = (1.05 + 0.6 * flight.rise).min(4.0);
+        let rise = (apart.ln() - 0.5 * (flight.start_log_dist + flight.end_log_dist)).max(0.0);
+        flight.duration = (1.05 + 0.6 * rise).min(4.0);
+        let (eye, .., forward) = cam.basis();
+        let way = end_target.sub(eye);
+        let off = crate::zoom_path::dot(way, forward) / way.norm().max(1e-9);
+        // Views are wider than high.
+        flight.is_seen = off > (cam.fov_deg.to_radians() * 0.75).cos();
+        flight.path = Some(crate::zoom_path::ZoomPath::new(apart, flight.start_log_dist.exp(), flight.end_log_dist.exp()));
         flight
     }
 
@@ -1966,20 +1975,41 @@ impl Camera3DAnimation {
         } else {
             1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
         };
-        // Go there mostly while the camera is far away. Otherwise, neither end would be in view.
-        let there = if self.rise > 0.0 {
-            let u = ((e - 0.2) / 0.6).clamp(0.0, 1.0);
-            e + (u * u * (3.0 - 2.0 * u) - e) * (self.rise / 1.5).min(1.0)
-        } else {
-            e
+        let (to_go, distance) = match &self.path {
+            Some(path) => path.at(e),
+            None => {
+                // While it gets closer, the goal must not leave the view, so the way has to shrink as fast as the view does.
+                let distance = (self.start_log_dist + (self.end_log_dist - self.start_log_dist) * e).exp();
+                ((1.0 - e) * (distance / self.start_log_dist.exp()).min(1.0), distance)
+            }
         };
-        cam.target = self.start_target.add(self.end_target.sub(self.start_target).scale(there));
-        let rise = self.rise * 4.0 * e * (1.0 - e);
-        cam.distance = (self.start_log_dist + (self.end_log_dist - self.start_log_dist) * e + rise).exp();
+        cam.target = self.end_target.sub(self.end_target.sub(self.start_target).scale(to_go));
+        cam.distance = distance;
         cam.yaw = self.start_yaw + self.delta_yaw * e;
         cam.pitch = self.start_pitch + (self.end_pitch - self.start_pitch) * e;
         cam.clamp();
+        if self.is_seen && t < 1.0 {
+            self.keep_in_view(cam, e);
+        }
         t < 1.0
+    }
+
+    /// Turn the camera where it is, if the goal would leave the view.
+    fn keep_in_view(&self, cam: &mut Camera3D, e: f64) {
+        use crate::zoom_path::{angles_to_see, closer, dot};
+        let (eye, right, up, forward) = cam.basis();
+        let way = self.end_target.sub(eye);
+        let Some(way) = (way.norm() > 1e-9).then(|| way.normalize()) else { return };
+        let most: f64 = 0.75 * (cam.fov_deg.to_radians() * 0.25).tan();
+        // At the start, it is where it is.
+        let begun = (e / 0.05).min(1.0);
+        let seen = closer(Vec3::new(dot(way, right), dot(way, up), dot(way, forward)), |off: f64| {
+            let held = off / (1.0 + (off / most).powi(4)).powf(0.25);
+            off + (held - off) * begun * begun * (3.0 - 2.0 * begun)
+        });
+        (cam.yaw, cam.pitch) = angles_to_see(way, seen, cam.pitch);
+        cam.target = eye;
+        cam.target = eye.add(cam.basis().3.scale(cam.distance));
     }
 }
 
@@ -2153,6 +2183,8 @@ pub struct Gaia3DSettings {
     pub realistic_photometry: bool,
     /// True photographic exposure in EV stops for Realistic Night-Sky mode (`0.0 EV` ≈ dark-sky naked eye `m_lim = 6.5`).
     pub exposure_ev: f32,
+    /// Light that the lens of the 2D sky gains, in EV stops. It is no setting, but follows the zoom, see [`crate::sky`].
+    pub lens_ev: f32,
     /// Bounds for the limiting magnitude of Realistic Night-Sky mode. The light of all fainter stars is in the haze,
     /// see [`Self::night_haze_quality`].
     pub night_mag_limit: MagLimit,
@@ -2238,6 +2270,7 @@ impl Default for Gaia3DSettings {
             use_light_years: true,
             realistic_photometry: false,
             exposure_ev: 0.0,
+            lens_ev: 0.0,
             night_mag_limit: MagLimit::default(),
             night_glow: StarGlow::Eye,
             night_eye_seed: 1,
@@ -2320,7 +2353,18 @@ impl Gaia3DSettings {
     /// the current exposure (`+1 EV` = `+0.753 mag`).
     #[inline]
     pub fn limiting_mag(&self) -> f32 {
+        self.usual_limiting_mag() + self.lens_ev * 0.752575
+    }
+
+    /// The same without the lens of the 2D sky. That shows fainter stars, but not more of them, because the view gets
+    /// smaller at the same rate.
+    pub fn usual_limiting_mag(&self) -> f32 {
         self.night_mag_limit.apply(6.5 + self.exposure_ev * 0.752575)
+    }
+
+    /// The exposure of the image, with the light that the lens gains.
+    pub fn image_ev(&self) -> f32 {
+        self.exposure_ev + self.lens_ev
     }
 
     /// Where no star is visible any more in Realistic Night-Sky mode.
@@ -3980,6 +4024,15 @@ impl Gaia3DState {
         if let Some(lm) = self.landmarks.get(idx).cloned() {
             self.selected_landmark = Some(idx);
             let pos = lm.pos_pc();
+            #[cfg(target_arch = "wasm32")]
+            if self.sky.active {
+                let radius = (lm.dist_pc > 0.0).then(|| lm.radius_pc / lm.dist_pc);
+                let distance = (!lm.kind.is_in_sky()).then_some(lm.dist_pc);
+                if lm.dist_pc > 0.0 {
+                    self.sky.look_at(&self.camera, pos, distance, radius, now);
+                }
+                return;
+            }
             if lm.kind.is_in_sky() {
                 let eye = self.camera.eye();
                 let is_right = crate::places::is_seen_right(&lm, &crate::places::facts()[idx], eye);
@@ -4218,6 +4271,11 @@ pub fn render_gaia_3d_viewport(
         None
     };
 
+    #[cfg(target_arch = "wasm32")]
+    if state.sky.is_shown() {
+        crate::sky::draw::pictures(&cp, &view, &state.camera, &state.sky, &mut state.pictures);
+    }
+
     // 1. Subtle Galactic Plane (Z=0) reference rings & distance cutoff shell
     if state.settings.show_galactic_grid {
         draw_galactic_grid(&cp, &view, &state.settings);
@@ -4283,6 +4341,10 @@ pub fn render_gaia_3d_viewport(
     let is_selected = state.selected_landmark.is_some_and(|i| state.landmarks[i].kind != Landmark3DKind::SolarSystem);
     if state.settings.show_landmarks || state.visit.is_some() || (is_selected && state.settings.show_hud) {
         draw_3d_landmarks(&cp, &view, state, hover_pos, &mut stats);
+    }
+    #[cfg(target_arch = "wasm32")]
+    if state.settings.show_hud {
+        crate::sky::draw::marks(&cp, &view, &mut state.sky, hover_pos);
     }
 
     // 5. Highlight pinned star (gold reticle) & hovered star (cyan reticle + radial error bar)
@@ -6252,6 +6314,8 @@ fn draw_3d_hud(
     } else {
         format!("3D GAIA {release}")
     };
+    #[cfg(target_arch = "wasm32")]
+    let cutoff_str = if state.sky.active { state.sky_text() } else { cutoff_str };
     lines.push((cutoff_str, egui::Color32::from_rgb(135, 220, 255)));
 
     // Where the camera is, unless that is at home.
@@ -6264,6 +6328,8 @@ fn draw_3d_hud(
         }
         None => Some(tf1("{0} from the Sun", state.settings.format_dist(eye.norm()))),
     };
+    #[cfg(target_arch = "wasm32")]
+    let whereabouts = if state.sky.active { state.sky_distance_text() } else { whereabouts };
     if let Some(text) = whereabouts {
         lines.push((text, egui::Color32::from_rgb(200, 214, 236)));
     }
@@ -6290,7 +6356,7 @@ fn draw_3d_hud(
         lines.push((
             tf4(
                 "LINEAR HDR NIGHT-SKY: {0} EV  •  {1} Glow {2}×  •  {3} [N]",
-                format!("{:+.1}", state.settings.exposure_ev),
+                format!("{:+.1}", state.settings.image_ev()),
                 state.settings.night_glow.label(),
                 format!("{:.1}", state.settings.night_glow_strength),
                 if state.settings.has_no_dots() {
@@ -6413,7 +6479,15 @@ fn draw_3d_hud(
         let color = egui::Color32::from_rgba_unmultiplied(150, 168, 196, 175);
         painter.layout_no_wrap(hint.to_string(), egui::FontId::proportional(10.5), color)
     };
-    let mut g_hint = layout(if state.controls.is_touch {
+    #[cfg(target_arch = "wasm32")]
+    let is_2d = state.sky.active;
+    #[cfg(not(target_arch = "wasm32"))]
+    let is_2d = false;
+    let mut g_hint = layout(if is_2d && state.controls.is_touch {
+        t("One finger: Move  •  Two: Zoom  •  Tap Star: Pin")
+    } else if is_2d {
+        t("Drag: Move  •  Scroll: Zoom  •  [V]: Back to 3D  •  [?]: All controls")
+    } else if state.controls.is_touch {
         t("One finger: Turn  •  Two: Move and zoom  •  Tap Star: Pin")
     } else {
         t("Drag: Turn  •  Right-Drag: Move  •  Scroll: Zoom  •  W A S D: Fly  •  Click Star: Pin  •  [?]: All controls")
