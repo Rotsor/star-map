@@ -65,23 +65,25 @@ CDS has them as one HiPS, but that averages photos that overlap (up to 20 in one
 
 **Line up with Gaia:** the originals say where they are on the sky. `fit` finds stars in each one, and matches them with the brightest 2,000 of Gaia DR4 there. That gives shift, rotation and scale. `eso.json` has both places, and a checkbox in the panel chooses (on by default, `align=0` in links).
 
-- **630 of the 780** could be lined up. Half of them move by more than 1.2″, and 17 by more than 10″ (NGC 2442 by 62″).
+- **630 of the 780** could be lined up this way, and 3 more by `bend`. Half of them move by more than 1.2″, and 17 by more than 10″ (NGC 2442 by 62″).
 - **Afterwards, stars are within 0.23″ of Gaia** in the median photo, which is less than a pixel. This is measured on stars that were left out of the fit.
 - A fit only counts if as many pairs of stars could not be there by chance: less than once in 1,000 tries, for 100,000 places tried, and at least 5 times as many as expected. These limits are our own choice. Wrong fits are far below them, and right ones mostly far above.
-- **The other 150 stay where they were published.** Most show too few stars that Gaia knows, such as close-ups of galaxies, and infrared or radio pictures.
-- The widest photos are bent, which shift, rotation and scale cannot undo. The one of the center of the Milky Way was off by half a degree in a corner. Now its stars are off by 51″, 2 of its pixels.
+- **147 stay where they were published.** Most show too few stars that Gaia knows, such as close-ups of galaxies, and infrared or radio pictures.
+
+**Curved photos:** that is not enough for wide photos, which are often put together from many. With shift, rotation and scale alone, Acrab was 0.4° off in the 33° wide photo of the Milky Way (`eso0934a`). So `bend` adds a polynomial of up to the third degree to 111 photos, and a better straight fit to 29. It predicts each of 25 parts of a photo from the others to choose the degree, and only bends photos with stars near all corners. `eso1606h` is not a photo but a flat map in galactic coordinates, so there the curve follows from that. A few photos are put together from parts that do not fit each other (such as `eso1639g` and `eso1903a`), and stay up to 5″ off in places. Photos with too few stars stay where they were published.
 
 ```
 python tools/photos/eso.py <folder> download
 python tools/photos/eso.py <folder> circles
 dr4-store near --cache <ESA's columns> --circles <folder>/circles.csv --out <folder>/gaia
 python tools/photos/eso.py <folder> fit
+python tools/photos/eso.py <folder> bend
 python tools/photos/eso.py <folder> pack <tiles>
 rclone copy <tiles> r2:star-map/photos --include "/*/*.bin" --header-upload "Cache-Control: public, max-age=31536000, immutable"
 rclone copy <tiles> r2:star-map/photos --include "/eso.json" --header-upload "Cache-Control: no-cache"
 ```
 
-`dr4-store near` is in [prototypes/dr4-store](../prototypes/dr4-store), and reads the columns of ESA that [were downloaded for the star files](dr4/offline-population.md). It takes 1.5 minutes, the fit 15, and the tiles 13. Without `eso.json`, the page shows the HiPS of CDS.
+`dr4-store near` is in [prototypes/dr4-store](../prototypes/dr4-store), and reads the columns of ESA that [were downloaded for the star files](dr4/offline-population.md). It takes 1.5 minutes, the fit 15, the curves 4 (and 6 once, to find the stars), and the tiles 13. Without `eso.json`, the page shows the HiPS of CDS.
 
 ## The images of Roman
 

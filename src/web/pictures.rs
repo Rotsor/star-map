@@ -2,7 +2,7 @@
 //! ones a view needs. The browser unpacks them, and its cache keeps the files.
 
 use super::loader::error_text;
-use crate::sky::draw::{Found, Pyramid, Source, Tile, Tiles};
+use crate::sky::draw::{Bend, Found, Pyramid, Source, Tile, Tiles};
 use crate::sky::layers::{number_of, PHOTOS, ROMAN};
 use crate::wcs::TanWcs;
 use anyhow::{anyhow, Result};
@@ -56,6 +56,8 @@ struct PackedImage {
     /// Where it is by the stars of Gaia.
     #[serde(default)]
     aligned: Option<TanWcs>,
+    #[serde(default)]
+    bend: Option<Bend>,
     /// Folder of its files, whose name changes with their contents.
     folder: String,
     width: u32,
@@ -331,6 +333,7 @@ async fn read_packed(file: &str) -> Result<Vec<(Pyramid, PackedImage)>> {
         let pyramid = Pyramid {
             wcs: image.wcs,
             aligned: image.aligned,
+            bend: image.bend,
             width: image.width,
             height: image.height,
             cell: image.cell,

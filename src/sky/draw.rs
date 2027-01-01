@@ -83,6 +83,8 @@ pub struct Pyramid {
     pub wcs: TanWcs,
     /// Where it is by the stars of Gaia, if that is known.
     pub aligned: Option<TanWcs>,
+    /// How it is curved compared to that.
+    pub bend: Option<Bend>,
     pub width: u32,
     pub height: u32,
     /// Pixels along the side of a cell. Around it, there are `border` more where the image goes on.
@@ -104,9 +106,49 @@ impl Pyramid {
         self.size(level).map(|v| v.div_ceil(self.cell))
     }
 
+    /// The image where its stars are, or where it was published.
+    fn placed(self, is_aligned: bool) -> Self {
+        match self.aligned.filter(|_| is_aligned) {
+            Some(wcs) => Self { wcs, ..self },
+            None => Self { bend: None, ..self },
+        }
+    }
+
+    /// Where a place in the image would be if it was not curved. Both are parts of the width and the height.
+    fn straight(&self, [u, v]: [f64; 2]) -> [f64; 2] {
+        let Some(bend) = &self.bend else { return [u, v] };
+        let (w, h) = (self.width as f64, self.height as f64);
+        let half = 0.5 * w.max(h);
+        let (x, y) = ((u - 0.5) * w / half, (v - 0.5) * h / half);
+        let powers = [1.0, x, y, x * x, x * y, y * y, x * x * x, x * x * y, x * y * y, y * y * y];
+        let [dx, dy] = bend.map(|b| b.iter().zip(powers).map(|(b, p)| b * p).sum::<f64>() * half);
+        [u + dx / w, v + dy / h]
+    }
+
+    /// The direction of a place in the image, in galactic coordinates.
+    fn to_sky(&self, u: f64, v: f64) -> Vec3 {
+        let [u, v] = self.straight([u, v]);
+        icrs_to_galactic(self.wcs.uv_to_vec(u, v))
+    }
+
+    /// Its middle, and the radius of a circle around all of it, in radians. This is for all images in every frame, so it only
+    /// allows for curves instead of following them.
+    fn circle(&self) -> (Vec3, f64) {
+        let radius = self.wcs.bounding_radius_rad();
+        (icrs_to_galactic(self.wcs.center_vec()), if self.bend.is_some() { 1.1 * radius } else { radius })
+    }
+
     /// Whether this direction, in galactic coordinates, is in the image.
     pub fn contains(&self, direction: Vec3) -> bool {
-        let at = self.wcs.vec_to_uv(galactic_to_icrs(direction));
+        let at = self.wcs.vec_to_uv(galactic_to_icrs(direction)).map(|(u, v)| {
+            // The curves are slight, so a few steps are enough.
+            let mut at = [u, v];
+            for _ in 0..if self.bend.is_some() { 6 } else { 0 } {
+                let there = self.straight(at);
+                at = [at[0] + u - there[0], at[1] + v - there[1]];
+            }
+            (at[0], at[1])
+        });
         at.is_some_and(|(u, v)| (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v))
     }
 }
@@ -132,14 +174,14 @@ fn column_row(number: u64) -> [u32; 2] {
 impl Grid<'_> {
     /// A point in a cell in galactic coordinates. In a HiPS, `x` and `y` are as in [`healpix::point`].
     fn point(&self, tile: Tile, x: f64, y: f64) -> Vec3 {
-        icrs_to_galactic(match self {
-            Grid::Healpix => healpix::point(tile.level, tile.number, x, y),
+        match self {
+            Grid::Healpix => icrs_to_galactic(healpix::point(tile.level, tile.number, x, y)),
             Grid::Flat(p) => {
                 let ([column, row], [width, height]) = (column_row(tile.number), p.size(tile.level));
                 let side = p.cell as f64;
-                p.wcs.uv_to_vec((column as f64 + x) * side / width as f64, (row as f64 + y) * side / height as f64)
+                p.to_sky((column as f64 + x) * side / width as f64, (row as f64 + y) * side / height as f64)
             }
-        })
+        }
     }
 
     fn part(&self, tile: Tile) -> Part {
@@ -442,7 +484,10 @@ impl<T: Tiles> Drawing<'_, T> {
 
     fn paint(&self, tile: Tile, cover: Cover) {
         let is_flat = matches!(self.grid, Grid::Flat(_));
-        let steps = if is_flat { 2 } else { [12, 8, 6, 4, 4, 3].get(tile.level as usize).copied().unwrap_or(2) };
+        let steps = if let Grid::Flat(p) = self.grid {
+            // The largest cells can be a whole photo.
+            if p.bend.is_some() { [8, 6, 4].get((tile.level - self.first) as usize).copied().unwrap_or(2) } else { 2 }
+        } else { [12, 8, 6, 4, 4, 3].get(tile.level as usize).copied().unwrap_or(2) };
         let (filled, part) = (self.grid.part(tile).filled, self.grid.part(cover.tile));
         let mut mesh = Mesh::with_texture(cover.texture);
         let mut is_shown = Vec::with_capacity((steps + 1) * (steps + 1));
@@ -494,20 +539,25 @@ fn is_in_view(outline: &Outline, view: &View3D, reach: f64) -> bool {
         })
 }
 
+/// How much the places in an image have to move to make it straight, along both sides. These are the factors of 1, x, y, x², xy, y²,
+/// x³, x²y, xy² and y³, where 0 is the middle, and 1 is half of the longer side.
+pub type Bend = [[f64; 10]; 2];
+
 /// Instead of a level, for pictures that say nothing about the detail in the middle.
 const NOT_ASKED: u8 = u8::MAX;
 
 /// Whether all of an image that is in the view is below others. Looks at many places.
 fn is_hidden(image: &Pyramid, above: &[(u16, Pyramid)], view: &View3D) -> bool {
     const STEPS: usize = 12;
-    let center = icrs_to_galactic(image.wcs.center_vec());
+    let (center, radius) = image.circle();
     let near: Vec<&Pyramid> = above.iter().map(|(_, p)| p).filter(|p| {
-        angle(icrs_to_galactic(p.wcs.center_vec()), center) < p.wcs.bounding_radius_rad() + image.wcs.bounding_radius_rad()
+        let (other, other_radius) = p.circle();
+        angle(other, center) < other_radius + radius
     }).collect();
     !near.is_empty() && (0..=STEPS).flat_map(|i| (0..=STEPS).map(move |j| (i, j))).all(|(i, j)| {
         // Not at the edge itself, because there are several pictures of exactly the same place.
         let [u, v] = [i, j].map(|n| 0.01 + 0.98 * n as f64 / STEPS as f64);
-        let place = icrs_to_galactic(image.wcs.uv_to_vec(u, v));
+        let place = image.to_sky(u, v);
         let on_screen = view.project(place.scale(1e4).add(view.eye)).is_some_and(|(at, _)| view.rect.expand(40.0).contains(at));
         !on_screen || near.iter().any(|p| p.contains(place))
     })
@@ -583,10 +633,10 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
         }
         // The sharpest are on top. Those that they hide are not worth a download.
         let in_view = packed.iter().filter(|(_, layer, _)| *layer == i).map(|(number, _, p)| {
-            (*number, Pyramid { wcs: p.aligned.filter(|_| sky.is_aligned).unwrap_or(p.wcs), ..*p })
+            (*number, p.placed(sky.is_aligned))
         });
         let in_view: Vec<(u16, Pyramid)> = in_view.filter(|(_, p)| {
-            let (center, radius) = (icrs_to_galactic(p.wcs.center_vec()), p.wcs.bounding_radius_rad());
+            let (center, radius) = p.circle();
             angle(center, view.forward) < reach + radius && radius * view.focal_px > SMALLEST
         }).collect();
         let shown: Vec<&(u16, Pyramid)> = (0..in_view.len()).filter(|k| !is_hidden(&in_view[*k].1, &in_view[k + 1..], view)).map(|k| &in_view[k]).collect();
@@ -842,6 +892,25 @@ mod tests {
     }
 
     #[test]
+    fn test_curved_images() {
+        let wcs = TanWcs { ref_width: 2000.0, ref_height: 1000.0, crpix1: 1000.5, crpix2: 500.5, crval1_deg: 100.0, crval2_deg: 0.0, cd: [-0.01, 0.0, 0.0, 0.01] };
+        // Moves the right end by 2% of half of the width to the right, and the left end by 1% down.
+        let bend = [[0.0, 0.01, 0.0, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.005, 0.0, 0.0, -0.005, 0.0, 0.0, 0.0]];
+        let image = Pyramid { wcs, aligned: Some(wcs), bend: Some(bend), width: 1000, height: 500, cell: 256, border: 1, full_level: 10, levels: (8, 10) };
+        let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-12 && (a[1] - b[1]).abs() < 1e-12;
+        assert!(near(image.straight([0.5, 0.5]), [0.5, 0.5]) && near(image.straight([1.0, 0.5]), [1.01, 0.5]) && near(image.straight([0.0, 0.5]), [-0.01, 0.51]));
+        let published = image.placed(false);
+        assert!(published.bend.is_none() && near(published.straight([1.0, 0.5]), [1.0, 0.5]));
+        // The place of a pixel is in the image exactly if the pixel is.
+        for (u, v) in [(0.999, 0.5), (1.001, 0.5), (0.001, 0.999), (0.001, 1.001), (-0.001, 0.2), (0.3, 0.001), (0.3, -0.001)] {
+            let is_inside = (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v);
+            assert_eq!(image.contains(image.to_sky(u, v)), is_inside, "{u} {v}");
+        }
+        let (middle, radius) = image.circle();
+        assert!([(0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.0, 1.0)].iter().all(|&(u, v)| angle(image.to_sky(u, v), middle) < radius));
+    }
+
+    #[test]
     fn test_own_images_move_to_their_stars_and_hidden_ones_are_not_loaded() {
         let map = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
         let eso = super::super::layers::number_of("eso").unwrap();
@@ -850,7 +919,7 @@ mod tests {
             let pixel = 0.2 / size as f64;
             let middle = size as f64 / 2.0 + 0.5;
             let wcs = TanWcs { ref_width: size as f64, ref_height: size as f64, crpix1: middle, crpix2: middle, crval1_deg: ra, crval2_deg: 0.0, cd: [-pixel, 0.0, 0.0, pixel] };
-            Pyramid { wcs, aligned: None, width: size, height: size, cell: 256, border: 1, full_level: 32 - (size - 1).leading_zeros() as u8, levels: (8, 32 - (size - 1).leading_zeros() as u8) }
+            Pyramid { wcs, aligned: None, bend: None, width: size, height: size, cell: 256, border: 1, full_level: 32 - (size - 1).leading_zeros() as u8, levels: (8, 32 - (size - 1).leading_zeros() as u8) }
         };
         let look = |images: Vec<Pyramid>, is_aligned: bool| {
             let mut camera = from_sun(icrs_to_galactic(crate::wcs::radec_deg_to_vec(100.0, 0.0)), 100.0, 0.5);
@@ -1066,7 +1135,7 @@ mod tests {
     fn test_images_of_roman_lie_where_their_coordinates_say() {
         let wcs = crate::catalog::roman_first_images().remove(1).wcs;
         // Smaller than the one that its coordinates are about, which does not matter.
-        let pyramid = Pyramid { wcs, aligned: None, width: 6695, height: 7000, cell: 256, border: 1, full_level: 13, levels: (8, 13) };
+        let pyramid = Pyramid { wcs, aligned: None, bend: None, width: 6695, height: 7000, cell: 256, border: 1, full_level: 13, levels: (8, 13) };
         let mut sky = Sky::new(Vec::new());
         sky.active = true;
         let camera = from_sun(icrs_to_galactic(wcs.center_vec()), 400.0, 2.0);
