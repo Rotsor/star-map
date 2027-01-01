@@ -4,7 +4,7 @@ use super::economy::{self, Good, Upgrade};
 use super::galaxy::Galaxy;
 use super::player::Player;
 use super::story::{self, Ending, Stage};
-use super::{fact_id, facts, missions, Command, Note, Tone};
+use super::{facts, missions, Command, Note, Tone};
 use crate::gaia3d::PC_TO_LY;
 use crate::i18n::number;
 use egui::{pos2, vec2, Align, Align2, Color32, FontId, Key, Layout, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2};
@@ -257,42 +257,44 @@ fn card<R>(ui: &mut Ui, name: &str, width: f32, color: Color32, add: impl FnOnce
 pub fn prologue() -> Vec<Note> {
     vec![
         Note::new(Tone::Story, "The year 2200", &[
-            "People trade between the stars, in jumps of a few parsecs. Only light still needs its time: what you see of a star left \
-             it years ago. So does radio.",
-            "Long ago, the survey ship Cassandra went missing. She still sends the date, again and again. Nobody has looked for her. \
-             You own a small ship with an old receiver on board.",
+            "People hop between the stars now, a few parsecs at a time, but light still has to go the long way, and radio with it. Whatever \
+             you see of a star is years out of date by the time it reaches you.",
+            "The survey ship Cassandra went missing long ago, yet she still broadcasts the date, over and over, to anyone who cares to listen. \
+             Nobody has ever gone to look for her. You have a small ship, and an old receiver on board.",
         ]),
         Note::new(Tone::Story, "How to find her", &[
-            "Radio travels one light-year per year. If you hear a date from 30 years ago, she is 30 light-years from where you are.",
-            "One date gives a sphere around that star. Three spheres from different stars leave hardly any place where she can be. \
-             Trade for fuel, visit stars, and watch the spheres on the chart.",
+            "Radio covers one light-year in a year, no more and no less. Pick up a date that is thirty years old, and the ship that sent it \
+             must be thirty light-years from where you are sitting.",
+            "A single date puts her somewhere on a sphere around that star, which is an awful lot of sky. Add the spheres from two more stars, \
+             and there is hardly anywhere left for her to be. So trade to keep the tank full, listen wherever you go, and watch the spheres \
+             close in on the chart.",
         ]),
     ]
 }
 
 const KEYS: [(&str, &str); 14] = [
-    ("Mouse", "steer; the arrow keys work, too"),
-    ("A D, Q E", "roll, turn"),
-    ("W S", "faster, slower"),
+    ("Mouse", "steer (arrow keys also steer)"),
+    ("A D, Q E", "roll, yaw"),
+    ("W S", "throttle up / down"),
     ("Shift", "boost"),
-    ("Click, Space", "fire the laser"),
-    ("T", "next target"),
-    ("M", "missile"),
-    ("C", "let the station land the ship"),
-    ("J", "chart: jump to another star"),
-    ("Hold F", "fly to the star of this system"),
-    ("", "A fuel scoop fills the tank there."),
-    ("", "Let go before the hull is too hot."),
-    ("V", "mouse steering on or off"),
-    ("Esc", "pause, and this list"),
+    ("Click, Space", "fire laser"),
+    ("T", "cycle target"),
+    ("M", "launch missile"),
+    ("C", "engage docking computer"),
+    ("J", "open star chart"),
+    ("Hold F", "approach local star"),
+    ("", "A fuel scoop refuels you there."),
+    ("", "Release before hull overheats."),
+    ("V", "toggle mouse steering"),
+    ("Esc", "pause and controls"),
 ];
 const BUTTONS: [(&str, &str); 6] = [
     ("Stick", "steer"),
-    ("+ -", "faster, slower"),
-    ("FIRE, BOOST", "hold them"),
-    ("Hold STAR", "fly to the star. A fuel scoop fills the tank there."),
-    ("DOCK", "let the station land the ship"),
-    ("CHART", "jump to another star"),
+    ("+ -", "throttle"),
+    ("FIRE, BOOST", "hold to engage"),
+    ("Hold STAR", "approach local star (a fuel scoop refuels you there)"),
+    ("DOCK", "engage docking computer"),
+    ("CHART", "open star chart"),
 ];
 
 fn show_controls(ui: &mut Ui, is_touch: bool) {
@@ -332,7 +334,7 @@ impl Screens {
         let rest = Rect::from_min_max(pos2(left, top + big * 1.2), pos2(left + width, window.bottom() - 6.0));
         let mut child = ui.new_child(UiBuilder::new().max_rect(rest).layout(Layout::top_down(Align::LEFT)));
         ScrollArea::vertical().id_salt("title").auto_shrink(false).show(&mut child, |ui| {
-            ui.label(write("Everything you see in the sky is news from the past. Somewhere in it, a lost ship still sends the date.", 14.0, TEXT));
+            ui.label(write("Everything you see in the sky is old news. Somewhere among it all, a ship that was lost long ago is still giving out the date.", 14.0, TEXT));
             ui.add_space(10.0);
             let size = |n: f32| vec2(if narrow { width } else { (width - 8.0 * (n - 1.0)) / n }, 44.0);
             let keys = |ui: &mut Ui, all: &[(&str, Color32, Option<Command>)]| {
@@ -349,9 +351,9 @@ impl Screens {
             };
             if let Some(saved) = saved.filter(|_| !self.asks_new) {
                 let text = format!(
-                    "Saved: {} • {} jumps • {} stars visited", credits(saved.cash), saved.jumps, saved.visited.len(),
+                    "Saved: {} • {} jumps • {} systems visited", credits(saved.cash), saved.jumps, saved.visited.len(),
                 );
-                match keys(ui, &[("CONTINUE", AMBER, None), ("NEW GAME", GREEN, None), ("LEAVE", DIM, None)]) {
+                match keys(ui, &[("CONTINUE", AMBER, None), ("NEW GAME", GREEN, None), ("EXIT", DIM, None)]) {
                     Some(0) => command = Some(Command::Continue),
                     Some(1) => self.asks_new = true,
                     Some(_) => command = Some(Command::Leave),
@@ -360,14 +362,14 @@ impl Screens {
                 }
                 ui.label(write(text, SMALL, DIM));
             } else if saved.is_some() {
-                ui.label(write("A new game replaces the saved one.", NORMAL, RED));
-                match keys(ui, &[("REPLACE IT", RED, None), ("KEEP IT", GREEN, None)]) {
+                ui.label(write("Starting a new game will overwrite your current save.", NORMAL, RED));
+                match keys(ui, &[("OVERWRITE", RED, None), ("CANCEL", GREEN, None)]) {
                     Some(0) => command = Some(Command::NewGame),
                     Some(_) => self.asks_new = false,
                     None => {}
                 }
             } else {
-                match keys(ui, &[("NEW GAME", AMBER, None), ("LEAVE", DIM, None)]) {
+                match keys(ui, &[("NEW GAME", AMBER, None), ("EXIT", DIM, None)]) {
                     Some(0) => command = Some(Command::NewGame),
                     Some(_) => command = Some(Command::Leave),
                     None if go_or_enter(ui) => command = Some(Command::NewGame),
@@ -387,10 +389,10 @@ impl Screens {
                     });
                 });
             };
-            let real = |ui: &mut Ui| about(ui, "WHAT IS REAL", CYAN, &[
-                "Stars, their places, distances, colors and names, and how long light travels. Measured numbers are always in this blue.",
+            let real = |ui: &mut Ui| about(ui, "REAL ASTRONOMY", CYAN, &[
+                "The stars, with their positions, distances, colors and names, and the time light takes to travel between them. Measured numbers are always in this blue.",
             ]);
-            let made_up = |ui: &mut Ui| about(ui, "WHAT IS INVENTED", GREEN, &["Stations, goods, pirates, jumps, and Cassandra."]);
+            let made_up = |ui: &mut Ui| about(ui, "FICTION", GREEN, &["The stations and everything they trade, the pirates, the jumps, and the Cassandra herself."]);
             let is_touch = ui.input(|i| i.any_touches()) || narrow;
             let controls = |ui: &mut Ui| {
                 egui::Frame::NONE.fill(background()).stroke(Stroke::new(1.0_f32, faint(AMBER, 0.35))).inner_margin(12.0).show(ui, |ui| {
@@ -442,7 +444,7 @@ impl Screens {
             if economy::is_stranded(galaxy, player) {
                 let help = Rect::from_min_max(pos2(body.left(), body.bottom() - 44.0), body.max);
                 body.max.y -= 50.0;
-                if button_in(ui, help, "NO FUEL AND NO MONEY: CALL FOR HELP", RED, true).clicked() {
+                if button_in(ui, help, "STRANDED: REQUEST EMERGENCY FUEL", RED, true).clicked() {
                     economy::call_for_help(player);
                     command = Some(Command::Save);
                 }
@@ -464,12 +466,12 @@ impl Screens {
                 command = command.or(asked);
             });
             let (left, right) = bottom.split_left_right_at_fraction(0.5);
-            if button_in(ui, left.with_max_x(left.right() - 4.0), if narrow { "LAUNCH" } else { "LAUNCH: fly around [L]" }, GREEN, true).clicked()
+            if button_in(ui, left.with_max_x(left.right() - 4.0), if narrow { "LAUNCH" } else { "LAUNCH: FREE FLIGHT [L]" }, GREEN, true).clicked()
                 || ui.input(|i| i.key_pressed(Key::L))
             {
                 command = Some(Command::Launch);
             }
-            if button_in(ui, right.with_min_x(right.left() + 4.0), if narrow { "CHART" } else { "CHART: jump to a star [J]" }, AMBER, true).clicked()
+            if button_in(ui, right.with_min_x(right.left() + 4.0), if narrow { "CHART" } else { "STAR CHART [J]" }, AMBER, true).clicked()
                 || ui.input(|i| i.key_pressed(Key::J))
             {
                 command = Some(Command::OpenChart);
@@ -523,10 +525,10 @@ impl Screens {
         let full = ui.available_width();
         // Where the columns begin, as shares of the width.
         const NAME: f32 = 0.012;
-        let columns = [(0.15, "CHEAP  •  DEAR"), (0.355, "BUY"), (0.43, "SELL"), (0.51, "ABOARD"), (0.595, "PAID/t"), (0.675, "GAIN/t")];
+        let columns = [(0.15, "LOW   •   HIGH"), (0.355, "BUY"), (0.43, "SELL"), (0.51, "HOLD"), (0.595, "AVG/t"), (0.675, "NET/t")];
         if !narrow {
             let (_, top) = ui.allocate_space(vec2(full, 14.0));
-            line(ui.painter(), top.left_center() + vec2(NAME * full, 0.0), Align2::LEFT_CENTER, "PRICES IN CR", SMALL, DIM, full);
+            line(ui.painter(), top.left_center() + vec2(NAME * full, 0.0), Align2::LEFT_CENTER, "MARKET (CR)", SMALL, DIM, full);
             for (i, (x, name)) in columns.into_iter().enumerate() {
                 let align = if i == 0 { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER };
                 line(ui.painter(), top.left_center() + vec2(x * full, 0.0), align, name, SMALL, DIM, 0.17 * full);
@@ -537,7 +539,9 @@ impl Screens {
         for (i, good) in Good::ALL.into_iter().enumerate() {
             let price = economy::price(galaxy, player, at, good);
             let is_chosen = i == self.good;
-            let height = if !narrow { 35.0 } else if is_chosen { 128.0 } else { 44.0 };
+            let why = (narrow && is_chosen)
+                .then(|| ui.painter().layout(price.reason.to_string(), FontId::monospace(SMALL), DIM, full - 16.0));
+            let height = why.as_ref().map_or(if narrow { 44.0 } else { 35.0 }, |why| 114.0 + why.size().y);
             let (_, row) = ui.allocate_space(vec2(full, height));
             let response = ui.interact(row, ui.id().with(("good", i)), Sense::click());
             if response.clicked() {
@@ -567,17 +571,14 @@ impl Screens {
                 if aboard > 0 {
                     line(&p, pos2(row.right() - 0.23 * full, y), Align2::RIGHT_CENTER, &format!("{aboard} t"), SMALL, GREEN, 0.13 * full);
                 }
-                if is_chosen {
+                if let Some(why) = why {
                     let text = if aboard > 0 {
-                        format!("sells for {}, paid {average:.0}, gain {gain} per t", price.sell)
+                        format!("sells {} • avg {average:.0} • net {gain}/t", price.sell)
                     } else {
-                        format!("sells for {}", price.sell)
+                        format!("sells for {} cr", price.sell)
                     };
                     line(&p, pos2(row.left() + 10.0, y + 22.0), Align2::LEFT_CENTER, &text, SMALL, if aboard > 0 { gain_color } else { DIM }, full - 16.0);
-                    let why = p.layout(price.reason.to_string(), FontId::monospace(SMALL), DIM, full - 16.0);
-                    // Only the first line has room.
-                    let why_at = pos2(row.left() + 10.0, y + 33.0);
-                    p.with_clip_rect(Rect::from_min_size(why_at, vec2(full, 14.0)).intersect(p.clip_rect())).galley(why_at, why, DIM);
+                    p.galley(pos2(row.left() + 10.0, y + 33.0), why, DIM);
                 }
             } else {
                 let y = row.center().y;
@@ -615,7 +616,7 @@ impl Screens {
             if !reason.is_empty() {
                 ui.label(write(format!("{}: {reason}", good.label()), NORMAL, TEXT));
             }
-            ui.label(write("Arrows choose, right buys, left sells, with Shift all. Prices follow from what the star is really like.", SMALL, DIM));
+            ui.label(write("Up/Down selects • Right buys • Left sells • Hold Shift for max/all. Prices follow from the real star.", SMALL, DIM));
         }
         let (good, buys, all) = deal?;
         let tons = if all { hold.max(used) } else { 1 };
@@ -626,12 +627,12 @@ impl Screens {
     fn jobs(&mut self, ui: &mut Ui, galaxy: &Galaxy, player: &mut Player) -> Option<Command> {
         let mut command = None;
         if !player.missions.is_empty() {
-            head(ui, "YOUR JOBS");
+            head(ui, "ACTIVE CONTRACTS");
         }
         let mut dropped = None;
         for (i, m) in player.missions.iter().enumerate() {
             let is_asked = self.asks_drop == Some(m.number);
-            let label = if is_asked { "REALLY DROP" } else { "DROP" };
+            let label = if is_asked { "CONFIRM DROP" } else { "DROP" };
             if job(ui, galaxy, player, m, label, if is_asked { RED } else { DIM }) {
                 if is_asked { dropped = Some(i) } else { self.asks_drop = Some(m.number) }
             }
@@ -641,10 +642,10 @@ impl Screens {
             self.asks_drop = None;
             command = Some(Command::Save);
         }
-        head(ui, "OFFERS AT THIS STATION");
+        head(ui, "AVAILABLE CONTRACTS");
         let offers = missions::offers(galaxy, player);
         if offers.is_empty() {
-            ui.label(write("Nobody needs a pilot here now. Come back after a few jumps.", NORMAL, DIM));
+            ui.label(write("No contracts posted at this station. Check back after a few jumps.", NORMAL, DIM));
         }
         let mut taken = None;
         for m in offers {
@@ -661,20 +662,20 @@ impl Screens {
 
     fn search(&mut self, ui: &mut Ui, galaxy: &Galaxy, player: &Player) -> Option<Command> {
         let s = &player.story;
-        head(ui, "WHAT TO DO");
+        head(ui, "CURRENT OBJECTIVE");
         let objective = story::objective(galaxy, player);
         ui.label(write(objective, 14.0, AMBER));
         let mut command = None;
         match s.stage {
             Stage::Choice => {
                 let (text, color) = (
-                    "Sell them to those who want them to stay secret, or send them to everybody for free.", TEXT,
+                    "There are people who would pay handsomely to keep these plans a secret. Or you could send them to everybody, for free.", TEXT,
                 );
                 ui.label(write(text, NORMAL, color));
                 let width = ui.available_width();
                 for (ending, label, color) in [(Ending::Broadcast, "BROADCAST IT", GREEN), (Ending::Sell, "SELL IT", AMBER)] {
                     let is_asked = self.asks_end == Some(ending);
-                    let label = if is_asked { format!("{label}: SURE?") } else { label.to_string() };
+                    let label = if is_asked { format!("{label}: CONFIRM?") } else { label.to_string() };
                     if button(ui, vec2(width.min(420.0), 44.0), &label, color, true).clicked() {
                         if is_asked { command = Some(Command::End(ending)) } else { self.asks_end = Some(ending) }
                     }
@@ -682,16 +683,16 @@ impl Screens {
             }
             Stage::Done(ending) => {
                 let text = match ending {
-                    Ending::Sell => "You sold what she knew.",
-                    Ending::Broadcast => "Her story is on its way, one light-year per year.",
+                    Ending::Sell => "You sold what she knew, and it went no further.",
+                    Ending::Broadcast => "Her story is on its way at last, one light-year per year.",
                 };
                 ui.label(write(text, NORMAL, TEXT));
             }
             _ => {}
         }
-        head(ui, "DATES YOU HAVE HEARD FROM CASSANDRA");
+        head(ui, "CASSANDRA SIGNAL LOG");
         if s.readings.is_empty() {
-            ui.label(write("None yet. The receiver listens at every star that you visit.", NORMAL, DIM));
+            ui.label(write("No signals logged yet. Your receiver scans automatically in every system you visit.", NORMAL, DIM));
         }
         for (i, r) in s.readings.iter().enumerate() {
             let place = galaxy.find(r.at).map_or("?", |k| &galaxy.systems[k].name);
@@ -702,8 +703,8 @@ impl Screens {
             let x = row.left() + 14.0;
             line(p, pos2(x, row.top() + 11.0), Align2::LEFT_CENTER, &format!("At {place}"), NORMAL, TEXT, row.width() * 0.6);
             let (heard, means) = match (r.year, story::radius_pc(r)) {
-                (Some(y), Some(pc)) => (format!("{y:.1}"), format!("so she is {} from there", far(pc))),
-                _ => ("silence".into(), "her first signal has not arrived there yet, so she is farther away".into()),
+                (Some(y), Some(pc)) => (format!("{y:.1}"), format!("puts her {} away", far(pc))),
+                _ => ("silence".into(), "her first signal is still on its way: over 150 ly".into()),
             };
             line(p, pos2(row.right() - 8.0, row.top() + 11.0), Align2::RIGHT_CENTER, &heard, NORMAL, AMBER, row.width() * 0.35);
             line(p, pos2(x, row.bottom() - 9.0), Align2::LEFT_CENTER, &means, SMALL, DIM, row.width() - 24.0);
@@ -711,7 +712,7 @@ impl Screens {
         }
         if !s.readings.is_empty() && matches!(s.stage, Stage::Search) {
             ui.add_space(4.0);
-            ui.label(write("The chart shows a sphere for each date, and which stars fit all of them.", SMALL, DIM));
+            ui.label(write("Each date draws a sphere on the star chart, and she is where they all meet.", SMALL, DIM));
         }
         command
     }
@@ -727,8 +728,8 @@ impl Screens {
         };
         let (color, tag) = match note.tone {
             Tone::Story => (GREEN, "STORY"),
-            Tone::Work => (AMBER, "WORK"),
-            Tone::Fact => (CYAN, "TRUE"),
+            Tone::Work => (AMBER, "OPS"),
+            Tone::Fact => (CYAN, "FACT"),
         };
         let is_late = now - since > PATIENCE_S;
         let (clicked, beside) = card(ui, "note", 600.0, color, |ui, most| {
@@ -754,7 +755,7 @@ impl Screens {
                 });
             }
             ui.add_space(4.0);
-            button(ui, vec2(width, 42.0), "GO ON", color, true).clicked()
+            button(ui, vec2(width, 42.0), "CONTINUE", color, true).clicked()
         });
         let is_done = is_late && (clicked || beside || go_or_enter(ui));
         if is_done {
@@ -769,13 +770,13 @@ impl Screens {
         let mut menu = |ui: &mut Ui| {
             let mut command = None;
             let size = vec2(ui.available_width(), 42.0);
-            if button(ui, size, "GO ON", AMBER, true).clicked() || go_or_enter(ui) {
+            if button(ui, size, "RESUME", AMBER, true).clicked() || go_or_enter(ui) {
                 command = Some(Command::Back);
             }
             ui.add_space(6.0);
             for (value, name, means) in [
-                (&mut player.inverted, "Inverted stick", "Up lets the nose go down, as in an airplane."),
-                (&mut player.calm, "Calm", "Jumps with less motion on the screen."),
+                (&mut player.inverted, "Invert pitch", "Up pitches the nose down, like an aircraft stick."),
+                (&mut player.calm, "Reduced motion", "Calmer camera and flash effects during jumps."),
             ] {
                 let text = format!("{} {name}: {}", if *value { "■" } else { "□" }, if *value { "on" } else { "off" });
                 if button(ui, size, &text, if *value { GREEN } else { DIM }, true).clicked() {
@@ -785,10 +786,10 @@ impl Screens {
                 ui.label(write(means, SMALL, DIM));
             }
             ui.add_space(6.0);
-            if button(ui, size, "LEAVE THE GAME", RED, true).clicked() {
+            if button(ui, size, "EXIT TO MAP", RED, true).clicked() {
                 command = Some(Command::Leave);
             }
-            ui.label(write("The game saves itself when you land and after each jump.", SMALL, DIM));
+            ui.label(write("Progress saves automatically on docking and after every jump.", SMALL, DIM));
             command
         };
         let (command, _) = card(ui, "pause", if is_wide { 740.0 } else { 440.0 }, GREEN, |ui, _| {
@@ -810,13 +811,14 @@ impl Screens {
 
     pub fn dead(&mut self, ui: &mut Ui, player: &Player) -> Option<Command> {
         let (command, _) = card(ui, "dead", 520.0, RED, |ui, _| {
-            ui.label(write("YOUR SHIP IS LOST", LARGE, RED));
+            ui.label(write("HULL LOST", LARGE, RED));
             ui.label(write(
-                "The capsule got you out. Another trader heard its call and brought you back to the last station where you landed.", 14.0, TEXT,
+                "The capsule got you out in time. Another trader picked up its call and hauled you back to the last station where you docked.",
+                14.0, TEXT,
             ));
-            ui.label(write(format!("You have a ship again, and {}.", credits(player.cash)), NORMAL, AMBER));
+            ui.label(write(format!("You have a ship again, and {} to your name.", credits(player.cash)), NORMAL, AMBER));
             ui.add_space(6.0);
-            let clicked = button(ui, vec2(ui.available_width(), 44.0), "WAKE UP", GREEN, true).clicked();
+            let clicked = button(ui, vec2(ui.available_width(), 44.0), "CONTINUE", GREEN, true).clicked();
             // Not Space, which the pilot can still hold down to fire.
             (clicked || ui.input(|i| i.key_pressed(Key::Enter))).then_some(Command::WakeUp)
         });
@@ -871,11 +873,11 @@ fn ship(ui: &mut Ui, player: &mut Player, narrow: bool) -> Option<Command> {
     let mut done = false;
     let fit = economy::fit(player);
     let width = ui.available_width();
-    head(ui, "SUPPLIES");
+    head(ui, "SERVICES");
     let (fuel, repair) = (economy::fuel_price(player), economy::repair_price(player));
-    let part = |price: i64| if price > player.cash { " (as much as you can pay)" } else { "" };
-    let fuel_text = if player.fuel >= fit.tank - 0.05 { "TANK IS FULL".into() } else { format!("FILL THE TANK: {}{}", credits(fuel), part(fuel)) };
-    let hull_text = if player.hull >= fit.hull - 0.5 { "HULL IS FINE".into() } else { format!("MEND THE HULL: {}{}", credits(repair), part(repair)) };
+    let part = |price: i64| if price > player.cash { " (all you can afford)" } else { "" };
+    let fuel_text = if player.fuel >= fit.tank - 0.05 { "FUEL FULL".into() } else { format!("REFUEL: {}{}", credits(fuel), part(fuel)) };
+    let hull_text = if player.hull >= fit.hull - 0.5 { "HULL INTACT".into() } else { format!("REPAIR HULL: {}{}", credits(repair), part(repair)) };
     let size = vec2(if narrow { width } else { (width - 8.0) / 2.0 }, 42.0);
     let mut buttons = |ui: &mut Ui| {
         if button(ui, size, &fuel_text, AMBER, player.fuel < fit.tank - 0.05 && player.cash > 0).clicked() {
@@ -889,15 +891,15 @@ fn ship(ui: &mut Ui, player: &mut Player, narrow: bool) -> Option<Command> {
     };
     if narrow { buttons(ui) } else { ui.horizontal(buttons); }
     let now = format!(
-        "Your ship: jumps up to {:.0} pc ({} ly) • hold {} t • laser {:.0} • shield {:.0} • missiles {}{}{}",
+        "Specs: range {:.0} pc ({} ly) • hold {} t • laser {:.0} • shield {:.0} • missiles {}{}{}",
         fit.range, rough(fit.range * PC_TO_LY), fit.hold, fit.laser_damage, fit.shield, player.missiles,
         if player.scoop { " • scoop" } else { "" }, if player.telescope { " • telescope" } else { "" },
     );
     ui.label(write(now, SMALL, DIM));
-    head(ui, "EQUIPMENT FOR SALE");
+    head(ui, "OUTFITTING");
     let offers = economy::upgrades(player);
     if offers.is_empty() {
-        ui.label(write("You have the best of everything.", NORMAL, DIM));
+        ui.label(write("All ship systems are fully upgraded.", NORMAL, DIM));
     }
     let mut wanted: Option<Upgrade> = None;
     let mut offer_row = |ui: &mut Ui, offer: &economy::Offer, width: f32| {
@@ -941,7 +943,7 @@ fn job(ui: &mut Ui, galaxy: &Galaxy, player: &Player, m: &missions::Mission, lab
         let (_, low) = ui.allocate_space(vec2(width, 40.0));
         if let Some(to) = m.target().and_then(|id| galaxy.find(id)) {
             let here = galaxy.find(player.at).unwrap_or(0);
-            let text = format!("{} ly, on the chart", rough(galaxy.distance(here, to) * PC_TO_LY));
+            let text = format!("{} ly • marked on chart", rough(galaxy.distance(here, to) * PC_TO_LY));
             line(ui.painter(), low.left_center(), Align2::LEFT_CENTER, &text, SMALL, DIM, width - 150.0);
         }
         clicked = button_in(ui, Rect::from_min_max(pos2(low.right() - 140.0, low.top()), low.max), label, color, true).clicked();
@@ -954,60 +956,60 @@ fn star(ui: &mut Ui, galaxy: &Galaxy, player: &Player) {
     let at = galaxy.find(player.at).unwrap_or(0);
     let s = &galaxy.systems[at];
     let physics = s.physics();
-    head(ui, "MEASURED, OR CALCULATED FROM MEASUREMENTS");
+    head(ui, "CATALOG DATA & DERIVED PHYSICS");
     if s.is_sun() {
-        datum(ui, "Distance", "you are home", "Light from here needs 8.3 minutes to the Earth.");
+        datum(ui, "Distance", "you are home", "Light from here takes 8.3 minutes to reach the Earth.");
     } else {
         let distance = uncertain(s.distance_pc(), missions::known_error(galaxy, player, at));
         let left = story::NOW - s.distance_pc() * PC_TO_LY;
         datum(ui, "From the Sun", &distance, &if left > 0.0 {
-            format!("On Earth, people now see light that left this star in the year {left:.0}.")
+            format!("People on Earth now see this star by light that set out in the year {left:.0}.")
         } else {
-            "On Earth, people now see light that is older than our calendar.".into()
+            "People on Earth now see this star by light that set out before our calendar began.".into()
         });
-        let seen = if s.star.g_mag < 6.0 { "Visible from Earth without a telescope, if the sky is dark." } else { "Too faint to see from Earth without binoculars." };
+        let seen = if s.star.g_mag < 6.0 { "Visible from Earth with the naked eye, given a dark sky." } else { "Too faint to be seen from Earth without binoculars." };
         datum(ui, "Magnitude", &format!("{:.1} from Earth", s.star.g_mag), seen);
     }
     if let Some(spectrum) = s.spectrum {
-        datum(ui, "Spectrum", spectrum, "So bright that it dazzles Gaia. Its light, spread out into colors, still tells what it is.");
+        datum(ui, "Spectrum", spectrum, "Too bright for Gaia to measure its color, so it is classified by its spectrum.");
     }
     if let Some(t) = physics.temperature {
         let means = if t > 10500.0 {
-            "So hot that most of its light is ultraviolet."
+            "So hot that most of its light is ultraviolet, which no eye can see."
         } else if t > 6200.0 {
-            "Hotter than the Sun, and whiter."
+            "Hotter than the Sun, and whiter for it."
         } else if t > 5200.0 {
-            "About as hot as the Sun, which has 5,772 K."
+            "About as hot as the Sun, which manages 5,772 K."
         } else {
-            "Cooler than the Sun. The cooler a star, the redder it is."
+            "Cooler than the Sun, and therefore redder."
         };
         datum(ui, "Temperature", &format!("{} K", number((t / 50.0).round() * 50.0, 0)), means);
     }
-    let years = "Brighter stars use up their hydrogen faster, although they have more of it.";
-    let means = if physics.luminosity > 1.5 { years } else if physics.luminosity > 0.6 { "Like the Sun." } else { "Faint stars live longer than bright ones." };
+    let years = "Bright stars have more hydrogen to burn than faint ones, and yet they run out of it sooner.";
+    let means = if physics.luminosity > 1.5 { years } else if physics.luminosity > 0.6 { "Much like the Sun." } else { "Faint stars are frugal with their hydrogen, and outlive the bright ones." };
     datum(ui, "Luminosity", &format!("{} × Sun", rough(physics.luminosity)), means);
     if let Some(r) = physics.radius {
         let means = if r > 215.0 {
-            "In place of the Sun, it would reach beyond the orbit of the Earth."
+            "Put in the Sun's place, it would swallow the orbit of the Earth."
         } else if r > 8.0 {
-            "A giant: it has used up the hydrogen in its core and has swollen."
+            "A giant, swollen since the hydrogen in its core ran out."
         } else {
-            "From its temperature and luminosity: a hot surface needs less area for the same light."
+            "Worked out from temperature and luminosity, since a hotter surface needs less area to give the same light."
         };
         datum(ui, "Radius", &format!("{} × Sun", rough(r)), means);
     }
     if let Some((a, b)) = physics.habitable_au {
-        let means = "Where a planet like the Earth could have liquid water. The Earth is at 1 AU.";
-        datum(ui, "Water zone", &format!("{} to {} AU", rough(a), rough(b)), means);
+        let means = "How far out a planet like the Earth could keep liquid water. The Earth itself is at 1 AU.";
+        datum(ui, "Habitable zone", &format!("{} to {} AU", rough(a), rough(b)), means);
     }
     if s.stars > 1 {
-        datum(ui, "Companions", &format!("{} stars together", s.stars), "Almost half of all stars like the Sun are not alone.");
+        datum(ui, "Companions", &format!("{} stars together", s.stars), "Company is common: almost half of all stars like the Sun have some.");
     }
-    let known = |f: &facts::Fact| player.facts.contains(&fact_id(f));
+    let known = |f: &facts::Fact| player.facts.contains(&f.id);
     let count = facts::FACTS.iter().filter(|f| known(f)).count();
-    head(ui, &format!("WHAT YOU HAVE LEARNED ON YOUR WAY: {count} OF {}", facts::FACTS.len()));
+    head(ui, &format!("STELLAR FIELD NOTES: {count} OF {}", facts::FACTS.len()));
     if count == 0 {
-        ui.label(write("Land at stations. Many have something true to tell about their star.", NORMAL, DIM));
+        ui.label(write("Dock at stations as you go. Many of them have something true to tell you about their star.", NORMAL, DIM));
     }
     // What is about this star first.
     let is_here = |f: &facts::Fact| f.star == s.name;
@@ -1036,7 +1038,7 @@ pub(super) mod tests {
             p.jumps += 1;
             p.visited.push(p.at);
             story::on_arrival(galaxy, &mut p);
-            p.facts.extend(facts::about(galaxy, galaxy.named(name).unwrap()).map(|(_, f)| fact_id(f)));
+            p.facts.extend(facts::about(galaxy, galaxy.named(name).unwrap()).map(|(_, f)| f.id));
             for m in missions::offers(galaxy, &p).into_iter().take(1) {
                 missions::accept(&mut p, m);
             }

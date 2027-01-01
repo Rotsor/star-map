@@ -48,10 +48,10 @@ fn describe(kind: Kind) -> &'static str {
     match kind {
         Kind::Blue => "a blue star, hotter than about 10,000 K",
         Kind::White => "a white star, hotter than the Sun",
-        Kind::Yellow => "a yellow star, like the Sun or a bit hotter",
+        Kind::Yellow => "a yellow star, as hot as the Sun or a little hotter",
         Kind::OrangeDwarf => "an orange dwarf, smaller and cooler than the Sun",
         Kind::OrangeGiant => "an orange giant, much larger than the Sun",
-        Kind::RedGiant => "a red giant, very large and cool",
+        Kind::RedGiant => "a red giant, vast and cool",
         Kind::Supergiant => "a supergiant, more than a thousand times as bright as the Sun",
     }
 }
@@ -59,15 +59,15 @@ fn describe(kind: Kind) -> &'static str {
 /// Where a good comes from, without naming a star.
 fn hint(good: Good) -> &'static str {
     match good {
-        Good::Food => "Farms want a star that shines steadily for billions of years. Try yellow ones.",
-        Good::Ice => "Close to a dim star it is cold enough for ice. Try orange dwarfs.",
-        Good::Machines => "Old factories need stars that live long. Try orange dwarfs, not giants.",
-        Good::PowerCells => "They are charged with starlight, and hot stars give the most. Try blue or white ones.",
-        Good::UvCrystals => "They grow in ultraviolet light, and only hot stars give much of it. Try blue or white ones.",
-        Good::Archives => "The most homesick people live at stars that look like the Sun.",
-        Good::Stardust => "Large cool giants really shed dust. Try red giants.",
+        Good::Food => "Farming calls for a star that shines steadily for billions of years, so start with the yellow ones.",
+        Good::Ice => "The dimmer the star, the closer in you will find ice. Orange dwarfs are a good bet.",
+        Good::Machines => "Factories grow old and cheap under long-lived stars. Look among the orange dwarfs, and don't waste fuel on giants.",
+        Good::PowerCells => "They are charged by starlight, and nothing beats a hot star for that, be it blue or white.",
+        Good::UvCrystals => "They grow in ultraviolet light, which only hot stars give off in any quantity. Try the blue and the white.",
+        Good::Archives => "The homesick tend to settle under stars that look like the Sun, and they never throw anything away.",
+        Good::Stardust => "Large, cool giants really do shed dust, so try a red one.",
         Good::Technetium => {
-            "All technetium decays within millions of years. Still it was found in some red giants, so these must make it. Try those."
+            "It decays within millions of years and yet has been found in some red giants, which must therefore be making it. Try those."
         }
     }
 }
@@ -85,7 +85,10 @@ impl Mission {
     pub fn text(&self, galaxy: &Galaxy) -> String {
         match &self.job {
             Job::Courier { to } => {
-                format!("Bring a small parcel to {} and dock there. It needs no space in the hold. Do not shake it.", name(galaxy, *to))
+                format!(
+                    "A small parcel for {}, to be handed over at the dock. It takes up no room in your hold, and you would be wise not to shake it.",
+                    name(galaxy, *to),
+                )
             }
             Job::Bounty { to, ship } => {
                 let Some(to) = galaxy.find(*to) else { return String::new() };
@@ -95,22 +98,22 @@ impl Mission {
                 if from != 0 {
                     place += &format!(" and {} light-years from {}", ly(galaxy.distance(from, to)), galaxy.systems[from].name);
                 }
-                format!("The pirate {ship} hides at {place}. Find the star on the chart, go there and win.")
+                format!("The pirate {ship} has gone to ground at {place}. Work out from the chart which star that is, go there and put an end to it.")
             }
             Job::Survey { star } => {
                 let Some(star) = galaxy.find(*star).map(|i| &galaxy.systems[i]) else { return String::new() };
                 let error = star.distance_error_pc();
                 // Gaia's detectors saturate for the brightest stars.
-                let why = if star.star.g_mag < 3.0 { "It is so bright that it dazzles Gaia." } else { "Gaia has no good distance for it." };
+                let why = if star.star.g_mag < 3.0 { "It is so bright that it dazzled Gaia." } else { "Gaia never got a good fix on it." };
                 format!(
-                    "The distance of {} may be wrong by {} light-years. {why} Look at it with your telescope from two systems \
-                     that are far apart, as seen from the star. The error has to become {} light-years or less, and less is paid better.",
+                    "The catalog's distance for {} could be off by {} light-years. {why} Observe it with your telescope from two systems that lie far \
+                     apart as seen from the star. The job is done once the error is down to {} light-years, and pays better the further you shrink it.",
                     star.name, ly(error), ly(error / ENOUGH),
                 )
             }
             Job::Prospect { good, tons } => {
                 let good = good_of(*good);
-                format!("{} needs {tons} tons of {}. {}", name(galaxy, self.from), good.label().to_lowercase(), hint(good))
+                format!("{} has run short and will pay well for {tons} tons of {}. {}", name(galaxy, self.from), good.label().to_lowercase(), hint(good))
             }
         }
     }
@@ -155,14 +158,17 @@ fn around(galaxy: &Galaxy, from: usize, range: f64) -> Vec<(usize, u32)> {
     found
 }
 
-const DARTS: [&str; 5] = ["Loose Screw", "Petty Cash", "Wasp Nine", "Rude Awakening", "Small Print"];
-const LANCERS: [&str; 5] = ["Second Opinion", "Hostile Bid", "Cold Shoulder", "Iron Lung", "Bad Penny"];
-const HULKS: [&str; 5] = ["Fat Chance", "Final Notice", "Gross Tonnage", "Heavy Weather", "Old Grudge"];
+const DARTS: [&str; 5] = ["Parallax", "Blind Spot", "Stray Vector", "Driftwood", "Pale Spark"];
+const LANCERS: [&str; 5] = ["Dead Reckoning", "Umbra", "Low Orbit", "Cold Transit", "Nightjar"];
+const HULKS: [&str; 5] = ["Iron Meridian", "Black Apogee", "Long Shadow", "Dread Quiet", "Gravity Well"];
+/// Names from before, which saved games can still have in their jobs. All others are of Darts.
+const OLD_LANCERS: [&str; 5] = ["Second Opinion", "Hostile Bid", "Cold Shoulder", "Iron Lung", "Bad Penny"];
+const OLD_HULKS: [&str; 5] = ["Fat Chance", "Final Notice", "Gross Tonnage", "Heavy Weather", "Old Grudge"];
 
 fn craft(ship: &str) -> Craft {
-    if HULKS.contains(&ship) {
+    if HULKS.contains(&ship) || OLD_HULKS.contains(&ship) {
         Craft::Hulk
-    } else if LANCERS.contains(&ship) {
+    } else if LANCERS.contains(&ship) || OLD_LANCERS.contains(&ship) {
         Craft::Lancer
     } else {
         Craft::Dart
@@ -306,7 +312,7 @@ pub fn on_docked(_galaxy: &Galaxy, player: &mut Player) -> Vec<Note> {
     let at = player.at;
     let mut notes: Vec<Note> = finish(player, |m| m.job == Job::Courier { to: at })
         .iter()
-        .map(|m| Note::new(Tone::Work, "Parcel delivered", &[&format!("Somebody signs for it and hurries away. You get {} cr.", m.pay)]))
+        .map(|m| Note::new(Tone::Work, "Parcel delivered", &[&format!("Somebody signs for it without meeting your eye and hurries off. You are {} cr richer.", m.pay)]))
         .collect();
     // One after another, because the same tons cannot be delivered twice.
     while let Some(i) = player
@@ -318,7 +324,7 @@ pub fn on_docked(_galaxy: &Galaxy, player: &mut Player) -> Vec<Note> {
         if let Job::Prospect { good, tons } = m.job {
             economy::unload(player, good as usize, tons);
             earn(player, m.pay);
-            let text = format!("You deliver {tons} tons of {} and get {} cr.", good_of(good).label().to_lowercase(), m.pay);
+            let text = format!("Your {tons} tons of {} are unloaded before you have finished the paperwork, and {} cr change hands.", good_of(good).label().to_lowercase(), m.pay);
             notes.push(Note::new(Tone::Work, "Just what they needed", &[&text]));
         }
     }
@@ -340,7 +346,7 @@ pub fn on_kill(_galaxy: &Galaxy, player: &mut Player, name: &str) -> Vec<Note> {
     let at = player.at;
     finish(player, |m| matches!(&m.job, Job::Bounty { to, ship } if *to == at && ship == name))
         .iter()
-        .map(|m| Note::new(Tone::Work, "Job done", &[&format!("{name} will not bother anybody again. You get {} cr for the job.", m.pay)]))
+        .map(|m| Note::new(Tone::Work, "Job done", &[&format!("The {name} will trouble nobody again, and {} cr are yours for seeing to it.", m.pay)]))
         .collect()
 }
 
@@ -406,14 +412,15 @@ pub fn sight(galaxy: &Galaxy, player: &mut Player, star: usize) -> Vec<Note> {
     let note = |title: &str, paragraphs: &[&str]| vec![Note::new(Tone::Work, title, paragraphs)];
     let Some(at) = galaxy.find(player.at) else { return vec![] };
     if !player.telescope {
-        return note("No telescope", &["The window of the ship is nice, but not for measuring. Stations sell a survey telescope."]);
+        return note("No telescope", &["The view from the cockpit is lovely, but you can't measure anything by it. Stations sell a survey telescope."]);
     }
     if star == at || s.is_sun() {
-        return note("Nothing to measure", &[if star == at { "You are already there." } else { "The place of the Sun is where the chart begins." }]);
+        let why = if star == at { "You are already there." } else { "The Sun is the very place the chart is measured from." };
+        return note("Nothing to measure", &[why]);
     }
     let sighting = Sighting { star: s.id, from: player.at };
     if player.sightings.contains(&sighting) {
-        return note("Seen before", &["You have already looked at this star from here. The other look has to be from another system."]);
+        return note("Seen before", &["You have already observed this star from here. The second observation has to come from a different system."]);
     }
     player.sightings.push(sighting);
     let known = known_error(galaxy, player, star);
@@ -422,25 +429,31 @@ pub fn sight(galaxy: &Galaxy, player: &mut Player, star: usize) -> Vec<Note> {
         let far = galaxy.distance(at, star);
         let needed = far * far * SIGHT_ERROR_DEG.to_radians() / (catalog / ENOUGH);
         let advice = if needed > far {
-            "But the catalog knows this distance so well that your telescope will not beat it. Gaia is good.".to_string()
+            "In this case, though, the catalog is so accurate that your telescope has no hope of beating it. Gaia was very good at this.".to_string()
         } else {
-            format!("To beat the catalog clearly, look again from a system about {} light-years to the side, as seen from the star.", ly(needed))
+            format!(
+                "To improve on the catalog by a useful margin, observe it again from a system about {} light-years to the side, as seen from the star.",
+                ly(needed),
+            )
         };
-        return note(&format!("First look at {}", s.name), &["One direction does not say how far a star is. Two do.", &advice]);
+        return note(&format!("First look at {}", s.name), &[
+            "A single observation tells you in which direction a star lies, but not how far away it is. For that, you need a second one.", &advice,
+        ]);
     };
     let (a, b) = m.from;
     let mut first = format!(
-        "{} and {} are {} light-years apart, and {} of these are across the view to {}.",
+        "{} and {} lie {} light-years apart, of which {} count, being at right angles to your view of {}.",
         galaxy.systems[a].name, galaxy.systems[b].name, ly(galaxy.distance(a, b)), ly(m.baseline), s.name,
     );
-    first += &format!(" That moved the star by {:.1}°.", m.angle);
+    first += &format!(" Between the two, the star shifted by {:.1}°.", m.angle);
     if m.baseline < 0.3 * galaxy.distance(a, b) {
-        first += " Going towards a star or away from it hardly moves it. Go to the side.";
+        first += " Flying towards a star, or away from it, hardly shifts it at all. Go to the side instead.";
     } else if m.angle < 2.0 * SIGHT_ERROR_DEG {
-        first += " That is hardly more than the error of your telescope, so this says almost nothing. Go farther to the side.";
+        first += " Your telescope can't be trusted with so small an angle, so the result means next to nothing. Go farther to the side.";
     }
     let second = format!(
-        "Your telescope can be wrong by half a degree, which makes {} light-years here. The best value before: {} light-years.",
+        "The telescope can be off by half a degree, which amounts to {} light-years at this range. Until now, the best figure was good to \
+         {} light-years.",
         ly(m.error), ly(known),
     );
     let mut paragraphs = vec![first, second];
@@ -450,7 +463,9 @@ pub fn sight(galaxy: &Galaxy, player: &mut Player, star: usize) -> Vec<Note> {
         player.measured.push((s.id, m.error));
         if is_first {
             paragraphs.push(
-                "On Earth it works the same way, but there the two places are only 17 light-minutes apart: both sides of its orbit.".into(),
+                "Astronomers on Earth use the same trick, except that their two viewpoints, on opposite sides of the Earth's orbit, are a mere \
+                 17 light-minutes apart."
+                    .into(),
             );
         }
     }
@@ -462,10 +477,10 @@ pub fn sight(galaxy: &Galaxy, player: &mut Player, star: usize) -> Vec<Note> {
             let extra = survey_pay(catalog / m.error);
             let pay: i64 = finish(player, |m| m.job == survey).iter().map(|m| extra.max(m.pay) - m.pay).sum::<i64>();
             earn(player, pay);
-            paragraphs.push(format!("The survey is done, and you get {} cr.", extra.max(survey_pay(ENOUGH))));
+            paragraphs.push(format!("That completes the survey, and you are paid {} cr for it.", extra.max(survey_pay(ENOUGH))));
             title = "Survey done";
         } else {
-            paragraphs.push(format!("The survey needs {} light-years or less.", ly(catalog / ENOUGH)));
+            paragraphs.push(format!("The survey still calls for {} light-years or better.", ly(catalog / ENOUGH)));
         }
     }
     let paragraphs: Vec<&str> = paragraphs.iter().map(|p| &p[..]).collect();
@@ -567,6 +582,16 @@ mod tests {
             }
         }
         assert!(kinds.iter().all(|&k| k >= 5), "{kinds:?}");
+    }
+
+    #[test]
+    fn test_bounties_of_old_saved_games_keep_their_ships() {
+        for (ship, expected) in [
+            ("Final Notice", Craft::Hulk), ("Bad Penny", Craft::Lancer), ("Small Print", Craft::Dart), ("Gravity Well", Craft::Hulk),
+            ("Nightjar", Craft::Lancer), ("Blind Spot", Craft::Dart),
+        ] {
+            assert_eq!(craft(ship), expected, "{ship}");
+        }
     }
 
     #[test]
