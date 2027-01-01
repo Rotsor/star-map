@@ -17,7 +17,7 @@ pub struct Layer {
     pub id: &'static str,
     pub name: &'static str,
     pub help: &'static str,
-    /// Folder of the HiPS on its server.
+    /// Folder of the HiPS on its server, or in our own storage if it is only a name.
     pub url: &'static str,
     pub extension: &'static str,
     /// Its finest cells.
@@ -101,6 +101,10 @@ pub const PHOTOS: [Layer; 6] = [
 pub const ROMAN: usize = PHOTOS.len();
 
 impl Layer {
+    pub fn is_ours(&self) -> bool {
+        !self.url.contains("://")
+    }
+
     /// Whether there are places without it.
     pub fn has_gaps(&self) -> bool {
         !matches!(self.id, "dss2" | "2mass" | "wise")
@@ -128,7 +132,7 @@ pub fn number_of(id: &str) -> Option<usize> {
 }
 
 /// Pictures of the whole sky, or much of it, that can be shown instead of our own stars.
-pub const SURVEYS: [Layer; 6] = [
+pub const SURVEYS: [Layer; 7] = [
     Layer {
         id: "dss2",
         name: "DSS2",
@@ -171,6 +175,17 @@ pub const SURVEYS: [Layer; 6] = [
         max_order: 11,
         credit: "DECam Plane Survey / NOIRLab",
         credit_url: "http://decaps.skymaps.info/",
+        color: catalog::COLOR_GROUND,
+    },
+    Layer {
+        id: "nsns",
+        name: "NSNS",
+        help: "The northern sky with its glowing gas, such as Barnard's Loop. The far south is missing",
+        url: "nsns-dr0.1-tc8",
+        extension: "webp",
+        max_order: 5,
+        credit: "Northern Sky Narrowband Survey, S. Ziegenbalg (CC BY-NC-SA 4.0), compressed",
+        credit_url: "https://www.simg.de/nebulae3/dr0_1/",
         color: catalog::COLOR_GROUND,
     },
     Layer {

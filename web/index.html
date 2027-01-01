@@ -262,22 +262,28 @@
     const file = await fetchPart(url, offset, bytes);
     if (!file) return null;
     const picture = await createImageBitmap(file);
+    if (url.startsWith(PHOTOS) && url.endsWith(".webp")) picture.hasGaps = isTransparent(pixelsOf(picture).data);
     return url.endsWith(".png") ? withoutGaps(picture) : picture;
+  }
+  function pixelsOf(picture) {
+    const context = new OffscreenCanvas(picture.width, picture.height).getContext("2d", { willReadFrequently: true });
+    context.drawImage(picture, 0, 0);
+    return context.getImageData(0, 0, picture.width, picture.height);
+  }
+  // The program asks for this, to know whether stars can be seen through a picture.
+  function isTransparent(data) {
+    return new Uint32Array(data.buffer).some(pixel => pixel >>> 24 !== 0xff);
   }
   // Some photos have black areas where the telescope saw nothing: around M13, or between the parts of M51. They are
   // exactly black, and the darkest sky in the photos is not. Make them transparent, so that they do not hide the stars.
   async function withoutGaps(picture) {
     const { width, height } = picture;
-    const canvas = new OffscreenCanvas(width, height);
-    const context = canvas.getContext("2d", { willReadFrequently: true });
-    context.drawImage(picture, 0, 0);
-    const image = context.getImageData(0, 0, width, height);
+    const image = pixelsOf(picture);
     const pixels = new Uint32Array(image.data.buffer);
     const BLACK = 0xff000000;
     const area = new Int32Array(pixels.length);
     let changed = false;
-    // The program asks for this, to know whether stars can be seen through the picture.
-    picture.hasGaps = pixels.some(p => p >>> 24 !== 0xff);
+    picture.hasGaps = isTransparent(image.data);
     for (let first = 0; first < pixels.length; first++) {
       if (pixels[first] !== BLACK) continue;
       // All black pixels connected to this one. 1 marks those already found.
@@ -298,9 +304,8 @@
     }
     if (!changed) return picture;
     for (let i = 0; i < pixels.length; i++) if (pixels[i] === 2) pixels[i] = BLACK;
-    context.putImageData(image, 0, 0);
     picture.close();
-    return Object.assign(await createImageBitmap(canvas), { hasGaps: true });
+    return Object.assign(await createImageBitmap(image), { hasGaps: true });
   }
   async function loadPhotoFile(name, offset, bytes) {
     // The list is replaced when there are other photos. The name of their folder changes with them.

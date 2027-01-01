@@ -271,7 +271,7 @@ impl Gaia3DState {
         if own.len() > MOST {
             ui.hyperlink_to(small(&format!("ESO: +{}", own.len() - MOST)), "https://www.eso.org/public/images/");
         }
-        if !layers.is_empty() {
+        if layers.iter().any(|l| !l.is_ours()) {
             ui.hyperlink_to(small("HiPS: CDS, Strasbourg"), "https://aladin.cds.unistra.fr/hips/");
             ui.hyperlink_to(small("(ODbL)"), "https://opendatacommons.org/licenses/odbl/1-0/");
         }

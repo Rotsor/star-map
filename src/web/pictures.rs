@@ -359,7 +359,8 @@ async fn load(tile: Tile, own: &RefCell<Own>) -> Result<Option<web_sys::ImageBit
         of => {
             let layer = of.layer().ok_or_else(|| anyhow!("no such layer"))?;
             let folder = tile.number / 10_000 * 10_000;
-            (format!("{}/Norder{}/Dir{folder}/Npix{}.{}", layer.url, tile.level, tile.number, layer.extension), 0, 0)
+            let hips = if layer.is_ours() { photo_url(layer.url) } else { layer.url.to_string() };
+            (format!("{hips}/Norder{}/Dir{folder}/Npix{}.{}", tile.level, tile.number, layer.extension), 0, 0)
         }
     };
     let picture = JsFuture::from(load_picture(&url, offset as f64, bytes as f64)).await;

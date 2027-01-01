@@ -37,6 +37,8 @@ Anything that flies through 3D, like *Overview* or *Show me around*, ends the 2D
 
 **The credits below the panel only list what is on the screen:** telescopes that are shown and have a picture in view, and the star data, unless a survey hides all of it. Pan-STARRS, DESI Legacy and DECaPS have gaps in which the Gaia stars can be seen, so the page looks for gaps in the cells of the view. Clusters and constellations are listed while they are marked. "All sources..." always shows the whole list.
 
+NSNS is the [Northern Sky Narrowband Survey](https://www.simg.de/nebulae3/dr0_1/) by Stefan Ziegenbalg, CC BY-NC-SA 4.0, for large and faint nebulae such as Barnard's Loop. It covers 65% of the sky, north of −16°, with 13″ per pixel. Its server belongs to one person, so our own storage has a copy, made by [survey.py](../tools/photos/survey.py): the "true-color" tiles of DR0.1 as WebP, 1.7 GB instead of 7.9 GB. DR0.2 has no such version. A copy that is made differently needs another folder name, because browsers keep the tiles.
+
 The servers of CDS allow all pages to read them. Those of STScI with the tiles of Roman only allow pages of STScI, so those have to be copied. Left out: the HiPS of Chandra, which states no license, and Mellinger's panorama, whose author reserves all rights.
 
 Where photos overlap, those with more detail are on top: Webb, Hubble, Andromeda, Roman, Euclid, Rubin, ESO. The panel can change that, hide each of them, and make them transparent. **Clicking a mark brings its photos to the top,** so that what was chosen is never hidden.
