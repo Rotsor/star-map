@@ -175,9 +175,11 @@ pub struct Shown {
 }
 
 /// Photos with more detail are higher up: those of Roman are wide, but not as sharp as those of Hubble and Webb.
+/// Those of ESO are only shown when somebody wants them, because they would hide the stars of half the inner Milky Way.
 pub fn usual_stack() -> Vec<Shown> {
-    let ids = ["rubin", "euclid", "roman", "hubble", "webb"];
-    ids.into_iter().filter_map(layers::number_of).map(|layer| Shown { layer, is_on: true, opacity: 1.0 }).collect()
+    let ids = ["eso", "rubin", "euclid", "roman", "andromeda", "hubble", "webb"];
+    let shown = |id| Some(Shown { layer: layers::number_of(id)?, is_on: id != "eso", opacity: 1.0 });
+    ids.into_iter().filter_map(shown).collect()
 }
 
 /// For links: the layers that are shown, from the lowest to the topmost, with their opacity if they are not solid. Empty if all
@@ -631,7 +633,7 @@ mod tests {
     #[test]
     fn test_a_photo_that_was_chosen_is_on_top() {
         let direction = Vec3::new(1.0, 0.2, 0.1).normalize();
-        let photo = |layer, radius| Photo { layer, direction, radius, name: None, distance: None };
+        let photo = |layer, radius| Photo { layer, direction, radius, name: None, distance: None, is_part: false };
         let [roman, webb] = ["roman", "webb"].map(|id| layers::number_of(id).unwrap());
         let mut sky = Sky::new(vec![photo(roman, 0.05), photo(webb, 0.004)]);
         let camera = from_sun(direction, 100.0, 5.0);
@@ -654,10 +656,10 @@ mod tests {
         assert_eq!(stack_text(&usual_stack()), "");
         assert_eq!(read_stack(None), usual_stack());
         let mut stack = usual_stack();
-        (stack[0].is_on, stack[2].opacity) = (false, 0.25);
-        stack.swap(2, 4);
+        (stack[1].is_on, stack[3].opacity) = (false, 0.25);
+        stack.swap(3, 6);
         let text = stack_text(&stack);
-        assert_eq!(text, "euclid,webb,hubble,roman:0.25");
+        assert_eq!(text, "euclid,webb,andromeda,hubble,roman:0.25");
         assert_eq!(read_stack(Some(&text)), stack);
         assert!(read_stack(Some("none")).iter().all(|s| !s.is_on) && read_stack(Some("none")).len() == stack.len());
         // Mistakes do no harm.
@@ -702,7 +704,7 @@ mod tests {
     #[test]
     fn test_photos_come_when_the_camera_is_at_the_sun() {
         let direction = Vec3::new(-120.0, 29.0, -54.0).normalize();
-        let photo = Photo { layer: 0, direction, radius: 0.01, name: None, distance: None };
+        let photo = Photo { layer: 0, direction, radius: 0.01, name: None, distance: None, is_part: false };
         let (mut sky, mut camera, mut now) = (Sky::new(vec![photo]), pleiades(), 0.0);
         sky.enter(&camera, LOOKS, now);
         assert!(sky.arriving_at().is_some_and(|c| c.eye().norm() < 1e-9));
@@ -732,7 +734,7 @@ mod tests {
     #[test]
     fn test_photos_are_gone_before_the_camera_leaves_the_sun() {
         let place = Vec3::new(-120.0, 29.0, -54.0);
-        let photo = Photo { layer: 0, direction: place.normalize(), radius: 0.01, name: None, distance: None };
+        let photo = Photo { layer: 0, direction: place.normalize(), radius: 0.01, name: None, distance: None, is_part: false };
         for (photos, has_photo) in [(vec![photo], true), (Vec::new(), false)] {
             let (mut sky, mut camera, mut now) = (Sky::new(photos), pleiades(), 0.0);
             sky.enter(&camera, LOOKS, now);

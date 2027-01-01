@@ -30,12 +30,18 @@ Anything that flies through 3D, like *Overview* or *Show me around*, ends the 2D
 | Photos | From | License |
 |---|---|---|
 | Hubble, Webb, Euclid, Rubin | [HiPS](https://aladin.cds.unistra.fr/hips/) of CDS in Strasbourg, straight from there | ODbL 1.0, and credits for each |
+| Andromeda by Hubble (PHAT) | HiPS of CDS | ODbL 1.0, with credit |
+| ESO | HiPS of CDS | ODbL 1.0, pictures CC BY 4.0 |
 | Roman | our own storage, `photos/` next to `gaia-dr4/` | STScI: free to use with credit |
-| DSS2, Pan-STARRS, DECaPS, 2MASS, WISE, to show instead of the Gaia stars | HiPS of CDS | ODbL 1.0, and credits for each |
+| DSS2, Pan-STARRS, DESI Legacy (CC BY 4.0), DECaPS, 2MASS, WISE, to show instead of the Gaia stars | HiPS of CDS | ODbL 1.0, and credits for each |
 
 The servers of CDS allow all pages to read them. Those of STScI with the tiles of Roman only allow pages of STScI, so those have to be copied. Left out: the HiPS of Chandra, which states no license, and Mellinger's panorama, whose author reserves all rights.
 
-Where photos overlap, those with more detail are on top: Webb, Hubble, Roman, Euclid, Rubin. The panel can change that, hide each of them, and make them transparent. **Clicking a mark brings its photos to the top,** so that what was chosen is never hidden.
+Where photos overlap, those with more detail are on top: Webb, Hubble, Andromeda, Roman, Euclid, Rubin, ESO. The panel can change that, hide each of them, and make them transparent. **Clicking a mark brings its photos to the top,** so that what was chosen is never hidden.
+
+Those of ESO are hidden until somebody ticks them or clicks one of their marks. They cover 4% of the sky, and around the center of the Milky Way they are 40° wide, partly in radio light, and would hide the stars. There, only small parts of the area count as photos, and the nebulae in it are marked.
+
+The DESI Legacy Surveys show large northern galaxies, like M51 and M81, in cyan. It is like that in their own pictures, in DR10 as well as DR11.
 
 Where a sharper tile is missing, there is a mark as for missing stars in 3D, by the same setting (*Star Data & Downloads*, *Show as*): a small circle, or the shaded tile with *Cubes*. It is blue and turns while the tile loads, and is yellow while it waits. A place without one is as sharp as it gets at this zoom.
 
@@ -43,7 +49,7 @@ A tile set of CDS has every tile that has finer ones inside. So the page asks fo
 
 The panel names whose photos are shown. At most ten cells are downloaded at a time, and the browser keeps them. 320 MB of video memory are for photos.
 
-**Marks** show where photos are, in 3D too, and a click leads there. [coverage.py](../tools/photos/coverage.py) makes their list, [coverage.tsv](../src/sky/coverage.tsv), from the coverage maps of CDS. The page also uses it to skip places without photos. A few cells in between are still asked for and answered with 404, which is normal. Names and distances are those of a cluster, nebula or galaxy of ours whose middle is in the photo. Only photos with such a distance are marked away from the Sun. This match is only for display, and a cluster in front of what the photo shows can be taken for it.
+**Marks** show where photos are, in 3D too, and a click leads there. [coverage.py](../tools/photos/coverage.py) makes their list, [coverage.tsv](../src/sky/coverage.tsv), from the coverage maps of CDS. The page also uses it to skip places without photos. A few cells in between are still asked for and answered with 404, which is normal. Names and distances are those of a cluster, nebula or galaxy of ours whose middle is in the photo. Open clusters do not count for photos wider than a degree, which always have some. Only photos with such a distance are marked away from the Sun. This match is only for display, and a cluster in front of what the photo shows can be taken for it.
 
 Some photos have black areas where the telescope saw nothing. `withoutGaps` in [index.html](../web/index.html) makes them transparent, so that they do not hide the stars.
 

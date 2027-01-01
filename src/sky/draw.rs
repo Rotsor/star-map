@@ -583,6 +583,7 @@ pub fn marks(painter: &egui::Painter, view: &View3D, sky: &mut Sky, hover: Optio
     let mut found: Vec<(f64, usize, Pos2, f64)> = Vec::new();
     for (i, photo) in sky.photos.iter().enumerate() {
         let (place, size) = match photo.distance {
+            _ if photo.is_part => continue,
             _ if at_home => (view.eye.add(photo.direction.scale(1e4)), photo.radius * view.focal_px),
             Some(d) => {
                 let place = photo.direction.scale(d);
@@ -673,7 +674,7 @@ mod tests {
     fn test_it_knows_when_there_is_no_more_detail() {
         let map = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
         let here = Vec3::new(0.3, -0.8, 0.2).normalize();
-        let photo = || Photo { layer: 0, direction: here, radius: 0.01, name: None, distance: None };
+        let photo = || Photo { layer: 0, direction: here, radius: 0.01, name: None, distance: None, is_part: false };
         // Cells end at level 9, although the layer can have finer ones.
         let middle = |photos: Vec<Photo>, survey, field, direction, last| {
             let mut camera = from_sun(direction, 100.0, field);
@@ -736,7 +737,7 @@ mod tests {
         assert!(places.iter().all(|at| map.contains(*at) && at.x > 500.0), "{places:?}");
         // Only where the photo is, and not in the empty rest of its cells.
         let radius = 0.0008;
-        let photo = Photo { layer: 0, direction: here, radius, name: None, distance: None };
+        let photo = Photo { layer: 0, direction: here, radius, name: None, distance: None, is_part: false };
         let places = waiting(vec![photo], None, f32::MIN);
         let size = (radius * from_sun(here, 100.0, 1.0).build_view(map).focal_px) as f32;
         assert!(!places.is_empty() && places.iter().all(|at| at.distance(map.center()) < 1.5 * size), "{places:?} {size}");
@@ -777,7 +778,7 @@ mod tests {
         let map = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
         let mut camera = from_sun(here, 100.0, 2.0);
         // A large circle, most of which is empty.
-        let mut sky = Sky::new(vec![Photo { layer: 0, direction: here, radius: 0.05, name: None, distance: None }]);
+        let mut sky = Sky::new(vec![Photo { layer: 0, direction: here, radius: 0.05, name: None, distance: None, is_part: false }]);
         sky.open(&mut camera);
         let (mut server, mut missing) = (Server::default(), 0);
         for round in 0.. {

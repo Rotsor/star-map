@@ -5,6 +5,7 @@ pub const COLOR_ROMAN: [u8; 3] = [90, 215, 255]; // Roman: crisp cyan
 pub const COLOR_HUBBLE: [u8; 3] = [205, 138, 255]; // Hubble: purple
 pub const COLOR_JWST: [u8; 3] = [255, 198, 72]; // JWST: gold mirror amber
 pub const COLOR_RUBIN: [u8; 3] = [72, 232, 165]; // Rubin: emerald green (distinct from Roman cyan)
+pub const COLOR_ESO: [u8; 3] = [255, 128, 112]; // ESO: coral red
 pub const COLOR_EUCLID: [u8; 3] = [108, 166, 255]; // Euclid: cobalt blue
 pub const COLOR_CHANDRA: [u8; 3] = [255, 108, 168]; // Chandra X-Ray: rose-magenta
 pub const COLOR_GROUND: [u8; 3] = [165, 200, 232]; // Wide-field ground overlays (DESI / DECaPS)
