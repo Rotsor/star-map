@@ -4,6 +4,7 @@ use super::state::Gaia3DState;
 use crate::gaia3d::EARTH_VIEW_PC;
 use crate::i18n::{t, tf1, tf3};
 use crate::panel::{choice, heading, Section, DIM};
+use crate::sky::draw::Detail;
 use crate::sky::layers::{roman_photo, PHOTOS, ROMAN, SURVEYS};
 use crate::sky::{direction, read_stack, stack_text, usual_stack, Looks};
 use crate::wcs::{format_angle, format_dec_dms, format_ra_hms, galactic_to_icrs, vec_to_radec_deg};
@@ -101,6 +102,22 @@ impl Gaia3DState {
     pub fn sky_text(&self) -> String {
         let (ra, dec) = vec_to_radec_deg(galactic_to_icrs(direction(&self.camera)));
         tf3("2D SKY  •  {0}  {1}  •  Field {2}", format_ra_hms(ra), format_dec_dms(dec), format_angle(self.camera.fov_deg))
+    }
+
+    /// Whether zooming in would show more of the photos in the middle, once they are there.
+    pub fn photo_text(&self) -> Option<String> {
+        if !self.sky.active || self.sky.is_moving() {
+            return None;
+        }
+        if let Some(problem) = &self.pictures.problem {
+            return Some(tf1("Some photos did not load: {0}", problem));
+        }
+        match self.sky.seen.middle {
+            _ if self.pictures.is_waiting() => None,
+            Detail::Nothing => None,
+            Detail::More => Some(t("Photos: zoom in for more detail").to_string()),
+            Detail::Full => Some(t("Photos: full resolution").to_string()),
+        }
     }
 
     /// How far from the Sun the middle of the 3D map will be on the way back, unless that is at home.

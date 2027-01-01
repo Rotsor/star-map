@@ -4288,7 +4288,12 @@ pub fn render_gaia_3d_viewport(
         // They are only right from the Sun. So while the camera flies there, they load, but for the view that it will have.
         let goal = state.sky.arriving_at().map(|c| (c.build_view(rect), c));
         let (view, camera) = goal.as_ref().map_or((&view, &state.camera), |(view, camera)| (view, *camera));
-        state.sky.is_outside_survey = crate::sky::draw::pictures(&cp, view, camera, &state.sky, &mut state.pictures);
+        state.sky.seen = crate::sky::draw::pictures(&cp, view, camera, &state.sky, &mut state.pictures);
+        // Nothing is on its way without the net, and during flights no place stays where it is.
+        if state.offline_mode || state.sky.is_moving() {
+            state.sky.seen.waiting.clear();
+        }
+        crate::sky::draw::spinners(&cp, &mut state.sky, ctx.input(|i| i.time));
     }
 
     // 1. Subtle Galactic Plane (Z=0) reference rings & distance cutoff shell
@@ -6334,7 +6339,7 @@ fn draw_3d_hud(
     lines.push((cutoff_str, egui::Color32::from_rgb(135, 220, 255)));
 
     #[cfg(target_arch = "wasm32")]
-    if let Some(i) = state.sky.survey.filter(|_| state.sky.active && state.sky.is_outside_survey && state.pictures.problem.is_none()) {
+    if let Some(i) = state.sky.survey.filter(|_| state.sky.active && state.sky.seen.is_outside_survey && state.pictures.problem.is_none()) {
         let text = tf1("{0} has no pictures here", crate::sky::layers::SURVEYS[i].name);
         lines.push((text, egui::Color32::from_rgb(255, 212, 112)));
     }
@@ -6406,6 +6411,12 @@ fn draw_3d_hud(
             ),
             egui::Color32::from_rgb(255, 196, 98),
         ));
+    }
+
+    // Below the others, because it comes and goes.
+    #[cfg(target_arch = "wasm32")]
+    if let Some(text) = state.photo_text() {
+        lines.push((text, egui::Color32::from_rgb(200, 214, 236)));
     }
 
     let active_star = stats

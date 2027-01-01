@@ -228,8 +228,10 @@ pub struct Sky {
     pub stack: Vec<Shown>,
     /// Whether places with photos are marked.
     pub hints: bool,
-    /// Whether the chosen survey has no pictures of what is in view.
-    pub is_outside_survey: bool,
+    /// What was found when the pictures were drawn.
+    pub seen: draw::Seen,
+    /// Since when some of it is on its way.
+    waiting_since: Option<f64>,
     /// Which of [`layers::SURVEYS`] covers the stars.
     pub survey: Option<usize>,
     pub photos: Vec<Photo>,
@@ -253,7 +255,8 @@ impl Sky {
             usual_field: USUAL_FIELD,
             stack: usual_stack(),
             hints: true,
-            is_outside_survey: false,
+            seen: Default::default(),
+            waiting_since: None,
             survey: None,
             photos,
             marks: Vec::new(),
@@ -263,6 +266,11 @@ impl Sky {
     /// Whether the camera is flying between 3D and 2D, or turning. Until then, the user cannot move it.
     pub fn is_flying(&self) -> bool {
         self.flight.as_ref().is_some_and(|f| f.way != Way::Turn)
+    }
+
+    /// Whether the camera is on any flight.
+    pub fn is_moving(&self) -> bool {
+        self.flight.is_some()
     }
 
     /// Whether the lens or the camera belong to the 2D sky at the moment.

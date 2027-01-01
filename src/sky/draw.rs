@@ -185,6 +185,31 @@ struct Cover {
     size: f64,
 }
 
+/// Points between two spinners, at least.
+const SPINNERS_APART: f32 = 60.0;
+
+/// How sharp the pictures in the middle of the view are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Detail {
+    /// There are none.
+    #[default]
+    Nothing,
+    /// Zooming in shows more.
+    More,
+    /// No finer ones exist.
+    Full,
+}
+
+/// What [`pictures`] found.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Seen {
+    /// Whether the survey has nothing here, which one could take for a failure, because the Gaia stars stay visible.
+    pub is_outside_survey: bool,
+    pub middle: Detail,
+    /// Places on the screen whose pictures are not as sharp yet as they will be.
+    pub waiting: Vec<Pos2>,
+}
+
 struct Drawing<'a, T> {
     painter: &'a egui::Painter,
     view: &'a View3D,
@@ -193,6 +218,8 @@ struct Drawing<'a, T> {
     /// The levels that there are, and the one that this view needs.
     first: u8,
     goal: u8,
+    /// The level whose pixels are as fine as those of the screen, even if there is none.
+    needed: u8,
     /// Circles that the picture is in, or none if it is everywhere.
     circles: Option<Vec<(Vec3, f64)>>,
     /// Half of the diagonal of the view, in radians.
@@ -202,6 +229,8 @@ struct Drawing<'a, T> {
     tint: Color32,
     /// Whether the server has no cell for any place so far.
     is_empty: bool,
+    middle: Detail,
+    waiting: &'a mut Vec<Pos2>,
 }
 
 fn angle(a: Vec3, b: Vec3) -> f64 {
@@ -257,9 +286,52 @@ impl<T: Tiles> Drawing<'_, T> {
                 _ => break,
             }
         }
+        if let Found::Ready(_) = self.tiles.peek(above) {
+            // Surveys have the same levels everywhere, so a coarser cell only means that there is nothing here. Photos have
+            // different ones, but only within their circles.
+            let is_here = above == tile || self.circles.as_ref().is_some_and(|c| c.iter().any(|(at, r)| angle(*at, self.view.forward) < *r));
+            if is_here && self.is_in_middle(tile) {
+                self.middle = if above.level < self.needed { Detail::Full } else { Detail::More };
+            }
+        } else if self.tiles.peek(above) == Found::Waiting {
+            if self.is_in_middle(tile) {
+                self.middle = Detail::More;
+            }
+            let places: Vec<Pos2> = self.parts_in_view(tile).map(|part| part.center()).collect();
+            for at in places {
+                // One is enough for several pictures on each other, and for small cells.
+                if self.waiting.iter().all(|other| other.distance(at) > SPINNERS_APART) {
+                    self.waiting.push(at);
+                }
+            }
+        }
         if let Some(cover) = cover.filter(|_| self.tint != Color32::TRANSPARENT) {
             self.paint(tile, cover);
         }
+    }
+
+    /// The rectangles around the parts of a cell that are in view and have a picture.
+    fn parts_in_view(&self, tile: Tile) -> impl Iterator<Item = Rect> {
+        let [x, y] = self.grid.part(tile).filled;
+        let on_screen = |v: Vec3| self.view.project(v.scale(self.depth)).map(|(at, _)| at);
+        let corners: Vec<Pos2> = [(0.0, 0.0), (x, 0.0), (0.0, y), (x, y)].into_iter().filter_map(|(x, y)| on_screen(self.grid.point(tile, x, y))).collect();
+        let cell = Rect::from_points(&corners).intersect(self.view.rect);
+        let circles: Vec<Rect> = match &self.circles {
+            Some(circles) => circles.iter().filter_map(|(center, r)| {
+                Some(Rect::from_center_size(on_screen(*center)?, egui::Vec2::splat((2.0 * r.tan() * self.view.focal_px) as f32)))
+            }).collect(),
+            None => vec![Rect::EVERYTHING],
+        };
+        circles.into_iter().map(move |c| c.intersect(cell)).filter(|part| part.width() > 4.0 && part.height() > 4.0)
+    }
+
+    fn is_in_middle(&self, tile: Tile) -> bool {
+        let [x, y] = self.grid.part(tile).filled;
+        let corners = [(0.0, 0.0), (x, 0.0), (x, y), (0.0, y)].map(|(x, y)| self.view.project(self.grid.point(tile, x, y).scale(self.depth)));
+        let [Some(a), Some(b), Some(c), Some(d)] = corners.map(|c| c.map(|(at, _)| at - self.view.center)) else { return false };
+        // The middle is on the same side of all four sides.
+        let sides = [(a, b), (b, c), (c, d), (d, a)].map(|(p, q)| p.x * q.y - p.y * q.x);
+        sides.iter().all(|s| *s >= 0.0) || sides.iter().all(|s| *s <= 0.0)
     }
 
     fn paint(&self, tile: Tile, cover: Cover) {
@@ -297,12 +369,11 @@ impl<T: Tiles> Drawing<'_, T> {
     }
 }
 
-/// Draw the chosen survey and the photos in view, or only ask for them while the camera flies there. Returns whether the survey has nothing here, which one could take for a
-/// failure, because the Gaia stars stay visible.
-pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: &Sky, tiles: &mut impl Tiles) -> bool {
+/// Draw the chosen survey and the photos in view, or only ask for them while the camera flies there.
+pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: &Sky, tiles: &mut impl Tiles) -> Seen {
     let strength = sky.strength();
     if strength <= 0.0 && sky.arriving_at().is_none() {
-        return false;
+        return Seen::default();
     }
     let solid = Color32::WHITE.gamma_multiply(strength);
     let (reach, px_per_point) = (reach(view), painter.ctx().pixels_per_point() as f64);
@@ -311,9 +382,10 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
     let pixels = view.focal_px * px_per_point;
     let level = |angle_per_pixel: f64| (angle_per_pixel * pixels / COARSEST).log2().ceil().max(0.0) as u8;
     let roman = tiles.roman();
+    let (mut middle, mut waiting) = (Detail::Nothing, Vec::new());
     let mut draw = |grid: Grid, of: Source, (first, last): (u8, u8), goal: u8, circles: Option<Vec<(Vec3, f64)>>, tint: Color32| {
-        let goal = goal.clamp(first, last);
-        let mut drawing = Drawing { painter, view, tiles: &mut *tiles, grid, first, goal, circles, reach, depth, tint, is_empty: true };
+        let (needed, goal) = (goal, goal.clamp(first, last));
+        let mut drawing = Drawing { painter, view, tiles: &mut *tiles, grid, first, goal, needed, circles, reach, depth, tint, is_empty: true, middle: Detail::Nothing, waiting: &mut waiting };
         let roots: Vec<Tile> = match grid {
             Grid::Healpix => (0..12).map(|number| Tile { of, level: 0, number }).collect(),
             Grid::Flat(p) => {
@@ -324,9 +396,15 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
         for root in roots {
             drawing.visit(root, None);
         }
+        // More detail in one of several pictures on each other is reason enough to zoom in.
+        middle = match (middle, drawing.middle) {
+            (Detail::More, _) | (_, Detail::More) => Detail::More,
+            (Detail::Full, _) | (_, Detail::Full) => Detail::Full,
+            _ => Detail::Nothing,
+        };
         drawing.is_empty
     };
-    let is_outside = sky.survey.is_some_and(|i| {
+    let is_outside_survey = sky.survey.is_some_and(|i| {
         draw(Grid::Healpix, Source::Survey(i as u8), (0, SURVEYS[i].max_order), level(FACE / CELL_PX), None, solid)
     });
     let in_view = |p: &Photo| angle(p.direction, view.forward) < reach + p.radius && p.radius * view.focal_px > SMALLEST;
@@ -349,7 +427,26 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
             }
         }
     }
-    is_outside
+    Seen { is_outside_survey, middle, waiting }
+}
+
+/// Turn a circle wherever a sharper picture is on its way. So where there is none, what one sees is all there is at this zoom.
+pub fn spinners(painter: &egui::Painter, sky: &mut Sky, now: f64) {
+    if sky.seen.waiting.is_empty() {
+        sky.waiting_since = None;
+        return;
+    }
+    // Most cells come from the browser's cache at once, which should not flicker.
+    let waited = now - *sky.waiting_since.get_or_insert(now);
+    let strength = ((waited - 0.25) / 0.25).clamp(0.0, 1.0) as f32;
+    for &at in &sky.seen.waiting {
+        let turned = (now * 1.1).fract() * std::f64::consts::TAU;
+        let arc: Vec<Pos2> = (0..=24).map(|i| at + 9.0 * egui::Vec2::angled((turned + i as f64 / 24.0 * 4.4) as f32)).collect();
+        // Photos can be bright or dark.
+        painter.add(Shape::line(arc.clone(), Stroke::new(4.5_f32, Color32::from_black_alpha(150).gamma_multiply(strength))));
+        painter.add(Shape::line(arc, Stroke::new(2.0_f32, Color32::from_rgb(135, 205, 255).gamma_multiply(strength))));
+    }
+    painter.ctx().request_repaint_after(std::time::Duration::from_millis(33));
 }
 
 /// Mark places with photos. In 3D, only those whose distance is known can be shown where they are. The other ones are spots in
@@ -451,6 +548,78 @@ mod tests {
     }
 
     #[test]
+    fn test_it_knows_when_there_is_no_more_detail() {
+        let map = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
+        let here = Vec3::new(0.3, -0.8, 0.2).normalize();
+        let photo = || Photo { layer: 0, direction: here, radius: 0.01, name: None, distance: None };
+        // Cells end at level 9, although the layer can have finer ones.
+        let middle = |photos: Vec<Photo>, survey, field, direction, last| {
+            let mut camera = from_sun(direction, 100.0, field);
+            let mut sky = Sky::new(photos);
+            sky.open(&mut camera);
+            sky.survey = survey;
+            let mut seen = Seen::default();
+            let _ = egui::Context::default().run(egui::RawInput { screen_rect: Some(map), ..Default::default() }, |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let mut tiles = MadeUp { last, ..Default::default() };
+                seen = pictures(&painter, &camera.build_view(map), &camera, &sky, &mut tiles);
+            });
+            seen.middle
+        };
+        assert_eq!(middle(vec![photo()], None, 1.0, here, 9), Detail::More);
+        assert_eq!(middle(vec![photo()], None, 0.01, here, 9), Detail::Full);
+        // Next to the photo, whose cells are larger than itself.
+        let beside = (here.add(Vec3::new(0.0, 0.0, 0.012))).normalize();
+        assert_eq!(middle(vec![photo()], None, 0.3, beside, 9), Detail::Nothing);
+        assert_eq!(middle(Vec::new(), None, 1.0, here, 9), Detail::Nothing);
+        // A survey where nothing fine is there, and one that is there completely.
+        assert_eq!(middle(Vec::new(), Some(0), 0.01, here, 2), Detail::Nothing);
+        assert_eq!(middle(Vec::new(), Some(0), 0.01, here, 20), Detail::Full);
+        assert_eq!(middle(Vec::new(), Some(0), 20.0, here, 20), Detail::More);
+    }
+
+    #[test]
+    fn test_spinners_are_where_pictures_are_missing() {
+        // Cells to the left of a place have arrived.
+        struct Half(View3D, f32);
+        impl Tiles for Half {
+            fn get(&mut self, tile: Tile) -> Found {
+                self.peek(tile)
+            }
+            fn peek(&mut self, tile: Tile) -> Found {
+                let at = self.0.project(Grid::Healpix.point(tile, 0.5, 0.5).scale(100.0)).map(|(at, _)| at.x);
+                if at.is_some_and(|x| x < self.1) { Found::Ready(TextureId::User(1)) } else { Found::Waiting }
+            }
+            fn roman(&self) -> Vec<(u8, Pyramid)> {
+                Vec::new()
+            }
+        }
+        let map = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
+        let here = Vec3::new(0.3, -0.8, 0.2).normalize();
+        let waiting = |photos: Vec<Photo>, survey, until| {
+            let mut camera = from_sun(here, 100.0, 1.0);
+            let mut sky = Sky::new(photos);
+            sky.open(&mut camera);
+            sky.survey = survey;
+            let mut seen = Seen::default();
+            let _ = egui::Context::default().run(egui::RawInput { screen_rect: Some(map), ..Default::default() }, |ctx| {
+                let (painter, view) = (ctx.layer_painter(egui::LayerId::background()), camera.build_view(map));
+                seen = pictures(&painter, &view, &camera, &sky, &mut Half(camera.build_view(map), until));
+            });
+            seen.waiting
+        };
+        let places = waiting(Vec::new(), Some(0), 720.0);
+        assert!((2..60).contains(&places.len()), "{}", places.len());
+        assert!(places.iter().all(|at| map.contains(*at) && at.x > 500.0), "{places:?}");
+        // Only where the photo is, and not in the empty rest of its cells.
+        let radius = 0.0008;
+        let photo = Photo { layer: 0, direction: here, radius, name: None, distance: None };
+        let places = waiting(vec![photo], None, f32::MIN);
+        let size = (radius * from_sun(here, 100.0, 1.0).build_view(map).focal_px) as f32;
+        assert!(!places.is_empty() && places.iter().all(|at| at.distance(map.center()) < 1.5 * size), "{places:?} {size}");
+    }
+
+    #[test]
     fn test_it_notices_where_a_survey_has_nothing() {
         // Has all 12 of the largest cells, but finer ones only in one of them.
         struct Part(Found);
@@ -475,7 +644,7 @@ mod tests {
             let mut is_outside = false;
             let _ = egui::Context::default().run(egui::RawInput { screen_rect: Some(map), ..Default::default() }, |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
-                is_outside = pictures(&painter, &camera.build_view(map), &camera, &sky, &mut Part(tiles));
+                is_outside = pictures(&painter, &camera.build_view(map), &camera, &sky, &mut Part(tiles)).is_outside_survey;
             });
             is_outside
         };

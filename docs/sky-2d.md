@@ -37,6 +37,8 @@ The servers of CDS allow all pages to read them. Those of STScI with the tiles o
 
 Where photos overlap, those with more detail are on top: Webb, Hubble, Roman, Euclid, Rubin. The panel can change that, hide each of them, and make them transparent. **Clicking a mark brings its photos to the top,** so that what was chosen is never hidden.
 
+A circle turns wherever a sharper tile is on its way, so a place without one is as sharp as it gets at this zoom. A line at the top says whether zooming in would show more, or the photos in the middle are at their full resolution.
+
 The panel names whose photos are shown. At most ten cells are downloaded at a time, and the browser keeps them. 320 MB of video memory are for photos.
 
 **Marks** show where photos are, in 3D too, and a click leads there. [coverage.py](../tools/photos/coverage.py) makes their list, [coverage.tsv](../src/sky/coverage.tsv), from the coverage maps of CDS. The page also uses it to skip places without photos. A few cells in between are still asked for and answered with 404, which is normal. Names and distances are those of a cluster, nebula or galaxy of ours whose middle is in the photo. Only photos with such a distance are marked away from the Sun. This match is only for display, and a cluster in front of what the photo shows can be taken for it.

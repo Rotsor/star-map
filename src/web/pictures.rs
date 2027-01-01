@@ -127,6 +127,11 @@ impl Pictures {
         self.downloads > 0
     }
 
+    /// Whether this frame lacks cells. To be called when it has asked for them.
+    pub fn is_waiting(&self) -> bool {
+        !self.wanted.is_empty()
+    }
+
     pub fn loaded(&self) -> usize {
         self.tiles.values().filter(|t| matches!(t, State::Ready { .. })).count()
     }

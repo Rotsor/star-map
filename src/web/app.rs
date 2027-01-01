@@ -490,6 +490,8 @@ impl App {
         let marks = g.sky.marks.iter().map(|(i, r)| (g.sky.photos[*i].name, [r.center().x, r.center().y]));
         let sky = serde_json::json!({
             "shown": g.sky.active,
+            "photos": g.photo_text(),
+            "spinners": g.sky.seen.waiting.len(),
             "flying": g.sky.is_shown() && (!g.sky.active || g.sky.is_flying()),
             "eye_pc": g.camera.eye().norm(),
             "field": g.camera.fov_deg,
