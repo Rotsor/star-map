@@ -9,6 +9,7 @@ use super::timers::{Timers, STEPS};
 use super::tour::{self, TourPlayer};
 use crate::gaia3d::Camera3D;
 use crate::gaia3d_ui;
+use crate::game;
 use crate::panel::{self, notice, row_from_right, Section, BAD, DIM, WARN};
 use crate::haze::stars::palette;
 use crate::i18n::{self, t, tf1, tf2};
@@ -101,6 +102,8 @@ struct App {
     whole_frames: crate::whole_frame::WholeFrames,
     fps_ema: f32,
     custom_cursor: bool,
+    game: Option<game::Game>,
+    game_listener: game::Listener,
 }
 
 /// The view in the page's address, so that a link, a bookmark or a reload leads back to it.
@@ -196,6 +199,8 @@ impl App {
             whole_frames: crate::whole_frame::WholeFrames::new(&render_state.device, &render_state.queue),
             fps_ema: 0.0,
             custom_cursor: false,
+            game: None,
+            game_listener: Default::default(),
         })
     }
 
@@ -222,6 +227,7 @@ impl App {
         if !gaia3d_ui::is_3d_view_config(&view) {
             return false;
         }
+        self.stop_game();
         if self.tour.active {
             // First, because the view brings settings of its own.
             self.tour.stop(&mut self.gaia3d, &mut self.sidebar_open);
@@ -265,7 +271,25 @@ impl App {
         self.film_views += 1;
     }
 
+    fn start_game(&mut self, now: f64) {
+        if self.tour.active {
+            self.tour.stop(&mut self.gaia3d, &mut self.sidebar_open);
+        }
+        if self.game.is_none() {
+            self.gaia3d.pause_sky();
+            self.game = Some(game::Game::start(game::Store::new(), &mut self.gaia3d, &mut self.sidebar_open, now));
+        }
+    }
+
+    fn stop_game(&mut self) {
+        if let Some(game) = self.game.take() {
+            game.stop(&mut self.gaia3d, &mut self.sidebar_open);
+            self.gaia3d.sky.resume();
+        }
+    }
+
     fn start_tour(&mut self, t: f64) {
+        self.stop_game();
         // egui does not know the size of the window before the first frame.
         let width = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|w| w.as_f64());
         let is_narrow = width.is_some_and(|w| (w as f32) < NARROW);
@@ -344,7 +368,10 @@ impl App {
                         .on_hover_text(t("The source code of this map, and its desktop version, on GitHub"));
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let title = RichText::new(t("★ STAR MAP EXPLORER")).size(16.0).strong();
-                        ui.label(title.color(Color32::from_rgb(255, 212, 112)));
+                        let title = egui::Label::new(title.color(Color32::from_rgb(255, 212, 112)));
+                        if ui.add(title.selectable(false).sense(egui::Sense::click())).clicked() && self.game_listener.knock(now) {
+                            self.start_game(now);
+                        }
                     });
                 });
                 ui.separator();
@@ -603,6 +630,17 @@ impl eframe::App for App {
             self.whole_frames.sent();
         }
         self.follow_address();
+        if let Some(game) = &mut self.game {
+            self.viewport = ctx.screen_rect().size();
+            if !game.frame(ctx, &mut self.gaia3d, now) {
+                self.stop_game();
+            }
+            self.gaia3d.gpu.light_up(ctx);
+            if self.stats {
+                self.publish_stats(now);
+            }
+            return;
+        }
         self.gaia3d.begin_sky(ctx, now);
         if let Some(flight) = self.gaia3d.animation.take() {
             if flight.apply(&mut self.gaia3d.camera, now) {
@@ -617,6 +655,9 @@ impl eframe::App for App {
             }
         }
         let mut copy_view = false;
+        if self.game_listener.listen(ctx, now) {
+            self.start_game(now);
+        }
         if !ctx.wants_keyboard_input() {
             if self.tour.active && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
                 if self.tour.toggle() {
@@ -747,7 +788,10 @@ impl eframe::App for App {
             cursor::set_custom_cursor(want_cursor);
             self.custom_cursor = want_cursor;
         }
-        self.update_address(ctx, now);
+        // The game can have started in this frame, and its looks do not belong into a link.
+        if self.game.is_none() {
+            self.update_address(ctx, now);
+        }
         if self.stats {
             self.publish_stats(now);
         }

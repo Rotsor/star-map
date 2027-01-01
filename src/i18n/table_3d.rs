@@ -1556,7 +1556,7 @@ pub const ENTRIES: &[Entry] = &[
     ("How much these photos cover what is below them", ["这些照片遮住下方内容的程度", "Cuánto tapan estas fotos lo que hay debajo", "À quel point ces photos couvrent ce qui est dessous", "Quanto estas fotos cobrem o que está embaixo", "Насколько эти снимки закрывают то, что под ними", "Наскільки ці знімки закривають те, що під ними", "Бул сүрөттөр астындагыны канчалык жабат"]),
     ("Show these photos over all others", ["将这些照片显示在最上面", "Mostrar estas fotos encima de las demás", "Afficher ces photos par-dessus les autres", "Mostrar estas fotos por cima das outras", "Показать эти снимки поверх остальных", "Показати ці знімки поверх інших", "Бул сүрөттөрдү башкалардын үстүнөн көрсөтүү"]),
     ("BEHIND THEM", ["照片后面", "DETRÁS DE ELLAS", "DERRIÈRE", "ATRÁS DELAS", "ПОЗАДИ НИХ", "ПОЗАДУ НИХ", "АЛАРДЫН АРТЫНДА"]),
-    ("Our stars", ["我们的恒星", "Nuestras estrellas", "Nos étoiles", "Nossas estrelas", "Наши звёзды", "Наші зорі", "Биздин жылдыздар"]),
+    ("Gaia stars", ["Gaia 恒星", "Estrellas de Gaia", "Étoiles de Gaia", "Estrelas do Gaia", "Звёзды Gaia", "Зорі Gaia", "Gaia жылдыздары"]),
     ("The same stars and haze as in 3D", ["与三维中相同的恒星和雾光", "Las mismas estrellas y neblina que en 3D", "Les mêmes étoiles et la même brume qu'en 3D", "As mesmas estrelas e névoa do 3D", "Те же звёзды и дымка, что и в 3D", "Ті самі зорі й серпанок, що й у 3D", "3D'дегидей эле жылдыздар жана туман"]),
     ("Press [V] for the 2D sky", ["按 [V] 进入二维天空", "Pulsa [V] para el cielo 2D", "Appuyez sur [V] pour le ciel 2D", "Pressione [V] para o céu 2D", "Нажмите [V] для 2D-неба", "Натисніть [V] для 2D-неба", "2D асман үчүн [V] басыңыз"]),
     ("Photos:", ["照片：", "Fotos:", "Photos :", "Fotos:", "Фотографии:", "Фотографії:", "Сүрөттөр:"]),

@@ -67,7 +67,7 @@ fn between(a: Vec3, b: Vec3, part: f64) -> Vec3 {
 /// A camera at the Sun. `distance` is that of the place in the middle of the view.
 pub fn from_sun(direction: Vec3, distance: f64, field: f64) -> Camera3D {
     let (yaw, pitch) = angles(direction);
-    let mut camera = Camera3D { target: Vec3::new(0.0, 0.0, 0.0), distance, yaw, pitch, fov_deg: field };
+    let mut camera = Camera3D { target: Vec3::new(0.0, 0.0, 0.0), distance, yaw, pitch, fov_deg: field, attitude: None };
     stay_at_sun(&mut camera);
     camera
 }
@@ -145,6 +145,7 @@ impl Flight {
                     yaw,
                     pitch,
                     fov_deg: field(slope).clamp(FIELDS.0, FIELDS.1),
+                    attitude: None,
                 };
                 camera.target = place.sub(toward.scale(away)).add(direction(camera).scale(camera.distance));
             }
@@ -212,6 +213,8 @@ pub fn read_stack(text: Option<&str>) -> Vec<Shown> {
 pub struct Sky {
     /// Whether the 2D sky is shown, or on its way.
     pub active: bool,
+    /// Whether to go on with it after the game.
+    is_paused: bool,
     flight: Option<Flight>,
     /// The time of the last step.
     now: f64,
@@ -237,6 +240,7 @@ impl Sky {
     pub fn new(photos: Vec<Photo>) -> Self {
         Self {
             active: false,
+            is_paused: false,
             flight: None,
             now: 0.0,
             origin: None,
@@ -425,6 +429,18 @@ impl Sky {
         (self.active, self.flight, self.origin) = (false, None, None);
     }
 
+    /// Show nothing of it until [`Self::resume`]. A flight ends at its goal.
+    pub fn pause(&mut self, camera: &mut Camera3D) {
+        *camera = self.goal(camera).clone();
+        self.flight = None;
+        self.is_paused = std::mem::take(&mut self.active);
+    }
+
+    /// Show the 2D sky again if it was paused. The camera has to be where it was.
+    pub fn resume(&mut self) {
+        self.active |= std::mem::take(&mut self.is_paused);
+    }
+
     /// Show the 2D sky as a link describes it.
     pub fn open(&mut self, camera: &mut Camera3D) {
         (self.active, self.flight, self.origin, self.usual_field) = (true, None, None, USUAL_FIELD);
@@ -493,7 +509,7 @@ mod tests {
 
     fn pleiades() -> Camera3D {
         let place = Vec3::new(-120.0, 29.0, -54.0);
-        Camera3D { target: place, distance: 20.0, yaw: 1.0, pitch: 0.4, fov_deg: 50.0 }
+        Camera3D { target: place, distance: 20.0, yaw: 1.0, pitch: 0.4, fov_deg: 50.0, attitude: None }
     }
 
     fn fly(sky: &mut Sky, camera: &mut Camera3D, now: &mut f64, mut each: impl FnMut(&Sky, &Camera3D)) {
@@ -610,6 +626,27 @@ mod tests {
     }
 
     #[test]
+    fn test_the_sky_goes_on_after_a_pause() {
+        let (mut sky, mut camera, mut now) = (Sky::new(Vec::new()), pleiades(), 0.0);
+        let before = camera.clone();
+        sky.enter(&camera, LOOKS, now);
+        // In the middle of the flight.
+        sky.step(&mut camera, now + 0.5);
+        sky.pause(&mut camera);
+        assert!(!sky.is_shown() && sky.strength() == 0.0 && sky.stops(&camera) == 0.0);
+        assert!(camera.eye().norm() < 1e-9);
+        sky.resume();
+        assert!(sky.active && sky.strength() == 1.0);
+        sky.leave(&camera, now);
+        fly(&mut sky, &mut camera, &mut now, |_, _| {});
+        assert!(camera.target.sub(before.target).norm() < 1e-6 && (camera.yaw - before.yaw).abs() < 1e-9);
+        // In 3D, there is nothing to go on with.
+        sky.pause(&mut camera);
+        sky.resume();
+        assert!(!sky.active);
+    }
+
+    #[test]
     fn test_photos_are_gone_before_the_camera_leaves_the_sun() {
         let place = Vec3::new(-120.0, 29.0, -54.0);
         let photo = Photo { layer: 0, direction: place.normalize(), radius: 0.01, name: None, distance: None };
@@ -632,7 +669,7 @@ mod tests {
     #[test]
     fn test_from_earth_it_stays_there() {
         let (mut sky, mut now) = (Sky::new(Vec::new()), 0.0);
-        let mut camera = Camera3D { target: Vec3::new(0.0, 0.0, 0.0), distance: EARTH_VIEW_PC, yaw: -0.07, pitch: 0.08, fov_deg: 50.0 };
+        let mut camera = Camera3D { target: Vec3::new(0.0, 0.0, 0.0), distance: EARTH_VIEW_PC, yaw: -0.07, pitch: 0.08, fov_deg: 50.0, attitude: None };
         sky.enter(&camera, LOOKS, now);
         fly(&mut sky, &mut camera, &mut now, |_, _| {});
         sky.drag(&mut camera, MAP, egui::pos2(400.0, 300.0), egui::pos2(900.0, 500.0), 9.0);
@@ -661,7 +698,7 @@ mod tests {
         for i in 0..3000 {
             let mut somewhere = |far: f64| Vec3::new(random(-1.0, 1.0), random(-1.0, 1.0), random(-0.9, 0.9)).scale(far);
             let (here, place) = (somewhere(900.0), somewhere(900.0));
-            let camera = Camera3D { target: here, distance: random(1.0, 7.0).exp(), yaw: random(-3.1, 3.1), pitch: random(-1.3, 1.3), fov_deg: 50.0 };
+            let camera = Camera3D { target: here, distance: random(1.0, 7.0).exp(), yaw: random(-3.1, 3.1), pitch: random(-1.3, 1.3), fov_deg: 50.0, attitude: None };
             let mut sky = Sky::new(Vec::new());
             let narrow = random(-6.0, 3.5).exp();
             // From the 3D map to a place that somebody has clicked, and back.
@@ -727,7 +764,7 @@ mod tests {
     #[test]
     fn test_from_earth_only_the_lens_changes() {
         let (mut sky, mut now) = (Sky::new(Vec::new()), 0.0);
-        let mut camera = Camera3D { target: Vec3::new(0.0, 0.0, 0.0), distance: EARTH_VIEW_PC, yaw: -0.07, pitch: 0.08, fov_deg: 50.0 };
+        let mut camera = Camera3D { target: Vec3::new(0.0, 0.0, 0.0), distance: EARTH_VIEW_PC, yaw: -0.07, pitch: 0.08, fov_deg: 50.0, attitude: None };
         let before = direction(&camera);
         sky.enter(&camera, LOOKS, now);
         fly(&mut sky, &mut camera, &mut now, |_, c| {

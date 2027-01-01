@@ -57,6 +57,12 @@ impl Gaia3DState {
         self.settings.lens_ev = 0.0;
     }
 
+    /// The game draws the stars with a camera of its own, without photos. [`crate::sky::Sky::resume`] goes on afterwards.
+    pub fn pause_sky(&mut self) {
+        self.sky.pause(&mut self.camera);
+        self.settings.lens_ev = 0.0;
+    }
+
     /// Move the camera if it flies to or from the 2D sky. To be called before anything else moves it in a frame.
     pub fn begin_sky(&mut self, ctx: &egui::Context, now: f64) {
         if self.sky.active && self.animation.is_some() {
@@ -167,7 +173,7 @@ impl Gaia3DState {
             }
             heading(ui, "BEHIND THEM");
             ui.horizontal_wrapped(|ui| {
-                let ours = ui.selectable_label(sky.survey.is_none(), choice(t("Our stars")));
+                let ours = ui.selectable_label(sky.survey.is_none(), choice(t("Gaia stars")));
                 if ours.on_hover_text(t("The same stars and haze as in 3D")).clicked() {
                     sky.survey = None;
                 }

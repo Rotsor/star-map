@@ -26,6 +26,7 @@ mod eye_pattern;
 mod gaia3d;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod gaia3d_ui;
+mod game;
 mod haze;
 mod i18n;
 // This reads the files of the haze, and `prototypes/dr4-store` writes them.

@@ -218,7 +218,7 @@ pub fn star_key(star: &Star3D) -> StarKey {
 struct Signature {
     epoch: u64,
     online: bool,
-    camera: [f64; 7],
+    camera: [f64; 8],
     viewport: egui::Vec2,
     limits: (f64, f64),
     dist_cutoff: Option<(f32, f32)>,
@@ -1155,7 +1155,7 @@ impl Gaia3DState {
         let signature = Signature {
             epoch: self.epoch,
             online,
-            camera: [c.target.x, c.target.y, c.target.z, c.distance, c.yaw, c.pitch, c.fov_deg],
+            camera: c.numbers(),
             viewport: rect.size(),
             limits: (limit, limit + extra),
             dist_cutoff: s.use_dist_cutoff.then_some((s.min_dist_pc, s.max_dist_pc)),
