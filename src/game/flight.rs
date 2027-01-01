@@ -472,10 +472,10 @@ impl World {
     fn toggle_docking(&mut self, stick: [f64; 3], events: &mut Vec<Event>) {
         if self.is_docking {
             self.stop_docking();
-            return events.push(Event::Say("Docking computer off"));
+            return events.push(Event::Say("Autodock disengaged"));
         }
         if self.nearest_foe().is_some_and(|d| d < DOCK_PEACE) {
-            return events.push(Event::Say("No clearance to land while pirates are near"));
+            return events.push(Event::Say("Docking denied: hostiles in range"));
         }
         let (s, pos) = (self.station, self.ship.pos);
         let end = s.pos.add(s.att.forward.scale(FACE * s.radius));
@@ -576,7 +576,7 @@ impl World {
             if fits && self.speed < SLOT_SPEED {
                 return true;
             }
-            events.push(Event::Say(if fits { "Too fast for the slot" } else { "Turn with the slot to fit in" }));
+            events.push(Event::Say(if fits { "Approach speed too high for docking slot" } else { "Align roll with docking slot" }));
         }
         // Out where it is nearest.
         let (front, side) = (face - p.z, s.radius - d);
@@ -628,7 +628,7 @@ impl World {
         self.laser_heat += SHOT_HEAT;
         if self.laser_heat >= 100.0 {
             (self.laser_heat, self.laser_locked) = (100.0, true);
-            events.push(Event::Say("The laser is too hot"));
+            events.push(Event::Say("Laser overheat"));
         }
         events.push(Event::Fired);
         let Body { pos, att, .. } = self.ship;
@@ -682,8 +682,8 @@ impl World {
     fn launch_missile(&mut self, events: &mut Vec<Event>) {
         let target = self.target.filter(|&t| self.others.get(t).is_some_and(|o| o.is_hostile && !o.is_hidden));
         match target {
-            _ if self.missiles == 0 => events.push(Event::Say("No missiles left")),
-            None => events.push(Event::Say("The missile needs an enemy as its target")),
+            _ if self.missiles == 0 => events.push(Event::Say("No missiles remaining")),
+            None => events.push(Event::Say("No hostile target locked")),
             Some(target) => {
                 self.missiles -= 1;
                 let att = self.ship.att;
@@ -732,7 +732,7 @@ impl World {
                     self.stop_docking();
                 }
                 self.target = Some(index);
-                events.push(Event::Say("A ship comes out of the glare of the star!"));
+                events.push(Event::Say("Contact emerging from stellar glare!"));
             } else {
                 o.body.pos = self.ship.pos.add(self.sun.scale(distance - 70.0 * dt));
                 o.body.att = Attitude::towards(self.sun.scale(-1.0));
@@ -860,9 +860,9 @@ impl World {
         if wants && !self.told_skim {
             self.told_skim = true;
             if !has_peace {
-                events.push(Event::Say("Not to the star while pirates are near"));
+                events.push(Event::Say("Cannot approach star: hostiles in range"));
             } else if goes && !self.has_scoop {
-                events.push(Event::Say("Without a fuel scoop you only get heat here. Stations sell scoops"));
+                events.push(Event::Say("No fuel scoop fitted. Stations sell them in outfitting"));
             }
         }
         self.skim = (self.skim + if goes { dt } else { -dt } / SKIM_S).clamp(0.0, 1.0);
@@ -886,7 +886,7 @@ impl World {
             self.fuel = (self.fuel + self.star.scoop * self.skim * dt).min(self.fit.tank.max(self.fuel));
             if is_new && self.fuel >= self.fit.tank && !self.told_full {
                 self.told_full = true;
-                events.push(Event::Say("The tank is full"));
+                events.push(Event::Say("Fuel tank full"));
             }
         }
     }

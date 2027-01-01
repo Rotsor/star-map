@@ -59,68 +59,68 @@ impl Good {
     fn reasons(self) -> [&'static str; 6] {
         match self {
             Self::Food => [
-                "Orange dwarfs shine for longer than the Sun. The farms here are in no hurry.",
-                "Such stars shine steadily for billions of years. The farms like that.",
-                "White stars burn out sooner than the Sun. Nobody planted anything.",
-                "Blue stars give a lot of ultraviolet light. That is hard on lettuce.",
-                "This star has swollen and become brighter. The old farms got too warm.",
-                "Giants once were much fainter. Whatever grew here is toast.",
+                "Orange dwarfs will still be shining long after the Sun has given up, so the farms here see no reason to hurry.",
+                "A star like this shines steadily for billions of years, which is as much as any farmer could ask of it.",
+                "White stars burn out sooner than the Sun, and nobody has thought it worth planting anything.",
+                "Blue stars pour out ultraviolet light, which is hard on lettuce.",
+                "As this star swelled, it grew brighter, and the farms that used to be comfortably warm had to be given up.",
+                "This giant was once a far fainter star. Anything that grew in its light back then is toast.",
             ],
             Self::Ice => [
-                "Close to a dim star it is already cold enough for ice. The tugs have a short way.",
-                "Ice survives only far from a star like this. The tugs bring some.",
-                "Around a bright star, ice survives only far out. That is a long way for a tug.",
-                "Around a star this bright, ice survives only very far out. It is a luxury here.",
-                "The star has become brighter, and ice near it is gone. Drinks are served warm.",
-                "Giants are so bright that ice survives only very far out.",
+                "Around so dim a star it is cold enough for ice quite close in, and the tugs are home by supper.",
+                "Ice lasts only in the outer reaches of a system like this one, though the tugs do bring some in.",
+                "In the light of so bright a star, ice survives only far out, and every ton of it has to be towed all the way back.",
+                "Near a star this brilliant nothing stays frozen for long, which makes ice a luxury.",
+                "Whatever ice there was nearby vanished as the star brightened, and the rest is a long way out.",
+                "A giant shines so fiercely that you have to go a very long way out before you find anything frozen.",
             ],
             Self::Machines => [
-                "Orange dwarfs live longest of all stars on the chart. The factories here are old and cheap.",
-                "Stars like this last for billions of years. That is enough time to build a factory.",
-                "White stars do not live long. The factories went elsewhere.",
-                "Blue stars live for less than a billion years. Nobody builds a factory for that.",
-                "The star has used up the hydrogen in its core. Investors do not like that.",
-                "Giants are near the end of their lives. Investors have noticed.",
+                "No star on the chart outlives an orange dwarf, and the factories here, long since paid off, sell cheaply.",
+                "This star will last for billions of years, which makes it a safe place to build a factory.",
+                "White stars squander their hydrogen and die young, so those who had factories to build went and built them elsewhere.",
+                "A blue star is spent in less than a billion years, and industry prefers a longer lease.",
+                "The hydrogen in the core of this star has run out, and investors have taken their factories elsewhere.",
+                "A red giant is nearing the end of its life. Nobody builds factories here, and every last bolt arrives by ship.",
             ],
             Self::PowerCells => [
-                "An orange dwarf is fainter than the Sun. Charging takes a while.",
-                "The light is much like that of the Sun. The chargers are neither slow nor quick.",
-                "White stars are many times brighter than the Sun. The chargers are quick.",
-                "Blue stars give enormous amounts of light. Power is almost free.",
-                "Giants give a lot of light. The chargers have a good time.",
-                "Large giants give a lot of light, though much of it is infrared.",
+                "An orange dwarf is fainter than the Sun, so the cells take a long time to charge here.",
+                "The light is much like the Sun's, and the cells charge neither quickly nor slowly.",
+                "A white star outshines the Sun many times over, and its cells charge quickly and sell cheaply.",
+                "Blue stars throw out light in such enormous quantities that power here costs next to nothing.",
+                "Giants are generous with their light, which keeps the chargers humming and the price down.",
+                "A large giant gives plenty of light, although a good part of it is infrared.",
             ],
             Self::UvCrystals => [
-                "Cool stars give little ultraviolet light, so these crystals cannot be grown here.",
-                "The star gives some ultraviolet light, but too little for these crystals.",
-                "Hot stars give a lot of ultraviolet light. These crystals need it.",
-                "Blue stars give a large part of their light as ultraviolet. These crystals love it.",
-                "This giant is not hot enough to give much ultraviolet light. The crystals grow elsewhere.",
-                "Red giants give hardly any ultraviolet light, and hardly anybody here asks for it.",
+                "These crystals grow in ultraviolet light, and a star this cool has hardly any to offer.",
+                "There is some ultraviolet in the light here, enough for a sunburn but not for growing crystals.",
+                "Hot stars are rich in ultraviolet light, which is exactly what these crystals need to grow.",
+                "Much of what a blue star gives off is ultraviolet. People stay indoors, and the crystals flourish.",
+                "For all its size, this giant is not hot enough to give much ultraviolet light, so the crystals have to come from elsewhere.",
+                "Red giants give off next to no ultraviolet light, but there is not much demand for the crystals here either.",
             ],
             Self::Archives => [
-                "Orange dwarfs have been here for long. The archives have not.",
-                "The star looks a bit like the Sun. Homesick people settled here, with all their records.",
-                "The light here is whiter than at home. People pay for old pictures.",
-                "The light here is bluer than on Earth. People pay well for old pictures.",
-                "The Sun will become such a giant, too. People here like to read about before.",
-                "Far away from the Sun, news from Earth is rare and old.",
+                "Orange dwarfs have been around for a very long time, but people have not, and records from Earth are scarce here.",
+                "The star could almost pass for the Sun, so the homesick settled here and brought all their records with them.",
+                "The light is whiter here than it is at home, and people will pay for pictures of how things used to look.",
+                "Nothing looks quite right in this blue light, and old pictures from Earth fetch a good price.",
+                "One day the Sun will swell into a giant like this, which gives people here a taste for reading about the time before.",
+                "News from Earth has a very long way to come, and by the time it gets here it is both scarce and stale.",
             ],
             Self::Stardust => [
-                "Dwarfs blow no dust into space. It comes by ship.",
-                "Stars like the Sun make no dust worth mentioning. It comes by ship.",
-                "New stardust forms around large cool stars, not around one like this. It comes by ship.",
-                "New stardust forms around large cool stars, not around a hot one like this. It comes by ship.",
-                "When giants grow larger still, they shed dust. Here the nets are set up already.",
-                "Large cool giants really shed dust. Here it is swept up and sold.",
+                "Dwarf stars blow no dust into space, so every gram on sale here came by ship.",
+                "A star like the Sun makes no dust worth sweeping up, and what there is has been shipped in.",
+                "Fresh stardust forms around large, cool stars, and this one is neither, so the dust has to be shipped in.",
+                "Fresh stardust forms around cool giants. Near a star as hot as this, all of it has to be shipped in.",
+                "Giants shed dust once they have swollen further than this one has. A little is already being collected here.",
+                "Large, cool giants really do shed dust, and here it is swept up, bagged and sold.",
             ],
             Self::Technetium => [
-                "Dwarfs do not make technetium, and it decays within millions of years.",
-                "The Sun has no technetium, nor do stars like it. It decays, so none is left from before.",
-                "No technetium is made here, and old technetium has decayed.",
-                "No technetium is made here, and old technetium has decayed.",
-                "Some giants make technetium when they are larger than this one. The smelter is an optimist.",
-                "Technetium was found in some red giants, which must have made it. Here it is collected.",
+                "Dwarf stars make no technetium, and since it decays within millions of years, none is left from before they formed.",
+                "Neither the Sun nor any star like it contains technetium. Whatever there was at the beginning decayed long ago.",
+                "Technetium is not made here, and the element does not keep: whatever there once was has long since decayed.",
+                "This star makes no technetium, and any that was lying around when it formed has decayed.",
+                "Some giants do make technetium, but only once they are larger than this one. The owner of the smelter remains hopeful.",
+                "Technetium has been found in some red giants, which must have made it themselves. Here it is collected.",
             ],
         }
     }
@@ -187,9 +187,9 @@ pub fn price(galaxy: &Galaxy, player: &Player, system: usize, good: Good) -> Pri
     let level = level(galaxy, player, system, good);
     let middle = good.base() * level;
     let reason = if is_sold_out(galaxy, player, system, good) {
-        "Sold out. Somebody here even offers a job for it."
+        "Sold out, and so badly missed that somebody here is offering a job to fetch more."
     } else if s.is_sun() && good == Good::Archives {
-        "All of the old archives are from here, and nobody has room for them."
+        "All the old archives came from here in the first place, and nobody has the shelves for them."
     } else {
         good.reasons()[column(s)]
     };
@@ -316,29 +316,29 @@ pub fn upgrades(player: &Player) -> Vec<Offer> {
     let offer = |upgrade, name, effect, price| Some(Offer { upgrade, name, effect, price });
     [
         match player.hold {
-            0 => offer(Upgrade::Hold, "Larger hold", "Room for 35 tons instead of 20.", 400),
-            1 => offer(Upgrade::Hold, "Freighter hold", "Room for 60 tons instead of 35.", 1800),
+            0 => offer(Upgrade::Hold, "Larger hold", "Room for 35 tons of cargo where there used to be 20.", 400),
+            1 => offer(Upgrade::Hold, "Freighter hold", "Room for 60 tons of cargo instead of 35.", 1800),
             _ => None,
         },
         match player.drive {
-            0 => offer(Upgrade::Drive, "Drive II", "Jumps of up to 39 light-years instead of 26, and a larger tank.", 900),
-            1 => offer(Upgrade::Drive, "Drive III", "Jumps of up to 65 light-years instead of 39, and a larger tank.", 3000),
-            2 => offer(Upgrade::Drive, "Drive IV", "Jumps of up to 98 light-years instead of 65. Even Betelgeuse is in reach.", 7000),
+            0 => offer(Upgrade::Drive, "Drive II", "Jumps up to 39 light-years instead of 26, on a larger tank.", 900),
+            1 => offer(Upgrade::Drive, "Drive III", "Jumps up to 65 light-years instead of 39, on a larger tank still.", 3000),
+            2 => offer(Upgrade::Drive, "Drive IV", "Up to 98 light-years a jump instead of 65. Betelgeuse is within reach.", 7000),
             _ => None,
         },
         match player.laser {
-            0 => offer(Upgrade::Laser, "Beam laser", "Hits half as hard again as the old one.", 700),
+            0 => offer(Upgrade::Laser, "Beam laser", "Hits half as hard again as the laser your ship came with.", 700),
             1 => offer(Upgrade::Laser, "Military laser", "Hits half as hard again as the beam laser.", 2500),
             _ => None,
         },
-        if player.shield == 0 { offer(Upgrade::Shield, "Shield II", "Takes almost twice as many hits.", 800) } else { None },
-        if player.scoop { None } else { offer(Upgrade::Scoop, "Fuel scoop", "Free fuel from the star, if you dare to fly close.", 500) },
+        if player.shield == 0 { offer(Upgrade::Shield, "Shield II", "Soaks up almost twice as much punishment before it fails.", 800) } else { None },
+        if player.scoop { None } else { offer(Upgrade::Scoop, "Fuel scoop", "Free fuel, straight from the star, if you dare to go that close.", 500) },
         if player.telescope {
             None
         } else {
-            offer(Upgrade::Telescope, "Survey telescope", "Measures how far stars are. Stations pay well for that.", 600)
+            offer(Upgrade::Telescope, "Survey telescope", "Measures how far away stars are, for which stations pay well.", 600)
         },
-        if player.missiles >= MAX_MISSILES { None } else { offer(Upgrade::Missile, "Missile", "Finds its own way. The ship carries up to 4.", 60) },
+        if player.missiles >= MAX_MISSILES { None } else { offer(Upgrade::Missile, "Missile", "Finds its own way to the target. The ship has room for 4.", 60) },
     ]
     .into_iter()
     .flatten()

@@ -524,13 +524,13 @@ fn warnings(painter: &Painter, sky: Rect, world: &World, station_far: f64) {
         at.y = label(painter, at, Align2::CENTER_TOP, text, 13.0, color).bottom() + 3.0;
     };
     if world.hull_heat > 70.0 && blinks {
-        say(&format!("TOO HOT  {:.0}%", world.hull_heat), RED);
+        say(&format!("HULL OVERHEAT  {:.0}%", world.hull_heat), RED);
     }
     if world.laser_locked {
-        say("LASER TOO HOT", RED);
+        say("LASER OVERHEAT", RED);
     }
     if world.is_docking {
-        say(&format!("DOCKING  {}", distance_label(station_far)), GREEN);
+        say(&format!("AUTODOCK  {}", distance_label(station_far)), GREEN);
     }
 }
 
@@ -540,11 +540,11 @@ fn star_hint(painter: &Painter, lens: &Lens, world: &World, hud: &Hud) {
     let key = if hud.is_touch { "STAR" } else { "F" };
     if world.skim > 0.05 {
         let text = if !world.has_scoop {
-            format!("No fuel scoop: only heat here. Let go of {key} to return")
+            format!("No fuel scoop fitted. Release {key} to pull back")
         } else if world.fuel >= world.fit.tank {
-            format!("The tank is full. Let go of {key} to return")
+            format!("Fuel tank full. Release {key} to pull back")
         } else {
-            format!("Hold {key} to fill the tank, let go to return before the hull is too hot")
+            format!("Hold {key} to scoop fuel, release before hull overheats")
         };
         label(painter, sky.center_bottom() - vec2(0.0, 14.0), Align2::CENTER_BOTTOM, &text, 11.0, AMBER);
         let star = world.ship.pos.add(world.sun.normalize().scale(1e6));
@@ -558,29 +558,29 @@ fn star_hint(painter: &Painter, lens: &Lens, world: &World, hud: &Hud) {
         return;
     }
     let Some(at) = lens.project_direction(world.sun).filter(|p| p.distance(lens.center) < 0.3 * sky.height()) else { return };
-    let text = if world.has_scoop { format!("HOLD {key}: GET FUEL FROM THE STAR") } else { format!("HOLD {key}: FLY TO THE STAR") };
+    let text = if world.has_scoop { format!("HOLD {key}: SCOOP FUEL FROM STAR") } else { format!("HOLD {key}: APPROACH STAR") };
     // On the side of the star where the crosshair is not.
     let (first, second) = if at.y < lens.center.y { (-42.0, -26.0) } else { (26.0, 42.0) };
     label(painter, at + vec2(0.0, first), Align2::CENTER_CENTER, &text, 11.0, AMBER);
     if !world.has_scoop {
-        label(painter, at + vec2(0.0, second), Align2::CENTER_CENTER, "Stations sell fuel scoops", 10.0, AMBER.gamma_multiply(0.7));
+        label(painter, at + vec2(0.0, second), Align2::CENTER_CENTER, "Fuel scoops sold in outfitting", 10.0, AMBER.gamma_multiply(0.7));
     }
 }
 
 fn hints(painter: &Painter, sky: Rect, world: &World) {
-    label(painter, sky.left_top() + vec2(16.0, 10.0), Align2::LEFT_TOP, "Esc  all controls", 11.0, GREEN.gamma_multiply(0.6));
+    label(painter, sky.left_top() + vec2(16.0, 10.0), Align2::LEFT_TOP, "Esc  controls", 11.0, GREEN.gamma_multiply(0.6));
     let share = ((HINTS_S - world.time) / 2.0).clamp(0.0, 1.0) as f32;
     if share <= 0.0 {
         return;
     }
     const KEYS: [(&str, &str); 6] =
-        [("Arrows, mouse", "steer"), ("W / S", "throttle"), ("Space, click", "fire"), ("C", "dock"), ("J", "chart, jump"), ("Hold F", "fly to the star")];
+        [("Arrows / mouse", "steer"), ("W / S", "throttle"), ("Space / click", "fire"), ("C", "autodock"), ("J", "star chart"), ("Hold F", "approach star")];
     let step = 17.0;
     let start = sky.left_bottom() + vec2(16.0, -10.0 - step * KEYS.len() as f32);
     for (i, (key, what)) in KEYS.into_iter().enumerate() {
         let y = i as f32 * step;
         label(painter, start + vec2(0.0, y), Align2::LEFT_TOP, key, 11.0, AMBER.gamma_multiply(0.85 * share));
-        label(painter, start + vec2(100.0, y), Align2::LEFT_TOP, what, 11.0, GREEN.gamma_multiply(0.75 * share));
+        label(painter, start + vec2(110.0, y), Align2::LEFT_TOP, what, 11.0, GREEN.gamma_multiply(0.75 * share));
     }
 }
 
@@ -729,7 +729,7 @@ fn star_texts(system: &System) -> [String; 4] {
         format!("{ly:.0}")
     };
     if system.is_sun() {
-        return [system.name.clone(), system.kind.label().into(), "The star of the Earth".into(), "Home".into()];
+        return [system.name.clone(), system.kind.label().into(), "The Earth's own star".into(), "Home".into()];
     }
     [system.name.clone(), system.kind.label().into(), format!("{ly} light-years from the Sun"), format!("{ly} ly from Sun")]
 }
@@ -989,8 +989,8 @@ fn travel_text(painter: &Painter, rect: Rect, jump: &Jump) {
     }
     let bar = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), 3.0));
     meter(painter, bar, (jump.done_pc / jump.total_pc.max(1e-9)) as f32, GREEN);
-    let light = format!("Light takes {} for this", years(total_ly));
-    let how = if jump.flight > 0.0 { format!("{light}.") } else { format!("{light}. You take {:.0} seconds.", super::FLIGHT_S) };
+    let light = format!("Light crosses this in {}", years(total_ly));
+    let how = if jump.flight > 0.0 { format!("{light}.") } else { format!("{light}. Your drive takes {:.0} s.", super::FLIGHT_S) };
     fitting(painter, pos2(inner.center().x, y + 10.0), Align2::CENTER_TOP, &[&how, &light], size, GREEN.gamma_multiply(0.85), inner.width());
 }
 

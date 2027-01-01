@@ -3,6 +3,8 @@
 use super::galaxy::Galaxy;
 
 pub struct Fact {
+    /// How saved games remember it. It must never change, also when the text does. Any new number will do for a new fact.
+    pub id: u64,
     /// The name of the star, as the map shows it in English.
     pub star: &'static str,
     pub text: &'static str,
@@ -16,380 +18,447 @@ pub struct Fact {
 pub const FACTS: &[Fact] = &[
     Fact {
         star: "Sun",
-        text: "The Sun is in the Local Bubble, a cavity in the gas of the Galaxy. Nearly all places nearby where stars are \
-            born lie on its surface.",
+        id: 0x8b8303d90f43d045,
+        text: "The Sun is drifting through the Local Bubble, a cavity in the gas of the Galaxy. Nearly every place \
+            nearby where stars are being born lies on the bubble's surface.",
         source: "Zucker et al. 2022",
         url: "https://arxiv.org/abs/2201.05124",
     },
     Fact {
         star: "Sun",
-        text: "The star Gliese 710 will come close to the Sun, with a chance of 95% closer than 0.08 parsecs. That is \
-            inside of the cloud of comets.",
+        id: 0x21e09a11c3a427fe,
+        text: "The star Gliese 710 is coming our way. The odds are 95% that it will pass within 0.08 parsecs of the Sun, \
+            which is inside the cloud of comets that surrounds it.",
         source: "Bailer-Jones et al. 2018",
         url: "https://arxiv.org/abs/1805.07581",
     },
     Fact {
         star: "Sun",
-        text: "About 70,000 years ago, a pair of dim dwarfs flew by at only 0.25 parsecs, through the outer cloud of \
-            comets. It is called Scholz's Star.",
+        id: 0xecccbefb61ca1c5c,
+        text: "Some 70,000 years ago, a pair of dim dwarfs now known as Scholz's Star slipped past at a distance of only \
+            0.25 parsecs, through the outer cloud of comets.",
         source: "Mamajek et al. 2015",
         url: "https://arxiv.org/abs/1502.04655",
     },
     Fact {
         star: "Sun",
-        text: "From New Horizons, 47 times as far from the Sun as Earth, the nearest stars are at other places in the sky. \
-            From two of them, astronomers calculated where the probe was.",
+        id: 0x79964eb01842ca89,
+        text: "Seen from New Horizons, 47 times as far from the Sun as the Earth is, the nearest stars have shifted in \
+            the sky. Astronomers used two of them to work out where the probe was.",
         source: "Lauer et al. 2025",
         url: "https://arxiv.org/abs/2506.21666",
     },
     Fact {
         star: "Sun",
-        text: "The center of the Galaxy is about 8,178 parsecs from here, which is known to 0.3%. A star that circles the \
-            black hole there in 16 years gave it away.",
+        id: 0x1bcb517b60278f2b,
+        text: "The center of the Galaxy is about 8,178 parsecs from here, a figure good to 0.3%. We owe it to a star \
+            that whirls around the black hole there once every 16 years.",
         source: "GRAVITY Collaboration 2019",
         url: "https://arxiv.org/abs/1904.05721",
     },
     Fact {
         star: "Rigil Kentaurus",
-        text: "The dim third star here, Proxima, belongs to the two bright ones. But it is so far out that one round takes \
-            about 550,000 years.",
+        id: 0x9baf99383ed2437f,
+        text: "Proxima, the dim third star of this system, is bound to the two bright ones, but from so far out that a \
+            single orbit takes it about 550,000 years.",
         source: "Kervella et al. 2017",
         url: "https://arxiv.org/abs/1611.03495",
     },
     Fact {
         star: "Rigil Kentaurus",
-        text: "The dim third star here, Proxima, has a planet at least 1.3 times as heavy as Earth. It goes around in 11.2 \
-            days, and water could be liquid there.",
+        id: 0x09dc90590c76dff5,
+        text: "Proxima, the dim third star here, has a planet at least 1.3 times as heavy as the Earth. Its year lasts \
+            11.2 days, and the temperature could be right for liquid water.",
         source: "Anglada-Escudé et al. 2016",
         url: "https://arxiv.org/abs/1609.03449",
     },
     Fact {
         star: "Sirius",
-        text: "The dim companion Sirius B is a dead star, a white dwarf: as heavy as the Sun, and the brightest of its \
-            kind. The two circle each other in 50 years.",
+        id: 0x064d13e2cfadbdfd,
+        text: "Sirius has a dead companion. The white dwarf Sirius B, the brightest of its kind, packs in as much mass \
+            as the Sun, and the two circle each other every 50 years.",
         source: "Bond et al. 2017",
         url: "https://arxiv.org/abs/1703.10625",
     },
     Fact {
         star: "Procyon",
-        text: "A white dwarf circles Procyon in 41 years. It was once the heavier one of the two, so it died first. Now it \
-            has only 0.6 times the mass of the Sun.",
+        id: 0xe0eb104120a942df,
+        text: "The white dwarf that circles Procyon every 41 years was once the heavier of the pair, which is why it \
+            died first. It has since dwindled to 0.6 times the mass of the Sun.",
         source: "Bond et al. 2015",
         url: "https://arxiv.org/abs/1510.00485",
     },
     Fact {
         star: "Altair",
-        text: "Altair turns so fast that it is not round. It was the first normal star besides the Sun for which that was \
-            seen directly.",
+        id: 0xcfe17be3bc172ef6,
+        text: "Altair spins so fast that it bulges out of round, something nobody had ever seen directly in an ordinary \
+            star other than the Sun.",
         source: "van Belle et al. 2001",
         url: "https://arxiv.org/abs/astro-ph/0106184",
     },
     Fact {
         star: "Altair",
-        text: "There is a picture of the surface of Altair. It shows that this fast-turning star is brighter at its poles \
-            than at its equator.",
+        id: 0x569d9f176148ff0d,
+        text: "Astronomers have made a picture of the surface of Altair. It shows that the poles of this fast-spinning \
+            star shine more brightly than its equator.",
         source: "Monnier et al. 2007",
         url: "https://arxiv.org/abs/0706.0867",
     },
     Fact {
         star: "ξ Bootis",
-        text: "The brighter star here has a magnetic field that changed clearly within 40 nights. Such stars help to \
-            understand the activity of the Sun.",
+        id: 0xbe4dda0c823e2581,
+        text: "Within a mere 40 nights, the magnetic field of the brighter star here changed noticeably. Stars like this \
+            one help us understand the moods of our own Sun.",
         source: "Petit et al. 2005",
         url: "https://arxiv.org/abs/astro-ph/0505438",
     },
     Fact {
         star: "Vega",
-        text: "Vega turns so fast that it nearly breaks apart. That was hard to notice, since one of its poles points \
-            almost exactly at Earth.",
+        id: 0x2a8de496fef85d31,
+        text: "Vega spins so fast that it is close to flying apart. That was hard to notice, because from the Earth we \
+            look almost straight down on one of its poles.",
         source: "Aufdenberg et al. 2006",
         url: "https://arxiv.org/abs/astro-ph/0603327",
     },
     Fact {
         star: "Vega",
-        text: "A day of Vega lasts less than 18 hours. Its magnetic field gave that away: there is a spot of it near the pole.",
+        id: 0xb7c8887c39ffeb15,
+        text: "A day on Vega lasts less than 18 hours. What gave it away was the star's magnetic field, which has a spot \
+            near the pole.",
         source: "Petit et al. 2010",
         url: "https://arxiv.org/abs/1006.5868",
     },
     Fact {
         star: "Fomalhaut",
-        text: "Two more stars belong to Fomalhaut, one of them 0.77 parsecs away. From Earth, it is nearly 6 degrees from \
-            Fomalhaut, which is about 12 full Moons.",
+        id: 0xf071be3d974cf4da,
+        text: "Fomalhaut has two companions, one of them 0.77 parsecs away. Seen from the Earth, that one stands nearly \
+            6 degrees to the side, far enough to fit about 12 full Moons in between.",
         source: "Mamajek et al. 2013",
         url: "https://arxiv.org/abs/1310.0764",
     },
     Fact {
         star: "Fomalhaut",
-        text: "A planet of Fomalhaut was famous for being visible. But it faded and grew: it seems to be a cloud of dust, \
-            maybe from a crash of two small worlds.",
+        id: 0x06ab19847bf5ed60,
+        text: "Fomalhaut was famous for a planet that could actually be seen. Then the planet faded and spread, and it \
+            now looks more like a cloud of dust, perhaps from the collision of two small worlds.",
         source: "Janson et al. 2020",
         url: "https://arxiv.org/abs/2007.06912",
     },
     Fact {
         star: "Pollux",
-        text: "Pollux needs about 660 days to turn once. Its magnetic field is very weak, only 0.44 gauss, but it was measured from Earth.",
+        id: 0x81ded2b61bb2c9e7,
+        text: "Pollux takes about 660 days to turn once. Its magnetic field is a feeble 0.44 gauss, and yet it has been \
+            measured all the way from Earth.",
         source: "Aurière et al. 2021",
         url: "https://arxiv.org/abs/2101.02016",
     },
     Fact {
         star: "GJ 86",
-        text: "This star has a giant planet and a dead companion, a white dwarf. The dead one was once nearly twice as \
-            heavy as the Sun, and the planet is still here.",
+        id: 0x31a2d8b5d175248f,
+        text: "This star has a giant planet and a dead companion, a white dwarf that once had nearly twice the mass of \
+            the Sun. Somehow, the planet is still here.",
         source: "Farihi et al. 2013",
         url: "https://arxiv.org/abs/1212.5601",
     },
     Fact {
         star: "Denebola",
-        text: "Denebola has rings of dust. Some of it is hot and as close to the star as asteroids are to the Sun, and some \
-            is cold and far out.",
+        id: 0x3f49c29652545f78,
+        text: "Denebola is ringed with dust, some of it hot and no farther out than the asteroids are from the Sun, the \
+            rest cold and distant.",
         source: "Churcher et al. 2011",
         url: "https://arxiv.org/abs/1107.0316",
     },
     Fact {
         star: "Arcturus",
-        text: "Arcturus is hardly heavier than the Sun, but 25 times as large, and about 7 billion years old.",
+        id: 0x70ec80d27e62f4dc,
+        text: "Arcturus is hardly heavier than the Sun, yet it has swollen to 25 times the size. It is about 7 billion \
+            years old.",
         source: "Ramírez & Allende Prieto 2011",
         url: "https://arxiv.org/abs/1109.4425",
     },
     Fact {
         star: "Muphrid",
-        text: "Muphrid rings like a bell. Waves let it swing in many tones, which take about 17 to 40 minutes each, and \
-            tell what is inside.",
+        id: 0x514f541fc13bfd7d,
+        text: "Muphrid rings like a bell. Waves keep it swinging in many tones at once, each beat lasting some 17 to 40 \
+            minutes, and by listening in, astronomers can tell what lies inside.",
         source: "Carrier et al. 2005",
         url: "https://arxiv.org/abs/astro-ph/0501262",
     },
     Fact {
         star: "Quadrans",
-        text: "Two of the stars here touch each other. Their hot gas shines in X-rays, and one sees by its spectrum how it \
-            is carried around.",
+        id: 0x9fa9f5334a957fc0,
+        text: "Two of the stars here are so close that they touch. Their hot gas glows in X-rays, and its spectrum shows \
+            how it is carried along as they circle each other.",
         source: "Brickhouse et al. 2001",
         url: "https://arxiv.org/abs/astro-ph/0110560",
     },
     Fact {
         star: "Capella",
-        text: "Capella is not one star but two giants of nearly the same mass. One is 12 times as large as the Sun and the \
-            other 9 times.",
+        id: 0xe858e925484b012c,
+        text: "What looks like one star is in fact two giants of nearly the same mass, one of them 12 times as large as \
+            the Sun and the other 9 times.",
         source: "Torres et al. 2015",
         url: "https://arxiv.org/abs/1505.07461",
     },
     Fact {
         star: "OU Geminorum",
-        text: "Two very similar stars circle each other here. Both are restless, but the cooler one usually more so.",
+        id: 0x25d7e8560ebe7470,
+        text: "Two very similar stars circle each other here. Neither of them ever quite settles down, but the cooler \
+            one is usually the more restless.",
         source: "Latorre et al. 1999",
         url: "https://arxiv.org/abs/astro-ph/9912160",
     },
     Fact {
         star: "Rasalhague",
-        text: "Rasalhague turns once in 14.5 hours. That makes it flat, and about 2,000 K hotter at its poles than at its \
-            equator.",
+        id: 0x5d3a1baa566ee969,
+        text: "Rasalhague turns once every 14.5 hours, fast enough to flatten it and to leave its poles about 2,000 K \
+            hotter than its equator.",
         source: "Zhao et al. 2009",
         url: "https://arxiv.org/abs/0906.2241",
     },
     Fact {
         star: "AB Doradus",
-        text: "This young star turns once in only 12 hours. Its magnetic field was mapped from Earth.",
+        id: 0xa3ca7b615f7cb99f,
+        text: "This young star spins around once every 12 hours. From all the way back on Earth, astronomers have drawn \
+            a map of its magnetic field.",
         source: "Jardine et al. 2002",
         url: "https://arxiv.org/abs/astro-ph/0205132",
     },
     Fact {
         star: "Castor",
-        text: "Castor looks like one star, but there are six: three pairs. The two bright pairs circle each other in about \
-            450 years.",
+        id: 0x4e3b65ae915a07ee,
+        text: "Castor passes for a single star, but there are six of them, in three pairs. The two bright pairs take \
+            about 450 years to circle each other.",
         source: "Torres et al. 2022",
         url: "https://arxiv.org/abs/2210.16322",
     },
     Fact {
         star: "Diadem",
-        text: "In 2015, astronomers waited for one star here to hide the other. They had probably missed it by two months: \
-            three wrong numbers from 100 years ago had spoiled the prediction.",
+        id: 0x71c6555278a5396e,
+        text: "In 2015, astronomers waited for one star here to hide the other. They had probably missed it by two \
+            months, misled by three wrong numbers recorded a century earlier.",
         source: "Muterspaugh et al. 2015",
         url: "https://arxiv.org/abs/1501.05639",
     },
     Fact {
         star: "14 Herculis",
-        text: "The orbits of the two giant planets here are tilted against each other. It seems that planets once came too \
-            close here and threw each other around.",
+        id: 0x916980c13fd27f9d,
+        text: "The two giant planets here orbit at an angle to each other. It seems that planets once strayed too close \
+            together and flung one another about.",
         source: "Bardalez Gagliuffi et al. 2021",
         url: "https://arxiv.org/abs/2111.06004",
     },
     Fact {
         star: "Aldebaran",
-        text: "The probe Pioneer 10 is on its way towards Aldebaran. It will need about two million years.",
+        id: 0xd33288ad19f0ef7b,
+        text: "The space probe Pioneer 10 is heading in the direction of Aldebaran, a journey that will take it about \
+            two million years.",
         source: "NASA",
         url: "https://science.nasa.gov/mission/pioneer-10/",
     },
     Fact {
         star: "Aldebaran",
-        text: "A giant planet of Aldebaran was reported, but newer measurements speak against it. Giant stars can pretend \
-            to have planets.",
+        id: 0x6b640867fdee86b5,
+        text: "Aldebaran was once reported to have a giant planet, but newer measurements speak against it. Giant stars \
+            are rather good at pretending to have planets.",
         source: "Reichert et al. 2019",
         url: "https://arxiv.org/abs/1903.09157",
     },
     Fact {
         star: "94 Aquarii",
-        text: "One of the three stars here has begun to become a giant. It turns much faster than it should at its age, so \
-            something is missing in the theory.",
+        id: 0x1fc07bb604ec8e1a,
+        text: "One of the three stars here has begun to turn into a giant. It spins much faster than a star of its age \
+            should, which means that something is missing from the theory.",
         source: "Metcalfe et al. 2020",
         url: "https://arxiv.org/abs/2007.12755",
     },
     Fact {
         star: "16 Cygni B",
-        text: "Two near twins of the Sun belong together here. We know a giant planet of only one of them, and the other \
-            one has four times as much lithium.",
+        id: 0x018d04f38c4e26e5,
+        text: "Two near twins of the Sun keep each other company here. Only one of them is known to have a giant planet, \
+            while the other contains four times as much lithium.",
         source: "Ramírez et al. 2011",
         url: "https://arxiv.org/abs/1107.5814",
     },
     Fact {
         star: "κ Fornacis",
-        text: "The bright star here swings around something dark that is about as heavy as itself. It is a pair of dim red \
-            dwarfs.",
+        id: 0x6490021140b75097,
+        text: "The bright star here is swinging around something dark and about as heavy as itself, which turns out to \
+            be a pair of dim red dwarfs.",
         source: "Tokovinin 2013",
         url: "https://arxiv.org/abs/1301.1352",
     },
     Fact {
         star: "Regulus",
-        text: "Regulus turns at 96.5% of the speed that would tear it apart. That was measured with polarized light.",
+        id: 0x9d70b0e0d154b8a2,
+        text: "Regulus spins at 96.5% of the speed that would tear it apart, a figure that astronomers read from the \
+            polarization of its light.",
         source: "Cotton et al. 2018",
         url: "https://arxiv.org/abs/1804.06576",
     },
     Fact {
         star: "Regulus",
-        text: "Regulus got its mass and its fast spin from a companion. What is left of that is nearly a white dwarf, and \
-            goes around in 40 days.",
+        id: 0x736887cf42e710da,
+        text: "Regulus owes its mass and its furious spin to a companion. What remains of the donor is almost a white \
+            dwarf by now, and goes around every 40 days.",
         source: "Gies et al. 2020",
         url: "https://arxiv.org/abs/2009.02409",
     },
     Fact {
         star: "Menkalinan",
-        text: "Two white stars hide each other here in turns. A satellite measured that better than ever before, with the \
-            camera that was only meant for steering.",
+        id: 0xe860fa5894fc16d1,
+        text: "Two white stars take turns hiding each other here. A satellite has measured this better than anyone \
+            before it, using a camera that was only meant to help it steer.",
         source: "Southworth et al. 2007",
         url: "https://arxiv.org/abs/astro-ph/0703634",
     },
     Fact {
         star: "Tegmine",
-        text: "One star here was known for many years only because it makes another one swing. When it was finally seen in \
-            2000, it was too heavy for its color, so it may be two.",
+        id: 0x0e3b969ee09bd5cd,
+        text: "For years, one of the stars here was known only from the way it swings another about. When it was finally \
+            seen in 2000, it proved too heavy for its color, so it may really be two.",
         source: "Hutchings et al. 2000",
         url: "https://arxiv.org/abs/astro-ph/0004284",
     },
     Fact {
         star: "Alioth",
-        text: "Alioth has spots of iron and chromium. As it turns, once in 5.1 days, they change its brightness a little.",
+        id: 0x3131f1edfc1cf9b1,
+        text: "Alioth is blotched with iron and chromium. As it turns, once every 5.1 days, the spots make its light \
+            rise and fall a little.",
         source: "Shulyak et al. 2010",
         url: "https://arxiv.org/abs/1009.1297",
     },
     Fact {
         star: "HD 33632",
-        text: "A brown dwarf circles this star, 53 times as heavy as Jupiter, but too light to be a star. There are direct \
-            pictures of it.",
+        id: 0x2412aa2155743849,
+        text: "A brown dwarf orbits this star, 53 times as heavy as Jupiter and still too light to count as a star \
+            itself. It has been photographed directly.",
         source: "Stone et al. 2025",
         url: "https://arxiv.org/abs/2512.05860",
     },
     Fact {
         star: "AF Leporis",
-        text: "This star is only about 24 million years old. Its planet, three times as heavy as Jupiter, was seen in \
-            pictures.",
+        id: 0x908c024fa4e08155,
+        text: "This star is a mere 24 million years old or so, and already has a planet three times as heavy as Jupiter, \
+            which has been caught on camera.",
         source: "Franson et al. 2023",
         url: "https://arxiv.org/abs/2302.05420",
     },
     Fact {
         star: "Algol",
-        text: "In 1783, John Goodricke found that Algol gets dim every 2.867 days, because one star hides another. No other \
-            such pair has been known for longer.",
+        id: 0xb3de2f5907bccd6e,
+        text: "Every 2.867 days, Algol dims as one of its stars hides another. John Goodricke worked out the rhythm in \
+            1783, and no other such pair has been known for longer.",
         source: "Jetsu et al. 2013",
         url: "https://arxiv.org/abs/1204.6206",
     },
     Fact {
         star: "Algol",
-        text: "The third star here tilts the orbit of the inner two: by about 170 degrees, there and back in some 20,000 \
-            years.",
+        id: 0x8414a28d2df9d92a,
+        text: "The third star here slowly tips the orbit of the inner two, through about 170 degrees and back again, \
+            over some 20,000 years.",
         source: "Borkovits et al. 2009",
         url: "https://arxiv.org/abs/0909.5047",
     },
     Fact {
         star: "Achernar",
-        text: "Achernar turns so fast that it is not round at all. When it was measured in 2003, it was the flattest star \
-            ever seen.",
+        id: 0x0ecd3bd56bd3f9cb,
+        text: "Achernar spins so fast that it is far from round. When it was measured in 2003, no flatter star had ever \
+            been seen.",
         source: "ESO 2003",
         url: "https://www.eso.org/public/news/eso0316/",
     },
     Fact {
         star: "Kaus Australis",
-        text: "Kaus Australis turns at 99.5% or more of the speed that would tear it apart. No star of our Galaxy is known \
-            to be closer to that.",
+        id: 0x8c3aa9db57c6083b,
+        text: "Kaus Australis spins at 99.5% or more of the speed that would tear it apart. No star known in our Galaxy \
+            lives closer to the edge.",
         source: "Bailey et al. 2024",
         url: "https://arxiv.org/abs/2407.11352",
     },
     Fact {
         star: "Eltanin",
-        text: "For eight years, Eltanin swung as if it had a giant planet. Then it stopped, and began again out of step. So \
-            it was the star itself.",
+        id: 0x9d9a6927777124c7,
+        text: "For eight years, Eltanin swayed as if a giant planet were tugging at it. Then the swaying stopped, and \
+            when it resumed, it was out of step. There was no planet: it was the star itself.",
         source: "Hatzes et al. 2018",
         url: "https://arxiv.org/abs/1801.05239",
     },
     Fact {
         star: "Mirach",
-        text: "A galaxy hides in the glare of Mirach. It is NGC 404, called the Ghost of Mirach.",
+        id: 0x68c229d4d0a7b9cc,
+        text: "Hidden in the glare of Mirach is an entire galaxy, NGC 404, also known as the Ghost of Mirach.",
         source: "NASA/JPL-Caltech",
         url: "https://science.nasa.gov/photojournal/ghost-of-mirach-rears-its-spooky-head/",
     },
     Fact {
         star: "Spica",
-        text: "Spica means an ear of grain. An astronomer thinks that the name could be from the time when people began to \
-            farm.",
+        id: 0x9646a75361c1cdc6,
+        text: "The name Spica means an ear of grain. According to one astronomer, it could go back to the days when \
+            people were first learning to farm.",
         source: "Antonello 2013",
         url: "https://arxiv.org/abs/1304.2176",
     },
     Fact {
         star: "Acrux",
-        text: "Acrux looks like one star, but there are seven. The last one was found in 2026.",
+        id: 0xb9913907d9404d3a,
+        text: "Acrux looks like a single star and consists of seven, the last of which went undiscovered until 2026.",
         source: "Waisberg & Katz 2026",
         url: "https://arxiv.org/abs/2603.11194",
     },
     Fact {
         star: "Hadar",
-        text: "Two of the stars here are 12 and 11 times as heavy as the Sun. Both pulsate in many ways at once.",
+        id: 0x3461e38efde39513,
+        text: "Two of the stars here have 12 and 11 times the mass of the Sun, and both of them pulsate in many \
+            different ways at the same time.",
         source: "Pigulski et al. 2016",
         url: "https://arxiv.org/abs/1602.02806",
     },
     Fact {
         star: "Adhara",
-        text: "The Sun flies through a thin cloud of gas. The star that ionizes most of its hydrogen is Adhara, although it \
-            is more than 100 parsecs away.",
+        id: 0x49ff4ff5caf4c4be,
+        text: "The Sun is flying through a thin cloud of gas. Most of the hydrogen in it that has been ionized is the \
+            work of a single star, Adhara, more than 100 parsecs away.",
         source: "Shull et al. 2025",
         url: "https://arxiv.org/abs/2412.06919",
     },
     Fact {
         star: "Betelgeuse",
-        text: "In early 2020, Betelgeuse was much dimmer than usual. Pictures of its surface showed why: dust had formed in \
-            front of it.",
+        id: 0xdd2f8c93f9799afe,
+        text: "Early in 2020, Betelgeuse was much dimmer than usual. Pictures of its surface revealed the culprit: dust \
+            had formed in front of it.",
         source: "Montargès et al. 2021",
         url: "https://arxiv.org/abs/2201.10551",
     },
     Fact {
         star: "Antares",
-        text: "Antares gets faster and slower in 6.4 years. Most likely, a star circles it very closely, as at Betelgeuse.",
+        id: 0x37b1b72d42724c20,
+        text: "Antares speeds up and slows down again every 6.4 years. Most likely there is a star circling very close \
+            to it, as there seems to be at Betelgeuse.",
         source: "Jadlovský et al. 2026",
         url: "https://arxiv.org/abs/2612.02226",
     },
     Fact {
         star: "Mintaka",
-        text: "Two hot, heavy stars circle each other here in 5.7 days and hide each other. No other pair of such stars \
-            that does that is closer to the Sun.",
+        id: 0xc54e6f9b26f9e7c0,
+        text: "Two hot, massive stars circle each other here every 5.7 days, each hiding the other in turn. No other \
+            pair of their kind that does so is closer to the Sun.",
         source: "Pablo et al. 2015",
         url: "https://arxiv.org/abs/1504.08002",
     },
     Fact {
         star: "Alnitak",
-        text: "A second hot star circles the bright one here in 7 years. Astronomers watched a whole round to weigh both.",
+        id: 0x103c3e576d917a96,
+        text: "The bright star here has a second hot star for company, which takes 7 years to go around. Astronomers \
+            followed it for an entire orbit in order to weigh them both.",
         source: "Hummel et al. 2013",
         url: "https://arxiv.org/abs/1306.0330",
     },
     Fact {
         star: "Deneb",
-        text: "Deneb gets brighter and dimmer in about 12 days. Every few months, that suddenly gets stronger again. The cause is \
-            not known.",
+        id: 0x2e78e6a485852a58,
+        text: "Deneb brightens and fades over about 12 days. Every few months the pulsing suddenly gathers strength \
+            again, and nobody knows why.",
         source: "Guzik et al. 2024",
         url: "https://arxiv.org/abs/2410.23985",
     },
@@ -420,7 +489,7 @@ mod tests {
         for (i, f) in FACTS.iter().enumerate() {
             assert!(f.text.chars().count() < 260 && f.text.ends_with('.'), "{}", f.text);
             assert!(!f.source.is_empty() && f.url.starts_with("https://") && !f.url.contains("wikipedia"), "{}", f.text);
-            assert!(FACTS[..i].iter().all(|other| other.text != f.text), "{}", f.text);
+            assert!(FACTS[..i].iter().all(|other| other.text != f.text && other.id != f.id), "{}", f.text);
         }
     }
 

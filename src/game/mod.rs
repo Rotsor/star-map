@@ -390,7 +390,7 @@ impl Game {
                     self.player.kills += 1;
                     self.player.cash += pay;
                     self.player.earned += pay;
-                    self.say(format!("{name} destroyed. Bounty: {pay} cr"), now);
+                    self.say(format!("{name} destroyed • +{pay} cr bounty"), now);
                 }
                 self.sync();
                 self.notes_wait = Some(now + 2.0);
@@ -403,7 +403,7 @@ impl Game {
                     self.player.cash += NEAT_LANDING;
                     self.player.earned += NEAT_LANDING;
                     self.notes.push_back(Note::new(
-                        Tone::Work, "Landed by hand", &[&format!("Not many pilots still do that. The harbor pays you {NEAT_LANDING} cr for the show.")],
+                        Tone::Work, "Manual docking", &[&format!("Hardly any pilot bothers with that these days. The harbor enjoyed the show and pays you {NEAT_LANDING} cr for it.")],
                     ));
                 }
                 self.dock(now);
@@ -426,9 +426,9 @@ impl Game {
         let at = self.at();
         self.notes.extend(missions::on_docked(&self.galaxy, &mut self.player));
         // One fact at a time, so that there is a reason to come back.
-        let new = facts::about(&self.galaxy, at).find(|(_, f)| !self.player.facts.contains(&fact_id(f)));
+        let new = facts::about(&self.galaxy, at).find(|(_, f)| !self.player.facts.contains(&f.id));
         if let Some((_, fact)) = new {
-            self.player.facts.push(fact_id(fact));
+            self.player.facts.push(fact.id);
             let mut note = Note::new(Tone::Fact, self.galaxy.systems[at].name.clone(), &[fact.text]);
             note.source = Some((fact.source, fact.url));
             self.notes.push_back(note);
@@ -438,7 +438,7 @@ impl Game {
 
     fn save(&mut self, now: f64) {
         if let Err(e) = self.store.save(&self.player) {
-            self.say(format!("The game could not be saved: {e}"), now);
+            self.say(format!("Save failed: {e}"), now);
         }
     }
 
@@ -590,11 +590,6 @@ fn way(t: f64) -> f64 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
-fn fact_id(fact: &facts::Fact) -> u64 {
-    // FNV-1a, which stays the same in all versions.
-    fact.text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
-}
-
 /// The distance in parsecs, and how much more a jump can need because the distance is not known well.
 pub fn jump_cost(galaxy: &Galaxy, player: &Player, from: usize, to: usize) -> (f64, f64) {
     let was_there = player.visited.contains(&galaxy.systems[to].id);
@@ -650,7 +645,7 @@ fn pirates(player: &Player, rng: &mut Rng) -> Vec<(Craft, String)> {
         return vec![];
     }
     const NAMES: [&str; 10] =
-        ["Magpie", "Sly Margin", "Red Shift", "Dark Matter", "Gibbous", "Hard Vacuum", "Occam", "Null Result", "Perihelion", "Outlier"];
+        ["Magpie", "Aphelion", "Red Shift", "Dark Matter", "Gibbous", "Hard Vacuum", "Occam", "Null Result", "Perihelion", "Outlier"];
     let most = 1 + player.drive.min(2) as usize;
     let first = rng.below(NAMES.len());
     (0..1 + rng.below(most))

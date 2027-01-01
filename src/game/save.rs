@@ -44,8 +44,8 @@ impl Store {
     }
 
     fn write(&self, text: &str) -> Result<(), String> {
-        let storage = Self::storage().ok_or("The browser stores nothing")?;
-        storage.set_item("star_map_game", text).map_err(|_| "The browser stores nothing".to_string())
+        let storage = Self::storage().ok_or("The browser refuses to store anything")?;
+        storage.set_item("star_map_game", text).map_err(|_| "The browser refuses to store anything".to_string())
     }
 }
 

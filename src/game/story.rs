@@ -212,33 +212,38 @@ pub fn objective(galaxy: &Galaxy, player: &Player) -> String {
             let fit = nearest(candidates(galaxy, story));
             let names: Vec<&str> = fit.iter().map(|&i| &galaxy.systems[i].name[..]).collect();
             // The first drive does not get far, and nobody should look for a way that does not exist.
-            let drive = if player.drive == 0 { " You will need a better drive, so earn some money on the way." } else { "" };
+            let drive = if player.drive == 0 { " Sooner or later you will need a better drive, so make some money along the way." } else { "" };
             match fit.len() {
-                1 => format!("Only {} fits all dates. Go there and look for the Cassandra.{drive}", names[0]),
-                2 | 3 => format!("The Cassandra is at {}. Go and look, or listen at one more star.{drive}", list(&names)),
+                1 => format!("Only {} fits every date. Go there and look for the Cassandra.{drive}", names[0]),
+                2 | 3 => format!("The Cassandra must be at {}. Go and see, or narrow it down by listening at one more star.{drive}", list(&names)),
                 n if story.readings.len() < 2 => {
-                    format!("Find the Cassandra. {n} stars have the right distance from here. Jump to any other star to hear which date arrives there.")
+                    format!("Find the Cassandra. {n} stars lie at the right distance from here, so jump to any other star and hear which date arrives there.")
                 }
-                n => format!("Find the Cassandra. {n} stars still fit all dates. Listen at another star, best one far away from where you were.{drive}"),
+                n => format!(
+                    "Find the Cassandra. {n} stars still fit every date. Listen at another, preferably a long way from those you have tried.{drive}"
+                ),
             }
         }
         Stage::LookBack => {
             let (Some(end), wreck) = (story.end_year, wreck(galaxy, story)) else { return String::new() };
             let ago = NOW - end;
-            let task = format!("See how the Cassandra ended {ago:.0} years ago: go to a star that is {ago:.0} light-years from {wreck}.");
+            let task = format!("Witness how the Cassandra met her end {ago:.0} years ago: go to a star that is {ago:.0} light-years from {wreck}.");
             if player.at == story.host {
-                return format!("{task} The chart shows how far each star is from here.");
+                return format!("{task} The amber sphere on the chart marks that distance.");
             }
             let places = nearest((0..galaxy.systems.len()).filter(|&i| sees_the_end(galaxy, story, i)).collect());
-            places.first().map_or(task.clone(), |&i| format!("{task} The nearest one to you is {}.", galaxy.systems[i].name))
+            places.first().map_or(task.clone(), |&i| format!("{task} The nearest to you is {}.", galaxy.systems[i].name))
         }
-        Stage::Return if player.at == story.host => "Beat the ships that guard the Cassandra. If none is here, leave and come back.".to_string(),
+        Stage::Return if player.at == story.host => "Defeat the ships that guard the Cassandra. If there are none in sight, leave and come back.".to_string(),
         Stage::Return => {
-            format!("Return to {} and beat the Apollo. Repair the ship before, and better lasers and shields do not hurt.", wreck(galaxy, story))
+            format!(
+                "Go back to {} and defeat the Apollo. Have your ship repaired first, and get a better laser and shield if you can afford them.",
+                wreck(galaxy, story),
+            )
         }
-        Stage::Choice => "You have the plans of the drive. Decide at a station: sell them, or send them to everybody.".to_string(),
+        Stage::Choice => "You have the plans of the drive. At any station, you can sell them or send them to everybody.".to_string(),
         Stage::Done(_) => {
-            "The Cassandra is found, and the galaxy is still there. With the best drive you can visit Betelgeuse before it explodes.".to_string()
+            "The Cassandra is found, but the galaxy is still out there, and with the best drive you could visit Betelgeuse before it explodes.".to_string()
         }
     }
 }
@@ -266,10 +271,17 @@ pub fn on_arrival(galaxy: &Galaxy, player: &mut Player) -> Vec<Note> {
                 Tone::Story,
                 "The last hour of the Cassandra",
                 &[
-                    &format!("{wreck} is {:.0} light-years away. You see it as it was then, and so you see her too.", far_ly(galaxy, at, host)),
-                    &format!("It is {:.0} again. A large ship comes out of the glare of the star, where nobody looks. There is a flash. \
-                              Then it goes back and waits.", NOW - ago),
-                    "It is the Apollo, and nobody has ever told it to stop. Return to the wreck. Now you know where it hides.",
+                    &format!(
+                        "{wreck} lies {:.0} light-years away. You are seeing it as it was then, and the Cassandra along with it.",
+                        far_ly(galaxy, at, host),
+                    ),
+                    &format!(
+                        "It is {:.0} again. Out of the glare of the star, where nobody ever looks, comes a large ship, in no particular hurry. \
+                         There is a single flash, and then it slips back into the light to wait.",
+                        NOW - ago,
+                    ),
+                    "That ship is the Apollo, and in all the years since, nobody has told it to stop waiting. When you return to the wreck, \
+                     you will know where it hides.",
                 ],
             )]
         }
@@ -283,8 +295,8 @@ fn heard(galaxy: &Galaxy, player: &Player, here: &str, before: usize) -> Vec<Not
     let stars = if after == 1 { "Only one star fits".to_string() } else { format!("{after} stars fit") };
     let Some(year) = readings.last().and_then(|r| r.year) else {
         let silence = format!(
-            "At {here} you hear nothing from the Cassandra. She sends since {FIRST_SIGNAL:.0}, so she is more than {:.0} light-years away. \
-             {stars} all you know.",
+            "At {here} the receiver picks up nothing but static. The Cassandra has been sending since {FIRST_SIGNAL:.0}, so if not even her first \
+             signal has made it this far, she must be more than {:.0} light-years away. {stars} everything you know so far.",
             NOW - FIRST_SIGNAL,
         );
         return vec![Note::new(Tone::Story, "Silence", &[&silence])];
@@ -297,25 +309,35 @@ fn heard(galaxy: &Galaxy, player: &Player, here: &str, before: usize) -> Vec<Not
             Tone::Story,
             "An old signal",
             &[
-                &format!("There is a weak voice in the radio: \"Cassandra. It is {year:.0}.\" She was the first ship faster than light, and is lost."),
-                &format!("Radio is only as fast as light. It is {NOW:.0} here, so her signal was under way for {ago:.0} years: \
-                          she is {ago:.0} light-years from {sun_name}."),
-                "Every station hears another date. So her owners said that her clock is broken, and nobody went to look. \
-                 Listen at a second star.",
+                &format!(
+                    "Through the static comes a faint voice: \"Cassandra. It is {year:.0}.\" She was the first ship ever to outrun light, and \
+                     nobody knows what became of her."
+                ),
+                &format!(
+                    "Her radio is no faster than anybody else's. Here it is {NOW:.0}, so the words you have just heard spent {ago:.0} years on \
+                     the way, and she is {ago:.0} light-years from {sun_name}."
+                ),
+                "No two stations hear the same date. Her owners put that down to a broken clock, and on the strength of it nobody ever went \
+                 to look for her. Try listening at a second star.",
             ],
         )],
         2 => vec![Note::new(
             Tone::Story,
             "Another date",
             &[
-                &format!("Here she says {year:.0}. So she is {ago:.0} light-years from {sun_name}. Her clock is fine: it is the distance that differs."),
-                &format!("Each date draws a sphere around the star where you heard it, and she is where all spheres meet. {stars}, \
-                          if her old clock is right to {CLOCK_ERROR:.0} years. Satellite navigation works nearly like this."),
+                &format!(
+                    "Here she says {year:.0}, which puts her {ago:.0} light-years from {sun_name}. Her clock was never broken. What \
+                     changes from one star to the next is the distance."
+                ),
+                &format!(
+                    "Every date draws a sphere around the star where you heard it, and she is to be found where all the spheres meet. {stars} so \
+                     far, allowing her old clock an error of {CLOCK_ERROR:.0} years. Satellite navigation works in much the same way."
+                ),
             ],
         )],
         // Later only what helps, because there is a new date after each jump.
         _ if after < before => vec![Note::new(
-            Tone::Story, format!("Her date here: {year:.0}"), &[&format!("She is {ago:.0} light-years from {sun_name}. {stars} all dates.")],
+            Tone::Story, format!("Her date here: {year:.0}"), &[&format!("That puts her {ago:.0} light-years from {sun_name}. {stars} every date.")],
         )],
         _ => vec![],
     }
@@ -331,19 +353,29 @@ fn found(galaxy: &Galaxy, player: &mut Player, host: usize) -> Vec<Note> {
             Tone::Story,
             "The Cassandra",
             &[
-                &format!("\"Cassandra. It is {NOW:.0}.\" Here the date is right, because the signal has no way to go. \
-                          She drifts near the station of {}, dark and with a hole in her side.", galaxy.systems[host].name),
-                &format!("Only the beacon still works, on its own battery. Her log ends in {end:.0} in the middle of a word. The plans of her \
-                          drive are locked, and something still guards them."),
+                &format!(
+                    "\"Cassandra. It is {NOW:.0}.\" For once the date is right, since the signal has no distance to cover. She is drifting near \
+                     the station of {}, unlit, with a hole torn in her side.",
+                    galaxy.systems[host].name,
+                ),
+                &format!(
+                    "Nothing aboard still works except the beacon, which runs on a battery of its own. Her log breaks off in {end:.0}, in the \
+                     middle of a word. The plans of her drive are still there, locked away, and something is still guarding them."
+                ),
             ],
         ),
         Note::new(
             Tone::Story,
             "Looking back",
             &[
-                &format!("What happened here {ago:.0} years ago? The light of it is still on its way. By now it is {ago:.0} light-years from here."),
-                &format!("You are faster than light. Go to a star that is {ago:.0} light-years from here, up to {WATCH_YEARS} more or less, \
-                          look back, and you will see it."),
+                &format!(
+                    "What happened here {ago:.0} years ago? The answer is not lost. It is traveling outward as light, and by now it has come \
+                     {ago:.0} light-years."
+                ),
+                &format!(
+                    "You can outrun it. Go to a star that is {ago:.0} light-years from here, give or take {WATCH_YEARS}, and when you look back, \
+                     you will see it happen."
+                ),
             ],
         ),
     ]
@@ -377,9 +409,11 @@ pub fn on_kill(galaxy: &Galaxy, player: &mut Player, name: &str) -> Vec<Note> {
         Tone::Story,
         "The guards are gone",
         &[
-            "It is quiet now. On board of the Apollo is an old order from the owners of the Cassandra: nobody may have her plans.",
-            "She wanted to give them away: a drive that every village can build. The owners sell drives.",
-            "The plans are yours now. Dock at a station and decide what to do with them.",
+            "It is quiet now. On board the Apollo you find an old order from the owners of the Cassandra, to the effect that nobody may ever \
+             have her plans.",
+            "She had meant to give them away: a drive so simple that any village could build one. Her owners are in the business of selling \
+             drives.",
+            "The plans are in your hands now. Dock at a station, and decide what is to become of them.",
         ],
     )]
 }
@@ -415,9 +449,12 @@ pub fn finish(galaxy: &Galaxy, player: &mut Player, ending: Ending) -> Vec<Note>
                 Tone::Story,
                 "Sold",
                 &[
-                    &format!("A friendly lawyer counts {REWARD} cr onto the table, and puts the plans into a stove. You never met."),
-                    "The Cassandra still tells everybody the date. It is a different one at each star, and all of them are right.",
-                    "Thank you for playing. The ship is yours, and the stars are real.",
+                    &format!(
+                        "A friendly lawyer counts {REWARD} cr onto the table, feeds the plans into a stove and wishes you a pleasant journey. \
+                         You never met."
+                    ),
+                    "The Cassandra goes on telling everybody the date. It is a different one at each star, and all of them are right.",
+                    "Thank you for playing. The ship is yours to keep, and the stars are real.",
                 ],
             )]
         }
@@ -432,16 +469,21 @@ pub fn finish(galaxy: &Galaxy, player: &mut Player, ending: Ending) -> Vec<Note>
                     Tone::Story,
                     "To everybody",
                     &[
-                        "The old beacon no longer sends the date. It sends the plans, again and again, to all sides, for free.",
-                        &format!("They travel at the speed of light, and nothing can call them back. They arrive at {}.", years.join(", ")),
+                        "The old beacon has stopped sending the date. In its place it sends the plans, over and over, in every direction and free of \
+                         charge.",
+                        &format!(
+                            "They travel at the speed of light, and nobody can call them back. They will reach {}.",
+                            years.join(", "),
+                        ),
                     ],
                 ),
                 Note::new(
                     Tone::Story,
                     "This time they will believe her",
                     &[
-                        "Nobody pays you for this. But in many places, for centuries, somebody will build a ship and wonder who you were.",
-                        "Thank you for playing. The ship is yours, and the stars are real.",
+                        "Nobody will pay you for this. But for centuries to come, on one world after another, somebody will build a ship from those \
+                         plans and wonder who you were.",
+                        "Thank you for playing. The ship is yours to keep, and the stars are real.",
                     ],
                 ),
             ]

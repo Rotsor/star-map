@@ -168,9 +168,9 @@ fn obstacle(galaxy: &Galaxy, player: &Player, from: usize, to: usize) -> Option<
     let (distance, _) = jump_cost(galaxy, player, from, to);
     let range = economy::fit(player).range;
     if distance > range {
-        Some(format!("{distance:.1} pc is too far: your drive reaches {range:.0} pc"))
+        Some(format!("{distance:.1} pc exceeds drive range ({range:.0} pc)"))
     } else if distance > player.fuel {
-        Some(format!("Needs {distance:.1} pc of fuel, you have {:.1}", player.fuel))
+        Some(format!("Requires {distance:.1} pc of fuel ({:.1} pc aboard)", player.fuel))
     } else {
         None
     }
@@ -517,7 +517,7 @@ impl Chart {
             let field = Rect::from_min_size(rect.min, vec2(width, field_height)).shrink(1.0);
             let edit = egui::TextEdit::singleline(&mut self.typed)
                 .id(egui::Id::new("game chart search"))
-                .hint_text(write("Find a star", NORMAL, DIM))
+                .hint_text(write("Search stars...", NORMAL, DIM))
                 .font(FontId::monospace(NORMAL))
                 .text_color(TEXT)
                 .frame(false)
@@ -535,7 +535,7 @@ impl Chart {
                 self.typed.clear();
             }
             if is_open && self.found.1.is_empty() {
-                line(ui.painter(), pos2(rect.left() + 10.0, field.bottom() + 13.0), Align2::LEFT_CENTER, "No station there", SMALL, DIM, width);
+                line(ui.painter(), pos2(rect.left() + 10.0, field.bottom() + 13.0), Align2::LEFT_CENTER, "No matching system", SMALL, DIM, width);
             }
             for (i, &system) in self.found.1.iter().enumerate().take(if is_open { rows } else { 0 }) {
                 let height = if narrow { ROW } else { 26.0 };
@@ -578,7 +578,7 @@ impl Chart {
             if button_in(ui, a.with_max_x(a.right() - 4.0), &text, if self.shows_signals { GREEN } else { DIM }, true).clicked() {
                 self.shows_signals = !self.shows_signals;
             }
-            let what = if count == 1 { "Only the one that fits".to_string() } else { format!("Only the {} that fit", number(count as f64, 0)) };
+            let what = if count == 1 { "Match only (1)".to_string() } else { format!("Matching ({})", number(count as f64, 0)) };
             let text = format!("{} {what}", sign(self.only_fitting));
             if button_in(ui, b, &text, if self.only_fitting { AMBER } else { DIM }, true).clicked() {
                 self.only_fitting = !self.only_fitting;
@@ -592,8 +592,8 @@ impl Chart {
                 let place = galaxy.find(r.at).map_or(String::new(), |k| short(&galaxy.systems[k].name));
                 line(p, pos2(x + 10.0, y + 8.0), Align2::LEFT_CENTER, &place, SMALL, TEXT, 0.6 * width);
                 let (heard, means) = match (r.year, story::radius_pc(r)) {
-                    (Some(year), Some(pc)) => (format!("{year:.1}"), format!("{} away from there", far(pc))),
-                    _ => ("silence".into(), format!("more than {:.0} ly from there", story::NOW - story::FIRST_SIGNAL)),
+                    (Some(year), Some(pc)) => (format!("{year:.1}"), format!("{} away", far(pc))),
+                    _ => ("silence".into(), format!("over {:.0} ly away: no signal yet", story::NOW - story::FIRST_SIGNAL)),
                 };
                 line(p, pos2(rect.right() - 10.0, y + 8.0), Align2::RIGHT_CENTER, &heard, NORMAL, hue(i), 0.35 * width);
                 line(p, pos2(x + 10.0, y + 21.0), Align2::LEFT_CENTER, &means, 10.0, DIM, width - 28.0);
@@ -611,7 +611,7 @@ impl Chart {
         let y = window.bottom() - gap - height;
         let fit = economy::fit(player);
         let is_stranded = economy::is_stranded(galaxy, player);
-        let labels = [if is_docked { "BACK TO THE STATION" } else { "BACK TO THE COCKPIT" }, "BACK"];
+        let labels = [if is_docked { "RETURN TO STATION" } else { "RETURN TO COCKPIT" }, "BACK"];
         let back = Rect::from_min_size(pos2(window.left() + gap, y), vec2(if narrow { 84.0 } else { 190.0 }, height));
         ui.painter().rect_filled(back, 0.0, background());
         if button_in(ui, back, labels[narrow as usize], GREEN, true).clicked() {
@@ -621,7 +621,7 @@ impl Chart {
         let info = Rect::from_min_max(pos2(back.right() + 6.0, y), pos2(right, y + height));
         if is_stranded {
             ui.painter().rect_filled(info, 0.0, background());
-            if button_in(ui, info, "STRANDED: CALL FOR HELP", RED, true).clicked() {
+            if button_in(ui, info, "STRANDED: REQUEST FUEL", RED, true).clicked() {
                 economy::call_for_help(player);
                 *command = Some(Command::Save);
             }
@@ -629,19 +629,19 @@ impl Chart {
             panel_in(ui, info, 0.0, |ui| {
                 let p = ui.painter();
                 let color = if player.fuel < fit.range { AMBER } else { TEXT };
-                let text = format!("Fuel {:.1} of {:.0} pc", player.fuel, fit.tank);
+                let text = format!("Fuel {:.1} / {:.0} pc", player.fuel, fit.tank);
                 line(p, info.left_center() + vec2(10.0, -8.0), Align2::LEFT_CENTER, &text, NORMAL, color, info.width() - 20.0);
-                let text = format!("Jumps up to {:.0} pc ({} ly)", fit.range, rough(fit.range * PC_TO_LY));
+                let text = format!("Jump range {:.0} pc ({} ly)", fit.range, rough(fit.range * PC_TO_LY));
                 line(p, info.left_center() + vec2(10.0, 9.0), Align2::LEFT_CENTER, &text, SMALL, DIM, info.width() - 20.0);
             });
         }
         let home = Rect::from_min_size(pos2(info.right() + 6.0, y), vec2(if narrow { 56.0 } else { 100.0 }, height));
         ui.painter().rect_filled(home, 0.0, background());
-        if button_in(ui, home, if narrow { "⌖" } else { "⌖ MY SHIP" }, GREEN, true).clicked() {
+        if button_in(ui, home, if narrow { "⌖" } else { "⌖ SHIP" }, GREEN, true).clicked() {
             self.goal = galaxy.find(player.at).map(|i| galaxy.systems[i].pos);
         }
         if !narrow && window.width() > 1100.0 {
-            let help = "Drag turns • wheel zooms • right button moves • Enter jumps";
+            let help = "Drag: orbit • Scroll: zoom • Right-drag: pan • Enter: jump";
             line(ui.painter(), pos2(window.right() - gap, y + height - 6.0), Align2::RIGHT_BOTTOM, help, SMALL, DIM, 500.0);
         }
         y
@@ -672,7 +672,7 @@ impl Chart {
             if response.clicked() {
                 self.selected = None;
             }
-            let what = if s.stars > 1 { format!("{}, {} stars together", s.kind.label(), s.stars) } else { s.kind.label().to_string() };
+            let what = if s.stars > 1 { format!("{} • {} stars", s.kind.label(), s.stars) } else { s.kind.label().to_string() };
             ui.label(write(what, NORMAL, CYAN));
 
             let datum = |ui: &mut Ui, name: &str, value: String| {
@@ -704,17 +704,17 @@ impl Chart {
             if to != here {
                 let left = story::NOW - distance * PC_TO_LY;
                 let text = if left >= 1.0 {
-                    format!("The light you see from here left it in {left:.0}.")
+                    format!("Starlight reaching you here left this star in {left:.0}.")
                 } else {
-                    format!("The light you see from here is {} years old.", number(distance * PC_TO_LY, 0))
+                    format!("Starlight reaching you here is {} years old.", number(distance * PC_TO_LY, 0))
                 };
                 ui.label(write(text, SMALL, CYAN));
             }
             if error > NOTABLE_ERROR_PC && to != here && !player.visited.contains(&s.id) {
-                ui.label(write("Its distance is uncertain, along the blue line. A jump can need more fuel.", SMALL, AMBER));
+                ui.label(write("Distance uncertain (blue line). The jump may burn extra fuel.", SMALL, AMBER));
             }
             if !narrow {
-                let text = if player.visited.contains(&s.id) { "You were there." } else { "You were never there, so its prices are unknown." };
+                let text = if player.visited.contains(&s.id) { "Visited" } else { "Unvisited: market prices unknown" };
                 ui.label(write(text, SMALL, DIM));
             }
             for m in player.missions.iter().filter(|m| m.target() == Some(s.id)) {
@@ -723,28 +723,29 @@ impl Chart {
             ui.add_space(2.0);
             let button_height = if narrow { ROW } else { 36.0 };
             if to == here {
-                ui.label(write("You are here.", NORMAL, GREEN));
+                ui.label(write("Current system", NORMAL, GREEN));
             } else {
                 let way = self.route.as_ref().and_then(|r| r.1.as_ref());
                 match way.and_then(|w| Some((w.len(), *w.first()?))) {
                     Some((jumps, hop)) => {
                         let (need, more) = jump_cost(galaxy, player, here, hop);
                         let problem = obstacle(galaxy, player, here, hop);
-                        let label = if jumps == 1 { "JUMP".to_string() } else { format!("JUMP TO {} (1 of {jumps})", short(&galaxy.systems[hop].name)) };
+                        let label = if jumps == 1 { "JUMP".to_string() } else { format!("JUMP VIA {} (1/{jumps})", short(&galaxy.systems[hop].name)) };
                         if button(ui, vec2(full, button_height), &label, AMBER, problem.is_none()).clicked() {
                             *command = Some(Command::Jump(hop));
                         }
                         let (text, color) = match problem {
                             Some(problem) => (problem, RED),
-                            None if more > 0.05 => (format!("Uses {need:.1} to {:.1} pc of fuel", need + more), DIM),
-                            None => (format!("Uses {need:.1} pc of fuel"), DIM),
+                            None if more > 0.05 => (format!("Fuel cost: {need:.1} to {:.1} pc", need + more), DIM),
+                            None => (format!("Fuel cost: {need:.1} pc"), DIM),
                         };
                         ui.label(write(text, SMALL, color));
                     }
                     None => {
-                        button(ui, vec2(full, button_height), "NO WAY THERE", RED, false);
+                        button(ui, vec2(full, button_height), "OUT OF RANGE", RED, false);
                         let range = economy::fit(player).range;
-                        ui.label(write(format!("Somewhere on the way, the stars are more than {range:.0} pc apart. A better drive helps."), SMALL, RED));
+                        let why = format!("A gap along this route exceeds your {range:.0} pc drive range. Upgrade your drive to cross it.");
+                        ui.label(write(why, SMALL, RED));
                     }
                 }
             }
@@ -752,10 +753,10 @@ impl Chart {
             let can_sight = player.telescope && to != here && !s.is_sun() && !has_sighted;
             let half = vec2((full - 8.0) / 2.0, button_height);
             ui.horizontal(|ui| {
-                if button(ui, half, "FLY THERE", GREEN, true).clicked() {
+                if button(ui, half, "CENTER", GREEN, true).clicked() {
                     self.goal = Some(s.pos);
                 }
-                let label = if has_sighted { "SIGHTED" } else { "SIGHTING" };
+                let label = if has_sighted { "OBSERVED" } else { "OBSERVE" };
                 if button(ui, half, label, CYAN, can_sight).clicked() {
                     *command = Some(Command::Sight(to));
                 }
@@ -763,13 +764,13 @@ impl Chart {
             let text = if to == here || s.is_sun() {
                 None
             } else if !player.telescope {
-                (!narrow).then(|| "A telescope could measure its distance from two places.".to_string())
+                (!narrow).then(|| "A survey telescope could measure its distance from two systems.".to_string())
             } else if has_sighted {
-                Some("Look at it again from another star.".to_string())
+                Some("Bearing logged. Observe it again from another system.".to_string())
             } else {
                 match missions::measurement(galaxy, player, to, true) {
-                    Some(m) => Some(format!("Baseline {:.1} pc, angle {:.1}°: error would be {} pc", m.baseline, m.angle, rough(m.error))),
-                    None => Some("Measure its direction here, and then from another star.".to_string()),
+                    Some(m) => Some(format!("Baseline {:.1} pc, shift {:.1}°: error ±{} pc", m.baseline, m.angle, rough(m.error))),
+                    None => Some("Log a bearing here, then observe it again from another system.".to_string()),
                 }
             };
             if let Some(text) = text {
