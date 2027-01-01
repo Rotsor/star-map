@@ -77,6 +77,13 @@ pub const PHOTOS: [Layer; 4] = [
 /// Number of the layer of the Roman telescope, which comes after [`PHOTOS`].
 pub const ROMAN: usize = PHOTOS.len();
 
+impl Layer {
+    /// Whether there are places without it.
+    pub fn has_gaps(&self) -> bool {
+        !matches!(self.id, "dss2" | "2mass" | "wise")
+    }
+}
+
 pub fn id_of(layer: usize) -> &'static str {
     PHOTOS.get(layer).map_or("roman", |l| l.id)
 }

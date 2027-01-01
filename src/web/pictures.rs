@@ -228,6 +228,13 @@ impl Pictures {
         if !online {
             return;
         }
+        // The coarser ones of each picture first: they are quick to show something, and say whether finer ones are there.
+        let mut finest: HashMap<Source, u8> = HashMap::new();
+        for tile in &self.wanted {
+            let level = finest.entry(tile.of).or_default();
+            *level = (*level).max(tile.level);
+        }
+        self.wanted.sort_by_key(|tile| finest[&tile.of] - tile.level);
         while self.downloads < MOST_DOWNLOADS {
             let Some(tile) = self.wanted.pop() else { break };
             if matches!(self.tiles.get(&tile), Some(State::Loading)) {
@@ -363,7 +370,8 @@ async fn place_of(tile: Tile, number: u8, roman: &RefCell<Roman>) -> Result<Opti
 impl Tiles for Pictures {
     fn get(&mut self, tile: Tile) -> Found {
         let found = self.peek(tile);
-        if found == Found::Waiting {
+        let is_failed = matches!(self.tiles.get(&tile), Some(State::Failed(until)) if *until > self.now);
+        if matches!(found, Found::Loading | Found::Queued) && !is_failed {
             self.wanted.push(tile);
         }
         found
@@ -376,8 +384,8 @@ impl Tiles for Pictures {
                 Found::Ready(*id)
             }
             Some(State::Missing) => Found::Missing,
-            Some(State::Failed(until)) if *until > self.now => Found::Missing,
-            _ => Found::Waiting,
+            Some(State::Loading) => Found::Loading,
+            _ => Found::Queued,
         }
     }
 

@@ -29,6 +29,8 @@ struct Show {
     cursor_dpr: f32,
     // Hotspot of the custom CSS cursor in physical screen pixels.
     cursor_px: vec2f,
+    // The middle of the view in pixels of the image, 1 / (focal length in pixels)^2, and how far `lens_gain` goes.
+    lens: vec4f,
 }
 @group(0) @binding(0) var<uniform> show: Show;
 @group(0) @binding(1) var light: texture_2d<f32>;
@@ -101,13 +103,22 @@ fn expose(light: vec4f) -> vec3f {
     return show.sky + max(lum + vec3f(red, green, blue) * seen, vec3f(0.0)) * gain;
 }
 
+// A flat image stretches the sky away from its middle, by 1 / cos^3 of the angle in area. That thins out the light of stars
+// and haze, which is added up by pixel. In wide views of the 2D sky, this makes up for it, so that they have no dark edges.
+fn lens_gain(px: vec2f) -> f32 {
+    if (show.lens.w == 0.0) { return 1.0; }
+    let d = px - show.lens.xy;
+    return pow(1.0 + dot(d, d) * show.lens.z, show.lens.w);
+}
+
 // All light at a pixel, with the haze. Nothing else reads either of them, so no
 // step can treat the haze in another way than the stars.
 fn light_of(at: vec2i) -> vec4f {
     let last = vec2i(textureDimensions(light)) - 1;
     // Half floats can overflow to infinity.
     let all = min(textureLoad(light, clamp(at, vec2i(0), last), 0), vec4f(1e6));
-    return all + vec4f(haze_at(vec2f(at) + 0.5), 0.0);
+    let px = vec2f(at) + 0.5;
+    return (all + vec4f(haze_at(px), 0.0)) * lens_gain(px);
 }
 
 // `Tone::compress_color`

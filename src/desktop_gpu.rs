@@ -470,6 +470,7 @@ impl DesktopStarGpu {
             scale: ppp / screen_ppp,
             around: image.around.map(|a| a.map(|n| n as u32)),
             tone: settings.night_tone,
+            evenness: 0.0,
             cursor: None,
         };
 

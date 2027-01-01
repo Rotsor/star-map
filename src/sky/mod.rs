@@ -278,12 +278,13 @@ impl Sky {
         self.active || self.flight.is_some()
     }
 
-    /// How many stops of light the lens gains. At the field of the 3D map and wider ones it is 0, as there.
+    /// How many stops of light the lens gains, so that the haze looks equally bright at any field. At that of the 3D map it is 0,
+    /// as there, and less for wider ones, which have more sky in each pixel.
     pub fn stops(&self, camera: &Camera3D) -> f32 {
         if !self.is_shown() {
             return 0.0;
         }
-        (2.0 * (half_slope(self.usual_field) / half_slope(camera.fov_deg)).log2()).clamp(0.0, MOST_STOPS) as f32
+        (2.0 * (half_slope(self.usual_field) / half_slope(camera.fov_deg)).log2()).min(MOST_STOPS) as f32
     }
 
     fn fly(&mut self, way: Way, from: Camera3D, to: Camera3D, now: f64) {
@@ -661,6 +662,20 @@ mod tests {
         assert!(read_stack(Some("none")).iter().all(|s| !s.is_on) && read_stack(Some("none")).len() == stack.len());
         // Mistakes do no harm.
         assert_eq!(read_stack(Some("webb,webb:2,nothing,hubble:x")).iter().filter(|s| s.is_on).count(), 2);
+    }
+
+    #[test]
+    fn test_haze_looks_equally_bright_at_any_field() {
+        let mut camera = pleiades();
+        let mut sky = Sky::new(Vec::new());
+        sky.open(&mut camera);
+        for field in [0.01, 1.0, 20.0, USUAL_FIELD, 80.0, 110.0] {
+            camera.fov_deg = field;
+            // How much sky is in a pixel in the middle.
+            let sky_per_pixel = half_slope(field).powi(2);
+            let light = sky_per_pixel * 2f64.powf(sky.stops(&camera) as f64) / half_slope(USUAL_FIELD).powi(2);
+            assert!((light - 1.0).abs() < 1e-3 || sky.stops(&camera) as f64 == MOST_STOPS, "{field} {light}");
+        }
     }
 
     #[test]

@@ -4289,11 +4289,12 @@ pub fn render_gaia_3d_viewport(
         let goal = state.sky.arriving_at().map(|c| (c.build_view(rect), c));
         let (view, camera) = goal.as_ref().map_or((&view, &state.camera), |(view, camera)| (view, *camera));
         state.sky.seen = crate::sky::draw::pictures(&cp, view, camera, &state.sky, &mut state.pictures);
-        // Nothing is on its way without the net, and during flights no place stays where it is.
-        if state.offline_mode || state.sky.is_moving() {
+        // During flights, no place stays where it is.
+        if state.sky.is_moving() {
             state.sky.seen.waiting.clear();
         }
-        crate::sky::draw::spinners(&cp, &mut state.sky, ctx.input(|i| i.time));
+        let (mode, opacity) = (state.settings.missing_viz_mode, state.settings.missing_viz_opacity);
+        crate::sky::draw::missing(&cp, &mut state.sky, mode, opacity, ctx.input(|i| i.time));
     }
 
     // 1. Subtle Galactic Plane (Z=0) reference rings & distance cutoff shell

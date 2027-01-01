@@ -2,10 +2,11 @@
 
 use super::layers::{Layer, Photo, PHOTOS, SURVEYS};
 use super::{healpix, Sky};
-use crate::gaia3d::{Camera3D, View3D};
+use crate::gaia3d::{Camera3D, MissingDataVizMode, View3D};
 use crate::i18n::{t, tf2};
 use crate::wcs::{icrs_to_galactic, TanWcs, Vec3};
 use egui::{pos2, vec2, Color32, Mesh, Pos2, Rect, Shape, Stroke, TextureId};
+use std::collections::HashSet;
 
 /// Pixels along the side of a cell of a HiPS.
 const CELL_PX: f64 = 512.0;
@@ -49,8 +50,10 @@ impl Source {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Found {
     Ready(TextureId),
-    /// It is on its way, or will be.
-    Waiting,
+    /// It is on its way.
+    Loading,
+    /// It has to wait: for others, because the last attempt has failed, or because downloads are paused.
+    Queued,
     /// The server has no such cell.
     Missing,
 }
@@ -185,6 +188,8 @@ struct Cover {
     size: f64,
 }
 
+/// From this level on, a HiPS has every cell that has finer ones inside. The standard only asks for these.
+const SURE_PARENTS: u8 = 3;
 /// Points between two spinners, at least.
 const SPINNERS_APART: f32 = 60.0;
 
@@ -206,9 +211,29 @@ pub struct Seen {
     /// Whether the survey has nothing here, which one could take for a failure, because the Gaia stars stay visible.
     pub is_outside_survey: bool,
     pub middle: Detail,
-    /// Places on the screen whose pictures are not as sharp yet as they will be.
-    pub waiting: Vec<Pos2>,
+    /// Places whose pictures are not as sharp yet as they will be.
+    pub waiting: Vec<Waiting>,
+    /// The cells there, one after the other, for [`MissingDataVizMode::TranslucentCubes`].
+    pub cells: Vec<Cell>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Waiting {
+    /// On the screen.
+    pub at: Pos2,
+    /// Whether a download for it is running.
+    pub is_loading: bool,
+}
+
+/// A cell on the screen that is not there yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cell {
+    /// Rows of `CELL_STEPS + 1` points each, or none for those behind the camera.
+    points: Vec<Option<Pos2>>,
+    is_loading: bool,
+}
+
+const CELL_STEPS: usize = 4;
 
 struct Drawing<'a, T> {
     painter: &'a egui::Painter,
@@ -230,7 +255,9 @@ struct Drawing<'a, T> {
     /// Whether the server has no cell for any place so far.
     is_empty: bool,
     middle: Detail,
-    waiting: &'a mut Vec<Pos2>,
+    seen: &'a mut Seen,
+    /// Cells with a place in `seen` already, because several pictures of CDS have the same ones.
+    marked: &'a mut HashSet<(u8, u64)>,
 }
 
 fn angle(a: Vec3, b: Vec3) -> f64 {
@@ -258,53 +285,105 @@ impl<T: Tiles> Drawing<'_, T> {
             return;
         }
         let whole = |texture| Cover { texture, tile, corner: [0.0; 2], size: 1.0 };
-        if tile.level >= self.first && tile.level < self.goal {
-            // One that is a bit coarser arrives sooner.
-            let found = if tile.level + 2 == self.goal { self.tiles.get(tile) } else { self.tiles.peek(tile) };
-            if let Found::Ready(texture) = found {
-                cover = Some(whole(texture));
-            }
-        }
-        if tile.level < self.goal {
-            for (child, half) in self.grid.children(tile) {
-                let part = cover.map(|c| Cover { corner: [0, 1].map(|i| c.corner[i] + half[i] * c.size), size: 0.5 * c.size, ..c });
-                self.visit(child, part);
-            }
+        if tile.level >= self.goal {
+            self.finish(tile, cover);
             return;
         }
+        if tile.level >= self.first {
+            // One that is a bit coarser arrives sooner.
+            let is_first = tile.level + 2 == self.goal;
+            let found = if is_first { self.tiles.get(tile) } else { self.tiles.peek(tile) };
+            // In a HiPS, a cell of these levels is there if any finer one inside of it is.
+            let is_parent = matches!(self.grid, Grid::Healpix) && tile.level >= SURE_PARENTS;
+            match found {
+                Found::Ready(texture) => cover = Some(whole(texture)),
+                Found::Missing if is_parent => {
+                    self.finish(tile, cover);
+                    return;
+                }
+                // So it is not worth asking for 16 finer ones before that is known.
+                Found::Loading | Found::Queued if is_parent && is_first && self.has_gaps(tile) && !self.has_finer(tile) => {
+                    self.wait(tile, found);
+                    self.paint_cover(tile, cover);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        for (child, half) in self.grid.children(tile) {
+            let part = cover.map(|c| Cover { corner: [0, 1].map(|i| c.corner[i] + half[i] * c.size), size: 0.5 * c.size, ..c });
+            self.visit(child, part);
+        }
+    }
+
+    /// Whether the picture can be missing at some places.
+    fn has_gaps(&self, tile: Tile) -> bool {
+        self.circles.is_some() || tile.of.layer().is_some_and(|l| l.has_gaps())
+    }
+
+    /// Whether any of the cells two levels below is there or on its way.
+    fn has_finer(&mut self, tile: Tile) -> bool {
+        let finer: Vec<Tile> = self.grid.children(tile).flat_map(|(child, _)| self.grid.children(child).map(|(t, _)| t)).collect();
+        finer.into_iter().any(|t| matches!(self.tiles.peek(t), Found::Ready(_) | Found::Loading))
+    }
+
+    /// Draw a cell as sharp as it can be at the moment. It is not finer than the view needs, and nothing finer is there if it is
+    /// coarser.
+    fn finish(&mut self, tile: Tile, mut cover: Option<Cover>) {
         // Coarser cells say little: they are so large that they can be there because of something far from this view.
         self.is_empty &= self.tiles.peek(tile) == Found::Missing;
         let mut above = tile;
-        loop {
+        let found = loop {
             match self.tiles.get(above) {
-                Found::Ready(texture) if above == tile => {
-                    cover = Some(whole(texture));
-                    break;
-                }
                 // Some photos end at a coarser level than others.
                 Found::Missing if above.level > self.first => above = self.grid.parent(above),
-                _ => break,
+                found => break found,
             }
-        }
-        if let Found::Ready(_) = self.tiles.peek(above) {
-            // Surveys have the same levels everywhere, so a coarser cell only means that there is nothing here. Photos have
-            // different ones, but only within their circles.
-            let is_here = above == tile || self.circles.as_ref().is_some_and(|c| c.iter().any(|(at, r)| angle(*at, self.view.forward) < *r));
-            if is_here && self.is_in_middle(tile) {
-                self.middle = if above.level < self.needed { Detail::Full } else { Detail::More };
-            }
-        } else if self.tiles.peek(above) == Found::Waiting {
-            if self.is_in_middle(tile) {
-                self.middle = Detail::More;
-            }
-            let places: Vec<Pos2> = self.parts_in_view(tile).map(|part| part.center()).collect();
-            for at in places {
-                // One is enough for several pictures on each other, and for small cells.
-                if self.waiting.iter().all(|other| other.distance(at) > SPINNERS_APART) {
-                    self.waiting.push(at);
+        };
+        match found {
+            Found::Ready(texture) => {
+                if above == tile {
+                    cover = Some(Cover { texture, tile, corner: [0.0; 2], size: 1.0 });
+                }
+                // Surveys have the same levels everywhere, so a coarser cell only means that there is nothing here. Photos have
+                // different ones, but only within their circles.
+                let is_here = above == tile || self.circles.as_ref().is_some_and(|c| c.iter().any(|(at, r)| angle(*at, self.view.forward) < *r));
+                if is_here && self.is_in_middle(tile) {
+                    self.middle = if above.level < self.needed { Detail::Full } else { Detail::More };
                 }
             }
+            Found::Loading | Found::Queued => self.wait(tile, found),
+            Found::Missing => {}
         }
+        self.paint_cover(tile, cover);
+    }
+
+    /// Remember that something sharper comes here.
+    fn wait(&mut self, tile: Tile, found: Found) {
+        let is_loading = found == Found::Loading;
+        // Nobody knows yet.
+        self.is_empty = false;
+        if self.is_in_middle(tile) {
+            self.middle = Detail::More;
+        }
+        let places: Vec<Pos2> = self.parts_in_view(tile).map(|part| part.center()).collect();
+        for at in places {
+            // One is enough for several pictures on each other, and for small cells.
+            match self.seen.waiting.iter_mut().find(|other| other.at.distance(at) < SPINNERS_APART) {
+                Some(other) => other.is_loading |= is_loading,
+                None => self.seen.waiting.push(Waiting { at, is_loading }),
+            }
+        }
+        if matches!(self.grid, Grid::Flat(_)) || self.marked.insert((tile.level, tile.number)) {
+            let [x, y] = self.grid.part(tile).filled;
+            let steps = || (0..=CELL_STEPS).map(|i| i as f64 / CELL_STEPS as f64);
+            let places = steps().flat_map(|i| steps().map(move |j| (j * x, i * y)));
+            let points = places.map(|(x, y)| self.view.project(self.grid.point(tile, x, y).scale(self.depth)).map(|(at, _)| at)).collect();
+            self.seen.cells.push(Cell { points, is_loading });
+        }
+    }
+
+    fn paint_cover(&self, tile: Tile, cover: Option<Cover>) {
         if let Some(cover) = cover.filter(|_| self.tint != Color32::TRANSPARENT) {
             self.paint(tile, cover);
         }
@@ -382,10 +461,10 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
     let pixels = view.focal_px * px_per_point;
     let level = |angle_per_pixel: f64| (angle_per_pixel * pixels / COARSEST).log2().ceil().max(0.0) as u8;
     let roman = tiles.roman();
-    let (mut middle, mut waiting) = (Detail::Nothing, Vec::new());
+    let (mut middle, mut seen, mut marked) = (Detail::Nothing, Seen::default(), HashSet::new());
     let mut draw = |grid: Grid, of: Source, (first, last): (u8, u8), goal: u8, circles: Option<Vec<(Vec3, f64)>>, tint: Color32| {
         let (needed, goal) = (goal, goal.clamp(first, last));
-        let mut drawing = Drawing { painter, view, tiles: &mut *tiles, grid, first, goal, needed, circles, reach, depth, tint, is_empty: true, middle: Detail::Nothing, waiting: &mut waiting };
+        let mut drawing = Drawing { painter, view, tiles: &mut *tiles, grid, first, goal, needed, circles, reach, depth, tint, is_empty: true, middle: Detail::Nothing, seen: &mut seen, marked: &mut marked };
         let roots: Vec<Tile> = match grid {
             Grid::Healpix => (0..12).map(|number| Tile { of, level: 0, number }).collect(),
             Grid::Flat(p) => {
@@ -427,26 +506,69 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
             }
         }
     }
-    Seen { is_outside_survey, middle, waiting }
+    Seen { is_outside_survey, middle, ..seen }
 }
 
-/// Turn a circle wherever a sharper picture is on its way. So where there is none, what one sees is all there is at this zoom.
-pub fn spinners(painter: &egui::Painter, sky: &mut Sky, now: f64) {
+/// Mark where a sharper picture is missing, by the rules for stars that are not loaded: blue if it is on its way, yellow if not,
+/// as shaded cells or as small circles, which turn if they are blue. Where there is no mark, what one sees is all there is at
+/// this zoom.
+pub fn missing(painter: &egui::Painter, sky: &mut Sky, mode: MissingDataVizMode, opacity: f32, now: f64) {
     if sky.seen.waiting.is_empty() {
         sky.waiting_since = None;
         return;
     }
+    if mode == MissingDataVizMode::Off {
+        return;
+    }
     // Most cells come from the browser's cache at once, which should not flicker.
     let waited = now - *sky.waiting_since.get_or_insert(now);
-    let strength = ((waited - 0.25) / 0.25).clamp(0.0, 1.0) as f32;
-    for &at in &sky.seen.waiting {
-        let turned = (now * 1.1).fract() * std::f64::consts::TAU;
-        let arc: Vec<Pos2> = (0..=24).map(|i| at + 9.0 * egui::Vec2::angled((turned + i as f64 / 24.0 * 4.4) as f32)).collect();
-        // Photos can be bright or dark.
-        painter.add(Shape::line(arc.clone(), Stroke::new(4.5_f32, Color32::from_black_alpha(150).gamma_multiply(strength))));
-        painter.add(Shape::line(arc, Stroke::new(2.0_f32, Color32::from_rgb(135, 205, 255).gamma_multiply(strength))));
+    let strength = ((waited - 0.25) / 0.25).clamp(0.0, 1.0) as f32 * opacity.clamp(0.1, 2.5);
+    let color = |is_loading: bool, alpha: f32| {
+        let [r, g, b] = if is_loading { [96, 212, 255] } else { [255, 194, 96] };
+        Color32::from_rgba_unmultiplied(r, g, b, (alpha * strength).round().clamp(0.0, 255.0) as u8)
+    };
+    match mode {
+        MissingDataVizMode::TranslucentCubes | MissingDataVizMode::FogOfWar => {
+            let has_lines = mode == MissingDataVizMode::TranslucentCubes;
+            for cell in &sky.seen.cells {
+                let mut mesh = Mesh::default();
+                let row = CELL_STEPS + 1;
+                for (i, j) in (0..CELL_STEPS).flat_map(|i| (0..CELL_STEPS).map(move |j| (i, j))) {
+                    let corners = [i * row + j, i * row + j + 1, (i + 1) * row + j + 1, (i + 1) * row + j];
+                    let [Some(a), Some(b), Some(c), Some(d)] = corners.map(|k| cell.points[k]) else { continue };
+                    let first = mesh.vertices.len() as u32;
+                    for at in [a, b, c, d] {
+                        mesh.colored_vertex(at, color(cell.is_loading, 38.0));
+                    }
+                    mesh.add_triangle(first, first + 1, first + 2);
+                    mesh.add_triangle(first, first + 2, first + 3);
+                    if has_lines {
+                        painter.line_segment([b, d], Stroke::new(0.75_f32, color(cell.is_loading, 60.0)));
+                    }
+                }
+                painter.add(Shape::mesh(mesh));
+                let edge = |at: &dyn Fn(usize) -> usize| (0..row).map(|i| cell.points[at(i)]).collect::<Option<Vec<Pos2>>>();
+                if has_lines {
+                    for line in [edge(&|i| i), edge(&|i| CELL_STEPS * row + i), edge(&|i| i * row), edge(&|i| i * row + CELL_STEPS)].into_iter().flatten() {
+                        painter.add(Shape::line(line, Stroke::new(1.0_f32, color(cell.is_loading, 110.0))));
+                    }
+                }
+            }
+        }
+        _ => {
+            for w in &sky.seen.waiting {
+                let turned = if w.is_loading { (now * 1.1).fract() * std::f64::consts::TAU } else { -0.5 * std::f64::consts::PI };
+                let arc: Vec<Pos2> = (0..=18).map(|i| w.at + 5.5 * egui::Vec2::angled((turned + i as f64 / 18.0 * 4.4) as f32)).collect();
+                // Photos can be bright or dark.
+                let shadow = Color32::from_black_alpha((110.0 * strength).clamp(0.0, 200.0) as u8);
+                painter.add(Shape::line(arc.clone(), Stroke::new(3.0_f32, shadow)));
+                painter.add(Shape::line(arc, Stroke::new(1.4_f32, color(w.is_loading, 190.0))));
+            }
+        }
     }
-    painter.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    if waited < 0.5 || sky.seen.waiting.iter().any(|w| w.is_loading) {
+        painter.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
 }
 
 /// Mark places with photos. In 3D, only those whose distance is known can be shown where they are. The other ones are spots in
@@ -588,7 +710,7 @@ mod tests {
             }
             fn peek(&mut self, tile: Tile) -> Found {
                 let at = self.0.project(Grid::Healpix.point(tile, 0.5, 0.5).scale(100.0)).map(|(at, _)| at.x);
-                if at.is_some_and(|x| x < self.1) { Found::Ready(TextureId::User(1)) } else { Found::Waiting }
+                if at.is_some_and(|x| x < self.1) { Found::Ready(TextureId::User(1)) } else { Found::Loading }
             }
             fn roman(&self) -> Vec<(u8, Pyramid)> {
                 Vec::new()
@@ -606,7 +728,8 @@ mod tests {
                 let (painter, view) = (ctx.layer_painter(egui::LayerId::background()), camera.build_view(map));
                 seen = pictures(&painter, &view, &camera, &sky, &mut Half(camera.build_view(map), until));
             });
-            seen.waiting
+            assert!(seen.waiting.iter().all(|w| w.is_loading) && !seen.cells.is_empty());
+            seen.waiting.iter().map(|w| w.at).collect::<Vec<Pos2>>()
         };
         let places = waiting(Vec::new(), Some(0), 720.0);
         assert!((2..60).contains(&places.len()), "{}", places.len());
@@ -617,6 +740,66 @@ mod tests {
         let places = waiting(vec![photo], None, f32::MIN);
         let size = (radius * from_sun(here, 100.0, 1.0).build_view(map).focal_px) as f32;
         assert!(!places.is_empty() && places.iter().all(|at| at.distance(map.center()) < 1.5 * size), "{places:?} {size}");
+    }
+
+    #[test]
+    fn test_it_does_not_ask_for_what_cannot_be_there() {
+        // Answers after a while, and has only cells around one direction.
+        #[derive(Default)]
+        struct Server {
+            known: HashMap<Tile, bool>,
+            asked: Vec<Tile>,
+        }
+        let here = Vec3::new(0.3, -0.8, 0.2).normalize();
+        let has = move |tile: Tile| {
+            let corner = Grid::Healpix.point(tile, 0.0, 0.0);
+            let middle = Grid::Healpix.point(tile, 0.5, 0.5);
+            angle(middle, here) < 1.5 * angle(middle, corner)
+        };
+        impl Tiles for Server {
+            fn get(&mut self, tile: Tile) -> Found {
+                if !self.known.contains_key(&tile) && !self.asked.contains(&tile) {
+                    self.asked.push(tile);
+                }
+                self.peek(tile)
+            }
+            fn peek(&mut self, tile: Tile) -> Found {
+                match self.known.get(&tile) {
+                    Some(true) => Found::Ready(TextureId::User(1)),
+                    Some(false) => Found::Missing,
+                    None => Found::Queued,
+                }
+            }
+            fn roman(&self) -> Vec<(u8, Pyramid)> {
+                Vec::new()
+            }
+        }
+        let map = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
+        let mut camera = from_sun(here, 100.0, 2.0);
+        // A large circle, most of which is empty.
+        let mut sky = Sky::new(vec![Photo { layer: 0, direction: here, radius: 0.05, name: None, distance: None }]);
+        sky.open(&mut camera);
+        let (mut server, mut missing) = (Server::default(), 0);
+        for round in 0.. {
+            assert!(round < 20);
+            let mut seen = Seen::default();
+            let _ = egui::Context::default().run(egui::RawInput { screen_rect: Some(map), ..Default::default() }, |ctx| {
+                seen = pictures(&ctx.layer_painter(egui::LayerId::background()), &camera.build_view(map), &camera, &sky, &mut server);
+            });
+            assert!(seen.waiting.iter().all(|w| !w.is_loading));
+            if server.asked.is_empty() {
+                assert!(seen.waiting.is_empty() && seen.cells.is_empty());
+                break;
+            }
+            for tile in std::mem::take(&mut server.asked) {
+                missing += !has(tile) as usize;
+                server.known.insert(tile, has(tile));
+            }
+        }
+        // The finest ones that are there have arrived.
+        let finest = server.known.keys().map(|t| t.level).max().unwrap();
+        let found = server.known.iter().filter(|(t, has)| t.level == finest && **has).count();
+        assert!(found > 0 && missing < 60, "{found} {missing}");
     }
 
     #[test]
@@ -652,7 +835,7 @@ mod tests {
         assert!(!is_outside(Some(0), inside, ready));
         assert!(is_outside(Some(0), inside.scale(-1.0), ready));
         // Nobody knows yet.
-        assert!(!is_outside(Some(0), inside, Found::Waiting));
+        assert!(!is_outside(Some(0), inside, Found::Queued));
         assert!(!is_outside(None, inside.scale(-1.0), ready));
     }
 

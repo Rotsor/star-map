@@ -232,6 +232,7 @@ struct Show {
     over_menus: u32,
     cursor_dpr: f32,
     cursor_px: [f32; 2],
+    lens: [f32; 4],
 }
 
 /// Where the image of the night sky is on screen.
@@ -247,6 +248,8 @@ pub struct NightImage {
     /// left of, above, right of and below the image.
     pub around: Option<[u32; 4]>,
     pub tone: Tone,
+    /// From 0 to 1: how much to make up for the dark edges of wide views, see `lens_gain` in `tone.wgsl`.
+    pub evenness: f32,
     /// Custom CSS cursor hotspot in physical screen pixels and physical-per-CSS pixel ratio, when enabled.
     pub cursor: Option<([f32; 2], f32)>,
 }
@@ -1042,6 +1045,7 @@ impl StarGpu {
             over_menus: image.around.is_some() as u32,
             cursor_dpr: image.cursor.map_or(0.0, |(_, dpr)| dpr),
             cursor_px: image.cursor.map_or([0.0; 2], |(px, _)| px),
+            lens: [frame.center_px[0], frame.center_px[1], 1.0 / (frame.focal_px * frame.focal_px), 1.5 * image.evenness],
         });
         self.over_menus = night.is_some_and(|(image, _)| image.around.is_some());
         if let Some((image, optics)) = night {

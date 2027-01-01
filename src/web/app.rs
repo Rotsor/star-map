@@ -491,7 +491,7 @@ impl App {
         let sky = serde_json::json!({
             "shown": g.sky.active,
             "photos": g.photo_text(),
-            "spinners": g.sky.seen.waiting.len(),
+            "missing": [g.sky.seen.waiting.iter().filter(|w| w.is_loading).count(), g.sky.seen.waiting.iter().filter(|w| !w.is_loading).count()],
             "flying": g.sky.is_shown() && (!g.sky.active || g.sky.is_flying()),
             "eye_pc": g.camera.eye().norm(),
             "field": g.camera.fov_deg,

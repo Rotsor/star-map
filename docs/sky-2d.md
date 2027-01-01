@@ -37,7 +37,9 @@ The servers of CDS allow all pages to read them. Those of STScI with the tiles o
 
 Where photos overlap, those with more detail are on top: Webb, Hubble, Roman, Euclid, Rubin. The panel can change that, hide each of them, and make them transparent. **Clicking a mark brings its photos to the top,** so that what was chosen is never hidden.
 
-A circle turns wherever a sharper tile is on its way, so a place without one is as sharp as it gets at this zoom. A line at the top says whether zooming in would show more, or the photos in the middle are at their full resolution.
+Where a sharper tile is missing, there is a mark as for missing stars in 3D, by the same setting (*Star Data & Downloads*, *Show as*): a small circle, or the shaded tile with *Cubes*. It is blue and turns while the tile loads, and is yellow while it waits. A place without one is as sharp as it gets at this zoom.
+
+A tile set of CDS has every tile that has finer ones inside. So the page asks for a coarser tile first, and not for the 16 finer ones inside if there is none. A line at the top says whether zooming in would show more, or the photos in the middle are at their full resolution.
 
 The panel names whose photos are shown. At most ten cells are downloaded at a time, and the browser keeps them. 320 MB of video memory are for photos.
 
@@ -85,6 +87,10 @@ An image that was made again gets a new folder, so nobody sees a mixture of both
 The last ones would allow colors of our own, and the sampling is twice as fine. They need a pipeline that evens out the background, fills in the middle of bright stars, and maps filters to colors.
 
 The marks of places with photos have a checkbox of their own, *Photo marks*, below *Landmarks*.
+
+## Brightness
+
+The sky has the same brightness at any zoom, as in the photos. Zooming in, the lens gains light, up to 17 stops. Zooming out beyond the 50° of the 3D map, it loses some, because there is more sky in each pixel. A flat picture also stretches the sky towards its edges, by 1 / cos³ of the angle in area, which thins out the light of stars and haze. At 110°, that would be 2.4 stops at the top and bottom. `lens_gain` in [tone.wgsl](../src/web/tone.wgsl) makes up for it in wide views.
 
 ## Links
 

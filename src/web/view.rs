@@ -432,7 +432,9 @@ pub fn render_night_sky(
             Some(([pos.x * screen_ppp, pos.y * screen_ppp], dpr))
         })
         .flatten();
-    let image = NightImage { origin_px: origin_px.into(), size, scale, around, tone: s.night_tone, cursor };
+    // Only for lenses wider than that of the 3D map, and fully from twice its width on.
+    let evenness = (-0.5 * s.lens_ev).clamp(0.0, 1.0);
+    let image = NightImage { origin_px: origin_px.into(), size, scale, around, tone: s.night_tone, evenness, cursor };
 
     let fps_limit = s.fps_cap();
     let moved_from = view.moved_from(state.prev_view);
