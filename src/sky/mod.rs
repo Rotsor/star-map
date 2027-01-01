@@ -25,7 +25,8 @@ const FAR_PC: f64 = 1e5;
 /// The most light that the lens gains, in stops. At a usual exposure, all stars that Gaia has are shown from there on, so
 /// more would only make them larger.
 const MOST_STOPS: f64 = 17.0;
-/// How long photos take to fade out before the camera leaves the Sun, in seconds. They are only right from there.
+/// How long photos take to fade out before the camera leaves the Sun, and to fade in when it has arrived there, in seconds.
+/// They are only right from there.
 const FADE_S: f64 = 0.35;
 /// How close to the poles of the Milky Way the 2D sky can look, in radians.
 const MOST_PITCH: f64 = std::f64::consts::FRAC_PI_2 - 1e-4;
@@ -216,6 +217,8 @@ pub struct Sky {
     /// Whether to go on with it after the game.
     is_paused: bool,
     flight: Option<Flight>,
+    /// When the camera has arrived at the Sun, while photos fade in.
+    arrived: Option<f64>,
     /// The time of the last step.
     now: f64,
     origin: Option<Origin>,
@@ -243,6 +246,7 @@ impl Sky {
         Self {
             active: false,
             is_paused: false,
+            arrived: None,
             flight: None,
             now: 0.0,
             origin: None,
@@ -284,7 +288,12 @@ impl Sky {
         let duration = (0.9 + 0.35 * zoomed + 0.35 * rise + 0.3 * turned).min(4.0);
         self.now = now;
         let leaves = matches!(way, Way::Out | Way::Lens);
-        let start = if leaves && self.has_picture(&from) { now + FADE_S } else { now };
+        // They may not be there completely yet.
+        let fade = if leaves && self.has_picture(&from) { FADE_S * self.faded_in() as f64 } else { 0.0 };
+        let start = now + fade;
+        if way != Way::Turn {
+            self.arrived = None;
+        }
         self.flight = Some(Flight { way, from, to, start, duration });
     }
 
@@ -429,13 +438,13 @@ impl Sky {
         if self.is_shown() {
             camera.fov_deg = self.usual_field;
         }
-        (self.active, self.flight, self.origin) = (false, None, None);
+        (self.active, self.flight, self.origin, self.arrived) = (false, None, None, None);
     }
 
     /// Show nothing of it until [`Self::resume`]. A flight ends at its goal.
     pub fn pause(&mut self, camera: &mut Camera3D) {
         *camera = self.goal(camera).clone();
-        self.flight = None;
+        (self.flight, self.arrived) = (None, None);
         self.is_paused = std::mem::take(&mut self.active);
     }
 
@@ -447,18 +456,24 @@ impl Sky {
     /// Show the 2D sky as a link describes it.
     pub fn open(&mut self, camera: &mut Camera3D) {
         (self.active, self.flight, self.origin, self.usual_field) = (true, None, None, USUAL_FIELD);
+        self.arrived = None;
         stay_at_sun(camera);
     }
 
     /// Move the camera on its flight. Returns whether it goes on.
     pub fn step(&mut self, camera: &mut Camera3D, now: f64) -> bool {
         self.now = now;
-        let Some(flight) = &self.flight else { return false };
-        flight.apply(camera, now);
-        if now >= flight.start + flight.duration {
-            self.flight = None;
+        self.arrived = self.arrived.filter(|a| now < a + FADE_S);
+        if let Some(flight) = &self.flight {
+            flight.apply(camera, now);
+            if now >= flight.start + flight.duration {
+                if flight.way == Way::In && self.has_picture(&flight.to) {
+                    self.arrived = Some(now);
+                }
+                self.flight = None;
+            }
         }
-        self.flight.is_some()
+        self.flight.is_some() || self.arrived.is_some()
     }
 
     /// Where the camera will be after its flight, for links.
@@ -468,13 +483,25 @@ impl Sky {
 
     /// How much of the photos to show. During a flight, they are only right when seen from about where the Sun is.
     pub fn strength(&self) -> f32 {
-        let Some(f) = self.flight.as_ref() else { return self.active as u8 as f32 };
-        let done = f.eased(self.now);
-        match f.way {
-            Way::In => ((done - 0.75) / 0.25).clamp(0.0, 1.0) as f32,
-            Way::Out | Way::Lens => ((f.start - self.now) / FADE_S).clamp(0.0, 1.0) as f32,
-            Way::Turn => 1.0,
+        match &self.flight {
+            Some(f) if f.way == Way::In => 0.0,
+            Some(f) if f.way != Way::Turn => ((f.start - self.now) / FADE_S).clamp(0.0, 1.0) as f32,
+            _ if !self.active => 0.0,
+            _ => self.faded_in(),
         }
+    }
+
+    /// How far photos have faded in since the camera has arrived at the Sun.
+    fn faded_in(&self) -> f32 {
+        if self.arriving_at().is_some() {
+            return 0.0;
+        }
+        self.arrived.map_or(1.0, |a| ((self.now - a) / FADE_S).clamp(0.0, 1.0) as f32)
+    }
+
+    /// Where the camera will be in the 2D sky, while it flies there. Photos can load for that view already.
+    pub fn arriving_at(&self) -> Option<&Camera3D> {
+        self.flight.as_ref().filter(|f| f.way == Way::In).map(|f| &f.to)
     }
 
     /// Move the sky with the mouse or with fingers: what was at `from` on the screen is then at `to`. `zoom` is how much
@@ -647,6 +674,36 @@ mod tests {
         sky.pause(&mut camera);
         sky.resume();
         assert!(!sky.active);
+    }
+
+    #[test]
+    fn test_photos_come_when_the_camera_is_at_the_sun() {
+        let direction = Vec3::new(-120.0, 29.0, -54.0).normalize();
+        let photo = Photo { layer: 0, direction, radius: 0.01, name: None, distance: None };
+        let (mut sky, mut camera, mut now) = (Sky::new(vec![photo]), pleiades(), 0.0);
+        sky.enter(&camera, LOOKS, now);
+        assert!(sky.arriving_at().is_some_and(|c| c.eye().norm() < 1e-9));
+        let (mut last, mut faded) = (0.0, 0);
+        fly(&mut sky, &mut camera, &mut now, |sky, c| {
+            let strength = sky.strength();
+            assert!(strength == 0.0 || c.eye().norm() < 1e-9 && !sky.is_flying());
+            assert!((last..last + 0.1).contains(&strength), "{last} {strength}");
+            faded += (strength > 0.0 && strength < 1.0) as i32;
+            last = strength;
+        });
+        assert!(last == 1.0 && faded > 10);
+        // Somebody who turns back while they fade in sees no jump.
+        fly(&mut sky, &mut camera, &mut now, |_, _| {});
+        sky.leave(&camera, now);
+        fly(&mut sky, &mut camera, &mut now, |_, _| {});
+        sky.enter(&camera, LOOKS, now);
+        while sky.strength() < 0.4 {
+            now += 0.02;
+            sky.step(&mut camera, now);
+        }
+        let before = sky.strength();
+        sky.leave(&camera, now);
+        assert!((sky.strength() - before).abs() < 1e-3);
     }
 
     #[test]

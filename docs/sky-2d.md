@@ -19,7 +19,7 @@ On the way to 2D, the camera flies back from the place in the middle of the view
 
 The 2D sky keeps how far that place is from the Sun, and shows it at the top. Moving and zooming do not change it, because it would be a guess what somebody looks at. Only choosing something does: a star, or a photo, landmark or search result with a known distance.
 
-On the way back, photos in the view fade out first, because they are only right as seen from the Sun. Then the camera goes to where the middle of the 2D sky is now, at that distance. It looks from the side of the Sun, and everything there is as large as in 2D. From the view from Earth, it goes back to that view. If nothing was moved or chosen, it goes back to exactly where it was, with its orientation.
+On the way there, photos fade in when the camera has arrived, but load during the flight. On the way back, photos in the view fade out first, because they are only right as seen from the Sun. Then the camera goes to where the middle of the 2D sky is now, at that distance. It looks from the side of the Sun, and everything there is as large as in 2D. From the view from Earth, it goes back to that view. If nothing was moved or chosen, it goes back to exactly where it was, with its orientation.
 
 **Where a flight goes stays in view on the way,** as soon as it is there. If place, direction and zoom just change at the same time, it does not: the view shrinks much faster than the way to its middle. So flights between 2D and 3D steer by where the place is on the screen, and it goes straight to the middle. Turns in the 2D sky, and flights in 3D, take the path of [van Wijk and Nuij](../src/zoom_path.rs), which zooms out just as far as needed.
 

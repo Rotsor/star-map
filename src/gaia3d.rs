@@ -4285,7 +4285,10 @@ pub fn render_gaia_3d_viewport(
 
     #[cfg(target_arch = "wasm32")]
     if state.sky.is_shown() {
-        state.sky.is_outside_survey = crate::sky::draw::pictures(&cp, &view, &state.camera, &state.sky, &mut state.pictures);
+        // They are only right from the Sun. So while the camera flies there, they load, but for the view that it will have.
+        let goal = state.sky.arriving_at().map(|c| (c.build_view(rect), c));
+        let (view, camera) = goal.as_ref().map_or((&view, &state.camera), |(view, camera)| (view, *camera));
+        state.sky.is_outside_survey = crate::sky::draw::pictures(&cp, view, camera, &state.sky, &mut state.pictures);
     }
 
     // 1. Subtle Galactic Plane (Z=0) reference rings & distance cutoff shell

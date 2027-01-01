@@ -257,7 +257,7 @@ impl<T: Tiles> Drawing<'_, T> {
                 _ => break,
             }
         }
-        if let Some(cover) = cover {
+        if let Some(cover) = cover.filter(|_| self.tint != Color32::TRANSPARENT) {
             self.paint(tile, cover);
         }
     }
@@ -297,11 +297,11 @@ impl<T: Tiles> Drawing<'_, T> {
     }
 }
 
-/// Draw the chosen survey and the photos in view. Returns whether the survey has nothing here, which one could take for a
+/// Draw the chosen survey and the photos in view, or only ask for them while the camera flies there. Returns whether the survey has nothing here, which one could take for a
 /// failure, because the Gaia stars stay visible.
 pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: &Sky, tiles: &mut impl Tiles) -> bool {
     let strength = sky.strength();
-    if strength <= 0.0 {
+    if strength <= 0.0 && sky.arriving_at().is_none() {
         return false;
     }
     let solid = Color32::WHITE.gamma_multiply(strength);
