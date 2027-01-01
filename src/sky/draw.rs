@@ -65,6 +65,10 @@ pub trait Tiles {
     fn get(&mut self, tile: Tile) -> Found;
     /// The same without a download.
     fn peek(&mut self, tile: Tile) -> Found;
+    /// Whether a cell that is there is transparent at some places.
+    fn has_gaps(&self, _: Tile) -> bool {
+        false
+    }
     /// The images in our own storage, by their numbers in the list, with their layers.
     fn packed(&self) -> Vec<(u16, usize, Pyramid)>;
     /// Whether the images of this layer are in our own storage, even if the list is not here yet.
@@ -223,6 +227,8 @@ pub enum Detail {
 pub struct Seen {
     /// Whether the survey has nothing here, which one could take for a failure, because the Gaia stars stay visible.
     pub is_outside_survey: bool,
+    /// Whether the survey covers the whole view, so that no light of the Gaia stars is left.
+    pub hides_stars: bool,
     pub middle: Detail,
     /// Layers with a picture in view, whether it is shown or not.
     pub in_view: Vec<usize>,
@@ -269,6 +275,8 @@ struct Drawing<'a, T> {
     /// How far away the picture is drawn, in parsecs.
     depth: f64,
     tint: Color32,
+    /// Whether what is behind the picture can be seen at some place so far.
+    is_open: bool,
     /// Whether the server has no cell for any place so far.
     is_empty: bool,
     middle: Detail,
@@ -400,7 +408,9 @@ impl<T: Tiles> Drawing<'_, T> {
         }
     }
 
-    fn paint_cover(&self, tile: Tile, cover: Option<Cover>) {
+    fn paint_cover(&mut self, tile: Tile, cover: Option<Cover>) {
+        let is_closed = cover.as_ref().is_some_and(|c| self.tint.is_opaque() && !self.tiles.has_gaps(c.tile));
+        self.is_open |= !is_closed && self.parts_in_view(tile).next().is_some();
         if let Some(cover) = cover.filter(|_| self.tint != Color32::TRANSPARENT) {
             self.paint(tile, cover);
         }
@@ -521,7 +531,7 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
     let (mut middle, mut seen, mut marked) = (Detail::Nothing, Seen::default(), HashSet::new());
     let mut draw = |grid: Grid, of: Source, (first, last): (u8, u8), goal: u8, in_middle: Option<u8>, circles: Option<Vec<(Vec3, f64)>>, tint: Color32| {
         let (needed, goal) = (goal, goal.clamp(first, last));
-        let mut drawing = Drawing { painter, view, tiles: &mut *tiles, grid, first, goal, needed, circles, reach, depth, tint, is_empty: true, middle: Detail::Nothing, seen: &mut seen, marked: &mut marked };
+        let mut drawing = Drawing { painter, view, tiles: &mut *tiles, grid, first, goal, needed, circles, reach, depth, tint, is_open: false, is_empty: true, middle: Detail::Nothing, seen: &mut seen, marked: &mut marked };
         let roots: Vec<Tile> = match grid {
             Grid::Healpix => (0..12).map(|number| Tile { of, level: 0, number }).collect(),
             Grid::Flat(p) => {
@@ -543,9 +553,9 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
             (Detail::Full, _) | (_, Detail::Full) => Detail::Full,
             _ => Detail::Nothing,
         };
-        drawing.is_empty
+        (drawing.is_empty, drawing.is_open)
     };
-    let is_outside_survey = sky.survey.is_some_and(|i| {
+    let (is_outside_survey, is_open) = sky.survey.map_or((false, true), |i| {
         draw(Grid::Healpix, Source::Survey(i as u8), (0, SURVEYS[i].max_order), level(FACE / CELL_PX), None, None, solid)
     });
     let in_view = |p: &Photo| angle(p.direction, view.forward) < reach + p.radius && p.radius * view.focal_px > SMALLEST;
@@ -591,7 +601,7 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
             credits.push(*number);
         }
     }
-    Seen { is_outside_survey, middle, in_view: layers_in_view, credits, ..seen }
+    Seen { is_outside_survey, hides_stars: !is_open, middle, in_view: layers_in_view, credits, ..seen }
 }
 
 /// Mark where a sharper picture is missing, by the rules for stars that are not loaded: blue if it is on its way, yellow if not,
@@ -960,7 +970,7 @@ mod tests {
     #[test]
     fn test_it_notices_where_a_survey_has_nothing() {
         // Has all 12 of the largest cells, but finer ones only in one of them.
-        struct Part(Found);
+        struct Part(Found, bool);
         impl Tiles for Part {
             fn get(&mut self, tile: Tile) -> Found {
                 self.peek(tile)
@@ -968,30 +978,40 @@ mod tests {
             fn peek(&mut self, tile: Tile) -> Found {
                 if tile.number >> (2 * tile.level) == 4 || tile.level == 0 { self.0 } else { Found::Missing }
             }
+            fn has_gaps(&self, tile: Tile) -> bool {
+                self.1 && tile.level == 0
+            }
             fn packed(&self) -> Vec<(u16, usize, Pyramid)> {
                 Vec::new()
             }
         }
         let map = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
         let inside = Grid::Healpix.point(Tile { of: Source::Survey(0), level: 0, number: 4 }, 0.5, 0.5);
-        let is_outside = |survey, direction, tiles: Found| {
+        let look = |survey, direction, tiles: Found, has_gaps| {
             let mut camera = from_sun(direction, 100.0, 5.0);
             let mut sky = Sky::new(Vec::new());
             sky.open(&mut camera);
             sky.survey = survey;
-            let mut is_outside = false;
+            let mut seen = Seen::default();
             let _ = egui::Context::default().run(egui::RawInput { screen_rect: Some(map), ..Default::default() }, |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
-                is_outside = pictures(&painter, &camera.build_view(map), &camera, &sky, &mut Part(tiles)).is_outside_survey;
+                seen = pictures(&painter, &camera.build_view(map), &camera, &sky, &mut Part(tiles, has_gaps));
             });
-            is_outside
+            seen
         };
+        let is_outside = |survey, direction, tiles| look(survey, direction, tiles, false).is_outside_survey;
         let ready = Found::Ready(TextureId::User(1));
         assert!(!is_outside(Some(0), inside, ready));
         assert!(is_outside(Some(0), inside.scale(-1.0), ready));
         // Nobody knows yet.
         assert!(!is_outside(Some(0), inside, Found::Queued));
         assert!(!is_outside(None, inside.scale(-1.0), ready));
+        // The Gaia stars can be seen at its edge, through holes in the large cells, and until it is there.
+        let hides = |survey, direction, tiles, has_gaps| look(survey, direction, tiles, has_gaps).hides_stars;
+        let edge = Grid::Healpix.point(Tile { of: Source::Survey(0), level: 0, number: 4 }, 0.5, 0.0);
+        assert!(hides(Some(0), inside, ready, true) && hides(Some(0), edge, ready, false));
+        assert!(!hides(Some(0), edge, ready, true) && !hides(Some(0), inside.scale(-1.0), ready, true));
+        assert!(!hides(Some(0), inside, Found::Queued, false) && !hides(None, inside, ready, false));
     }
 
     fn draw(camera: &Camera3D, sky: &Sky, tiles: &mut MadeUp) -> Vec<std::sync::Arc<Mesh>> {

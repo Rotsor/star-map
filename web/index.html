@@ -266,7 +266,7 @@
   }
   // Some photos have black areas where the telescope saw nothing: around M13, or between the parts of M51. They are
   // exactly black, and the darkest sky in the photos is not. Make them transparent, so that they do not hide the stars.
-  function withoutGaps(picture) {
+  async function withoutGaps(picture) {
     const { width, height } = picture;
     const canvas = new OffscreenCanvas(width, height);
     const context = canvas.getContext("2d", { willReadFrequently: true });
@@ -276,6 +276,8 @@
     const BLACK = 0xff000000;
     const area = new Int32Array(pixels.length);
     let changed = false;
+    // The program asks for this, to know whether stars can be seen through the picture.
+    picture.hasGaps = pixels.some(p => p >>> 24 !== 0xff);
     for (let first = 0; first < pixels.length; first++) {
       if (pixels[first] !== BLACK) continue;
       // All black pixels connected to this one. 1 marks those already found.
@@ -298,7 +300,7 @@
     for (let i = 0; i < pixels.length; i++) if (pixels[i] === 2) pixels[i] = BLACK;
     context.putImageData(image, 0, 0);
     picture.close();
-    return createImageBitmap(canvas);
+    return Object.assign(await createImageBitmap(canvas), { hasGaps: true });
   }
   async function loadPhotoFile(name, offset, bytes) {
     // The list is replaced when there are other photos. The name of their folder changes with them.

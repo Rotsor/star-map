@@ -35,6 +35,8 @@ Anything that flies through 3D, like *Overview* or *Show me around*, ends the 2D
 | Roman | our own storage, `photos/` next to `gaia-dr4/` | STScI: free to use with credit |
 | DSS2, Pan-STARRS, DESI Legacy (CC BY 4.0), DECaPS, 2MASS, WISE, to show instead of the Gaia stars | HiPS of CDS | ODbL 1.0, and credits for each |
 
+**The credits below the panel only list what is on the screen:** telescopes that are shown and have a picture in view, and the star data, unless a survey hides all of it. Pan-STARRS, DESI Legacy and DECaPS have gaps in which the Gaia stars can be seen, so the page looks for gaps in the cells of the view. Clusters and constellations are listed while they are marked. "All sources..." always shows the whole list.
+
 The servers of CDS allow all pages to read them. Those of STScI with the tiles of Roman only allow pages of STScI, so those have to be copied. Left out: the HiPS of Chandra, which states no license, and Mellinger's panorama, whose author reserves all rights.
 
 Where photos overlap, those with more detail are on top: Webb, Hubble, Andromeda, Roman, Euclid, Rubin, ESO. The panel can change that, hide each of them, and make them transparent. **Clicking a mark brings its photos to the top,** so that what was chosen is never hidden.

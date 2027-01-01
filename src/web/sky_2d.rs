@@ -1,11 +1,11 @@
 //! Connects the map with the 2D sky of [`crate::sky`]: what switches between them, and the part of the panel about photos.
 
 use super::state::Gaia3DState;
-use crate::gaia3d::EARTH_VIEW_PC;
+use crate::gaia3d::{ErrorBarMode, Landmark3DKind, EARTH_VIEW_PC};
 use crate::i18n::{t, tf1, tf3};
 use crate::panel::{choice, heading, Section, DIM};
-use crate::sky::draw::Detail;
-use crate::sky::layers::{number_of, roman_photo, PHOTOS, ROMAN, SURVEYS};
+use crate::sky::draw::{Detail, Tiles};
+use crate::sky::layers::{number_of, roman_photo, Layer, PHOTOS, ROMAN, SURVEYS};
 use crate::sky::{direction, read_stack, stack_text, usual_stack, Looks};
 use crate::wcs::{format_angle, format_dec_dms, format_ra_hms, galactic_to_icrs, vec_to_radec_deg};
 use egui::{RichText, Ui};
@@ -230,28 +230,50 @@ impl Gaia3DState {
         }
     }
 
-    /// Whose photos are shown.
-    pub fn photo_credits(&self, ui: &mut Ui) {
-        if !self.sky.active {
+    /// Whether anything on the screen comes from the star files.
+    pub fn shows_stars(&self) -> bool {
+        let hides = self.sky.active && !self.sky.is_moving() && self.sky.seen.hides_stars;
+        // Some marks of stars are drawn over a survey.
+        !hides || !self.settings.realistic_photometry || self.settings.error_bar_mode == ErrorBarMode::AllVisible || self.selected_star.is_some()
+    }
+
+    /// Whether clusters or constellations are marked.
+    pub fn shows_places(&self) -> bool {
+        let s = &self.settings;
+        let is_chosen = self.selected_landmark.is_some_and(|i| self.landmarks[i].kind != Landmark3DKind::SolarSystem);
+        s.show_landmarks || s.show_constellations || self.visit.is_some() || is_chosen
+    }
+
+    /// Whose photos are in view, or can be.
+    pub fn photo_credits(&self, ui: &mut Ui, all: bool) {
+        if !self.sky.active && !all {
             return;
         }
         let small = |text: &str| RichText::new(text).size(9.5);
-        ui.label(small(t("Photos:")).color(DIM));
-        let shown = PHOTOS.iter().enumerate().filter(|(i, _)| self.sky.opacity(*i) > 0.0).map(|(_, l)| l);
+        let is_shown = |layer: usize| all || self.sky.opacity(layer) > 0.0 && self.sky.seen.in_view.contains(&layer);
         // Those in our own storage say it for each picture.
-        for layer in shown.filter(|l| l.id != "eso").chain(self.sky.survey.map(|i| &SURVEYS[i])) {
+        let photos = PHOTOS.iter().enumerate().filter(|(i, _)| is_shown(*i) && (all || !self.pictures.is_packed(*i))).map(|(_, l)| l);
+        let surveys = SURVEYS.iter().enumerate().filter(|(i, _)| all || self.sky.survey == Some(*i)).map(|(_, l)| l);
+        let layers: Vec<&Layer> = photos.chain(surveys).collect();
+        let own = self.pictures.credits(&if all { self.pictures.all_of_roman() } else { self.sky.seen.credits.clone() });
+        if layers.is_empty() && own.is_empty() {
+            return;
+        }
+        ui.label(small(t("Photos:")).color(DIM));
+        for layer in &layers {
             ui.hyperlink_to(small(&format!("{}: {}", layer.name, layer.credit)), layer.credit_url);
         }
         // Wide views have dozens. The widest pictures come first.
         const MOST: usize = 10;
-        let credits = self.pictures.credits(&self.sky.seen.credits);
-        for (credit, url) in credits.iter().take(MOST) {
+        for (credit, url) in own.iter().take(MOST) {
             ui.hyperlink_to(small(credit), url);
         }
-        if credits.len() > MOST {
-            ui.hyperlink_to(small(&format!("ESO: +{}", credits.len() - MOST)), "https://www.eso.org/public/images/");
+        if own.len() > MOST {
+            ui.hyperlink_to(small(&format!("ESO: +{}", own.len() - MOST)), "https://www.eso.org/public/images/");
         }
-        ui.hyperlink_to(small("HiPS: CDS, Strasbourg"), "https://aladin.cds.unistra.fr/hips/");
-        ui.hyperlink_to(small("(ODbL)"), "https://opendatacommons.org/licenses/odbl/1-0/");
+        if !layers.is_empty() {
+            ui.hyperlink_to(small("HiPS: CDS, Strasbourg"), "https://aladin.cds.unistra.fr/hips/");
+            ui.hyperlink_to(small("(ODbL)"), "https://opendatacommons.org/licenses/odbl/1-0/");
+        }
     }
 }

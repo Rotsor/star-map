@@ -3,7 +3,7 @@
 
 use super::loader::error_text;
 use crate::sky::draw::{Found, Pyramid, Source, Tile, Tiles};
-use crate::sky::layers::{number_of, ROMAN};
+use crate::sky::layers::{number_of, PHOTOS, ROMAN};
 use crate::wcs::TanWcs;
 use anyhow::{anyhow, Result};
 use eframe::egui_wgpu::RenderState;
@@ -90,7 +90,7 @@ struct Own {
 }
 
 enum State {
-    Ready { id: TextureId, texture: wgpu::Texture, bytes: u64, used: u64 },
+    Ready { id: TextureId, texture: wgpu::Texture, bytes: u64, used: u64, has_gaps: bool },
     Loading,
     Missing,
     /// Until this time.
@@ -216,7 +216,8 @@ impl Pictures {
         let id = self.state.renderer.write().register_native_texture(device, &view, wgpu::FilterMode::Linear);
         let bytes = 4 * size.width as u64 * size.height as u64;
         self.bytes += bytes;
-        State::Ready { id, texture, bytes, used: self.frame }
+        let has_gaps = js_sys::Reflect::get(picture, &"hasGaps".into()).is_ok_and(|v| v.is_truthy());
+        State::Ready { id, texture, bytes, used: self.frame, has_gaps }
     }
 
     /// Start downloads for what the frame has asked for, and forget what was not used for longest.
@@ -304,12 +305,17 @@ impl Pictures {
         let own = self.own.borrow();
         let mut credits: Vec<(String, String)> = Vec::new();
         for (layer, _, image) in images.iter().filter_map(|i| own.images.get(*i as usize)) {
-            let text = format!("{}: {}", if *layer == ROMAN { "Roman" } else { "ESO" }, image.credit);
+            let text = format!("{}: {}", PHOTOS.get(*layer).map_or("Roman", |l| l.name), image.credit);
             if credits.iter().all(|(t, _)| *t != text) {
                 credits.push((text, image.credit_url.clone()));
             }
         }
         credits
+    }
+
+    /// The numbers of all images of Roman.
+    pub fn all_of_roman(&self) -> Vec<u16> {
+        self.packed().into_iter().filter(|(_, layer, _)| *layer == ROMAN).map(|(number, ..)| number).collect()
     }
 
     pub fn has_roman(&self) -> bool {
@@ -413,6 +419,10 @@ impl Tiles for Pictures {
             Some(State::Loading) => Found::Loading,
             _ => Found::Queued,
         }
+    }
+
+    fn has_gaps(&self, tile: Tile) -> bool {
+        matches!(self.tiles.get(&tile), Some(State::Ready { has_gaps: true, .. }))
     }
 
     fn packed(&self) -> Vec<(u16, usize, Pyramid)> {
