@@ -66,6 +66,10 @@ pub trait Tiles {
     fn peek(&mut self, tile: Tile) -> Found;
     /// The images of Roman that there are, by their numbers in the list.
     fn roman(&self) -> Vec<(u8, Pyramid)>;
+    /// Whether the finest pixels of a cell say nothing new, in one of its 4 × 4 blocks, by row and column of the picture.
+    fn is_blurred(&self, _tile: Tile, _row: usize, _column: usize) -> bool {
+        false
+    }
 }
 
 /// An image of Roman, cut into squares at several sizes.
@@ -349,7 +353,8 @@ impl<T: Tiles> Drawing<'_, T> {
                 // different ones, but only within their circles.
                 let is_here = above == tile || self.circles.as_ref().is_some_and(|c| c.iter().any(|(at, r)| angle(*at, self.view.forward) < *r));
                 if is_here && self.is_in_middle(tile) {
-                    self.middle = if above.level < self.needed { Detail::Full } else { Detail::More };
+                    let is_all = above.level < self.needed || self.is_blurred(above);
+                    self.middle = if is_all { Detail::Full } else { Detail::More };
                 }
             }
             Found::Loading | Found::Queued => self.wait(tile, found),
@@ -404,9 +409,29 @@ impl<T: Tiles> Drawing<'_, T> {
         circles.into_iter().map(move |c| c.intersect(cell)).filter(|part| part.width() > 4.0 && part.height() > 4.0)
     }
 
+    /// Whether the picture in the middle of the view is only enlarged at this level, although there are finer ones. If it is two
+    /// levels up, it is here too. That cell is always loaded.
+    fn is_blurred(&self, tile: Tile) -> bool {
+        if !matches!(self.grid, Grid::Healpix) {
+            return false;
+        }
+        let coarser = (tile.level >= self.first + 2).then(|| self.grid.parent(self.grid.parent(tile)));
+        [Some(tile), coarser].into_iter().flatten().any(|tile| {
+            let mut blocks = (0..16).map(|i| (i / 4, i % 4));
+            // Pictures of a HiPS are stored with both sides swapped.
+            let here = blocks.find(|&(row, column)| self.has_middle(tile, [row, column].map(|i| i as f64 / 4.0), [0.25; 2]));
+            here.is_some_and(|(row, column)| self.tiles.is_blurred(tile, row, column))
+        })
+    }
+
     fn is_in_middle(&self, tile: Tile) -> bool {
-        let [x, y] = self.grid.part(tile).filled;
-        let corners = [(0.0, 0.0), (x, 0.0), (x, y), (0.0, y)].map(|(x, y)| self.view.project(self.grid.point(tile, x, y).scale(self.depth)));
+        self.has_middle(tile, [0.0; 2], self.grid.part(tile).filled)
+    }
+
+    /// Whether the middle of the view is in this part of a cell.
+    fn has_middle(&self, tile: Tile, [left, top]: [f64; 2], [width, height]: [f64; 2]) -> bool {
+        let (right, bottom) = (left + width, top + height);
+        let corners = [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| self.view.project(self.grid.point(tile, x, y).scale(self.depth)));
         let [Some(a), Some(b), Some(c), Some(d)] = corners.map(|c| c.map(|(at, _)| at - self.view.center)) else { return false };
         // The middle is on the same side of all four sides.
         let sides = [(a, b), (b, c), (c, d), (d, a)].map(|(p, q)| p.x * q.y - p.y * q.x);
@@ -654,6 +679,8 @@ mod tests {
     struct MadeUp {
         last: u8,
         asked: HashMap<Tile, usize>,
+        /// From this level on, pictures are only enlarged, but only in one block of each cell.
+        blurred: Option<(u8, Vec3)>,
         roman: Vec<(u8, Pyramid)>,
     }
 
@@ -664,6 +691,12 @@ mod tests {
         }
         fn peek(&mut self, tile: Tile) -> Found {
             if tile.level <= self.last { Found::Ready(TextureId::User(tile.level as u64)) } else { Found::Missing }
+        }
+        fn is_blurred(&self, tile: Tile, row: usize, column: usize) -> bool {
+            let Some((level, place)) = self.blurred else { return false };
+            let middle = Grid::Healpix.point(tile, (row as f64 + 0.5) / 4.0, (column as f64 + 0.5) / 4.0);
+            // Half of the diagonal of a block
+            tile.level >= level && angle(middle, place) < 0.3 / (1 << tile.level) as f64
         }
         fn roman(&self) -> Vec<(u8, Pyramid)> {
             self.roman.clone()
@@ -741,6 +774,28 @@ mod tests {
         let places = waiting(vec![photo], None, f32::MIN);
         let size = (radius * from_sun(here, 100.0, 1.0).build_view(map).focal_px) as f32;
         assert!(!places.is_empty() && places.iter().all(|at| at.distance(map.center()) < 1.5 * size), "{places:?} {size}");
+    }
+
+    #[test]
+    fn test_enlarged_photos_promise_no_more_detail() {
+        let map = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
+        let here = Vec3::new(0.3, -0.8, 0.2).normalize();
+        let beside = here.add(Vec3::new(0.0, 0.0, 0.02)).normalize();
+        let middle = |field, place, level| {
+            let mut camera = from_sun(here, 100.0, field);
+            let mut sky = Sky::new(vec![Photo { layer: 0, direction: here, radius: 0.05, name: None, distance: None, is_part: false }]);
+            sky.open(&mut camera);
+            let mut seen = Seen::default();
+            let _ = egui::Context::default().run(egui::RawInput { screen_rect: Some(map), ..Default::default() }, |ctx| {
+                let mut tiles = MadeUp { last: 12, blurred: Some((level, place)), ..Default::default() };
+                seen = pictures(&ctx.layer_painter(egui::LayerId::background()), &camera.build_view(map), &camera, &sky, &mut tiles);
+            });
+            seen.middle
+        };
+        assert_eq!(middle(0.5, here, 7), Detail::Full);
+        // It is sharp at this zoom, or somewhere else is blurred.
+        assert_eq!(middle(5.0, here, 9), Detail::More);
+        assert_eq!(middle(0.5, beside, 7), Detail::More);
     }
 
     #[test]

@@ -78,7 +78,8 @@ struct Roman {
 }
 
 enum State {
-    Ready { id: TextureId, texture: wgpu::Texture, bytes: u64, used: u64 },
+    /// `blurred` has a bit for each of 4 × 4 blocks, row by row, see `blurredBlocks` in `web/index.html`.
+    Ready { id: TextureId, texture: wgpu::Texture, bytes: u64, used: u64, blurred: u16 },
     Loading,
     Missing,
     /// Until this time.
@@ -198,12 +199,13 @@ impl Pictures {
             },
             size,
         );
+        let blurred = js_sys::Reflect::get(picture, &"blurred".into()).ok().and_then(|b| b.as_f64()).unwrap_or(0.0) as u16;
         picture.close();
         let view = texture.create_view(&Default::default());
         let id = self.state.renderer.write().register_native_texture(device, &view, wgpu::FilterMode::Linear);
         let bytes = 4 * size.width as u64 * size.height as u64;
         self.bytes += bytes;
-        State::Ready { id, texture, bytes, used: self.frame }
+        State::Ready { id, texture, bytes, used: self.frame, blurred }
     }
 
     /// Start downloads for what the frame has asked for, and forget what was not used for longest.
@@ -387,6 +389,10 @@ impl Tiles for Pictures {
             Some(State::Loading) => Found::Loading,
             _ => Found::Queued,
         }
+    }
+
+    fn is_blurred(&self, tile: Tile, row: usize, column: usize) -> bool {
+        matches!(self.tiles.get(&tile), Some(State::Ready { blurred, .. }) if blurred >> (4 * row + column) & 1 == 1)
     }
 
     fn roman(&self) -> Vec<(u8, Pyramid)> {
