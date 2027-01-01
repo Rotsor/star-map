@@ -545,34 +545,50 @@ impl App {
     }
 }
 
-/// Whose data the map shows. Their licenses ask for this, so it is never hidden in a section.
+/// Whose data is on the screen. Their licenses ask for this, so it is never hidden in a section. What is not on the screen is
+/// only listed on demand.
 fn credits(ui: &mut egui::Ui, gaia3d: &Gaia3DState) {
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
         let small = |text| RichText::new(text).size(9.5).color(DIM);
-        ui.label(small(t("Star data:")));
-        let gaia = "https://www.cosmos.esa.int/web/gaia";
-        ui.hyperlink_to(RichText::new("ESA/Gaia/DPAC").size(9.5), gaia);
-        ui.label(small(t("and Hipparcos,")));
-        let license = "https://creativecommons.org/licenses/by-nc/3.0/igo/";
-        ui.hyperlink_to(RichText::new("CC BY-NC 3.0 IGO").size(9.5), license);
-        ui.label(small(t(". Rearranged for this map, with some distances estimated.")));
-        ui.label(small(t("Distances:")));
-        ui.hyperlink_to(RichText::new("gdr4distvel, Bailer-Jones & Malhan").size(9.5), "https://dc.g-vo.org/tableinfo/gdr4distvel.main");
-        ui.hyperlink_to(RichText::new("(CC BY 4.0)").size(9.5), "https://creativecommons.org/licenses/by/4.0/");
-        ui.hyperlink_to(RichText::new("Hunt et al. 2026").size(9.5), "https://arxiv.org/abs/2612.39517");
-        ui.label(small(t("Names of stars:")));
-        ui.hyperlink_to(RichText::new("SIMBAD, CDS").size(9.5), "https://simbad.cds.unistra.fr/");
-        ui.hyperlink_to(RichText::new("(ODbL)").size(9.5), "https://opendatacommons.org/licenses/odbl/1-0/");
-        ui.hyperlink_to(RichText::new("IAU WGSN").size(9.5), "https://exopla.net/star-names/modern-iau-star-names/");
-        ui.label(small(t("Clusters and constellations:")));
-        ui.hyperlink_to(RichText::new("Hunt & Reffert 2024").size(9.5), "https://doi.org/10.1051/0004-6361/202348662");
-        ui.hyperlink_to(RichText::new("H. Baumgardt").size(9.5), "https://people.smp.uq.edu.au/HolgerBaumgardt/globular/");
-        let license = "https://github.com/ofrohn/d3-celestial/blob/master/LICENSE";
-        ui.hyperlink_to(RichText::new("d3-celestial, © O. Frohn").size(9.5), license);
-        gaia3d.photo_credits(ui);
+        let id = egui::Id::new("all sources");
+        let all: bool = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+        if all || gaia3d.shows_stars() {
+            star_credits(ui);
+        }
+        if all || gaia3d.shows_places() {
+            ui.label(small(t("Clusters and constellations:")));
+            ui.hyperlink_to(RichText::new("Hunt & Reffert 2024").size(9.5), "https://doi.org/10.1051/0004-6361/202348662");
+            ui.hyperlink_to(RichText::new("H. Baumgardt").size(9.5), "https://people.smp.uq.edu.au/HolgerBaumgardt/globular/");
+            let license = "https://github.com/ofrohn/d3-celestial/blob/master/LICENSE";
+            ui.hyperlink_to(RichText::new("d3-celestial, © O. Frohn").size(9.5), license);
+        }
+        gaia3d.photo_credits(ui, all);
+        let more = if all { "Only what is in view" } else { "All sources..." };
+        if ui.link(RichText::new(t(more)).size(9.5).color(DIM).underline()).clicked() {
+            ui.data_mut(|d| d.insert_temp(id, !all));
+        }
     });
+}
+
+fn star_credits(ui: &mut egui::Ui) {
+    let small = |text| RichText::new(text).size(9.5).color(DIM);
+    ui.label(small(t("Star data:")));
+    let gaia = "https://www.cosmos.esa.int/web/gaia";
+    ui.hyperlink_to(RichText::new("ESA/Gaia/DPAC").size(9.5), gaia);
+    ui.label(small(t("and Hipparcos,")));
+    let license = "https://creativecommons.org/licenses/by-nc/3.0/igo/";
+    ui.hyperlink_to(RichText::new("CC BY-NC 3.0 IGO").size(9.5), license);
+    ui.label(small(t(". Rearranged for this map, with some distances estimated.")));
+    ui.label(small(t("Distances:")));
+    ui.hyperlink_to(RichText::new("gdr4distvel, Bailer-Jones & Malhan").size(9.5), "https://dc.g-vo.org/tableinfo/gdr4distvel.main");
+    ui.hyperlink_to(RichText::new("(CC BY 4.0)").size(9.5), "https://creativecommons.org/licenses/by/4.0/");
+    ui.hyperlink_to(RichText::new("Hunt et al. 2026").size(9.5), "https://arxiv.org/abs/2612.39517");
+    ui.label(small(t("Names of stars:")));
+    ui.hyperlink_to(RichText::new("SIMBAD, CDS").size(9.5), "https://simbad.cds.unistra.fr/");
+    ui.hyperlink_to(RichText::new("(ODbL)").size(9.5), "https://opendatacommons.org/licenses/odbl/1-0/");
+    ui.hyperlink_to(RichText::new("IAU WGSN").size(9.5), "https://exopla.net/star-names/modern-iau-star-names/");
 }
 
 impl eframe::App for App {
