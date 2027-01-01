@@ -4,11 +4,15 @@
 
 CDS has enlarged all pictures of a tile set to the same finest level, which says nothing about how sharp they are. But it
 lists which pictures are at each place, with their corners ("HpxFinder"). Their sizes in pixels come from the first bytes of
-the original files. Each line is one picture: the layer, right ascension and declination of its middle, width and height
-in degrees on a flat map around it, the direction of its width from east to north in degrees, and arc seconds per pixel.
+the original files. Each line is one picture: the layer, right ascension and declination of its
+middle, width and height in degrees on a flat map around it, the direction of its width from east to north in degrees, arc
+seconds per pixel. Pictures of ESO also have their name in the archive and their title, and are sorted by it, as the panel lists
+them. Those of Hubble and Webb cannot be told apart in the tile sets of CDS, so the panel has no list of them.
 """
+import html
 import json
 import math
+import re
 import time
 import urllib.error
 import urllib.request
@@ -22,6 +26,10 @@ SOURCES = {
     "hubble": ("https://cdn.esahubble.org/archives/images/large/", 3),
     "webb": ("https://cdn.esawebb.org/archives/images/large/", 14),
 }
+# As in `eso.py`, which packs the pictures of ESO
+LEFT_OUT = {"eso1124a", "eso1212a"}
+# Whose pictures the panel lists
+LISTED = {"eso"}
 # One cell of the finest level is read for each of these, which are smaller than any picture of Webb.
 SAMPLE_ORDER = 12
 
@@ -66,6 +74,11 @@ def jpeg_size(data):
     return None
 
 
+def title_in(data):
+    found = re.search(rb"<dc:title>.*?<rdf:li[^>]*>(.*?)</rdf:li>", data, re.S) or re.search(rb'dc:title="([^"]*)"', data)
+    return " ".join(html.unescape(found[1].decode("utf-8", "replace")).split()) if found else ""
+
+
 def outline(corners):
     """Middle, width, height and direction of four corners, in degrees."""
     places = []
@@ -106,20 +119,29 @@ def outlines(layer):
     corners_of = pictures(layer)
     originals, _ = SOURCES[layer]
     with ThreadPoolExecutor(8) as pool:
-        def size(name):
-            # The size can be behind a large preview.
-            return next((s for most in (1 << 16, 1 << 20) if (s := jpeg_size(fetch(f"{originals}{name}.jpg", most) or b""))), None)
-        sizes = dict(zip(corners_of, pool.map(size, corners_of)))
+        def about(name):
+            # Both can be behind a large preview.
+            size, title = None, ""
+            for most in (1 << 16, 1 << 20):
+                data = fetch(f"{originals}{name}.jpg", most) or b""
+                size, title = jpeg_size(data), title_in(data)
+                if not data or size and (title or layer not in LISTED):
+                    break
+            return size, title if layer in LISTED else ""
+        known = dict(zip(corners_of, pool.map(about, corners_of)))
     lines = []
-    for name, corners in sorted(corners_of.items()):
-        if not sizes[name] or len(corners) != 4:
+    for name, corners in sorted(corners_of.items(), key=lambda c: (known[c[0]][1].casefold() or "~", c[0])):
+        size, title = known[name]
+        if name in LEFT_OUT:
+            continue
+        if not size or len(corners) != 4:
             print(f"{layer}: nothing known about {name}")
             continue
         ra, dec, width, height, turn = outline(corners)
-        pixel = 3600 * math.sqrt(width * height / (sizes[name][0] * sizes[name][1]))
+        pixel = 3600 * math.sqrt(width * height / (size[0] * size[1]))
         # Pictures of black holes are far too small to see here.
         if max(width, height) * 3600 > 1:
-            lines.append(f"{layer}\t{ra:.4f}\t{dec:.4f}\t{width:.4f}\t{height:.4f}\t{turn:.1f}\t{pixel:.3g}")
+            lines.append(f"{layer}\t{ra:.4f}\t{dec:.4f}\t{width:.4f}\t{height:.4f}\t{turn:.1f}\t{pixel:.3g}" + (f"\t{name}\t{title or name}" if layer in LISTED else ""))
     print(f"{layer}: {len(lines)} of {len(corners_of)} pictures", flush=True)
     return lines
 

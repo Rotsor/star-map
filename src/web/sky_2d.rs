@@ -3,12 +3,80 @@
 use super::state::Gaia3DState;
 use crate::gaia3d::{ErrorBarMode, Landmark3DKind, EARTH_VIEW_PC};
 use crate::i18n::{t, tf1, tf3};
-use crate::panel::{choice, heading, Section, DIM};
+use crate::panel::{choice, heading, Section, CHANGED, DIM, TEXT};
 use crate::sky::draw::{Detail, Tiles};
-use crate::sky::layers::{number_of, roman_photo, Layer, PHOTOS, ROMAN, SURVEYS};
-use crate::sky::{direction, read_stack, stack_text, usual_stack, Looks};
+use crate::sky::layers::{is_merged, number_of, roman_outline, roman_photo, Hidden, Layer, PHOTOS, ROMAN, SURVEYS};
+use crate::sky::{direction, read_stack, stack_text, usual_stack, Looks, Sky};
 use crate::wcs::{format_angle, format_dec_dms, format_ra_hms, galactic_to_icrs, vec_to_radec_deg};
+use egui::collapsing_header::{paint_default_icon, CollapsingState};
 use egui::{RichText, Ui};
+
+/// Opens and closes the list of pictures of a telescope.
+fn list_arrow(ui: &mut Ui, list: &mut CollapsingState, telescope: &str, has_hidden: bool) {
+    let (rect, arrow) = ui.allocate_exact_size(egui::vec2(12.0, ui.spacing().interact_size.y), egui::Sense::click());
+    let help = t(if has_hidden { "Single pictures. Some are switched off" } else { "Single pictures" });
+    arrow.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, list.is_open(), format!("{telescope}: {help}")));
+    let icon = arrow.clone().with_new_rect(egui::Rect::from_center_size(rect.center(), egui::vec2(9.0, 9.0)));
+    let usual = ui.visuals().widgets.inactive.fg_stroke.color;
+    if has_hidden {
+        ui.visuals_mut().widgets.inactive.fg_stroke.color = CHANGED;
+    }
+    paint_default_icon(ui, list.openness(ui.ctx()), &icon);
+    ui.visuals_mut().widgets.inactive.fg_stroke.color = usual;
+    if arrow.on_hover_text(help).clicked() {
+        list.toggle(ui);
+    }
+}
+
+/// The single pictures of a telescope, each with a checkbox: those in view, and the others too if somebody wants them.
+fn list_pictures(ui: &mut Ui, sky: &mut Sky, layer: usize, knows_view: bool, is_on: bool) {
+    let id = ui.id().with("all");
+    let mut with_others = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let is_in_view = |i: &usize| knows_view && sky.seen.pictures.binary_search(i).is_ok();
+    let (mut listed, others): (Vec<usize>, Vec<usize>) = (0..sky.outlines.len()).filter(|i| sky.outlines[*i].layer == layer).partition(is_in_view);
+    let in_view = listed.len();
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 17, right: 0, top: 0, bottom: 4 }).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let buttons = [("All", false), ("None", true)].map(|(label, hides)| {
+                ui.add_enabled(is_on, egui::Button::new(t(label)).small()).on_hover_text(t("All pictures in this list")).clicked().then_some(hides)
+            });
+            let button = egui::Button::new(tf1("Out of view: {0}", others.len())).small().selected(with_others);
+            if ui.add(button).on_hover_text(t("Also list the pictures that are not in this view")).clicked() {
+                with_others = !with_others;
+                ui.data_mut(|d| d.insert_temp(id, with_others));
+            }
+            if with_others {
+                listed.extend(others);
+            }
+            if let Some(hides) = buttons.into_iter().flatten().next() {
+                listed.iter().map(|i| &sky.outlines[*i]).for_each(|o| sky.hidden.set(layer, o.id, hides));
+            }
+        });
+        if listed.is_empty() {
+            let text = if knows_view || sky.active { "No pictures in this view" } else { "Press [V] for the 2D sky" };
+            ui.label(RichText::new(t(text)).size(11.0).color(DIM));
+            return;
+        }
+        let height = ui.spacing().interact_size.y;
+        let area = egui::ScrollArea::vertical().max_height(9.0 * height).auto_shrink([false, true]);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        area.show_rows(ui, height, listed.len(), |ui, rows| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            for k in rows {
+                let picture = &sky.outlines[listed[k]];
+                let mut is_chosen = sky.is_chosen(picture);
+                let text = RichText::new(t(picture.title)).size(11.5).color(if k < in_view { TEXT } else { DIM });
+                let about = if picture.title == picture.id { picture.id.to_string() } else { format!("{} ({})", t(picture.title), picture.id) };
+                let row = ui.add_enabled(is_on, egui::Checkbox::new(&mut is_chosen, text)).on_hover_text(about);
+                if row.changed() {
+                    sky.hidden.set(layer, picture.id, !is_chosen);
+                }
+            }
+        });
+    });
+}
 
 impl Gaia3DState {
     fn looks(&self) -> Looks {
@@ -92,7 +160,8 @@ impl Gaia3DState {
             }
         }
         let images = self.pictures.new_roman();
-        self.sky.photos.extend(images.iter().map(|(wcs, name, distance)| roman_photo(wcs, name, *distance)));
+        self.sky.photos.extend(images.iter().map(|(wcs, _, name, distance)| roman_photo(wcs, name, *distance)));
+        self.sky.outlines.extend(images.iter().map(|(wcs, id, name, _)| roman_outline(wcs, id, name)));
     }
 
     /// To be called when the map was drawn, but before the light spills over it.
@@ -141,7 +210,8 @@ impl Gaia3DState {
         let layers = if layers.is_empty() { layers } else { format!("layers={layers} ") };
         let survey = self.sky.survey.map_or(String::new(), |i| format!("survey={} ", SURVEYS[i].id));
         let align = if self.sky.is_aligned { "" } else { "align=0 " };
-        format!("sky={:.8},{:.8},{:.6},{:.3} {layers}{survey}{align}", c.yaw, c.pitch, c.fov_deg, c.distance.max(EARTH_VIEW_PC))
+        let hide = if self.sky.hidden.is_empty() { String::new() } else { format!("hide={} ", self.sky.hidden.text(&self.sky.outlines)) };
+        format!("sky={:.8},{:.8},{:.6},{:.3} {layers}{survey}{align}{hide}", c.yaw, c.pitch, c.fov_deg, c.distance.max(EARTH_VIEW_PC))
     }
 
     /// Show the 2D sky if a link asks for it.
@@ -157,6 +227,7 @@ impl Gaia3DState {
         self.camera.distance = distance.clamp(EARTH_VIEW_PC, 1e7);
         self.sky.open(&mut self.camera);
         self.sky.stack = read_stack(value("layers"));
+        self.sky.hidden = Hidden::read(value("hide").unwrap_or_default(), &self.sky.outlines);
         self.sky.is_aligned = value("align") != Some("0");
         self.sky.survey = value("survey").and_then(|v| SURVEYS.iter().position(|s| s.id == v));
         true
@@ -166,7 +237,7 @@ impl Gaia3DState {
     pub fn photos_section(&mut self, ui: &mut Ui) {
         let sky = &mut self.sky;
         let state = sky.survey.map_or(String::new(), |i| SURVEYS[i].name.to_string());
-        let is_changed = sky.survey.is_some() || !sky.is_aligned || sky.stack != usual_stack();
+        let is_changed = sky.survey.is_some() || !sky.is_aligned || !sky.hidden.is_empty() || sky.stack != usual_stack();
         let resets = Section::new("Photos of Telescopes").settings(state, is_changed).show(ui, |ui| {
             heading(ui, "IN THE 2D SKY");
             ui.horizontal(|ui| {
@@ -182,6 +253,9 @@ impl Gaia3DState {
             let listed: Vec<usize> = (0..sky.stack.len()).rev().filter(|i| has_roman || sky.stack[*i].layer != ROMAN).collect();
             let mut raised = None;
             for (row, &i) in listed.iter().enumerate() {
+                let layer = sky.stack[i].layer;
+                let id = egui::Id::new(("pictures of", layer));
+                let mut list = CollapsingState::load_with_default_open(ui.ctx(), id, false);
                 let shown = &mut sky.stack[i];
                 let about = ("Roman", "Pictures of the Nancy Grace Roman Space Telescope, in infrared light");
                 let (name, help) = PHOTOS.get(shown.layer).map_or(about, |l| (l.name, l.help));
@@ -190,6 +264,12 @@ impl Gaia3DState {
                 ui.horizontal(|ui| {
                     if is_empty {
                         ui.set_opacity(0.4);
+                    }
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if is_merged(layer) {
+                        ui.add_space(12.0 + ui.spacing().item_spacing.x);
+                    } else {
+                        list_arrow(ui, &mut list, name, sky.hidden.any_of(layer));
                     }
                     let size = egui::vec2(88.0, ui.spacing().interact_size.y);
                     ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -202,6 +282,10 @@ impl Gaia3DState {
                     if row > 0 && ui.small_button("▲").on_hover_text(t("Show these photos over all others")).clicked() {
                         raised = Some(shown.layer);
                     }
+                });
+                let is_on = shown.is_on;
+                list.show_body_unindented(ui, |ui| {
+                    ui.push_id(layer, |ui| list_pictures(ui, sky, layer, knows_view, is_on));
                 });
             }
             if let Some(layer) = raised {
@@ -226,7 +310,7 @@ impl Gaia3DState {
             }
         });
         if resets {
-            (sky.survey, sky.stack, sky.is_aligned) = (None, usual_stack(), true);
+            (sky.survey, sky.stack, sky.is_aligned, sky.hidden) = (None, usual_stack(), true, Hidden::default());
         }
     }
 
@@ -250,7 +334,7 @@ impl Gaia3DState {
             return;
         }
         let small = |text: &str| RichText::new(text).size(9.5);
-        let is_shown = |layer: usize| all || self.sky.opacity(layer) > 0.0 && self.sky.seen.in_view.contains(&layer);
+        let is_shown = |layer: usize| all || self.sky.opacity(layer) > 0.0 && self.sky.seen.pictures.iter().map(|i| &self.sky.outlines[*i]).any(|o| o.layer == layer && self.sky.is_chosen(o));
         // Those in our own storage say it for each picture.
         let photos = PHOTOS.iter().enumerate().filter(|(i, _)| is_shown(*i) && (all || !self.pictures.is_packed(*i))).map(|(_, l)| l);
         let surveys = SURVEYS.iter().enumerate().filter(|(i, _)| all || self.sky.survey == Some(*i)).map(|(_, l)| l);

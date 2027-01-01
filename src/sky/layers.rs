@@ -6,7 +6,8 @@
 
 use crate::catalog;
 use crate::gaia3d::{Landmark3D, Landmark3DKind as Kind};
-use crate::wcs::{icrs_to_galactic, radec_deg_to_vec, TanWcs, Vec3};
+use crate::wcs::{format_dec_dms, format_ra_hms, galactic_to_icrs, icrs_to_galactic, radec_deg_to_vec, vec_to_radec_deg, TanWcs, Vec3};
+use std::collections::{BTreeMap, BTreeSet};
 
 const OUTLINES: &str = include_str!("outlines.tsv");
 const COVERAGE: &str = include_str!("coverage.tsv");
@@ -125,6 +126,11 @@ impl Layer {
 
 pub fn id_of(layer: usize) -> &'static str {
     PHOTOS.get(layer).map_or("roman", |l| l.id)
+}
+
+/// Whether the pictures of a telescope lie on each other, and CDS only has them as one. Then no single one can be hidden.
+pub fn is_merged(layer: usize) -> bool {
+    matches!(id_of(layer), "hubble" | "webb")
 }
 
 pub fn number_of(id: &str) -> Option<usize> {
@@ -255,9 +261,14 @@ impl Photo {
 /// Half a degree
 const WIDE: f64 = 0.0087;
 
-/// A single picture of ESO, Hubble or Webb, as `tools/photos/outlines.py` has found it.
+/// A single picture. Those of ESO, Hubble and Webb are as `tools/photos/outlines.py` has found them, and those of Roman as their list
+/// says. Of the other telescopes, only a circle around each is known, so there it is a square.
 pub struct Outline {
     pub layer: usize,
+    /// Its name in the archive, which links have, or nothing if it [`is_merged`].
+    pub id: &'static str,
+    /// What it shows.
+    pub title: &'static str,
     /// Direction from the Sun in galactic coordinates.
     pub middle: Vec3,
     /// Along its width and height, on a flat map around the middle.
@@ -274,9 +285,20 @@ impl Outline {
         self.middle.add(self.axes[0].scale(x * self.half[0])).add(self.axes[1].scale(y * self.half[1])).normalize()
     }
 
+    /// Its corners, one after the other around it, when it is larger by this part.
+    pub fn corners(&self, more: f64) -> [Vec3; 4] {
+        let m = 1.0 + more;
+        [(-m, -m), (m, -m), (m, m), (-m, m)].map(|(x, y)| self.point(x, y))
+    }
+
     pub fn contains(&self, direction: Vec3) -> bool {
         let ahead = direction.dot(self.middle);
         ahead > 0.0 && (0..2).all(|i| direction.dot(self.axes[i]).abs() <= self.half[i] * ahead)
+    }
+
+    /// Half of its shorter side, on the flat map.
+    pub fn smaller_half(&self) -> f64 {
+        self.half[0].min(self.half[1])
     }
 
     /// Of a circle around it, in radians.
@@ -285,11 +307,124 @@ impl Outline {
     }
 }
 
+/// What the pictures of Euclid and Rubin show, by right ascension and declination in degrees. Euclid's are all of its Early Release
+/// Observations.
+const TITLES: [(f64, f64, &str); 19] = [
+    (5.07, 59.29, "IC 10"),
+    (5.75, -49.27, "Abell 2764"),
+    (49.66, 41.64, "Perseus Cluster"),
+    (54.03, -35.27, "Fornax Cluster"),
+    (56.75, 68.06, "IC 342"),
+    (64.04, -55.77, "Dorado Group"),
+    (65.00, 28.02, "Taurus Molecular Cloud"),
+    (82.89, 12.34, "Barnard 30"),
+    (85.16, -2.57, "Horsehead Nebula"),
+    (86.68, 0.00, "Messier 78"),
+    (114.25, 65.60, "NGC 2403"),
+    (124.76, 70.72, "Holmberg II"),
+    (254.27, -4.09, "Messier 10 (NGC 6254)"),
+    (265.15, -53.68, "NGC 6397"),
+    (287.43, -63.85, "NGC 6744"),
+    (296.25, -14.82, "NGC 6822"),
+    (328.41, 17.70, "Abell 2390"),
+    (186.29, 6.90, "Virgo Cluster"),
+    (271.70, -23.76, "Trifid and Lagoon Nebulae"),
+];
+
+/// Those of telescopes without outlines: a square around each photo.
+pub fn squares(photos: &[Photo]) -> Vec<Outline> {
+    let square = |p: &Photo| {
+        let middle = p.direction;
+        let axes = icrs_to_galactic(Vec3::new(0.0, 0.0, 1.0)).cross(middle).normalize();
+        let (ra, dec) = vec_to_radec_deg(galactic_to_icrs(middle));
+        // These two live as long as the page, as all others.
+        let id = format!("{}_{}", (ra * 10.0).round() as i64, (dec * 10.0).round() as i64).leak();
+        let known = TITLES.iter().find(|(r, d, _)| radec_deg_to_vec(*r, *d).sub(radec_deg_to_vec(ra, dec)).norm() < 0.002);
+        let title = known.map(|k| k.2).or(p.name).unwrap_or_else(|| format!("{}, {}", format_ra_hms(ra), format_dec_dms(dec)).leak());
+        let pixel = PHOTOS[p.layer].pixel_arcsec().unwrap_or(0.1);
+        Outline { layer: p.layer, id, title, middle, axes: [axes, middle.cross(axes)], half: [p.radius.tan(); 2], pixel }
+    };
+    let mut squares: Vec<Outline> = photos.iter().filter(|p| PHOTOS.get(p.layer).is_some_and(|l| l.pixel_arcsec().is_some())).map(square).collect();
+    squares.sort_by_key(|o| o.title);
+    squares
+}
+
+/// That of an image of Roman.
+pub fn roman_outline(wcs: &TanWcs, id: &'static str, title: &'static str) -> Outline {
+    let at = |u, v| icrs_to_galactic(wcs.uv_to_vec(u, v));
+    let middle = at(0.5, 0.5);
+    let sides = [at(1.0, 0.5), at(0.5, 0.0)].map(|side| side.scale(1.0 / side.dot(middle)).sub(middle));
+    Outline { layer: ROMAN, id, title, middle, axes: sides.map(|s| s.normalize()), half: sides.map(|s| s.norm()), pixel: wcs.pixel_scale_arcsec() }
+}
+
+/// Single pictures that are not shown, although their telescope may be.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Hidden(BTreeMap<usize, BTreeSet<String>>);
+
+impl Hidden {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether any picture of this layer is hidden.
+    pub fn any_of(&self, layer: usize) -> bool {
+        self.0.contains_key(&layer)
+    }
+
+    pub fn has(&self, layer: usize, id: &str) -> bool {
+        self.0.get(&layer).is_some_and(|ids| ids.contains(id))
+    }
+
+    pub fn set(&mut self, layer: usize, id: &str, is_hidden: bool) {
+        let ids = self.0.entry(layer).or_default();
+        if is_hidden {
+            ids.insert(id.to_string());
+        } else {
+            ids.remove(id);
+        }
+        if ids.is_empty() {
+            self.0.remove(&layer);
+        }
+    }
+
+    /// For links: the names of the hidden pictures of each telescope, or after a `!` those of all others, if these are fewer.
+    pub fn text(&self, all: &[Outline]) -> String {
+        let of = |(layer, ids): (&usize, &BTreeSet<String>)| {
+            let shown: Vec<&str> = all.iter().filter(|o| o.layer == *layer && !ids.contains(o.id)).map(|o| o.id).collect();
+            // More pictures of Roman can appear, and their list may arrive after the link was read.
+            let names = if *layer != ROMAN && shown.len() < ids.len() {
+                format!("!{}", shown.join("."))
+            } else {
+                ids.iter().map(String::as_str).collect::<Vec<_>>().join(".")
+            };
+            format!("{}:{names}", id_of(*layer))
+        };
+        self.0.iter().map(of).collect::<Vec<_>>().join(",")
+    }
+
+    pub fn read(text: &str, all: &[Outline]) -> Self {
+        let mut hidden = Self::default();
+        for (layer, names) in text.split(',').filter_map(|part| part.split_once(':')).filter_map(|(id, names)| Some((number_of(id).filter(|l| !is_merged(*l))?, names))) {
+            match names.strip_prefix('!') {
+                Some(shown) => {
+                    let shown: BTreeSet<&str> = shown.split('.').collect();
+                    all.iter().filter(|o| o.layer == layer && !shown.contains(o.id)).for_each(|o| hidden.set(layer, o.id, true));
+                }
+                None => names.split('.').filter(|n| !n.is_empty()).for_each(|n| hidden.set(layer, n, true)),
+            }
+        }
+        hidden
+    }
+}
+
 pub fn all_outlines() -> Vec<Outline> {
     OUTLINES.lines().filter_map(|line| {
-        let (id, numbers) = line.split_once('\t')?;
-        let numbers: Vec<f64> = numbers.split('\t').filter_map(|n| n.parse().ok()).collect();
+        let parts: Vec<&'static str> = line.split('\t').collect();
+        let (&telescope, rest) = parts.split_first()?;
+        let (numbers, names) = rest.split_at_checked(6)?;
+        let numbers: Vec<f64> = numbers.iter().filter_map(|n| n.parse().ok()).collect();
         let &[ra, dec, width, height, turn, pixel] = &numbers[..] else { return None };
+        let (id, title) = if let &[id, title] = names { (id, title) } else { ("", "") };
         let middle = radec_deg_to_vec(ra, dec);
         let east = radec_deg_to_vec(ra + 90.0, 0.0);
         let north = middle.cross(east);
@@ -297,7 +432,7 @@ pub fn all_outlines() -> Vec<Outline> {
         let axes = [east.scale(cos).add(north.scale(sin)), north.scale(cos).sub(east.scale(sin))].map(icrs_to_galactic);
         // The size on the flat map is in degrees of a small angle, so without a tangent.
         let half = [width, height].map(|v| 0.5 * v.to_radians());
-        Some(Outline { layer: number_of(id)?, middle: icrs_to_galactic(middle), axes, half, pixel })
+        Some(Outline { layer: number_of(telescope)?, id, title, middle: icrs_to_galactic(middle), axes, half, pixel })
     }).collect()
 }
 
@@ -392,6 +527,41 @@ mod tests {
         for o in &all {
             assert!(o.contains(o.middle) && o.contains(o.point(0.99, -0.99)) && !o.contains(o.point(1.01, 0.0)));
         }
+    }
+
+    #[test]
+    fn test_every_picture_can_be_hidden_and_links_know_which() {
+        let photos = all_photos(&crate::gaia3d::all_3d_landmarks());
+        let mut all = all_outlines();
+        all.extend(squares(&photos));
+        let mut names = BTreeSet::new();
+        for o in all.iter().filter(|o| !is_merged(o.layer)) {
+            assert!(names.insert((o.layer, o.id)), "{} twice", o.id);
+            assert!(!o.title.is_empty() && !o.id.is_empty() && o.id.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)), "{} {}", o.id, o.title);
+        }
+        for (i, layer) in PHOTOS.iter().enumerate() {
+            assert!(all.iter().any(|o| o.layer == i), "{}", layer.name);
+        }
+        let at_places: Vec<&str> = squares(&photos).iter().map(|o| o.title).filter(|t| t.contains('°')).collect();
+        assert!(at_places.is_empty() && TITLES.iter().all(|(.., title)| all.iter().any(|o| o.title == *title)), "{at_places:?}");
+        for p in photos.iter().filter(|p| PHOTOS[p.layer].id == "euclid") {
+            assert!(all.iter().any(|o| o.layer == p.layer && o.contains(p.direction)));
+        }
+        let (euclid, eso) = (number_of("euclid").unwrap(), number_of("eso").unwrap());
+        let mut hidden = Hidden::default();
+        assert!(hidden.is_empty() && hidden.text(&all).is_empty() && Hidden::read("", &all) == hidden);
+        hidden.set(eso, "eso0934a", true);
+        hidden.set(ROMAN, "orion_nebula", true);
+        all.iter().filter(|o| o.layer == euclid).skip(2).for_each(|o| hidden.set(euclid, o.id, true));
+        let text = hidden.text(&all);
+        assert!(text.contains("eso:eso0934a") && text.contains("roman:orion_nebula") && text.contains("euclid:!") && text.len() < 100, "{text}");
+        assert_eq!(Hidden::read(&text, &all), hidden);
+        // None at all
+        all.iter().filter(|o| o.layer == euclid).for_each(|o| hidden.set(euclid, o.id, true));
+        assert!(Hidden::read("hubble:heic1501a,nothing:a,eso:", &all).is_empty());
+        assert_eq!(Hidden::read(&hidden.text(&all), &all), hidden);
+        hidden.set(ROMAN, "orion_nebula", false);
+        assert!(!hidden.any_of(ROMAN) && hidden.has(eso, "eso0934a"));
     }
 
     #[test]

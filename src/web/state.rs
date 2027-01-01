@@ -367,6 +367,7 @@ impl Gaia3DState {
             sky: {
                 let mut sky = crate::sky::Sky::new(crate::sky::layers::all_photos(&landmarks));
                 sky.outlines = crate::sky::layers::all_outlines();
+                sky.outlines.extend(crate::sky::layers::squares(&sky.photos));
                 sky
             },
             pictures,

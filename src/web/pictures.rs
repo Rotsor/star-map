@@ -45,6 +45,7 @@ struct Packed {
 
 #[derive(Deserialize)]
 struct PackedImage {
+    id: String,
     name: String,
     credit: String,
     credit_url: String,
@@ -295,11 +296,11 @@ impl Pictures {
     }
 
     /// Places, names and distances of the images of Roman, once when they are known.
-    pub fn new_roman(&self) -> Vec<(TanWcs, &'static str, Option<f64>)> {
+    pub fn new_roman(&self) -> Vec<(TanWcs, &'static str, &'static str, Option<f64>)> {
         let new = std::mem::take(&mut self.own.borrow_mut().new_roman);
         let own = self.own.borrow();
         // Names are translated, and so they have to stay. This happens once.
-        new.into_iter().map(|i| &own.images[i].2).map(|image| (image.wcs, &*image.name.clone().leak(), image.distance_pc)).collect()
+        new.into_iter().map(|i| &own.images[i].2).map(|image| (image.wcs, &*image.id.clone().leak(), &*image.name.clone().leak(), image.distance_pc)).collect()
     }
 
     /// Whom to thank for some of our own images, with a link, each once.
@@ -431,6 +432,10 @@ impl Tiles for Pictures {
 
     fn packed(&self) -> Vec<(u16, usize, Pyramid)> {
         self.own.borrow().images.iter().zip(0..).map(|((layer, pyramid, _), number)| (number, *layer, *pyramid)).collect()
+    }
+
+    fn id(&self, number: u16) -> String {
+        self.own.borrow().images.get(number as usize).map_or(String::new(), |(_, _, image)| image.id.clone())
     }
 
     fn is_packed(&self, layer: usize) -> bool {

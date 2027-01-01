@@ -43,6 +43,8 @@ The servers of CDS allow all pages to read them. Those of STScI with the tiles o
 
 Where photos overlap, those with more detail are on top: Webb, Hubble, Andromeda, Roman, Euclid, Rubin, ESO. The panel can change that, hide each of them, and make them transparent. **Clicking a mark brings its photos to the top,** so that what was chosen is never hidden.
 
+**Single pictures** can be switched off in a list below each telescope, which has those in view, and the others on demand. Clicking a mark switches its pictures on again. Pictures of ESO and Roman are separate, so they are just not loaded. Those of Euclid, Rubin and Andromeda come as one tile set each, so [cut.rs](../src/sky/cut.rs) cuts them out of the cells, by a square around each. Hubble and Webb have no list: about half of Hubble's 1,810 pictures and 120 of Webb's 195 lie mostly under others, and CDS has merged them. That would need tiles of our own, as for ESO.
+
 Those of ESO are hidden until somebody ticks them or clicks one of their marks. They cover 4% of the sky, and around the center of the Milky Way they are 40° wide, partly in radio light, and would hide the stars. There, only small parts of the area count as photos, and the nebulae in it are marked.
 
 The DESI Legacy Surveys show large northern galaxies, like M51 and M81, in cyan. It is like that in their own pictures, in DR10 as well as DR11.
@@ -132,4 +134,4 @@ The sky has the same brightness at any zoom, as in the photos. Zooming in, the l
 
 ## Links
 
-`sky=<yaw>,<pitch>,<field in degrees>,<distance of the middle in pc>` at the start of the address is the 2D sky. `layers=rubin,hubble,roman:0.5` has the photos that are shown, from the lowest to the topmost, with their opacity, and `survey=dss2` shows a survey. `align=0` has photos where they were published.
+`sky=<yaw>,<pitch>,<field in degrees>,<distance of the middle in pc>` at the start of the address is the 2D sky. `layers=rubin,hubble,roman:0.5` has the photos that are shown, from the lowest to the topmost, with their opacity, and `survey=dss2` shows a survey. `align=0` has photos where they were published. `hide=eso:eso0934a.eso1606h,euclid:!867_0` switches single pictures off, by their names. After a `!` come those that stay on.

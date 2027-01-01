@@ -5,6 +5,7 @@
 //! longer at the same rate. So that place stays where it is and as large as it is. The exposure grows with the lens, as with
 //! a telescope, and what the flight costs in light is exactly what the lens gains: the place stays as bright too.
 
+mod cut;
 pub mod draw;
 pub mod healpix;
 pub mod layers;
@@ -12,7 +13,7 @@ pub mod layers;
 use crate::gaia3d::{Camera3D, EARTH_VIEW_PC};
 use crate::wcs::Vec3;
 use crate::zoom_path::{angles_to_see, closer, dot, ZoomPath};
-use layers::{Outline, Photo};
+use layers::{Hidden, Outline, Photo};
 
 /// The field of view of the 2D sky from top to bottom, in degrees.
 pub const FIELDS: (f64, f64) = (0.002, 110.0);
@@ -239,8 +240,10 @@ pub struct Sky {
     /// Whether photos are where the stars of Gaia say, instead of where they were published.
     pub is_aligned: bool,
     pub photos: Vec<Photo>,
-    /// The single pictures in them, for layers whose pictures are not equally sharp.
+    /// The single pictures in them, by their titles.
     pub outlines: Vec<Outline>,
+    /// Those that somebody has switched off.
+    pub hidden: Hidden,
     /// Where the marks are on the screen, and for which photos.
     pub marks: Vec<(usize, egui::Rect)>,
 }
@@ -261,6 +264,7 @@ impl Sky {
             usual_field: USUAL_FIELD,
             stack: usual_stack(),
             outlines: Vec::new(),
+            hidden: Hidden::default(),
             hints: true,
             seen: Default::default(),
             waiting_since: None,
@@ -319,6 +323,31 @@ impl Sky {
         self.stack.iter().find(|s| s.layer == layer && s.is_on).map_or(0.0, |s| s.opacity)
     }
 
+    /// Whether a picture of a telescope is switched on, apart from the telescope itself.
+    pub fn is_chosen(&self, picture: &Outline) -> bool {
+        !self.hidden.has(picture.layer, picture.id)
+    }
+
+    /// Whether anything of a photo is shown.
+    fn shows(&self, photo: &Photo) -> bool {
+        let is_there = |o: &Outline| o.layer == photo.layer && apart(o.middle, photo.direction) < photo.radius + o.radius();
+        self.opacity(photo.layer) > 0.0 && (!self.hidden.any_of(photo.layer) || self.outlines.iter().any(|o| is_there(o) && self.is_chosen(o)))
+    }
+
+    /// Switch on the pictures in a photo that somebody asks for. Wider ones around it stay as they are, unless there is no other.
+    fn choose(&mut self, photo: usize) {
+        let p = &self.photos[photo];
+        if !self.hidden.any_of(p.layer) {
+            return;
+        }
+        let is_in_it = |o: &&Outline| o.layer == p.layer && apart(o.middle, p.direction) < p.radius;
+        let is_around = |o: &&Outline| o.layer == p.layer && o.contains(p.direction);
+        self.outlines.iter().filter(is_in_it).for_each(|o| self.hidden.set(o.layer, o.id, false));
+        if !self.outlines.iter().filter(is_around).any(|o| !self.hidden.has(o.layer, o.id)) {
+            self.outlines.iter().filter(is_around).for_each(|o| self.hidden.set(o.layer, o.id, false));
+        }
+    }
+
     /// Show the photos of a telescope over all others.
     pub fn bring_to_front(&mut self, layer: usize) {
         if let Some(i) = self.stack.iter().position(|s| s.layer == layer) {
@@ -336,13 +365,13 @@ impl Sky {
     fn is_covered(&self, photo: &Photo) -> bool {
         let above = self.stack.iter().rev().take_while(|s| s.layer != photo.layer).filter(|s| s.is_on && s.opacity > 0.5);
         let covers = |q: &Photo| apart(q.direction, photo.direction) + 0.5 * photo.radius < q.radius;
-        above.into_iter().any(|s| self.photos.iter().any(|q| q.layer == s.layer && covers(q)))
+        above.into_iter().any(|s| self.photos.iter().any(|q| q.layer == s.layer && covers(q) && self.shows(q)))
     }
 
     /// Whether a photo or a survey is in the view, or nearly.
     fn has_picture(&self, camera: &Camera3D) -> bool {
         let (forward, field) = (direction(camera), camera.fov_deg.to_radians());
-        let is_near = |p: &Photo| self.opacity(p.layer) > 0.0 && p.radius > 0.01 * field && apart(p.direction, forward) < p.radius + field;
+        let is_near = |p: &Photo| p.radius > 0.01 * field && apart(p.direction, forward) < p.radius + field && self.shows(p);
         self.survey.is_some() || self.photos.iter().any(is_near)
     }
 
@@ -379,6 +408,7 @@ impl Sky {
     pub fn show_photo(&mut self, camera: &Camera3D, photo: usize, looks: Looks, now: f64) {
         let layer = self.photos[photo].layer;
         self.bring_to_front(layer);
+        self.choose(photo);
         let p = &self.photos[photo];
         let field = (2.0 * 1.25 * p.radius).to_degrees().clamp(FIELDS.0, 60.0);
         let to = from_sun(p.direction, p.distance.unwrap_or(self.kept_distance(camera)), field);

@@ -1,5 +1,6 @@
 //! Draws photos and surveys on the 2D sky, and marks the places that have photos.
 
+use super::cut::Cut;
 use super::layers::{Layer, Outline, Photo, PHOTOS, SURVEYS};
 use super::{healpix, Sky};
 use crate::gaia3d::{Camera3D, MissingDataVizMode, View3D};
@@ -71,6 +72,10 @@ pub trait Tiles {
     }
     /// The images in our own storage, by their numbers in the list, with their layers.
     fn packed(&self) -> Vec<(u16, usize, Pyramid)>;
+    /// The name of one of them in the archive.
+    fn id(&self, _: u16) -> String {
+        String::new()
+    }
     /// Whether the images of this layer are in our own storage, even if the list is not here yet.
     fn is_packed(&self, layer: usize) -> bool {
         layer == super::layers::ROMAN
@@ -274,6 +279,8 @@ pub struct Seen {
     pub middle: Detail,
     /// Layers with a picture in view, whether it is shown or not.
     pub in_view: Vec<usize>,
+    /// Single pictures in view, whether they are shown or not, by their places in [`Sky::outlines`].
+    pub pictures: Vec<usize>,
     /// Which of our own images are shown, by their numbers.
     pub credits: Vec<u16>,
     /// Places whose pictures are not as sharp yet as they will be.
@@ -312,6 +319,8 @@ struct Drawing<'a, T> {
     needed: u8,
     /// Circles that the picture is in, or none if it is everywhere.
     circles: Option<Vec<(Vec3, f64)>>,
+    /// What is not shown of it.
+    cut: Cut,
     /// Half of the diagonal of the view, in radians.
     reach: f64,
     /// How far away the picture is drawn, in parsecs.
@@ -514,6 +523,7 @@ impl<T: Tiles> Drawing<'_, T> {
                 }
             }
         }
+        let mesh = if self.cut.is_empty() { mesh } else { self.cut.apply(mesh) };
         if !mesh.indices.is_empty() {
             self.painter.add(Shape::mesh(mesh));
         }
@@ -575,13 +585,16 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
     let depth = camera.target.norm().max(1.0);
     let pixels = view.focal_px * px_per_point;
     let level = |angle_per_pixel: f64| (angle_per_pixel * pixels / COARSEST).log2().ceil().max(0.0) as u8;
-    let packed = tiles.packed();
+    let mut packed = tiles.packed();
+    if !sky.hidden.is_empty() {
+        packed.retain(|(number, layer, _)| !sky.hidden.any_of(*layer) || !sky.hidden.has(*layer, &tiles.id(*number)));
+    }
     let mut credits = Vec::new();
     let tiles_packed: Vec<bool> = (0..PHOTOS.len()).map(|i| tiles.is_packed(i)).collect();
     let (mut middle, mut seen, mut marked) = (Detail::Nothing, Seen::default(), HashSet::new());
-    let mut draw = |grid: Grid, of: Source, (first, last): (u8, u8), goal: u8, in_middle: Option<u8>, circles: Option<Vec<(Vec3, f64)>>, tint: Color32| {
+    let mut draw = |grid: Grid, of: Source, (first, last): (u8, u8), goal: u8, in_middle: Option<u8>, circles: Option<Vec<(Vec3, f64)>>, cut: Cut, tint: Color32| {
         let (needed, goal) = (goal, goal.clamp(first, last));
-        let mut drawing = Drawing { painter, view, tiles: &mut *tiles, grid, first, goal, needed, circles, reach, depth, tint, is_open: false, is_empty: true, middle: Detail::Nothing, seen: &mut seen, marked: &mut marked };
+        let mut drawing = Drawing { painter, view, tiles: &mut *tiles, grid, first, goal, needed, circles, cut, reach, depth, tint, is_open: false, is_empty: true, middle: Detail::Nothing, seen: &mut seen, marked: &mut marked };
         let roots: Vec<Tile> = match grid {
             Grid::Healpix => (0..12).map(|number| Tile { of, level: 0, number }).collect(),
             Grid::Flat(p) => {
@@ -606,10 +619,11 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
         (drawing.is_empty, drawing.is_open)
     };
     let (is_outside_survey, is_open) = sky.survey.map_or((false, true), |i| {
-        draw(Grid::Healpix, Source::Survey(i as u8), (0, SURVEYS[i].max_order), level(FACE / CELL_PX), None, None, solid)
+        draw(Grid::Healpix, Source::Survey(i as u8), (0, SURVEYS[i].max_order), level(FACE / CELL_PX), None, None, Cut::default(), solid)
     });
     let in_view = |p: &Photo| angle(p.direction, view.forward) < reach + p.radius && p.radius * view.focal_px > SMALLEST;
-    let outlines: Vec<&Outline> = sky.outlines.iter().filter(|o| is_in_view(o, view, reach)).collect();
+    let pictures: Vec<usize> = (0..sky.outlines.len()).filter(|i| is_in_view(&sky.outlines[*i], view, reach)).collect();
+    let outlines: Vec<&Outline> = pictures.iter().map(|i| &sky.outlines[*i]).collect();
     let has_outlines = |layer: usize| sky.outlines.iter().any(|o| o.layer == layer);
     let has_picture = |layer: usize| match has_outlines(layer) {
         true => outlines.iter().any(|o| o.layer == layer),
@@ -620,14 +634,25 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
         let (i, tint) = (shown.layer, solid.gamma_multiply(shown.opacity));
         if let Some(layer) = PHOTOS.get(i).filter(|_| !tiles_packed[i]) {
             let circles: Vec<(Vec3, f64)> = sky.photos.iter().filter(|p| p.layer == i && in_view(p)).map(|p| (p.direction, p.radius)).collect();
+            let (here, hidden): (Vec<&Outline>, Vec<&Outline>) = outlines.iter().copied().filter(|o| o.layer == i).partition(|o| sky.is_chosen(o));
+            // Nothing is worth a download where all pictures are hidden.
+            let is_shown = |(at, r): &(Vec3, f64)| hidden.is_empty() || here.iter().any(|o| angle(o.middle, *at) < r + o.radius());
+            let circles: Vec<(Vec3, f64)> = circles.into_iter().filter(is_shown).collect();
             if !circles.is_empty() {
                 // CDS enlarges pictures to finer cells, which are not worth a download.
                 let finest = |found: &mut dyn Iterator<Item = &&Outline>| found.map(|o| o.pixel).min_by(f64::total_cmp).map(sharpest_level);
-                let here: Vec<&Outline> = outlines.iter().copied().filter(|o| o.layer == i).collect();
                 let all = layer.pixel_arcsec().map(sharpest_level);
                 let last = all.or_else(|| finest(&mut here.iter())).unwrap_or(layer.max_order).min(layer.max_order);
                 let in_middle = all.or_else(|| finest(&mut here.iter().filter(|o| o.contains(view.forward))));
-                draw(Grid::Healpix, Source::Photos(i as u8), (0, last), level(FACE / CELL_PX), in_middle, Some(circles), tint);
+                let is_cut = hidden.iter().any(|o| o.contains(view.forward)) && !here.iter().any(|o| o.contains(view.forward));
+                let in_middle = if is_cut { Some(NOT_ASKED) } else { in_middle };
+                let on_screen = |o: &&Outline| {
+                    // Coarse cells are blurred over the edges by about a pixel.
+                    let more = 0.01 + 1.5 / (o.smaller_half() * view.focal_px);
+                    o.corners(more).into_iter().map(|c| view.project(c.scale(depth)).map(|(at, _)| at)).collect::<Option<Vec<Pos2>>>()
+                };
+                let cut = if hidden.is_empty() { Cut::default() } else { Cut::new(hidden.iter().filter_map(on_screen), here.iter().filter_map(on_screen)) };
+                draw(Grid::Healpix, Source::Photos(i as u8), (0, last), level(FACE / CELL_PX), in_middle, Some(circles), cut, tint);
             }
             continue;
         }
@@ -647,11 +672,11 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
             let coarsest = pixel * (1u64 << pyramid.full_level) as f64;
             // Only the topmost in the middle says whether there is more detail.
             let in_middle = (top != Some(k)).then_some(NOT_ASKED);
-            draw(Grid::Flat(pyramid), Source::Packed(*number), pyramid.levels, level(coarsest), in_middle, None, tint);
+            draw(Grid::Flat(pyramid), Source::Packed(*number), pyramid.levels, level(coarsest), in_middle, None, Cut::default(), tint);
             credits.push(*number);
         }
     }
-    Seen { is_outside_survey, hides_stars: !is_open, middle, in_view: layers_in_view, credits, ..seen }
+    Seen { is_outside_survey, hides_stars: !is_open, middle, in_view: layers_in_view, pictures, credits, ..seen }
 }
 
 /// Mark where a sharper picture is missing, by the rules for stars that are not loaded: blue if it is on its way, yellow if not,
@@ -738,7 +763,7 @@ pub fn marks(painter: &egui::Painter, view: &View3D, sky: &mut Sky, hover: Optio
             None => continue,
         };
         // A photo that can be seen needs no mark, and neither does a place that the camera is in.
-        let is_seen = is_2d && sky.opacity(photo.layer) > 0.0 && (size <= SEEN || !sky.is_covered(photo));
+        let is_seen = is_2d && sky.shows(photo) && (size <= SEEN || !sky.is_covered(photo));
         if size > if is_seen { SEEN } else { 0.5 * view.rect.height() as f64 } || size < 0.4 {
             continue;
         }
@@ -944,6 +969,52 @@ mod tests {
         assert_eq!(look(vec![moved, fine], false).0, [1]);
         let away = Pyramid { aligned: Some(image(140.0, 300).wcs), ..coarse };
         assert!(look(vec![away], true).0.is_empty() && look(vec![away], false).0 == [0]);
+    }
+
+    #[test]
+    fn test_single_pictures_can_be_hidden() {
+        use crate::sky::layers::{all_photos, number_of, squares};
+        let map = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
+        let (euclid, photos) = (number_of("euclid").unwrap(), || all_photos(&crate::gaia3d::all_3d_landmarks()));
+        let m78 = icrs_to_galactic(crate::wcs::radec_deg_to_vec(86.6837, -0.0009));
+        // How much of the screen is covered, and how many cells were asked for
+        let look = |sky: &mut Sky, field: f64| {
+            let mut camera = from_sun(m78, 100.0, field);
+            sky.open(&mut camera);
+            sky.stack.iter_mut().for_each(|s| s.is_on = s.layer == euclid);
+            let (mut asked, mut seen) = (0, Seen::default());
+            let drawn = egui::Context::default().run(egui::RawInput { screen_rect: Some(map), ..Default::default() }, |ctx| {
+                let mut tiles = MadeUp { last: 20, ..Default::default() };
+                seen = pictures(&ctx.layer_painter(egui::LayerId::background()), &camera.build_view(map), &camera, sky, &mut tiles);
+                asked = tiles.asked.len();
+            });
+            let covers = |at: Pos2| drawn.shapes.iter().any(|s| match &s.shape {
+                Shape::Mesh(m) => m.indices.chunks_exact(3).any(|t| {
+                    let [a, b, c] = [t[0], t[1], t[2]].map(|i| m.vertices[i as usize].pos - at);
+                    let sides = [(a, b), (b, c), (c, a)].map(|(p, q)| p.x * q.y - p.y * q.x);
+                    sides.iter().all(|s| *s > 0.0) || sides.iter().all(|s| *s < 0.0)
+                }),
+                _ => false,
+            });
+            // A bit beside the middle, which is the corner of four cells.
+            (covers(map.center() + vec2(1.3, 2.1)), asked, seen)
+        };
+        let mut sky = Sky::new(photos());
+        sky.outlines = squares(&sky.photos);
+        let (is_there, asked, seen) = look(&mut sky, 10.0);
+        // The Flame Nebula is 3 degrees away.
+        assert!(is_there && asked > 0 && seen.pictures.len() == 2, "{:?}", seen.pictures);
+        let id = sky.outlines.iter().find(|o| o.contains(m78)).unwrap().id;
+        sky.hidden.set(euclid, id, true);
+        let (is_there, _, seen) = look(&mut sky, 10.0);
+        // It is still listed, so that it can come back.
+        assert!(!is_there && seen.middle == Detail::Nothing, "{is_there} {:?}", seen.middle);
+        assert!(seen.pictures.len() == 2 && seen.in_view.contains(&euclid));
+        assert_eq!(look(&mut sky, 1.0).1, 0);
+        // Whoever clicks on its mark wants to see it.
+        let photo = sky.photos.iter().position(|p| p.layer == euclid && p.direction.sub(m78).norm() < 1e-6).unwrap();
+        sky.show_photo(&from_sun(m78, 100.0, 1.0), photo, (true, false), 0.0);
+        assert!(sky.hidden.is_empty());
     }
 
     #[test]
