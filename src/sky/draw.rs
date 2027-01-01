@@ -1,6 +1,6 @@
 //! Draws photos and surveys on the 2D sky, and marks the places that have photos.
 
-use super::layers::{Layer, Photo, PHOTOS, SURVEYS};
+use super::layers::{Layer, Outline, Photo, PHOTOS, SURVEYS};
 use super::{healpix, Sky};
 use crate::gaia3d::{Camera3D, MissingDataVizMode, View3D};
 use crate::i18n::{t, tf2};
@@ -66,10 +66,6 @@ pub trait Tiles {
     fn peek(&mut self, tile: Tile) -> Found;
     /// The images of Roman that there are, by their numbers in the list.
     fn roman(&self) -> Vec<(u8, Pyramid)>;
-    /// Whether the finest pixels of a cell say nothing new, in one of its 4 × 4 blocks, by row and column of the picture.
-    fn is_blurred(&self, _tile: Tile, _row: usize, _column: usize) -> bool {
-        false
-    }
 }
 
 /// An image of Roman, cut into squares at several sizes.
@@ -215,6 +211,8 @@ pub struct Seen {
     /// Whether the survey has nothing here, which one could take for a failure, because the Gaia stars stay visible.
     pub is_outside_survey: bool,
     pub middle: Detail,
+    /// Layers with a picture in view, whether it is shown or not.
+    pub in_view: Vec<usize>,
     /// Places whose pictures are not as sharp yet as they will be.
     pub waiting: Vec<Waiting>,
     /// The cells there, one after the other, for [`MissingDataVizMode::TranslucentCubes`].
@@ -353,8 +351,7 @@ impl<T: Tiles> Drawing<'_, T> {
                 // different ones, but only within their circles.
                 let is_here = above == tile || self.circles.as_ref().is_some_and(|c| c.iter().any(|(at, r)| angle(*at, self.view.forward) < *r));
                 if is_here && self.is_in_middle(tile) {
-                    let is_all = above.level < self.needed || self.is_blurred(above);
-                    self.middle = if is_all { Detail::Full } else { Detail::More };
+                    self.middle = if above.level < self.needed { Detail::Full } else { Detail::More };
                 }
             }
             Found::Loading | Found::Queued => self.wait(tile, found),
@@ -409,29 +406,9 @@ impl<T: Tiles> Drawing<'_, T> {
         circles.into_iter().map(move |c| c.intersect(cell)).filter(|part| part.width() > 4.0 && part.height() > 4.0)
     }
 
-    /// Whether the picture in the middle of the view is only enlarged at this level, although there are finer ones. If it is two
-    /// levels up, it is here too. That cell is always loaded.
-    fn is_blurred(&self, tile: Tile) -> bool {
-        if !matches!(self.grid, Grid::Healpix) {
-            return false;
-        }
-        let coarser = (tile.level >= self.first + 2).then(|| self.grid.parent(self.grid.parent(tile)));
-        [Some(tile), coarser].into_iter().flatten().any(|tile| {
-            let mut blocks = (0..16).map(|i| (i / 4, i % 4));
-            // Pictures of a HiPS are stored with both sides swapped.
-            let here = blocks.find(|&(row, column)| self.has_middle(tile, [row, column].map(|i| i as f64 / 4.0), [0.25; 2]));
-            here.is_some_and(|(row, column)| self.tiles.is_blurred(tile, row, column))
-        })
-    }
-
     fn is_in_middle(&self, tile: Tile) -> bool {
-        self.has_middle(tile, [0.0; 2], self.grid.part(tile).filled)
-    }
-
-    /// Whether the middle of the view is in this part of a cell.
-    fn has_middle(&self, tile: Tile, [left, top]: [f64; 2], [width, height]: [f64; 2]) -> bool {
-        let (right, bottom) = (left + width, top + height);
-        let corners = [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| self.view.project(self.grid.point(tile, x, y).scale(self.depth)));
+        let [x, y] = self.grid.part(tile).filled;
+        let corners = [(0.0, 0.0), (x, 0.0), (x, y), (0.0, y)].map(|(x, y)| self.view.project(self.grid.point(tile, x, y).scale(self.depth)));
         let [Some(a), Some(b), Some(c), Some(d)] = corners.map(|c| c.map(|(at, _)| at - self.view.center)) else { return false };
         // The middle is on the same side of all four sides.
         let sides = [(a, b), (b, c), (c, d), (d, a)].map(|(p, q)| p.x * q.y - p.y * q.x);
@@ -473,6 +450,25 @@ impl<T: Tiles> Drawing<'_, T> {
     }
 }
 
+/// The coarsest level of a HiPS that has all detail of pictures with this many arc seconds per pixel.
+fn sharpest_level(pixel: f64) -> u8 {
+    (FACE / CELL_PX / (pixel / 3600.0).to_radians() / COARSEST).log2().ceil().max(0.0) as u8
+}
+
+/// Whether a picture is in the view. Looks at a few places in both.
+fn is_in_view(outline: &Outline, view: &View3D, reach: f64) -> bool {
+    if angle(outline.middle, view.forward) > reach + outline.radius() || outline.radius() * view.focal_px < SMALLEST {
+        return false;
+    }
+    let places = || (0..25).map(|i| ((i % 5) as f64 / 2.0 - 1.0, (i / 5) as f64 / 2.0 - 1.0));
+    places().any(|(x, y)| view.project(outline.point(x, y).scale(1e4).add(view.eye)).is_some_and(|(at, _)| view.rect.contains(at)))
+        || places().any(|(x, y)| {
+            let at = view.rect.center() + 0.5 * vec2(x as f32, y as f32) * view.rect.size() - view.center;
+            let sideways = view.right.scale(at.x as f64).sub(view.up.scale(at.y as f64));
+            outline.contains(view.forward.scale(view.focal_px).add(sideways))
+        })
+}
+
 /// Draw the chosen survey and the photos in view, or only ask for them while the camera flies there.
 pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: &Sky, tiles: &mut impl Tiles) -> Seen {
     let strength = sky.strength();
@@ -487,7 +483,7 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
     let level = |angle_per_pixel: f64| (angle_per_pixel * pixels / COARSEST).log2().ceil().max(0.0) as u8;
     let roman = tiles.roman();
     let (mut middle, mut seen, mut marked) = (Detail::Nothing, Seen::default(), HashSet::new());
-    let mut draw = |grid: Grid, of: Source, (first, last): (u8, u8), goal: u8, circles: Option<Vec<(Vec3, f64)>>, tint: Color32| {
+    let mut draw = |grid: Grid, of: Source, (first, last): (u8, u8), goal: u8, in_middle: Option<u8>, circles: Option<Vec<(Vec3, f64)>>, tint: Color32| {
         let (needed, goal) = (goal, goal.clamp(first, last));
         let mut drawing = Drawing { painter, view, tiles: &mut *tiles, grid, first, goal, needed, circles, reach, depth, tint, is_empty: true, middle: Detail::Nothing, seen: &mut seen, marked: &mut marked };
         let roots: Vec<Tile> = match grid {
@@ -500,6 +496,9 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
         for root in roots {
             drawing.visit(root, None);
         }
+        if drawing.middle == Detail::More && in_middle.is_some_and(|sharpest| sharpest < needed) {
+            drawing.middle = Detail::Full;
+        }
         // More detail in one of several pictures on each other is reason enough to zoom in.
         middle = match (middle, drawing.middle) {
             (Detail::More, _) | (_, Detail::More) => Detail::More,
@@ -509,15 +508,28 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
         drawing.is_empty
     };
     let is_outside_survey = sky.survey.is_some_and(|i| {
-        draw(Grid::Healpix, Source::Survey(i as u8), (0, SURVEYS[i].max_order), level(FACE / CELL_PX), None, solid)
+        draw(Grid::Healpix, Source::Survey(i as u8), (0, SURVEYS[i].max_order), level(FACE / CELL_PX), None, None, solid)
     });
     let in_view = |p: &Photo| angle(p.direction, view.forward) < reach + p.radius && p.radius * view.focal_px > SMALLEST;
+    let outlines: Vec<&Outline> = sky.outlines.iter().filter(|o| is_in_view(o, view, reach)).collect();
+    let has_outlines = |layer: usize| sky.outlines.iter().any(|o| o.layer == layer);
+    let has_picture = |layer: usize| match has_outlines(layer) {
+        true => outlines.iter().any(|o| o.layer == layer),
+        false => sky.photos.iter().any(|p| p.layer == layer && in_view(p)),
+    };
+    let layers_in_view = sky.stack.iter().map(|s| s.layer).filter(|l| has_picture(*l)).collect();
     for shown in sky.stack.iter().filter(|s| s.is_on && s.opacity > 0.0) {
         let (i, tint) = (shown.layer, solid.gamma_multiply(shown.opacity));
         if let Some(layer) = PHOTOS.get(i) {
             let circles: Vec<(Vec3, f64)> = sky.photos.iter().filter(|p| p.layer == i && in_view(p)).map(|p| (p.direction, p.radius)).collect();
             if !circles.is_empty() {
-                draw(Grid::Healpix, Source::Photos(i as u8), (0, layer.max_order), level(FACE / CELL_PX), Some(circles), tint);
+                // CDS enlarges pictures to finer cells, which are not worth a download.
+                let finest = |found: &mut dyn Iterator<Item = &&Outline>| found.map(|o| o.pixel).min_by(f64::total_cmp).map(sharpest_level);
+                let here: Vec<&Outline> = outlines.iter().copied().filter(|o| o.layer == i).collect();
+                let all = layer.pixel_arcsec().map(sharpest_level);
+                let last = all.or_else(|| finest(&mut here.iter())).unwrap_or(layer.max_order).min(layer.max_order);
+                let in_middle = all.or_else(|| finest(&mut here.iter().filter(|o| o.contains(view.forward))));
+                draw(Grid::Healpix, Source::Photos(i as u8), (0, last), level(FACE / CELL_PX), in_middle, Some(circles), tint);
             }
             continue;
         }
@@ -527,11 +539,11 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
                 // The size of its pixels at level 0. Its coordinates can be about an image with more pixels.
                 let pixel = (pyramid.wcs.pixel_scale_arcsec() / 3600.0).to_radians() * pyramid.wcs.ref_width / pyramid.width as f64;
                 let coarsest = pixel * (1u64 << pyramid.full_level) as f64;
-                draw(Grid::Flat(pyramid), Source::Roman(*number), pyramid.levels, level(coarsest), None, tint);
+                draw(Grid::Flat(pyramid), Source::Roman(*number), pyramid.levels, level(coarsest), None, None, tint);
             }
         }
     }
-    Seen { is_outside_survey, middle, ..seen }
+    Seen { is_outside_survey, middle, in_view: layers_in_view, ..seen }
 }
 
 /// Mark where a sharper picture is missing, by the rules for stars that are not loaded: blue if it is on its way, yellow if not,
@@ -679,8 +691,6 @@ mod tests {
     struct MadeUp {
         last: u8,
         asked: HashMap<Tile, usize>,
-        /// From this level on, pictures are only enlarged, but only in one block of each cell.
-        blurred: Option<(u8, Vec3)>,
         roman: Vec<(u8, Pyramid)>,
     }
 
@@ -691,12 +701,6 @@ mod tests {
         }
         fn peek(&mut self, tile: Tile) -> Found {
             if tile.level <= self.last { Found::Ready(TextureId::User(tile.level as u64)) } else { Found::Missing }
-        }
-        fn is_blurred(&self, tile: Tile, row: usize, column: usize) -> bool {
-            let Some((level, place)) = self.blurred else { return false };
-            let middle = Grid::Healpix.point(tile, (row as f64 + 0.5) / 4.0, (column as f64 + 0.5) / 4.0);
-            // Half of the diagonal of a block
-            tile.level >= level && angle(middle, place) < 0.3 / (1 << tile.level) as f64
         }
         fn roman(&self) -> Vec<(u8, Pyramid)> {
             self.roman.clone()
@@ -777,25 +781,33 @@ mod tests {
     }
 
     #[test]
-    fn test_enlarged_photos_promise_no_more_detail() {
+    fn test_enlarged_cells_are_not_loaded_and_promise_nothing() {
         let map = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
-        let here = Vec3::new(0.3, -0.8, 0.2).normalize();
-        let beside = here.add(Vec3::new(0.0, 0.0, 0.02)).normalize();
-        let middle = |field, place, level| {
-            let mut camera = from_sun(here, 100.0, field);
-            let mut sky = Sky::new(vec![Photo { layer: 0, direction: here, radius: 0.05, name: None, distance: None, is_part: false }]);
+        let landmarks = crate::gaia3d::all_3d_landmarks();
+        let eso = super::super::layers::number_of("eso").unwrap();
+        let look = |ra: f64, dec: f64, field: f64| {
+            let mut camera = from_sun(icrs_to_galactic(crate::wcs::radec_deg_to_vec(ra, dec)), 100.0, field);
+            let mut sky = Sky::new(super::super::layers::all_photos(&landmarks));
+            sky.outlines = super::super::layers::all_outlines();
+            sky.stack.iter_mut().for_each(|s| s.is_on = s.layer == eso);
             sky.open(&mut camera);
-            let mut seen = Seen::default();
+            let (mut seen, mut finest) = (Seen::default(), 0);
             let _ = egui::Context::default().run(egui::RawInput { screen_rect: Some(map), ..Default::default() }, |ctx| {
-                let mut tiles = MadeUp { last: 12, blurred: Some((level, place)), ..Default::default() };
+                let mut tiles = MadeUp { last: 12, ..Default::default() };
                 seen = pictures(&ctx.layer_painter(egui::LayerId::background()), &camera.build_view(map), &camera, &sky, &mut tiles);
+                finest = tiles.asked.keys().map(|t| t.level).max().unwrap_or(0);
             });
-            seen.middle
+            (seen.middle, finest, seen.in_view)
         };
-        assert_eq!(middle(0.5, here, 7), Detail::Full);
-        // It is sharp at this zoom, or somewhere else is blurred.
-        assert_eq!(middle(5.0, here, 9), Detail::More);
-        assert_eq!(middle(0.5, beside, 7), Detail::More);
+        // A picture of the Milky Way with 26 arc seconds per pixel, as far as there are no others.
+        let (middle, finest, in_view) = look(262.66, -26.48, 0.43);
+        assert!(middle == Detail::Full && finest <= 4 && in_view == [eso], "{middle:?} {finest} {in_view:?}");
+        assert_eq!(look(262.66, -26.48, 20.0).0, Detail::More);
+        // Orion has sharp ones of several telescopes, whether they are shown or not.
+        let (middle, finest, in_view) = look(83.82, -5.39, 0.1);
+        assert!(middle == Detail::More && finest > 8 && in_view.len() >= 3, "{middle:?} {finest} {in_view:?}");
+        // Nothing but the sky of the north
+        assert!(look(40.0, 80.0, 1.0).2.is_empty());
     }
 
     #[test]

@@ -491,6 +491,7 @@ impl App {
         let sky = serde_json::json!({
             "shown": g.sky.active,
             "photos": g.photo_text(),
+            "in_view": g.sky.seen.in_view.iter().map(|l| crate::sky::layers::id_of(*l)).collect::<Vec<_>>(),
             "missing": [g.sky.seen.waiting.iter().filter(|w| w.is_loading).count(), g.sky.seen.waiting.iter().filter(|w| !w.is_loading).count()],
             "flying": g.sky.is_shown() && (!g.sky.active || g.sky.is_flying()),
             "eye_pc": g.camera.eye().norm(),

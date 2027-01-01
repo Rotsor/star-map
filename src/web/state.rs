@@ -364,7 +364,11 @@ impl Gaia3DState {
     pub fn new(ctx: egui::Context, gpu: StarGpu, pictures: super::pictures::Pictures, release: Option<&str>) -> Self {
         let landmarks = all_3d_landmarks();
         let mut state = Self {
-            sky: crate::sky::Sky::new(crate::sky::layers::all_photos(&landmarks)),
+            sky: {
+                let mut sky = crate::sky::Sky::new(crate::sky::layers::all_photos(&landmarks));
+                sky.outlines = crate::sky::layers::all_outlines();
+                sky
+            },
             pictures,
             dr4: Dr4State {
                 catalog: None,

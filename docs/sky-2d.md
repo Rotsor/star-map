@@ -47,7 +47,7 @@ Where a sharper tile is missing, there is a mark as for missing stars in 3D, by 
 
 A tile set of CDS has every tile that has finer ones inside. So the page asks for a coarser tile first, and not for the 16 finer ones inside if there is none. A line at the top says whether zooming in would show more, or the photos in the middle are at their full resolution.
 
-That there are finer tiles does not mean that they show more: CDS has enlarged many photos, above all wide ones of ESO. `blurredBlocks` in [index.html](../web/index.html) finds out by the pixels. Where halving the size of a tile loses less than 0.64 of what halving it again does, it is only enlarged. On tiles of ESO, Hubble, Webb, Andromeda, Euclid, Rubin and DESI, this agreed with where stars stop getting sharper.
+That there are finer tiles does not mean that they show more: CDS enlarges all pictures of a tile set to the same level. So [outlines.tsv](../src/sky/outlines.tsv) has the outline of each picture of ESO, Hubble and Webb, and the size of a pixel of the original. [outlines.py](../tools/photos/outlines.py) makes it from the list of CDS that says which picture is where, and from the original files. Rubin, Euclid and Andromeda have one size each, in `Layer::pixel_arcsec`. Finer tiles than that are not loaded. The panel also uses the outlines to dim telescopes without a picture in the view.
 
 The panel names whose photos are shown. At most ten cells are downloaded at a time, and the browser keeps them. 320 MB of video memory are for photos.
 

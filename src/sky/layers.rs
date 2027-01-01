@@ -8,6 +8,7 @@ use crate::catalog;
 use crate::gaia3d::{Landmark3D, Landmark3DKind as Kind};
 use crate::wcs::{icrs_to_galactic, radec_deg_to_vec, TanWcs, Vec3};
 
+const OUTLINES: &str = include_str!("outlines.tsv");
 const COVERAGE: &str = include_str!("coverage.tsv");
 
 /// Pictures of the sky, cut into cells.
@@ -103,6 +104,18 @@ impl Layer {
     /// Whether there are places without it.
     pub fn has_gaps(&self) -> bool {
         !matches!(self.id, "dss2" | "2mass" | "wise")
+    }
+
+    /// Arc seconds per pixel of the originals, if they are the same in all pictures. CDS enlarges them to finer cells.
+    pub fn pixel_arcsec(&self) -> Option<f64> {
+        match self.id {
+            // The cameras of Rubin and of Euclid in visible light
+            "rubin" => Some(0.2),
+            "euclid" => Some(0.1),
+            // Williams et al. 2014, for the camera ACS of Hubble
+            "andromeda" => Some(0.05),
+            _ => None,
+        }
     }
 }
 
@@ -227,6 +240,52 @@ impl Photo {
 /// Half a degree
 const WIDE: f64 = 0.0087;
 
+/// A single picture of ESO, Hubble or Webb, as `tools/photos/outlines.py` has found it.
+pub struct Outline {
+    pub layer: usize,
+    /// Direction from the Sun in galactic coordinates.
+    pub middle: Vec3,
+    /// Along its width and height, on a flat map around the middle.
+    axes: [Vec3; 2],
+    /// Half of its width and height there.
+    half: [f64; 2],
+    /// Arc seconds per pixel of the original.
+    pub pixel: f64,
+}
+
+impl Outline {
+    /// The direction to a place in it, with -1 to 1 across its width and height.
+    pub fn point(&self, x: f64, y: f64) -> Vec3 {
+        self.middle.add(self.axes[0].scale(x * self.half[0])).add(self.axes[1].scale(y * self.half[1])).normalize()
+    }
+
+    pub fn contains(&self, direction: Vec3) -> bool {
+        let ahead = direction.dot(self.middle);
+        ahead > 0.0 && (0..2).all(|i| direction.dot(self.axes[i]).abs() <= self.half[i] * ahead)
+    }
+
+    /// Of a circle around it, in radians.
+    pub fn radius(&self) -> f64 {
+        self.half[0].hypot(self.half[1]).atan()
+    }
+}
+
+pub fn all_outlines() -> Vec<Outline> {
+    OUTLINES.lines().filter_map(|line| {
+        let (id, numbers) = line.split_once('\t')?;
+        let numbers: Vec<f64> = numbers.split('\t').filter_map(|n| n.parse().ok()).collect();
+        let &[ra, dec, width, height, turn, pixel] = &numbers[..] else { return None };
+        let middle = radec_deg_to_vec(ra, dec);
+        let east = radec_deg_to_vec(ra + 90.0, 0.0);
+        let north = middle.cross(east);
+        let (sin, cos) = turn.to_radians().sin_cos();
+        let axes = [east.scale(cos).add(north.scale(sin)), north.scale(cos).sub(east.scale(sin))].map(icrs_to_galactic);
+        // The size on the flat map is in degrees of a small angle, so without a tangent.
+        let half = [width, height].map(|v| 0.5 * v.to_radians());
+        Some(Outline { layer: number_of(id)?, middle: icrs_to_galactic(middle), axes, half, pixel })
+    }).collect()
+}
+
 /// The place that a photo shows: one whose middle is well inside of it. A cluster far larger than the photo is just around it
 /// or in front of it, which says nothing about its distance. Neither does a tiny one somewhere in a wide photo,
 /// or an open cluster there, because there are some everywhere, unless it is famous.
@@ -296,6 +355,27 @@ mod tests {
                 let landmark = landmarks.iter().find(|l| l.name == name).unwrap_or_else(|| panic!("no {name}"));
                 assert_eq!(image["distance_pc"].as_f64(), Some(landmark.dist_pc), "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn test_pictures_have_their_own_resolution() {
+        let all = all_outlines();
+        assert_eq!(all.len(), OUTLINES.lines().count());
+        let at = |id: &str, ra, dec| {
+            let place = icrs_to_galactic(radec_deg_to_vec(ra, dec));
+            let here = all.iter().filter(|o| o.layer == number_of(id).unwrap() && o.contains(place));
+            here.map(|o| o.pixel).collect::<Vec<f64>>()
+        };
+        // eso0934a, the wide one of the Milky Way, is the only one of ESO here.
+        let wide = at("eso", 262.66, -26.48);
+        assert!(wide.iter().all(|p| *p > 20.0) && !wide.is_empty(), "{wide:?}");
+        // Hubble's Whirlpool and Pillars of Creation
+        for (ra, dec) in [(202.47, 47.195), (274.70, -13.84)] {
+            assert!(at("hubble", ra, dec).into_iter().fold(99.0, f64::min) < 0.07);
+        }
+        for o in &all {
+            assert!(o.contains(o.middle) && o.contains(o.point(0.99, -0.99)) && !o.contains(o.point(1.01, 0.0)));
         }
     }
 

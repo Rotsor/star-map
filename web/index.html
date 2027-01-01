@@ -264,50 +264,15 @@
     const picture = await createImageBitmap(file);
     return url.endsWith(".png") ? withoutGaps(picture) : picture;
   }
-  // CDS has enlarged many photos, far beyond what they show. Finds out where the finest pixels of a cell say nothing new, for
-  // 4 x 4 blocks, as one bit for each. There, halving the size loses much less than halving it once more.
-  function blurredBlocks({ data, width, height }) {
-    let bits = 0;
-    if (width !== 512 || height !== 512) return bits;
-    const fine = new Float32Array(128 * 128), half = new Float32Array(64 * 64);
-    // Makes `to` from `from`, which has `side` pixels along each side, and returns the mean square of what gets lost.
-    const halve = (from, side, to) => {
-      let lost = 0;
-      for (let y = 0; y < side; y += 2) for (let x = 0; x < side; x += 2) {
-        const i = y * side + x;
-        const four = [from[i], from[i + 1], from[i + side], from[i + side + 1]];
-        const mean = (four[0] + four[1] + four[2] + four[3]) / 4;
-        for (const v of four) lost += (v - mean) ** 2;
-        if (to) to[(y >> 1) * (side >> 1) + (x >> 1)] = mean;
-      }
-      return lost / (side * side);
-    };
-    for (let block = 0; block < 16; block++) {
-      const first = (block >> 2) * 128 * 512 + (block & 3) * 128;
-      let isWhole = true;
-      for (let i = 0; i < 128 * 128 && isWhole; i++) {
-        const at = 4 * (first + (i >> 7) * 512 + (i & 127));
-        // Green is the closest to how bright it looks.
-        fine[i] = data[at + 1];
-        isWhole = data[at + 3] > 0;
-      }
-      // The edge of a photo is always sharp.
-      if (!isWhole) continue;
-      const lost = halve(fine, 128, half), lostNext = halve(half, 64);
-      if (lost < 0.5 ** 2 || lost < 0.64 ** 2 * lostNext) bits |= 1 << block;
-    }
-    return bits;
-  }
   // Some photos have black areas where the telescope saw nothing: around M13, or between the parts of M51. They are
   // exactly black, and the darkest sky in the photos is not. Make them transparent, so that they do not hide the stars.
-  async function withoutGaps(picture) {
+  function withoutGaps(picture) {
     const { width, height } = picture;
     const canvas = new OffscreenCanvas(width, height);
     const context = canvas.getContext("2d", { willReadFrequently: true });
     context.drawImage(picture, 0, 0);
     const image = context.getImageData(0, 0, width, height);
     const pixels = new Uint32Array(image.data.buffer);
-    const blurred = blurredBlocks(image);
     const BLACK = 0xff000000;
     const area = new Int32Array(pixels.length);
     let changed = false;
@@ -329,11 +294,11 @@
       for (let k = 0; k < found; k++) pixels[area[k]] = isGap ? 0 : 2;
       changed ||= isGap;
     }
-    if (!changed) return Object.assign(picture, { blurred });
+    if (!changed) return picture;
     for (let i = 0; i < pixels.length; i++) if (pixels[i] === 2) pixels[i] = BLACK;
     context.putImageData(image, 0, 0);
     picture.close();
-    return Object.assign(await createImageBitmap(canvas), { blurred });
+    return createImageBitmap(canvas);
   }
   async function loadPhotoFile(name, offset, bytes) {
     // The list is replaced when there are other photos. The name of their folder changes with them.

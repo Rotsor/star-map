@@ -163,6 +163,14 @@ impl Gaia3DState {
         let is_changed = sky.survey.is_some() || sky.stack != usual_stack();
         let resets = Section::new("Photos of Telescopes").settings(state, is_changed).show(ui, |ui| {
             heading(ui, "IN THE 2D SKY");
+            ui.horizontal(|ui| {
+                for (label, is_on) in [("All", true), ("None", false)] {
+                    if ui.small_button(t(label)).clicked() {
+                        sky.stack.iter_mut().for_each(|s| s.is_on = is_on);
+                    }
+                }
+            });
+            let knows_view = sky.active && !sky.is_moving();
             // The topmost first, as they lie on each other.
             let has_roman = self.pictures.has_roman();
             let listed: Vec<usize> = (0..sky.stack.len()).rev().filter(|i| has_roman || sky.stack[*i].layer != ROMAN).collect();
@@ -171,11 +179,16 @@ impl Gaia3DState {
                 let shown = &mut sky.stack[i];
                 let about = ("Roman", "Pictures of the Nancy Grace Roman Space Telescope, in infrared light");
                 let (name, help) = PHOTOS.get(shown.layer).map_or(about, |l| (l.name, l.help));
+                let is_empty = knows_view && !sky.seen.in_view.contains(&shown.layer);
+                let help = if is_empty { format!("{}\n{}", t(help), t("No pictures in this view")) } else { t(help).to_string() };
                 ui.horizontal(|ui| {
+                    if is_empty {
+                        ui.set_opacity(0.4);
+                    }
                     let size = egui::vec2(88.0, ui.spacing().interact_size.y);
                     ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_min_size(size);
-                        ui.checkbox(&mut shown.is_on, choice(name)).on_hover_text(t(help));
+                        ui.checkbox(&mut shown.is_on, choice(name)).on_hover_text(help);
                     });
                     ui.spacing_mut().slider_width = (ui.available_width() - 40.0).clamp(40.0, 160.0);
                     let slider = egui::Slider::new(&mut shown.opacity, 0.0..=1.0).show_value(false);
