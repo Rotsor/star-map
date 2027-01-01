@@ -86,25 +86,32 @@ def outline(corners):
     return math.degrees(a) % 360, math.degrees(d), math.degrees(width), math.degrees(height), math.degrees(turn) % 180
 
 
-def outlines(layer):
-    originals, order = SOURCES[layer]
-    pictures = {}
+def pictures(layer):
+    """The corners of all pictures of a layer, by their names."""
+    _, order = SOURCES[layer]
+    found = {}
+    urls = [f"{CDS}{LAYERS[layer]}/HpxFinder/Norder{order}/Dir{n // 10000 * 10000}/Npix{n}"
+            for n in sorted(cells_to_read(list(uniq_cells(load(LAYERS[layer]))), order))]
     with ThreadPoolExecutor(8) as pool:
-        urls = [f"{CDS}{LAYERS[layer]}/HpxFinder/Norder{order}/Dir{n // 10000 * 10000}/Npix{n}"
-                for n in sorted(cells_to_read(list(uniq_cells(load(LAYERS[layer]))), order))]
         for text in pool.map(fetch, urls):
             for line in (text or b"").decode("utf-8", "replace").splitlines():
                 if line.strip().startswith("{"):
                     picture = json.loads(line)
                     numbers = [float(v) for v in picture["stc"].split()[2:]]
-                    pictures[picture["name"]] = list(zip(numbers[::2], numbers[1::2]))
+                    found[picture["name"]] = list(zip(numbers[::2], numbers[1::2]))
+    return found
 
+
+def outlines(layer):
+    corners_of = pictures(layer)
+    originals, _ = SOURCES[layer]
+    with ThreadPoolExecutor(8) as pool:
         def size(name):
             # The size can be behind a large preview.
             return next((s for most in (1 << 16, 1 << 20) if (s := jpeg_size(fetch(f"{originals}{name}.jpg", most) or b""))), None)
-        sizes = dict(zip(pictures, pool.map(size, pictures)))
+        sizes = dict(zip(corners_of, pool.map(size, corners_of)))
     lines = []
-    for name, corners in sorted(pictures.items()):
+    for name, corners in sorted(corners_of.items()):
         if not sizes[name] or len(corners) != 4:
             print(f"{layer}: nothing known about {name}")
             continue
@@ -113,7 +120,7 @@ def outlines(layer):
         # Pictures of black holes are far too small to see here.
         if max(width, height) * 3600 > 1:
             lines.append(f"{layer}\t{ra:.4f}\t{dec:.4f}\t{width:.4f}\t{height:.4f}\t{turn:.1f}\t{pixel:.3g}")
-    print(f"{layer}: {len(lines)} of {len(pictures)} pictures", flush=True)
+    print(f"{layer}: {len(lines)} of {len(corners_of)} pictures", flush=True)
     return lines
 
 

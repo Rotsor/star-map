@@ -236,6 +236,8 @@ pub struct Sky {
     waiting_since: Option<f64>,
     /// Which of [`layers::SURVEYS`] covers the stars.
     pub survey: Option<usize>,
+    /// Whether photos are where the stars of Gaia say, instead of where they were published.
+    pub is_aligned: bool,
     pub photos: Vec<Photo>,
     /// The single pictures in them, for layers whose pictures are not equally sharp.
     pub outlines: Vec<Outline>,
@@ -263,6 +265,7 @@ impl Sky {
             seen: Default::default(),
             waiting_since: None,
             survey: None,
+            is_aligned: true,
             photos,
             marks: Vec::new(),
         }

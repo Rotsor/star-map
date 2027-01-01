@@ -31,7 +31,7 @@ Anything that flies through 3D, like *Overview* or *Show me around*, ends the 2D
 |---|---|---|
 | Hubble, Webb, Euclid, Rubin | [HiPS](https://aladin.cds.unistra.fr/hips/) of CDS in Strasbourg, straight from there | ODbL 1.0, and credits for each |
 | Andromeda by Hubble (PHAT) | HiPS of CDS | ODbL 1.0, with credit |
-| ESO | HiPS of CDS | ODbL 1.0, pictures CC BY 4.0 |
+| ESO | our own storage, [see below](#the-photos-of-eso) | pictures CC BY 4.0, with the credit of each |
 | Roman | our own storage, `photos/` next to `gaia-dr4/` | STScI: free to use with credit |
 | DSS2, Pan-STARRS, DESI Legacy (CC BY 4.0), DECaPS, 2MASS, WISE, to show instead of the Gaia stars | HiPS of CDS | ODbL 1.0, and credits for each |
 
@@ -54,6 +54,30 @@ The panel names whose photos are shown. At most ten cells are downloaded at a ti
 **Marks** show where photos are, in 3D too, and a click leads there. [coverage.py](../tools/photos/coverage.py) makes their list, [coverage.tsv](../src/sky/coverage.tsv), from the coverage maps of CDS. The page also uses it to skip places without photos. A few cells in between are still asked for and answered with 404, which is normal. Names and distances are those of a cluster, nebula or galaxy of ours whose middle is in the photo. Open clusters do not count for photos wider than a degree, which always have some. Only photos with such a distance are marked away from the Sun. This match is only for display, and a cluster in front of what the photo shows can be taken for it.
 
 Some photos have black areas where the telescope saw nothing. `withoutGaps` in [index.html](../web/index.html) makes them transparent, so that they do not hide the stars.
+
+## The photos of ESO
+
+CDS has them as one HiPS, but that averages photos that overlap (up to 20 in one place), and many were published a few arcseconds off, each in its own way. So [eso.py](../tools/photos/eso.py) makes our own tiles from the 806 originals (11 GB), each photo by itself, in the same form as those of Roman: 780 photos in 8.8 GB. Left out are 24 that are less than 1″ wide, such as black holes, and two that only repeat others with red crosses. Finer photos are drawn over coarser ones, and those that are hidden completely are not loaded.
+
+**Line up with Gaia:** the originals say where they are on the sky. `fit` finds stars in each one, and matches them with the brightest 2,000 of Gaia DR4 there. That gives shift, rotation and scale. `eso.json` has both places, and a checkbox in the panel chooses (on by default, `align=0` in links).
+
+- **630 of the 780** could be lined up. Half of them move by more than 1.2″, and 17 by more than 10″ (NGC 2442 by 62″).
+- **Afterwards, stars are within 0.23″ of Gaia** in the median photo, which is less than a pixel. This is measured on stars that were left out of the fit.
+- A fit only counts if as many pairs of stars could not be there by chance: less than once in 1,000 tries, for 100,000 places tried, and at least 5 times as many as expected. These limits are our own choice. Wrong fits are far below them, and right ones mostly far above.
+- **The other 150 stay where they were published.** Most show too few stars that Gaia knows, such as close-ups of galaxies, and infrared or radio pictures.
+- The widest photos are bent, which shift, rotation and scale cannot undo. The one of the center of the Milky Way was off by half a degree in a corner. Now its stars are off by 51″, 2 of its pixels.
+
+```
+python tools/photos/eso.py <folder> download
+python tools/photos/eso.py <folder> circles
+dr4-store near --cache <ESA's columns> --circles <folder>/circles.csv --out <folder>/gaia
+python tools/photos/eso.py <folder> fit
+python tools/photos/eso.py <folder> pack <tiles>
+rclone copy <tiles> r2:star-map/photos --include "/*/*.bin" --header-upload "Cache-Control: public, max-age=31536000, immutable"
+rclone copy <tiles> r2:star-map/photos --include "/eso.json" --header-upload "Cache-Control: no-cache"
+```
+
+`dr4-store near` is in [prototypes/dr4-store](../prototypes/dr4-store), and reads the columns of ESA that [were downloaded for the star files](dr4/offline-population.md). It takes 1.5 minutes, the fit 15, and the tiles 13. Without `eso.json`, the page shows the HiPS of CDS.
 
 ## The images of Roman
 
@@ -102,4 +126,4 @@ The sky has the same brightness at any zoom, as in the photos. Zooming in, the l
 
 ## Links
 
-`sky=<yaw>,<pitch>,<field in degrees>,<distance of the middle in pc>` at the start of the address is the 2D sky. `layers=rubin,hubble,roman:0.5` has the photos that are shown, from the lowest to the topmost, with their opacity, and `survey=dss2` shows a survey.
+`sky=<yaw>,<pitch>,<field in degrees>,<distance of the middle in pc>` at the start of the address is the 2D sky. `layers=rubin,hubble,roman:0.5` has the photos that are shown, from the lowest to the topmost, with their opacity, and `survey=dss2` shows a survey. `align=0` has photos where they were published.

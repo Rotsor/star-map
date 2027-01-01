@@ -4,7 +4,7 @@ use super::layers::{Layer, Outline, Photo, PHOTOS, SURVEYS};
 use super::{healpix, Sky};
 use crate::gaia3d::{Camera3D, MissingDataVizMode, View3D};
 use crate::i18n::{t, tf2};
-use crate::wcs::{icrs_to_galactic, TanWcs, Vec3};
+use crate::wcs::{galactic_to_icrs, icrs_to_galactic, TanWcs, Vec3};
 use egui::{pos2, vec2, Color32, Mesh, Pos2, Rect, Shape, Stroke, TextureId};
 use std::collections::HashSet;
 
@@ -26,7 +26,7 @@ pub struct Tile {
     pub of: Source,
     /// The number of the level. Each has cells of half the size of the one before.
     pub level: u8,
-    /// In nested order for a HiPS, and the row times 2^32 plus the column for an image of Roman.
+    /// In nested order for a HiPS, and the row times 2^32 plus the column for an image of our own.
     pub number: u64,
 }
 
@@ -34,7 +34,8 @@ pub struct Tile {
 pub enum Source {
     Photos(u8),
     Survey(u8),
-    Roman(u8),
+    /// One of our own images, by its number in the list.
+    Packed(u16),
 }
 
 impl Source {
@@ -42,7 +43,7 @@ impl Source {
         match self {
             Source::Photos(i) => Some(&PHOTOS[i as usize]),
             Source::Survey(i) => Some(&SURVEYS[i as usize]),
-            Source::Roman(_) => None,
+            Source::Packed(_) => None,
         }
     }
 }
@@ -64,14 +65,20 @@ pub trait Tiles {
     fn get(&mut self, tile: Tile) -> Found;
     /// The same without a download.
     fn peek(&mut self, tile: Tile) -> Found;
-    /// The images of Roman that there are, by their numbers in the list.
-    fn roman(&self) -> Vec<(u8, Pyramid)>;
+    /// The images in our own storage, by their numbers in the list, with their layers.
+    fn packed(&self) -> Vec<(u16, usize, Pyramid)>;
+    /// Whether the images of this layer are in our own storage, even if the list is not here yet.
+    fn is_packed(&self, layer: usize) -> bool {
+        layer == super::layers::ROMAN
+    }
 }
 
-/// An image of Roman, cut into squares at several sizes.
+/// An image in our own storage, cut into squares at several sizes.
 #[derive(Debug, Clone, Copy)]
 pub struct Pyramid {
     pub wcs: TanWcs,
+    /// Where it is by the stars of Gaia, if that is known.
+    pub aligned: Option<TanWcs>,
     pub width: u32,
     pub height: u32,
     /// Pixels along the side of a cell. Around it, there are `border` more where the image goes on.
@@ -91,6 +98,12 @@ impl Pyramid {
 
     pub fn cells(&self, level: u8) -> [u32; 2] {
         self.size(level).map(|v| v.div_ceil(self.cell))
+    }
+
+    /// Whether this direction, in galactic coordinates, is in the image.
+    pub fn contains(&self, direction: Vec3) -> bool {
+        let at = self.wcs.vec_to_uv(galactic_to_icrs(direction));
+        at.is_some_and(|(u, v)| (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v))
     }
 }
 
@@ -213,6 +226,8 @@ pub struct Seen {
     pub middle: Detail,
     /// Layers with a picture in view, whether it is shown or not.
     pub in_view: Vec<usize>,
+    /// Which of our own images are shown, by their numbers.
+    pub credits: Vec<u16>,
     /// Places whose pictures are not as sharp yet as they will be.
     pub waiting: Vec<Waiting>,
     /// The cells there, one after the other, for [`MissingDataVizMode::TranslucentCubes`].
@@ -469,6 +484,25 @@ fn is_in_view(outline: &Outline, view: &View3D, reach: f64) -> bool {
         })
 }
 
+/// Instead of a level, for pictures that say nothing about the detail in the middle.
+const NOT_ASKED: u8 = u8::MAX;
+
+/// Whether all of an image that is in the view is below others. Looks at many places.
+fn is_hidden(image: &Pyramid, above: &[(u16, Pyramid)], view: &View3D) -> bool {
+    const STEPS: usize = 12;
+    let center = icrs_to_galactic(image.wcs.center_vec());
+    let near: Vec<&Pyramid> = above.iter().map(|(_, p)| p).filter(|p| {
+        angle(icrs_to_galactic(p.wcs.center_vec()), center) < p.wcs.bounding_radius_rad() + image.wcs.bounding_radius_rad()
+    }).collect();
+    !near.is_empty() && (0..=STEPS).flat_map(|i| (0..=STEPS).map(move |j| (i, j))).all(|(i, j)| {
+        // Not at the edge itself, because there are several pictures of exactly the same place.
+        let [u, v] = [i, j].map(|n| 0.01 + 0.98 * n as f64 / STEPS as f64);
+        let place = icrs_to_galactic(image.wcs.uv_to_vec(u, v));
+        let on_screen = view.project(place.scale(1e4).add(view.eye)).is_some_and(|(at, _)| view.rect.expand(40.0).contains(at));
+        !on_screen || near.iter().any(|p| p.contains(place))
+    })
+}
+
 /// Draw the chosen survey and the photos in view, or only ask for them while the camera flies there.
 pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: &Sky, tiles: &mut impl Tiles) -> Seen {
     let strength = sky.strength();
@@ -481,7 +515,9 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
     let depth = camera.target.norm().max(1.0);
     let pixels = view.focal_px * px_per_point;
     let level = |angle_per_pixel: f64| (angle_per_pixel * pixels / COARSEST).log2().ceil().max(0.0) as u8;
-    let roman = tiles.roman();
+    let packed = tiles.packed();
+    let mut credits = Vec::new();
+    let tiles_packed: Vec<bool> = (0..PHOTOS.len()).map(|i| tiles.is_packed(i)).collect();
     let (mut middle, mut seen, mut marked) = (Detail::Nothing, Seen::default(), HashSet::new());
     let mut draw = |grid: Grid, of: Source, (first, last): (u8, u8), goal: u8, in_middle: Option<u8>, circles: Option<Vec<(Vec3, f64)>>, tint: Color32| {
         let (needed, goal) = (goal, goal.clamp(first, last));
@@ -496,7 +532,9 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
         for root in roots {
             drawing.visit(root, None);
         }
-        if drawing.middle == Detail::More && in_middle.is_some_and(|sharpest| sharpest < needed) {
+        if in_middle == Some(NOT_ASKED) {
+            drawing.middle = Detail::Nothing;
+        } else if drawing.middle == Detail::More && in_middle.is_some_and(|sharpest| sharpest < needed) {
             drawing.middle = Detail::Full;
         }
         // More detail in one of several pictures on each other is reason enough to zoom in.
@@ -520,7 +558,7 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
     let layers_in_view = sky.stack.iter().map(|s| s.layer).filter(|l| has_picture(*l)).collect();
     for shown in sky.stack.iter().filter(|s| s.is_on && s.opacity > 0.0) {
         let (i, tint) = (shown.layer, solid.gamma_multiply(shown.opacity));
-        if let Some(layer) = PHOTOS.get(i) {
+        if let Some(layer) = PHOTOS.get(i).filter(|_| !tiles_packed[i]) {
             let circles: Vec<(Vec3, f64)> = sky.photos.iter().filter(|p| p.layer == i && in_view(p)).map(|p| (p.direction, p.radius)).collect();
             if !circles.is_empty() {
                 // CDS enlarges pictures to finer cells, which are not worth a download.
@@ -533,17 +571,27 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
             }
             continue;
         }
-        for (number, pyramid) in &roman {
-            let (center, radius) = (icrs_to_galactic(pyramid.wcs.center_vec()), pyramid.wcs.bounding_radius_rad());
-            if angle(center, view.forward) < reach + radius && radius * view.focal_px > SMALLEST {
-                // The size of its pixels at level 0. Its coordinates can be about an image with more pixels.
-                let pixel = (pyramid.wcs.pixel_scale_arcsec() / 3600.0).to_radians() * pyramid.wcs.ref_width / pyramid.width as f64;
-                let coarsest = pixel * (1u64 << pyramid.full_level) as f64;
-                draw(Grid::Flat(pyramid), Source::Roman(*number), pyramid.levels, level(coarsest), None, None, tint);
-            }
+        // The sharpest are on top. Those that they hide are not worth a download.
+        let in_view = packed.iter().filter(|(_, layer, _)| *layer == i).map(|(number, _, p)| {
+            (*number, Pyramid { wcs: p.aligned.filter(|_| sky.is_aligned).unwrap_or(p.wcs), ..*p })
+        });
+        let in_view: Vec<(u16, Pyramid)> = in_view.filter(|(_, p)| {
+            let (center, radius) = (icrs_to_galactic(p.wcs.center_vec()), p.wcs.bounding_radius_rad());
+            angle(center, view.forward) < reach + radius && radius * view.focal_px > SMALLEST
+        }).collect();
+        let shown: Vec<&(u16, Pyramid)> = (0..in_view.len()).filter(|k| !is_hidden(&in_view[*k].1, &in_view[k + 1..], view)).map(|k| &in_view[k]).collect();
+        let top = shown.iter().rposition(|(_, p)| p.contains(view.forward));
+        for (k, (number, pyramid)) in shown.into_iter().enumerate() {
+            // The size of its pixels at level 0. Its coordinates can be about an image with more pixels.
+            let pixel = (pyramid.wcs.pixel_scale_arcsec() / 3600.0).to_radians() * pyramid.wcs.ref_width / pyramid.width as f64;
+            let coarsest = pixel * (1u64 << pyramid.full_level) as f64;
+            // Only the topmost in the middle says whether there is more detail.
+            let in_middle = (top != Some(k)).then_some(NOT_ASKED);
+            draw(Grid::Flat(pyramid), Source::Packed(*number), pyramid.levels, level(coarsest), in_middle, None, tint);
+            credits.push(*number);
         }
     }
-    Seen { is_outside_survey, middle, in_view: layers_in_view, ..seen }
+    Seen { is_outside_survey, middle, in_view: layers_in_view, credits, ..seen }
 }
 
 /// Mark where a sharper picture is missing, by the rules for stars that are not loaded: blue if it is on its way, yellow if not,
@@ -691,7 +739,7 @@ mod tests {
     struct MadeUp {
         last: u8,
         asked: HashMap<Tile, usize>,
-        roman: Vec<(u8, Pyramid)>,
+        roman: Vec<(u16, usize, Pyramid)>,
     }
 
     impl Tiles for MadeUp {
@@ -702,8 +750,11 @@ mod tests {
         fn peek(&mut self, tile: Tile) -> Found {
             if tile.level <= self.last { Found::Ready(TextureId::User(tile.level as u64)) } else { Found::Missing }
         }
-        fn roman(&self) -> Vec<(u8, Pyramid)> {
+        fn packed(&self) -> Vec<(u16, usize, Pyramid)> {
             self.roman.clone()
+        }
+        fn is_packed(&self, layer: usize) -> bool {
+            self.roman.iter().any(|(_, l, _)| *l == layer)
         }
     }
 
@@ -750,7 +801,7 @@ mod tests {
                 let at = self.0.project(Grid::Healpix.point(tile, 0.5, 0.5).scale(100.0)).map(|(at, _)| at.x);
                 if at.is_some_and(|x| x < self.1) { Found::Ready(TextureId::User(1)) } else { Found::Loading }
             }
-            fn roman(&self) -> Vec<(u8, Pyramid)> {
+            fn packed(&self) -> Vec<(u16, usize, Pyramid)> {
                 Vec::new()
             }
         }
@@ -778,6 +829,42 @@ mod tests {
         let places = waiting(vec![photo], None, f32::MIN);
         let size = (radius * from_sun(here, 100.0, 1.0).build_view(map).focal_px) as f32;
         assert!(!places.is_empty() && places.iter().all(|at| at.distance(map.center()) < 1.5 * size), "{places:?} {size}");
+    }
+
+    #[test]
+    fn test_own_images_move_to_their_stars_and_hidden_ones_are_not_loaded() {
+        let map = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
+        let eso = super::super::layers::number_of("eso").unwrap();
+        // A fifth of a degree wide, with the given size in pixels
+        let image = |ra: f64, size: u32| {
+            let pixel = 0.2 / size as f64;
+            let middle = size as f64 / 2.0 + 0.5;
+            let wcs = TanWcs { ref_width: size as f64, ref_height: size as f64, crpix1: middle, crpix2: middle, crval1_deg: ra, crval2_deg: 0.0, cd: [-pixel, 0.0, 0.0, pixel] };
+            Pyramid { wcs, aligned: None, width: size, height: size, cell: 256, border: 1, full_level: 32 - (size - 1).leading_zeros() as u8, levels: (8, 32 - (size - 1).leading_zeros() as u8) }
+        };
+        let look = |images: Vec<Pyramid>, is_aligned: bool| {
+            let mut camera = from_sun(icrs_to_galactic(crate::wcs::radec_deg_to_vec(100.0, 0.0)), 100.0, 0.5);
+            let mut sky = Sky::new(Vec::new());
+            sky.stack.iter_mut().for_each(|s| s.is_on = s.layer == eso);
+            sky.is_aligned = is_aligned;
+            sky.open(&mut camera);
+            let mut seen = Seen::default();
+            let _ = egui::Context::default().run(egui::RawInput { screen_rect: Some(map), ..Default::default() }, |ctx| {
+                let mut tiles = MadeUp { last: 20, roman: (0..).zip(images.iter()).map(|(i, p)| (i, eso, *p)).collect(), ..Default::default() };
+                seen = pictures(&ctx.layer_painter(egui::LayerId::background()), &camera.build_view(map), &camera, &sky, &mut tiles);
+            });
+            (seen.credits, seen.middle)
+        };
+        let (coarse, fine) = (image(100.0, 300), image(100.0, 8000));
+        assert_eq!(look(vec![coarse, fine], true), (vec![1], Detail::More));
+        // The topmost in the middle counts.
+        assert_eq!(look(vec![fine, image(100.05, 200)], true), (vec![0, 1], Detail::Full));
+        // Its stars say that it is beside the other, or even out of view.
+        let moved = Pyramid { aligned: Some(image(100.15, 300).wcs), ..coarse };
+        assert_eq!(look(vec![moved, fine], true).0, [0, 1]);
+        assert_eq!(look(vec![moved, fine], false).0, [1]);
+        let away = Pyramid { aligned: Some(image(140.0, 300).wcs), ..coarse };
+        assert!(look(vec![away], true).0.is_empty() && look(vec![away], false).0 == [0]);
     }
 
     #[test]
@@ -838,7 +925,7 @@ mod tests {
                     None => Found::Queued,
                 }
             }
-            fn roman(&self) -> Vec<(u8, Pyramid)> {
+            fn packed(&self) -> Vec<(u16, usize, Pyramid)> {
                 Vec::new()
             }
         }
@@ -881,7 +968,7 @@ mod tests {
             fn peek(&mut self, tile: Tile) -> Found {
                 if tile.number >> (2 * tile.level) == 4 || tile.level == 0 { self.0 } else { Found::Missing }
             }
-            fn roman(&self) -> Vec<(u8, Pyramid)> {
+            fn packed(&self) -> Vec<(u16, usize, Pyramid)> {
                 Vec::new()
             }
         }
@@ -959,11 +1046,11 @@ mod tests {
     fn test_images_of_roman_lie_where_their_coordinates_say() {
         let wcs = crate::catalog::roman_first_images().remove(1).wcs;
         // Smaller than the one that its coordinates are about, which does not matter.
-        let pyramid = Pyramid { wcs, width: 6695, height: 7000, cell: 256, border: 1, full_level: 13, levels: (8, 13) };
+        let pyramid = Pyramid { wcs, aligned: None, width: 6695, height: 7000, cell: 256, border: 1, full_level: 13, levels: (8, 13) };
         let mut sky = Sky::new(Vec::new());
         sky.active = true;
         let camera = from_sun(icrs_to_galactic(wcs.center_vec()), 400.0, 2.0);
-        let mut tiles = MadeUp { last: 13, roman: vec![(1, pyramid)], ..Default::default() };
+        let mut tiles = MadeUp { last: 13, roman: vec![(1, super::super::layers::ROMAN, pyramid)], ..Default::default() };
         let meshes = draw(&camera, &sky, &mut tiles);
         let view = camera.build_view(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0)));
         let on_screen = |u, v| view.project(icrs_to_galactic(wcs.uv_to_vec(u, v)).scale(400.0)).unwrap().0;

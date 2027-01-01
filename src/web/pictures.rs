@@ -3,6 +3,7 @@
 
 use super::loader::error_text;
 use crate::sky::draw::{Found, Pyramid, Source, Tile, Tiles};
+use crate::sky::layers::{number_of, ROMAN};
 use crate::wcs::TanWcs;
 use anyhow::{anyhow, Result};
 use eframe::egui_wgpu::RenderState;
@@ -35,7 +36,7 @@ extern "C" {
     fn photo_url(name: &str) -> String;
 }
 
-/// `roman.json`, which `tools/photos/roman.py` writes.
+/// `roman.json` and `eso.json`, which `tools/photos/roman.py` and `tools/photos/eso.py` write.
 #[derive(Deserialize)]
 struct Packed {
     format: String,
@@ -48,8 +49,13 @@ struct PackedImage {
     credit: String,
     credit_url: String,
     /// If it is known and our stars reach that far.
+    #[serde(default)]
     distance_pc: Option<f64>,
+    /// Where it was published to be.
     wcs: TanWcs,
+    /// Where it is by the stars of Gaia.
+    #[serde(default)]
+    aligned: Option<TanWcs>,
     /// Folder of its files, whose name changes with their contents.
     folder: String,
     width: u32,
@@ -60,6 +66,9 @@ struct PackedImage {
     first_level: u8,
     /// For each level from there on, where its blocks are: number of the file, and offset in it.
     blocks: Vec<Vec<(u32, u64)>>,
+    /// For each level, the lengths at the start of its only block, or none if they have to be read there.
+    #[serde(default)]
+    lengths: Vec<Vec<u32>>,
 }
 
 /// Cells along the side of a block. A block begins with the lengths of its cells in bytes, each as u32.
@@ -67,14 +76,17 @@ const BLOCK: u32 = 32;
 
 type Lengths = Rc<Vec<u32>>;
 
+/// Our own images.
 #[derive(Default)]
-struct Roman {
-    /// Each has its place here as its number.
-    images: Vec<(Pyramid, PackedImage)>,
-    /// Whether nobody has taken note of them yet.
-    are_new: bool,
-    /// The lengths of the cells in blocks that were used, by file and offset.
-    lengths: HashMap<(u32, u64), Lengths>,
+struct Own {
+    /// Each has its place here as its number. They come with their layer.
+    images: Vec<(usize, Pyramid, PackedImage)>,
+    /// Images of Roman that nobody has taken note of yet.
+    new_roman: Vec<usize>,
+    /// Layers whose list cannot be read.
+    failed: Vec<usize>,
+    /// The lengths of the cells in blocks that were used, by image, file and offset.
+    lengths: HashMap<(u16, u32, u64), Lengths>,
 }
 
 enum State {
@@ -96,8 +108,9 @@ pub struct Pictures {
     wanted: Vec<Tile>,
     arrived: Rc<RefCell<Vec<Arrived>>>,
     downloads: usize,
-    roman: Rc<RefCell<Roman>>,
-    asked_for_roman: bool,
+    own: Rc<RefCell<Own>>,
+    /// Layers whose lists were asked for.
+    asked_for: Vec<usize>,
     frame: u64,
     now: f64,
     bytes: u64,
@@ -114,8 +127,8 @@ impl Pictures {
             wanted: Vec::new(),
             arrived: Default::default(),
             downloads: 0,
-            roman: Default::default(),
-            asked_for_roman: false,
+            own: Default::default(),
+            asked_for: Vec::new(),
             frame: 0,
             now: 0.0,
             bytes: 0,
@@ -242,63 +255,76 @@ impl Pictures {
             }
             self.tiles.insert(tile, State::Loading);
             self.downloads += 1;
-            let (arrived, roman, ctx) = (self.arrived.clone(), self.roman.clone(), self.ctx.clone());
+            let (arrived, own, ctx) = (self.arrived.clone(), self.own.clone(), self.ctx.clone());
             wasm_bindgen_futures::spawn_local(async move {
-                let picture = load(tile, &roman).await.map_err(|e| e.to_string());
+                let picture = load(tile, &own).await.map_err(|e| e.to_string());
                 arrived.borrow_mut().push((tile, picture));
                 ctx.request_repaint();
             });
         }
     }
 
-    /// Find out which images of Roman there are. Without them, the rest works.
-    pub fn ask_for_roman(&mut self) {
-        if std::mem::replace(&mut self.asked_for_roman, true) {
+    /// Find out which images a layer has in our own storage.
+    pub fn ask_for(&mut self, layer: usize, file: &'static str) {
+        if self.asked_for.contains(&layer) {
             return;
         }
-        let (roman, ctx) = (self.roman.clone(), self.ctx.clone());
+        self.asked_for.push(layer);
+        let (own, ctx) = (self.own.clone(), self.ctx.clone());
         wasm_bindgen_futures::spawn_local(async move {
-            match read_packed().await {
-                Ok(packed) => {
-                    *roman.borrow_mut() = packed;
-                    ctx.request_repaint();
+            let found = read_packed(file).await;
+            let mut own = own.borrow_mut();
+            match found {
+                Ok(images) => {
+                    let first = own.images.len();
+                    own.images.extend(images.into_iter().map(|(pyramid, image)| (layer, pyramid, image)));
+                    if layer == ROMAN {
+                        own.new_roman = (first..own.images.len()).collect();
+                    }
                 }
-                Err(e) => web_sys::console::warn_1(&format!("No images of Roman: {e}").into()),
+                Err(e) => {
+                    web_sys::console::warn_1(&format!("{file}: {e}").into());
+                    own.failed.push(layer);
+                }
             }
+            ctx.request_repaint();
         });
     }
 
     /// Places, names and distances of the images of Roman, once when they are known.
     pub fn new_roman(&self) -> Vec<(TanWcs, &'static str, Option<f64>)> {
-        if !self.roman.borrow().are_new {
-            return Vec::new();
-        }
-        let mut roman = self.roman.borrow_mut();
-        roman.are_new = false;
+        let new = std::mem::take(&mut self.own.borrow_mut().new_roman);
+        let own = self.own.borrow();
         // Names are translated, and so they have to stay. This happens once.
-        roman.images.iter().map(|(_, image)| (image.wcs, &*image.name.clone().leak(), image.distance_pc)).collect()
+        new.into_iter().map(|i| &own.images[i].2).map(|image| (image.wcs, &*image.name.clone().leak(), image.distance_pc)).collect()
     }
 
-    /// Whom to thank for them, with a link, each once.
-    pub fn roman_credits(&self) -> Vec<(String, String)> {
-        let credits = self.roman.borrow().images.iter().map(|(_, i)| (i.credit.clone(), i.credit_url.clone())).collect();
-        let credits: std::collections::BTreeSet<_> = credits;
-        credits.into_iter().collect()
+    /// Whom to thank for some of our own images, with a link, each once.
+    pub fn credits(&self, images: &[u16]) -> Vec<(String, String)> {
+        let own = self.own.borrow();
+        let mut credits: Vec<(String, String)> = Vec::new();
+        for (layer, _, image) in images.iter().filter_map(|i| own.images.get(*i as usize)) {
+            let text = format!("{}: {}", if *layer == ROMAN { "Roman" } else { "ESO" }, image.credit);
+            if credits.iter().all(|(t, _)| *t != text) {
+                credits.push((text, image.credit_url.clone()));
+            }
+        }
+        credits
     }
 
     pub fn has_roman(&self) -> bool {
-        !self.roman.borrow().images.is_empty()
+        self.own.borrow().images.iter().any(|(layer, ..)| *layer == ROMAN)
     }
 }
 
-async fn read_packed() -> Result<Roman> {
-    let file = read("roman.json", 0, 0).await?;
-    let packed: Packed = serde_json::from_slice(&file)?;
+async fn read_packed(file: &str) -> Result<Vec<(Pyramid, PackedImage)>> {
+    let packed: Packed = serde_json::from_slice(&read(file, 0, 0).await?)?;
     anyhow::ensure!(packed.format == "photos-2", "unknown format {}", packed.format);
     let images = packed.images.into_iter().filter_map(|image| {
         let last = image.first_level + (image.blocks.len() as u8).checked_sub(1)?;
         let pyramid = Pyramid {
             wcs: image.wcs,
+            aligned: image.aligned,
             width: image.width,
             height: image.height,
             cell: image.cell,
@@ -308,7 +334,7 @@ async fn read_packed() -> Result<Roman> {
         };
         Some((pyramid, image))
     });
-    Ok(Roman { images: images.collect(), are_new: true, lengths: HashMap::new() })
+    Ok(images.collect())
 }
 
 async fn read(name: &str, offset: u64, bytes: usize) -> Result<Vec<u8>> {
@@ -318,10 +344,10 @@ async fn read(name: &str, offset: u64, bytes: usize) -> Result<Vec<u8>> {
 }
 
 /// Download a cell. `None` if there is none.
-async fn load(tile: Tile, roman: &RefCell<Roman>) -> Result<Option<web_sys::ImageBitmap>> {
+async fn load(tile: Tile, own: &RefCell<Own>) -> Result<Option<web_sys::ImageBitmap>> {
     let (url, offset, bytes) = match tile.of {
-        Source::Roman(number) => {
-            let Some((name, offset, bytes)) = place_of(tile, number, roman).await? else { return Ok(None) };
+        Source::Packed(number) => {
+            let Some((name, offset, bytes)) = place_of(tile, number, own).await? else { return Ok(None) };
             (photo_url(&name), offset, bytes)
         }
         of => {
@@ -335,29 +361,29 @@ async fn load(tile: Tile, roman: &RefCell<Roman>) -> Result<Option<web_sys::Imag
     Ok(picture.dyn_into::<web_sys::ImageBitmap>().ok())
 }
 
-/// In which file a cell of an image of Roman is, and where.
-async fn place_of(tile: Tile, number: u8, roman: &RefCell<Roman>) -> Result<Option<(String, u64, u32)>> {
+/// In which file a cell of one of our own images is, and where.
+async fn place_of(tile: Tile, number: u16, own: &RefCell<Own>) -> Result<Option<(String, u64, u32)>> {
     let (column, row) = (tile.number as u32, (tile.number >> 32) as u32);
-    let (place, name, size) = {
-        let roman = roman.borrow();
-        let Some((pyramid, image)) = roman.images.get(number as usize) else { return Ok(None) };
+    let (place, name, size, listed) = {
+        let own = own.borrow();
+        let Some((_, pyramid, image)) = own.images.get(number as usize) else { return Ok(None) };
         let [columns, rows] = pyramid.cells(tile.level);
         let level = tile.level.checked_sub(image.first_level).and_then(|l| image.blocks.get(l as usize));
         let block = row / BLOCK * columns.div_ceil(BLOCK) + column / BLOCK;
         let Some(&place) = level.and_then(|blocks| blocks.get(block as usize)) else { return Ok(None) };
         let size = [columns, rows].into_iter().zip([column, row]).map(|(all, at)| (all - at / BLOCK * BLOCK).min(BLOCK) as usize);
-        (place, format!("{}/{}.bin", image.folder, place.0), size.collect::<Vec<_>>())
+        let listed = image.lengths.get((tile.level - image.first_level) as usize).filter(|l| !l.is_empty()).cloned();
+        (place, format!("{}/{}.bin", image.folder, place.0), size.collect::<Vec<_>>(), listed)
     };
-    // Images can share the number of a file and an offset, but not the image.
-    let key = (place.0 | (number as u32) << 24, place.1);
-    let known = roman.borrow().lengths.get(&key).cloned();
+    let key = (number, place.0, place.1);
+    let known = listed.map(Rc::new).or_else(|| own.borrow().lengths.get(&key).cloned());
     let lengths = match known {
         Some(lengths) => lengths,
         None => {
             let head = read(&name, place.1, 4 * size[0] * size[1]).await?;
             let lengths: Vec<u32> = head.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
             let lengths = Rc::new(lengths);
-            roman.borrow_mut().lengths.insert(key, lengths.clone());
+            own.borrow_mut().lengths.insert(key, lengths.clone());
             lengths
         }
     };
@@ -389,7 +415,12 @@ impl Tiles for Pictures {
         }
     }
 
-    fn roman(&self) -> Vec<(u8, Pyramid)> {
-        self.roman.borrow().images.iter().zip(0..).map(|((pyramid, _), number)| (number, *pyramid)).collect()
+    fn packed(&self) -> Vec<(u16, usize, Pyramid)> {
+        self.own.borrow().images.iter().zip(0..).map(|((layer, pyramid, _), number)| (number, *layer, *pyramid)).collect()
+    }
+
+    fn is_packed(&self, layer: usize) -> bool {
+        // Without our list, the pictures of CDS are better than none.
+        layer == ROMAN || Some(layer) == number_of("eso") && !self.own.borrow().failed.contains(&layer)
     }
 }

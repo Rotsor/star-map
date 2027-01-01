@@ -5,7 +5,7 @@ use crate::gaia3d::EARTH_VIEW_PC;
 use crate::i18n::{t, tf1, tf3};
 use crate::panel::{choice, heading, Section, DIM};
 use crate::sky::draw::Detail;
-use crate::sky::layers::{roman_photo, PHOTOS, ROMAN, SURVEYS};
+use crate::sky::layers::{number_of, roman_photo, PHOTOS, ROMAN, SURVEYS};
 use crate::sky::{direction, read_stack, stack_text, usual_stack, Looks};
 use crate::wcs::{format_angle, format_dec_dms, format_ra_hms, galactic_to_icrs, vec_to_radec_deg};
 use egui::{RichText, Ui};
@@ -85,7 +85,11 @@ impl Gaia3DState {
         self.controls.is_flat = self.sky.active;
         self.pictures.begin(now);
         if !self.offline_mode {
-            self.pictures.ask_for_roman();
+            self.pictures.ask_for(ROMAN, "roman.json");
+            // Its list is long.
+            if let Some(eso) = number_of("eso").filter(|eso| self.sky.is_shown() && self.sky.opacity(*eso) > 0.0) {
+                self.pictures.ask_for(eso, "eso.json");
+            }
         }
         let images = self.pictures.new_roman();
         self.sky.photos.extend(images.iter().map(|(wcs, name, distance)| roman_photo(wcs, name, *distance)));
@@ -136,7 +140,8 @@ impl Gaia3DState {
         let layers = stack_text(&self.sky.stack);
         let layers = if layers.is_empty() { layers } else { format!("layers={layers} ") };
         let survey = self.sky.survey.map_or(String::new(), |i| format!("survey={} ", SURVEYS[i].id));
-        format!("sky={:.8},{:.8},{:.6},{:.3} {layers}{survey}", c.yaw, c.pitch, c.fov_deg, c.distance.max(EARTH_VIEW_PC))
+        let align = if self.sky.is_aligned { "" } else { "align=0 " };
+        format!("sky={:.8},{:.8},{:.6},{:.3} {layers}{survey}{align}", c.yaw, c.pitch, c.fov_deg, c.distance.max(EARTH_VIEW_PC))
     }
 
     /// Show the 2D sky if a link asks for it.
@@ -152,6 +157,7 @@ impl Gaia3DState {
         self.camera.distance = distance.clamp(EARTH_VIEW_PC, 1e7);
         self.sky.open(&mut self.camera);
         self.sky.stack = read_stack(value("layers"));
+        self.sky.is_aligned = value("align") != Some("0");
         self.sky.survey = value("survey").and_then(|v| SURVEYS.iter().position(|s| s.id == v));
         true
     }
@@ -160,7 +166,7 @@ impl Gaia3DState {
     pub fn photos_section(&mut self, ui: &mut Ui) {
         let sky = &mut self.sky;
         let state = sky.survey.map_or(String::new(), |i| SURVEYS[i].name.to_string());
-        let is_changed = sky.survey.is_some() || sky.stack != usual_stack();
+        let is_changed = sky.survey.is_some() || !sky.is_aligned || sky.stack != usual_stack();
         let resets = Section::new("Photos of Telescopes").settings(state, is_changed).show(ui, |ui| {
             heading(ui, "IN THE 2D SKY");
             ui.horizontal(|ui| {
@@ -201,6 +207,8 @@ impl Gaia3DState {
             if let Some(layer) = raised {
                 sky.bring_to_front(layer);
             }
+            ui.checkbox(&mut sky.is_aligned, t("Line up with Gaia"))
+                .on_hover_text(t("Many photos of ESO were published a few arcseconds off. This moves them to where Gaia sees their stars, if they show enough of them"));
             heading(ui, "BEHIND THEM");
             ui.horizontal_wrapped(|ui| {
                 let ours = ui.selectable_label(sky.survey.is_none(), choice(t("Gaia stars")));
@@ -218,7 +226,7 @@ impl Gaia3DState {
             }
         });
         if resets {
-            (sky.survey, sky.stack) = (None, usual_stack());
+            (sky.survey, sky.stack, sky.is_aligned) = (None, usual_stack(), true);
         }
     }
 
@@ -230,13 +238,18 @@ impl Gaia3DState {
         let small = |text: &str| RichText::new(text).size(9.5);
         ui.label(small(t("Photos:")).color(DIM));
         let shown = PHOTOS.iter().enumerate().filter(|(i, _)| self.sky.opacity(*i) > 0.0).map(|(_, l)| l);
-        for layer in shown.chain(self.sky.survey.map(|i| &SURVEYS[i])) {
+        // Those in our own storage say it for each picture.
+        for layer in shown.filter(|l| l.id != "eso").chain(self.sky.survey.map(|i| &SURVEYS[i])) {
             ui.hyperlink_to(small(&format!("{}: {}", layer.name, layer.credit)), layer.credit_url);
         }
-        if self.sky.opacity(ROMAN) > 0.0 {
-            for (credit, url) in self.pictures.roman_credits() {
-                ui.hyperlink_to(small(&format!("Roman: {credit}")), url);
-            }
+        // Wide views have dozens. The widest pictures come first.
+        const MOST: usize = 10;
+        let credits = self.pictures.credits(&self.sky.seen.credits);
+        for (credit, url) in credits.iter().take(MOST) {
+            ui.hyperlink_to(small(credit), url);
+        }
+        if credits.len() > MOST {
+            ui.hyperlink_to(small(&format!("ESO: +{}", credits.len() - MOST)), "https://www.eso.org/public/images/");
         }
         ui.hyperlink_to(small("HiPS: CDS, Strasbourg"), "https://aladin.cds.unistra.fr/hips/");
         ui.hyperlink_to(small("(ODbL)"), "https://opendatacommons.org/licenses/odbl/1-0/");

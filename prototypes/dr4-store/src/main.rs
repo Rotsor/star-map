@@ -12,6 +12,7 @@ mod haze_tree;
 mod layouts;
 mod lazy;
 mod model;
+mod near;
 mod pack;
 mod simulate;
 mod sky;
@@ -55,6 +56,8 @@ dr4-store haze    --chunks DIR [--out DIR] [--stars 4] [--distances every|parall
 dr4-store perfect-frames --chunks DIR --views FILE --out DIR [--jobs 8]
                                                                add up every star in some views, to compare the web
                                                                version with, see docs/dr4/perfect-frames.md
+dr4-store near    --cache DIR --circles FILE --out DIR [--jobs 10]
+                                                               the brightest stars of each circle, to line up photos
 dr4-store verify-chunks --out DIR [--against DIR]                            read both sets and their haze back, compare with packed
                                                                files
 dr4-store layout-sample --packed DIR --out F                    take 1 star in 16 from packed files ...
@@ -118,6 +121,11 @@ fn main() -> Result<()> {
         "register" => register_release(&a),
         "offline" => offline(&a),
         "lazy" => lazy_fetch(&a),
+        "near" => {
+            let cache = Path::new(a.need("cache")?);
+            let all = source_cdn::catalog(&source_cdn::client()?, &cache_dir())?;
+            near::near(&all, cache, Path::new(a.need("circles")?), Path::new(a.need("out")?), a.num("jobs", 10)?)
+        }
         "stats" => stats(&Store::open_existing(Path::new(a.need("db")?))?),
         "build" => {
             let all = source_cdn::catalog(&source_cdn::client()?, &cache_dir())?;
