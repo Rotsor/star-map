@@ -4285,7 +4285,7 @@ pub fn render_gaia_3d_viewport(
 
     #[cfg(target_arch = "wasm32")]
     if state.sky.is_shown() {
-        crate::sky::draw::pictures(&cp, &view, &state.camera, &state.sky, &mut state.pictures);
+        state.sky.is_outside_survey = crate::sky::draw::pictures(&cp, &view, &state.camera, &state.sky, &mut state.pictures);
     }
 
     // 1. Subtle Galactic Plane (Z=0) reference rings & distance cutoff shell
@@ -6329,6 +6329,12 @@ fn draw_3d_hud(
     #[cfg(target_arch = "wasm32")]
     let cutoff_str = if state.sky.active { state.sky_text() } else { cutoff_str };
     lines.push((cutoff_str, egui::Color32::from_rgb(135, 220, 255)));
+
+    #[cfg(target_arch = "wasm32")]
+    if let Some(i) = state.sky.survey.filter(|_| state.sky.active && state.sky.is_outside_survey && state.pictures.problem.is_none()) {
+        let text = tf1("{0} has no pictures here", crate::sky::layers::SURVEYS[i].name);
+        lines.push((text, egui::Color32::from_rgb(255, 212, 112)));
+    }
 
     // Where the camera is, unless that is at home.
     let eye = state.camera.eye();

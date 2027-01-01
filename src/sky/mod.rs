@@ -225,6 +225,8 @@ pub struct Sky {
     pub stack: Vec<Shown>,
     /// Whether places with photos are marked.
     pub hints: bool,
+    /// Whether the chosen survey has no pictures of what is in view.
+    pub is_outside_survey: bool,
     /// Which of [`layers::SURVEYS`] covers the stars.
     pub survey: Option<usize>,
     pub photos: Vec<Photo>,
@@ -247,6 +249,7 @@ impl Sky {
             usual_field: USUAL_FIELD,
             stack: usual_stack(),
             hints: true,
+            is_outside_survey: false,
             survey: None,
             photos,
             marks: Vec::new(),

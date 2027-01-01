@@ -200,6 +200,8 @@ struct Drawing<'a, T> {
     /// How far away the picture is drawn, in parsecs.
     depth: f64,
     tint: Color32,
+    /// Whether the server has no cell for any place so far.
+    is_empty: bool,
 }
 
 fn angle(a: Vec3, b: Vec3) -> f64 {
@@ -246,11 +248,16 @@ impl<T: Tiles> Drawing<'_, T> {
             match self.tiles.get(above) {
                 Found::Ready(texture) if above == tile => {
                     cover = Some(whole(texture));
+                    self.is_empty = false;
                     break;
                 }
                 // Some photos end at a coarser level than others.
                 Found::Missing if above.level > self.first => above = self.grid.parent(above),
-                _ => break,
+                Found::Missing => break,
+                _ => {
+                    self.is_empty = false;
+                    break;
+                }
             }
         }
         if let Some(cover) = cover {
@@ -293,11 +300,12 @@ impl<T: Tiles> Drawing<'_, T> {
     }
 }
 
-/// Draw the chosen survey and the photos in view.
-pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: &Sky, tiles: &mut impl Tiles) {
+/// Draw the chosen survey and the photos in view. Returns whether the survey has nothing here, which one could take for a
+/// failure, because the Gaia stars stay visible.
+pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: &Sky, tiles: &mut impl Tiles) -> bool {
     let strength = sky.strength();
     if strength <= 0.0 {
-        return;
+        return false;
     }
     let solid = Color32::WHITE.gamma_multiply(strength);
     let (reach, px_per_point) = (reach(view), painter.ctx().pixels_per_point() as f64);
@@ -308,7 +316,7 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
     let roman = tiles.roman();
     let mut draw = |grid: Grid, of: Source, (first, last): (u8, u8), goal: u8, circles: Option<Vec<(Vec3, f64)>>, tint: Color32| {
         let goal = goal.clamp(first, last);
-        let mut drawing = Drawing { painter, view, tiles: &mut *tiles, grid, first, goal, circles, reach, depth, tint };
+        let mut drawing = Drawing { painter, view, tiles: &mut *tiles, grid, first, goal, circles, reach, depth, tint, is_empty: true };
         let roots: Vec<Tile> = match grid {
             Grid::Healpix => (0..12).map(|number| Tile { of, level: 0, number }).collect(),
             Grid::Flat(p) => {
@@ -319,10 +327,11 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
         for root in roots {
             drawing.visit(root, None);
         }
+        drawing.is_empty
     };
-    if let Some(i) = sky.survey {
-        draw(Grid::Healpix, Source::Survey(i as u8), (0, SURVEYS[i].max_order), level(FACE / CELL_PX), None, solid);
-    }
+    let is_outside = sky.survey.is_some_and(|i| {
+        draw(Grid::Healpix, Source::Survey(i as u8), (0, SURVEYS[i].max_order), level(FACE / CELL_PX), None, solid)
+    });
     let in_view = |p: &Photo| angle(p.direction, view.forward) < reach + p.radius && p.radius * view.focal_px > SMALLEST;
     for shown in sky.stack.iter().filter(|s| s.is_on && s.opacity > 0.0) {
         let (i, tint) = (shown.layer, solid.gamma_multiply(shown.opacity));
@@ -343,6 +352,7 @@ pub fn pictures(painter: &egui::Painter, view: &View3D, camera: &Camera3D, sky: 
             }
         }
     }
+    is_outside
 }
 
 /// Mark places with photos. In 3D, only those whose distance is known can be shown where they are. The other ones are spots in
@@ -441,6 +451,43 @@ mod tests {
         fn roman(&self) -> Vec<(u8, Pyramid)> {
             self.roman.clone()
         }
+    }
+
+    #[test]
+    fn test_it_notices_where_a_survey_has_nothing() {
+        // Has cells in one of the 12 largest ones only, and there not at all levels.
+        struct Part(Found);
+        impl Tiles for Part {
+            fn get(&mut self, tile: Tile) -> Found {
+                self.peek(tile)
+            }
+            fn peek(&mut self, tile: Tile) -> Found {
+                if tile.number >> (2 * tile.level) == 4 && tile.level <= 3 { self.0 } else { Found::Missing }
+            }
+            fn roman(&self) -> Vec<(u8, Pyramid)> {
+                Vec::new()
+            }
+        }
+        let map = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
+        let inside = Grid::Healpix.point(Tile { of: Source::Survey(0), level: 0, number: 4 }, 0.5, 0.5);
+        let is_outside = |survey, direction, tiles: Found| {
+            let mut camera = from_sun(direction, 100.0, 5.0);
+            let mut sky = Sky::new(Vec::new());
+            sky.open(&mut camera);
+            sky.survey = survey;
+            let mut is_outside = false;
+            let _ = egui::Context::default().run(egui::RawInput { screen_rect: Some(map), ..Default::default() }, |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                is_outside = pictures(&painter, &camera.build_view(map), &camera, &sky, &mut Part(tiles));
+            });
+            is_outside
+        };
+        let ready = Found::Ready(TextureId::User(1));
+        assert!(!is_outside(Some(0), inside, ready));
+        assert!(is_outside(Some(0), inside.scale(-1.0), ready));
+        // Nobody knows yet.
+        assert!(!is_outside(Some(0), inside, Found::Waiting));
+        assert!(!is_outside(None, inside.scale(-1.0), ready));
     }
 
     fn draw(camera: &Camera3D, sky: &Sky, tiles: &mut MadeUp) -> Vec<std::sync::Arc<Mesh>> {
