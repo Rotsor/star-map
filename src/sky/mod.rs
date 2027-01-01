@@ -12,7 +12,7 @@ pub mod layers;
 use crate::gaia3d::{Camera3D, EARTH_VIEW_PC};
 use crate::wcs::Vec3;
 use crate::zoom_path::{angles_to_see, closer, dot, ZoomPath};
-use layers::Photo;
+use layers::{Outline, Photo};
 
 /// The field of view of the 2D sky from top to bottom, in degrees.
 pub const FIELDS: (f64, f64) = (0.002, 110.0);
@@ -236,7 +236,11 @@ pub struct Sky {
     waiting_since: Option<f64>,
     /// Which of [`layers::SURVEYS`] covers the stars.
     pub survey: Option<usize>,
+    /// Whether photos are where the stars of Gaia say, instead of where they were published.
+    pub is_aligned: bool,
     pub photos: Vec<Photo>,
+    /// The single pictures in them, for layers whose pictures are not equally sharp.
+    pub outlines: Vec<Outline>,
     /// Where the marks are on the screen, and for which photos.
     pub marks: Vec<(usize, egui::Rect)>,
 }
@@ -256,10 +260,12 @@ impl Sky {
             origin: None,
             usual_field: USUAL_FIELD,
             stack: usual_stack(),
+            outlines: Vec::new(),
             hints: true,
             seen: Default::default(),
             waiting_since: None,
             survey: None,
+            is_aligned: true,
             photos,
             marks: Vec::new(),
         }
