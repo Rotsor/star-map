@@ -243,21 +243,18 @@ impl<T: Tiles> Drawing<'_, T> {
             }
             return;
         }
+        // Coarser cells say little: they are so large that they can be there because of something far from this view.
+        self.is_empty &= self.tiles.peek(tile) == Found::Missing;
         let mut above = tile;
         loop {
             match self.tiles.get(above) {
                 Found::Ready(texture) if above == tile => {
                     cover = Some(whole(texture));
-                    self.is_empty = false;
                     break;
                 }
                 // Some photos end at a coarser level than others.
                 Found::Missing if above.level > self.first => above = self.grid.parent(above),
-                Found::Missing => break,
-                _ => {
-                    self.is_empty = false;
-                    break;
-                }
+                _ => break,
             }
         }
         if let Some(cover) = cover {
@@ -455,14 +452,14 @@ mod tests {
 
     #[test]
     fn test_it_notices_where_a_survey_has_nothing() {
-        // Has cells in one of the 12 largest ones only, and there not at all levels.
+        // Has all 12 of the largest cells, but finer ones only in one of them.
         struct Part(Found);
         impl Tiles for Part {
             fn get(&mut self, tile: Tile) -> Found {
                 self.peek(tile)
             }
             fn peek(&mut self, tile: Tile) -> Found {
-                if tile.number >> (2 * tile.level) == 4 && tile.level <= 3 { self.0 } else { Found::Missing }
+                if tile.number >> (2 * tile.level) == 4 || tile.level == 0 { self.0 } else { Found::Missing }
             }
             fn roman(&self) -> Vec<(u8, Pyramid)> {
                 Vec::new()
